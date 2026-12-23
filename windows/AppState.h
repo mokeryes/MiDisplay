@@ -348,6 +348,7 @@ public:
     void ReloadSoftKvmConfig();
     void SetSoftKvmHotkeySuspended(bool suspended);
     void SetSoftKvmBrightnessHotkeyMatcher(SoftKvm::BrightnessHotkeyMatcher const& matcher);
+    void SetCaptureVolumeKeys(bool enabled);
     bool KvmEngineV3Enabled() const noexcept { return m_kvmEngineV3Enabled; }
     void SetKvmEngineV3Enabled(bool enabled);
     void SetElevatedStartupTaskEnabled(bool enabled);
@@ -679,6 +680,9 @@ private:
     void HandleIncomingDisplayBrightnessStep(PeerProtocol::DisplayBrightnessStep const& step);
     void HandleIncomingDisplayBrightnessHud(PeerProtocol::DisplayBrightnessHud const& hud);
     void HandleRemoteBrightnessKeyFromSoftKvm(int direction, bool isRepeat, bool released);
+    std::string ResolveVolumeKeyTargetHostId() const;
+    void HandleVolumeKeyForTargetHost(VolumeKeyAction action, std::string const& targetHostId);
+    void HandleRemoteVolumeKeyFromSoftKvm(uint32_t vk, bool isRepeat, bool isRemoteFocus);
 
     // 软熄屏
     void ApplyScreenOffAction(
@@ -881,6 +885,18 @@ private:
     void HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId);
     void HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
     void HandleAudioMicHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
+    std::pair<std::string, bool> ResolveAudioHostHudIdentity(std::string const& hostId) const;
+    void PresentAudioHudNow(
+        std::string const& labelUtf8,
+        int value0To100,
+        bool muted,
+        std::optional<SystemDisplay::DisplayInfo> const& targetDisplay);
+    void ScheduleAudioHudTrailingFlush(uint64_t delayMs);
+    bool PublishAudioMixerVolumeHudForTarget(
+        std::string const& targetHostId,
+        std::optional<std::string> const& directUnroutedOutputId = std::nullopt,
+        bool forceImmediate = false,
+        std::string const& preferredFocusedOutputId = {});
     void PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline = {});
     bool SendDdcRelayToPeer(
         std::string const& pnpId,
@@ -964,6 +980,7 @@ private:
     std::unordered_map<uint64_t, PendingLocalDdcSwitch> m_pendingLocalDdcSwitches;
     uint64_t m_peerBrightnessSyncToken{ 0 };
     SoftKvm::BrightnessHotkeyMatcher m_brightnessHotkeyMatcher{};
+    bool m_captureVolumeKeysEnabled{ true };
     VolumeStepAccelerator m_remoteBrightnessAccelerator;
     VolumeStepAccelerator m_relayBrightnessAccelerator;
     int m_activeRemoteBrightnessForwardDir{ 0 };
@@ -1114,6 +1131,10 @@ private:
     std::string m_lastTopoAudioVisibilitySig;
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
+    AudioMixer::AudioHudPresentThrottle m_audioHudThrottle;
+    uint64_t m_audioHudTrailingToken{ 0u };
+    bool m_audioHudTrailingScheduled{ false };
+    std::optional<SystemDisplay::DisplayInfo> m_pendingAudioHudDisplay;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;
     AudioMixer::MonitorAudioTransferManager m_monitorAudioTransfers;
     std::map<std::string, std::string> m_lastTopoActiveEndpointByMonitor;

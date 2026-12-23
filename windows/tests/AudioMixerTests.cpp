@@ -4445,6 +4445,506 @@ namespace
         EXPECT_TRUE(table.AreInSameGroup("bt-a2dp", "bt-hfp-in"));
         EXPECT_TRUE(table.AreInSameGroup("bt-a2dp", "bt-hfp-out"));
     }
+
+    // 58. Mission 3: 0x44 targetHostId 双向编解码、旧版无字段 JSON 与空白串归一化兼容
+    void TestAudioGlobalVolumeStepTargetHostIdCodecCompat()
+    {
+        // 1) 携带 targetHostId 往返
+        AudioMixer::AudioGlobalVolumeStepPacket targeted{};
+        targeted.senderHostId = "win-host-1";
+        targeted.action = "up";
+        targeted.deltaPct = 6;
+        targeted.eventId = 4201u;
+        targeted.targetHostId = "mac-host-2";
+
+        std::string const wireTargeted = AudioMixer::SerializeAudioGlobalVolumeStep(targeted);
+        EXPECT_TRUE(wireTargeted.find("\"targetHostId\":\"mac-host-2\"") != std::string::npos);
+        auto parsedTargeted = AudioMixer::ParseAudioGlobalVolumeStep(wireTargeted);
+        EXPECT_TRUE(parsedTargeted.has_value());
+        EXPECT_EQ(*parsedTargeted, targeted);
+
+        // 2) targetHostId 为空串时序列化省略该键（对旧版零侵入）
+        AudioMixer::AudioGlobalVolumeStepPacket legacy{ "win-host-1", "down", 4, 4202u };
+        EXPECT_TRUE(legacy.targetHostId.empty());
+        std::string const wireLegacy = AudioMixer::SerializeAudioGlobalVolumeStep(legacy);
+        EXPECT_TRUE(wireLegacy.find("targetHostId") == std::string::npos);
+        auto parsedLegacy = AudioMixer::ParseAudioGlobalVolumeStep(wireLegacy);
+        EXPECT_TRUE(parsedLegacy.has_value());
+        EXPECT_EQ(*parsedLegacy, legacy);
+
+        // 3) 旧版无 targetHostId 字段 JSON 解析为空串
+        std::string const rawOldJson = R"({"senderHostId":"mac-old","action":"mute","deltaPct":0,"eventId":77})";
+        auto parsedOld = AudioMixer::ParseAudioGlobalVolumeStep(rawOldJson);
+        EXPECT_TRUE(parsedOld.has_value());
+        EXPECT_EQ(parsedOld->senderHostId, "mac-old");
+        EXPECT_EQ(parsedOld->action, "mute");
+        EXPECT_EQ(parsedOld->eventId, 77u);
+        EXPECT_TRUE(parsedOld->targetHostId.empty());
+
+        // 4) 纯空白 targetHostId 归一化为空串；前后空白自动裁切
+        std::string const rawBlankTarget = R"({"senderHostId":"mac-1","action":"up","deltaPct":6,"eventId":78,"targetHostId":"  \t\n "})";
+        auto parsedBlank = AudioMixer::ParseAudioGlobalVolumeStep(rawBlankTarget);
+        EXPECT_TRUE(parsedBlank.has_value());
+        EXPECT_TRUE(parsedBlank->targetHostId.empty());
+
+        std::string const rawPaddedTarget = R"({"senderHostId":"mac-1","action":"up","deltaPct":6,"eventId":79,"targetHostId":"  win-9  "})";
+        auto parsedPadded = AudioMixer::ParseAudioGlobalVolumeStep(rawPaddedTarget);
+        EXPECT_TRUE(parsedPadded.has_value());
+        EXPECT_EQ(parsedPadded->targetHostId, "win-9");
+    }
+
+    // 59. Mission 3: 定向 targetHostId 步进、PhysicalTopology 非活跃共享屏扬声器剔除、断连保护与跨机路由单次幂等
+    void TestTargetedGlobalVolumeStepAndPhysicalTopologyFilter()
+    {
+        std::vector<std::string> const onlineHosts = { "mac-host", "win-host" };
+
+        AudioMixer::AudioEndpointDescriptor winSpk{};
+        winSpk.globalId = "win-host::spk";
+        winSpk.hostId = "win-host";
+        winSpk.hostShortName = "Windows";
+        winSpk.platformUid = "spk";
+        winSpk.displayName = "Speakers";
+        winSpk.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        winSpk.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor winSharedDispInactive{};
+        winSharedDispInactive.globalId = "win-host::dp-27u";
+        winSharedDispInactive.hostId = "win-host";
+        winSharedDispInactive.hostShortName = "Windows";
+        winSharedDispInactive.platformUid = "dp-27u";
+        winSharedDispInactive.displayName = "Redmi DP Audio";
+        winSharedDispInactive.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        winSharedDispInactive.physicalDisplayKey = "XMI27B3-WIN-DP";
+        winSharedDispInactive.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor macSharedDispActive{};
+        macSharedDispActive.globalId = "mac-host::hdmi-27u";
+        macSharedDispActive.hostId = "mac-host";
+        macSharedDispActive.hostShortName = "MacBook";
+        macSharedDispActive.platformUid = "hdmi-27u";
+        macSharedDispActive.displayName = "Redmi HDMI Audio";
+        macSharedDispActive.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+        macSharedDispActive.physicalDisplayKey = "XMI27B3-MAC-HDMI";
+        macSharedDispActive.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor winHeadphonesForMac{};
+        winHeadphonesForMac.globalId = "win-host::airpods";
+        winHeadphonesForMac.hostId = "win-host";
+        winHeadphonesForMac.hostShortName = "Windows";
+        winHeadphonesForMac.platformUid = "airpods";
+        winHeadphonesForMac.displayName = "AirPods Pro";
+        winHeadphonesForMac.kind = AudioMixer::AudioEndpointKind::Headphones;
+        winHeadphonesForMac.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor winSuspended{};
+        winSuspended.globalId = "win-host::bt-suspended";
+        winSuspended.hostId = "win-host";
+        winSuspended.hostShortName = "Windows";
+        winSuspended.platformUid = "bt-suspended";
+        winSuspended.displayName = "Suspended BT";
+        winSuspended.kind = AudioMixer::AudioEndpointKind::Headphones;
+        winSuspended.isOnline = true;
+        winSuspended.isSuspendedByDisconnect = true;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> const catalog = {
+            winSharedDispInactive,
+            macSharedDispActive,
+            winHeadphonesForMac,
+            winSpk,
+            winSuspended
+        };
+
+        // 构造物理拓扑：Redmi G Pro 27U 合并共享屏，当前活跃端口在 Mac (HDMI)，Windows (DP) 非活跃
+        PhysicalTopology::ResolvedPhysicalTopology topo{};
+        PhysicalTopology::ResolvedPhysicalMonitor sharedMon{};
+        sharedMon.stableKey = "group:redmi27u";
+        sharedMon.name = "Redmi G Pro 27U";
+        sharedMon.merged = true;
+        sharedMon.off = false;
+        sharedMon.endpointKeys = {
+            PhysicalTopology::MakeEndpointKey("mac-host", "XMI27B3-MAC-HDMI"),
+            PhysicalTopology::MakeEndpointKey("win-host", "XMI27B3-WIN-DP")
+        };
+        PhysicalTopology::ResolvedPhysicalPort pMac{};
+        pMac.portId = "hdmi";
+        pMac.kind = "hdmi";
+        pMac.host = 1;
+        pMac.active = true;
+        pMac.endpointKey = PhysicalTopology::MakeEndpointKey("mac-host", "XMI27B3-MAC-HDMI");
+        PhysicalTopology::ResolvedPhysicalPort pWin{};
+        pWin.portId = "dp";
+        pWin.kind = "dp";
+        pWin.host = 0;
+        pWin.active = false;
+        pWin.endpointKey = PhysicalTopology::MakeEndpointKey("win-host", "XMI27B3-WIN-DP");
+        sharedMon.ports = { pMac, pWin };
+        topo.monitors.push_back(sharedMon);
+
+        auto const topoProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, topo);
+        EXPECT_TRUE(topoProj.IsEndpointInactive(winSharedDispInactive.globalId));
+        EXPECT_TRUE(!topoProj.IsEndpointInactive(macSharedDispActive.globalId));
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.hostSources["win-host"] = { 100, 100, false, { 1, "win-host" } };
+        st.hostSources["mac-host"] = { 80, 80, false, { 1, "mac-host" } };
+        st.outputDevices[winSpk.globalId] = { 50, 50, false, { 1, "win-host" } };
+        st.outputDevices[winSharedDispInactive.globalId] = { 45, 45, false, { 1, "win-host" } };
+        st.outputDevices[macSharedDispActive.globalId] = { 60, 60, false, { 1, "mac-host" } };
+        st.outputDevices[winHeadphonesForMac.globalId] = { 50, 50, false, { 1, "win-host" } };
+        st.outputDevices[winSuspended.globalId] = { 30, 30, true, { 1, "win-host" } };
+
+        // win-host 路由到本机扬声器 + 非活跃共享屏 + 已挂起蓝牙；mac-host 跨机路由到 win 的 AirPods + 活跃共享屏
+        st.outputRoutes[winSpk.globalId] = { "win-host" };
+        st.outputRoutes[winSharedDispInactive.globalId] = { "win-host" };
+        st.outputRoutes[winSuspended.globalId] = { "win-host" };
+        st.outputRoutes[macSharedDispActive.globalId] = { "mac-host" };
+        st.outputRoutes[winHeadphonesForMac.globalId] = { "mac-host" };
+
+        // 验证 ResolveTargetedRoutedOutputs 剔除非活跃共享屏并投影物理显示器名，且按 referenceHostId 对称稳定排序
+        auto const macRouted = AudioMixer::ResolveTargetedRoutedOutputs(
+            catalog, st, onlineHosts, "mac-host", "mac-host", topo);
+        EXPECT_EQ(macRouted.size(), 2u);
+        // referenceHostId = mac-host：mac-host 组排第 0，win-host 组排第 1
+        EXPECT_EQ(macRouted[0].globalId, macSharedDispActive.globalId);
+        EXPECT_EQ(macRouted[0].displayName, "Redmi G Pro 27U");
+        EXPECT_EQ(macRouted[1].globalId, winHeadphonesForMac.globalId);
+
+        auto const winRouted = AudioMixer::ResolveTargetedRoutedOutputs(
+            catalog, st, onlineHosts, "win-host", "win-host", &topoProj);
+        EXPECT_EQ(winRouted.size(), 1u);
+        EXPECT_EQ(winRouted[0].globalId, winSpk.globalId);
+
+        // 1) 定向步进 win-host：仅 winSpk 变化，非活跃共享屏、已挂起耳机与 mac 的路由均纹丝不动
+        int const winChanged = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "up", 4, { 2, "win-host" }, "win-host", &topoProj);
+        EXPECT_EQ(winChanged, 1);
+        EXPECT_EQ(st.outputDevices[winSpk.globalId].volume, 54);
+        EXPECT_EQ(st.outputDevices[winSharedDispInactive.globalId].volume, 45);
+        EXPECT_EQ(st.outputDevices[winSuspended.globalId].volume, 30);
+        EXPECT_TRUE(st.outputDevices[winSuspended.globalId].muted);
+        EXPECT_EQ(st.outputDevices[macSharedDispActive.globalId].volume, 60);
+        EXPECT_EQ(st.outputDevices[winHeadphonesForMac.globalId].volume, 50);
+
+        // 2) 跨机音频路由场景（光标在 mac-host，用户按音量+ 步进 6%）：
+        //    模拟 Sender(Windows) 与 Receiver(Mac) 各自持独立状态副本，经 0x44 单通道单次步进 + eventId 去重，严禁翻倍
+        AudioMixer::DistributedAudioMixerState senderState = st;
+        AudioMixer::DistributedAudioMixerState receiverState = st;
+        AudioMixer::AudioEventDedupWindow receiverDedup;
+
+        AudioMixer::AudioGlobalVolumeStepPacket pkt{ "win-host", "up", 6, 9001u, "mac-host" };
+        int const senderCount = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            senderState, catalog, onlineHosts, pkt.action, pkt.deltaPct, { 3, "win-host" }, pkt.targetHostId, &topoProj);
+        EXPECT_EQ(senderCount, 2);
+        EXPECT_EQ(senderState.outputDevices[winHeadphonesForMac.globalId].volume, 56);
+        EXPECT_EQ(senderState.outputDevices[macSharedDispActive.globalId].volume, 66);
+        EXPECT_EQ(senderState.outputDevices[winSpk.globalId].volume, 54);
+
+        auto wire = AudioMixer::SerializeAudioGlobalVolumeStep(pkt);
+        auto rxPkt = AudioMixer::ParseAudioGlobalVolumeStep(wire);
+        EXPECT_TRUE(rxPkt.has_value());
+        EXPECT_TRUE(AudioMixer::ShouldAcceptGlobalVolumeStep(*rxPkt, "mac-host", receiverDedup));
+        int const rxCount = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            receiverState, catalog, onlineHosts, rxPkt->action, rxPkt->deltaPct, { 3, "win-host" }, rxPkt->targetHostId, &topoProj);
+        EXPECT_EQ(rxCount, 2);
+        EXPECT_EQ(receiverState.outputDevices[winHeadphonesForMac.globalId].volume, 56);
+        EXPECT_EQ(receiverState.outputDevices[macSharedDispActive.globalId].volume, 66);
+        EXPECT_EQ(receiverState.outputDevices[winSpk.globalId].volume, 54);
+
+        // 重复投递同一 eventId 被去重拒绝，绝不二次叠加到 62%
+        EXPECT_TRUE(!AudioMixer::ShouldAcceptGlobalVolumeStep(*rxPkt, "mac-host", receiverDedup));
+    }
+
+    // 60. Mission 3: 全静音按「音量+」自动解静音双分支、"down"/"mute" 回归与 lastActiveOutputSetByHost 主机隔离
+    void TestAllMutedVolumeUpAutoUnmuteAndPerHostIsolation()
+    {
+        std::vector<std::string> const onlineHosts = { "win", "mac" };
+        auto makeOut = [](std::string gid, std::string hid, std::string hShort, std::string uid, std::string name, AudioMixer::AudioEndpointKind kind) {
+            AudioMixer::AudioEndpointDescriptor d{};
+            d.globalId = std::move(gid);
+            d.hostId = std::move(hid);
+            d.hostShortName = std::move(hShort);
+            d.platformUid = std::move(uid);
+            d.displayName = std::move(name);
+            d.isInput = false;
+            d.kind = kind;
+            d.isOnline = true;
+            return d;
+        };
+        AudioMixer::AudioEndpointDescriptor winA = makeOut("win::a", "win", "Win", "a", "Speaker A", AudioMixer::AudioEndpointKind::BuiltInSpeaker);
+        AudioMixer::AudioEndpointDescriptor winB = makeOut("win::b", "win", "Win", "b", "Headphones B", AudioMixer::AudioEndpointKind::Headphones);
+        AudioMixer::AudioEndpointDescriptor macA = makeOut("mac::a", "mac", "Mac", "a", "Mac Speaker", AudioMixer::AudioEndpointKind::BuiltInSpeaker);
+        std::vector<AudioMixer::AudioEndpointDescriptor> const catalog = { winA, winB, macA };
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.outputRoutes["win::a"] = { "win" };
+        st.outputRoutes["win::b"] = { "win" };
+        st.outputRoutes["mac::a"] = { "mac" };
+
+        // 分支 1：全静音且 volume = 50 -> 按 "up" +6 自动解静音并步进至 56
+        st.outputDevices["win::a"] = { 50, 50, true, { 1, "win" } };
+        st.outputDevices["win::b"] = { 50, 50, true, { 1, "win" } };
+        st.outputDevices["mac::a"] = { 40, 40, false, { 1, "mac" } };
+        int const unmutedFrom50 = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "up", 6, { 2, "win" }, "win");
+        EXPECT_EQ(unmutedFrom50, 2);
+        EXPECT_TRUE(!st.outputDevices["win::a"].muted);
+        EXPECT_EQ(st.outputDevices["win::a"].volume, 56);
+        EXPECT_EQ(st.outputDevices["win::a"].preMuteVolume, 56);
+        EXPECT_TRUE(!st.outputDevices["win::b"].muted);
+        EXPECT_EQ(st.outputDevices["win::b"].volume, 56);
+        // mac 未受影响
+        EXPECT_EQ(st.outputDevices["mac::a"].volume, 40);
+
+        // 分支 2：部分静音（仅 win::a 活跃、win::b 手动静音）-> 按 "up" 仅步进 win::a，绝不误唤醒 win::b
+        st.outputDevices["win::b"].muted = true;
+        st.outputDevices["win::b"].volume = 30;
+        int const partialUp = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "up", 4, { 3, "win" }, "win");
+        EXPECT_EQ(partialUp, 1);
+        EXPECT_EQ(st.outputDevices["win::a"].volume, 60);
+        EXPECT_TRUE(st.outputDevices["win::b"].muted);
+        EXPECT_EQ(st.outputDevices["win::b"].volume, 30);
+
+        // 分支 3：对 win 按静音记录 lastActiveOutputSetByHost["win"] = { win::a }；对 mac 按静音隔离不覆盖 win
+        int const muteWin = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 4, "win" }, "win");
+        EXPECT_EQ(muteWin, 1);
+        EXPECT_TRUE(st.outputDevices["win::a"].muted);
+        EXPECT_EQ(st.lastActiveOutputSetByHost["win"], (std::vector<std::string>{ "win::a" }));
+
+        int const muteMac = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 5, "mac" }, "mac");
+        EXPECT_EQ(muteMac, 1);
+        EXPECT_TRUE(st.outputDevices["mac::a"].muted);
+        EXPECT_EQ(st.lastActiveOutputSetByHost["mac"], (std::vector<std::string>{ "mac::a" }));
+        EXPECT_EQ(st.lastActiveOutputSetByHost["win"], (std::vector<std::string>{ "win::a" }));
+
+        // 分支 4：全静音且 volume = 0 -> 按 "up" +6 仅恢复 savedSet (win::a) 并从 0 平滑起步至 6（>= 1 必有声）
+        st.outputDevices["win::a"].volume = 0;
+        st.outputDevices["win::a"].preMuteVolume = 60;
+        int const unmutedFrom0 = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "up", 6, { 6, "win" }, "win");
+        EXPECT_EQ(unmutedFrom0, 1);
+        EXPECT_TRUE(!st.outputDevices["win::a"].muted);
+        EXPECT_EQ(st.outputDevices["win::a"].volume, 6);
+        EXPECT_EQ(st.outputDevices["win::a"].preMuteVolume, 6);
+        EXPECT_TRUE(st.outputDevices["win::b"].muted); // 非上次活跃支路保持静音
+
+        // 分支 5："down" 归零自动静音并记录 lastActiveOutputSetByHost；全静音下再按 "down" 保持不变
+        int const downToZero = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "down", 10, { 7, "win" }, "win");
+        EXPECT_EQ(downToZero, 1);
+        EXPECT_EQ(st.outputDevices["win::a"].volume, 0);
+        EXPECT_EQ(st.outputDevices["win::a"].preMuteVolume, 6);
+        EXPECT_TRUE(st.outputDevices["win::a"].muted);
+
+        int const downWhileMuted = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "down", 10, { 8, "win" }, "win");
+        EXPECT_EQ(downWhileMuted, 0);
+        EXPECT_EQ(st.outputDevices["win::a"].volume, 0);
+        EXPECT_TRUE(st.outputDevices["win::a"].muted);
+
+        // 静音键恢复：preMuteVolume == 6 正确恢复
+        int const unmuteWin = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 9, "win" }, "win");
+        EXPECT_EQ(unmuteWin, 1);
+        EXPECT_TRUE(!st.outputDevices["win::a"].muted);
+        EXPECT_EQ(st.outputDevices["win::a"].volume, 6);
+
+        // 目标主机 0 路有效输出：不改任何状态
+        st.outputRoutes["mac::a"].clear();
+        int const zeroRouted = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "up", 6, { 10, "mac" }, "mac");
+        EXPECT_EQ(zeroRouted, 0);
+        EXPECT_TRUE(st.outputDevices["mac::a"].muted);
+    }
+
+    // 61. Mission 3: 极简混音 HUD 格式化全矩阵、短名安全截断、滑块目标主机、33ms 节流与跨机 HUD 落屏门控
+    void TestMinimalVolumeHudFormattingThrottleAndCrossHostGating()
+    {
+        // 1) DeriveHudHostShortName：.local/.lan 剥离、Apple 机型归一、UTF-8 多字节 12 码点安全截断、零 Emoji 与兜底
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("Moker的MacBook Pro.local", true), "MacBook");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("  Mac-Studio.LOCAL ", true), "Mac Studio");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("Office Mac-mini.lan", true), "Mac mini");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("Studio iMac 24", true), "iMac");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("Mac-Pro.local", true), "Mac Pro");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("DESKTOP-A1B2C3.LAN", false), "DESKTOP-A1B2");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("My-Workstat-PC", false), "My-Workstat");
+        // 15 个汉字安全截断至前 12 个 Unicode 码点（36 字节，无半截 UTF-8 字节）
+        std::string const cjkShort = AudioMixer::DeriveHudHostShortName("张三的超级无敌台式机电脑工作站", false);
+        EXPECT_EQ(cjkShort, "张三的超级无敌台式机电脑");
+        EXPECT_EQ(cjkShort.size(), 36u);
+        // 零 Emoji 清洗
+        std::string const emojiCleaned = AudioMixer::DeriveHudHostShortName("Studio \xF0\x9F\x8E\xA7 PC", false);
+        EXPECT_TRUE(emojiCleaned.find("\xF0\x9F") == std::string::npos);
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName("   ", true), "Mac");
+        EXPECT_EQ(AudioMixer::DeriveHudHostShortName(".local", false), "Windows");
+
+        // 2) EffectiveCascadePercent 整数四舍五入与静音归零
+        AudioMixer::DistributedAudioMixerState st{};
+        st.hostSources["mac"] = { 80, 80, false, { 1, "mac" } };
+        st.hostSources["win"] = { 50, 50, false, { 1, "win" } };
+        st.outputDevices["mac::airpods"] = { 60, 60, false, { 1, "mac" } };
+        st.outputDevices["mac::disp"] = { 76, 76, false, { 1, "mac" } };
+        st.outputDevices["win::spk"] = { 51, 51, false, { 1, "win" } };
+        st.outputDevices["win::muted"] = { 90, 90, true, { 1, "win" } };
+
+        EXPECT_EQ(AudioMixer::EffectiveCascadePercent(st, "mac", "mac::airpods"), 48); // 80 * 60 / 100 = 48
+        EXPECT_EQ(AudioMixer::EffectiveCascadePercent(st, "mac", "mac::disp"), 61);    // (80 * 76 + 50) / 100 = 61
+        EXPECT_EQ(AudioMixer::EffectiveCascadePercent(st, "win", "win::spk"), 26);     // (50 * 51 + 50) / 100 = 26
+        EXPECT_EQ(AudioMixer::EffectiveCascadePercent(st, "win", "win::muted"), 0);
+        st.hostSources["mac"].muted = true;
+        EXPECT_EQ(AudioMixer::EffectiveCascadePercent(st, "mac", "mac::airpods"), 0);
+        st.hostSources["mac"].muted = false;
+
+        // 3) FormatVolumeHudPresentation 三态矩阵（0 路 / 1 路 / N>=2 路主输出优先级、可闻均值、全静音）
+        auto makeOut = [](std::string gid, std::string hid, std::string hShort, std::string uid, std::string name, AudioMixer::AudioEndpointKind kind) {
+            AudioMixer::AudioEndpointDescriptor d{};
+            d.globalId = std::move(gid);
+            d.hostId = std::move(hid);
+            d.hostShortName = std::move(hShort);
+            d.platformUid = std::move(uid);
+            d.displayName = std::move(name);
+            d.isInput = false;
+            d.kind = kind;
+            d.isOnline = true;
+            return d;
+        };
+        AudioMixer::AudioEndpointDescriptor airpods = makeOut("mac::airpods", "mac", "MacBook", "airpods", "AirPods Pro", AudioMixer::AudioEndpointKind::Headphones);
+        AudioMixer::AudioEndpointDescriptor disp = makeOut("mac::disp", "mac", "MacBook", "disp", "Studio Display", AudioMixer::AudioEndpointKind::DisplaySpeaker);
+        AudioMixer::AudioEndpointDescriptor mutedOut = makeOut("win::muted", "win", "Windows", "muted", "Desk Speaker", AudioMixer::AudioEndpointKind::ExternalSpeaker);
+        std::vector<AudioMixer::AudioEndpointDescriptor> const catalog = { disp, airpods, mutedOut };
+        std::vector<std::string> const onlineHosts = { "mac", "win" };
+
+        // 0 路未连接输出
+        auto const hudNone = AudioMixer::FormatVolumeHudPresentation(
+            "MacBook-Pro.local", true, "mac", st, catalog, onlineHosts);
+        EXPECT_EQ(hudNone.label, "MacBook · 未连接输出");
+        EXPECT_EQ(hudNone.value, 0);
+        EXPECT_TRUE(hudNone.muted);
+
+        // 1 路输出（级联 80% * 60% = 48%）
+        st.outputRoutes["mac::airpods"] = { "mac" };
+        auto const hudSingle = AudioMixer::FormatVolumeHudPresentation(
+            "MacBook-Pro.local", true, "mac", st, catalog, onlineHosts);
+        EXPECT_EQ(hudSingle.label, "MacBook · AirPods Pro");
+        EXPECT_EQ(hudSingle.value, 48);
+        EXPECT_TRUE(!hudSingle.muted);
+
+        // N >= 2 路输出（2 路可闻 48% & 61% + 1 路静音 -> 可闻均值 (48+61+1)/2 = 55%，总路数 3 显示 +2）
+        st.outputRoutes["mac::disp"] = { "mac" };
+        st.outputRoutes["win::muted"] = { "mac" };
+        // 未指定 focusedOutputId -> 稳定排序首项为 Headphones (AirPods Pro)
+        auto const hudMultiDefault = AudioMixer::FormatVolumeHudPresentation(
+            "MacBook-Pro.local", true, "mac", st, catalog, onlineHosts);
+        EXPECT_EQ(hudMultiDefault.label, "MacBook · AirPods Pro +2");
+        EXPECT_EQ(hudMultiDefault.value, 55);
+        EXPECT_TRUE(!hudMultiDefault.muted);
+
+        // 指定 focusedOutputId 为可闻的 Studio Display -> 优先选 Studio Display
+        auto const hudMultiFocused = AudioMixer::FormatVolumeHudPresentation(
+            "MacBook-Pro.local", true, "mac", st, catalog, onlineHosts, "mac::disp");
+        EXPECT_EQ(hudMultiFocused.label, "MacBook · Studio Display +2");
+        EXPECT_EQ(hudMultiFocused.value, 55);
+        EXPECT_TRUE(!hudMultiFocused.muted);
+
+        // 指定 focusedOutputId 为静音的 Desk Speaker -> 因存在可闻支路，回退可闻首项 AirPods Pro
+        auto const hudMultiFocusMuted = AudioMixer::FormatVolumeHudPresentation(
+            "MacBook-Pro.local", true, "mac", st, catalog, onlineHosts, "win::muted");
+        EXPECT_EQ(hudMultiFocusMuted.label, "MacBook · AirPods Pro +2");
+        EXPECT_EQ(hudMultiFocusMuted.value, 55);
+        EXPECT_TRUE(!hudMultiFocusMuted.muted);
+
+        // 全静音多路 -> value = 0, muted = true，优先选 focusedOutputId
+        st.outputDevices["mac::airpods"].muted = true;
+        st.outputDevices["mac::disp"].muted = true;
+        auto const hudAllMuted = AudioMixer::FormatVolumeHudPresentation(
+            "MacBook-Pro.local", true, "mac", st, catalog, onlineHosts, "win::muted");
+        EXPECT_EQ(hudAllMuted.label, "MacBook · Desk Speaker +2");
+        EXPECT_EQ(hudAllMuted.value, 0);
+        EXPECT_TRUE(hudAllMuted.muted);
+        st.outputDevices["mac::airpods"].muted = false;
+        st.outputDevices["mac::disp"].muted = false;
+
+        // 4) ResolveSliderHudTarget 全分支 + 0 路独立输出直显
+        auto const rHost = AudioMixer::ResolveSliderHudTarget(
+            AudioMixer::SliderHudControlKind::HostControl, "mac", "win", st, onlineHosts);
+        EXPECT_TRUE(!rHost.useDirectUnroutedOutput);
+        EXPECT_EQ(rHost.targetHostId, "mac");
+
+        auto const rMaster = AudioMixer::ResolveSliderHudTarget(
+            AudioMixer::SliderHudControlKind::CollapsedMasterControl, "", "win", st, onlineHosts);
+        EXPECT_TRUE(!rMaster.useDirectUnroutedOutput);
+        EXPECT_EQ(rMaster.targetHostId, "win");
+
+        // 1 路路由（仅路由 mac）-> 取唯一主机 mac
+        auto const rOutSingle = AudioMixer::ResolveSliderHudTarget(
+            AudioMixer::SliderHudControlKind::OutputControl, "mac::airpods", "win", st, onlineHosts);
+        EXPECT_TRUE(!rOutSingle.useDirectUnroutedOutput);
+        EXPECT_EQ(rOutSingle.targetHostId, "mac");
+        EXPECT_EQ(rOutSingle.focusedOutputId, "mac::airpods");
+
+        // 多路路由（同时路由 mac + win）-> 优先本机 win；若本机不在列表中则取首项 mac
+        st.outputRoutes["mac::airpods"] = { "mac", "win" };
+        auto const rOutMultiLocal = AudioMixer::ResolveSliderHudTarget(
+            AudioMixer::SliderHudControlKind::OutputControl, "mac::airpods", "win", st, onlineHosts);
+        EXPECT_EQ(rOutMultiLocal.targetHostId, "win");
+        auto const rOutMultiOther = AudioMixer::ResolveSliderHudTarget(
+            AudioMixer::SliderHudControlKind::OutputControl, "mac::airpods", "other", st, onlineHosts);
+        EXPECT_EQ(rOutMultiOther.targetHostId, "mac");
+
+        // 0 路未连线输出 -> 直显设备归属主机短名 + 设备自身音量/静音
+        AudioMixer::AudioEndpointDescriptor unroutedOut = makeOut("win::dac", "win", "OfficePC.lan", "dac", "USB DAC", AudioMixer::AudioEndpointKind::ExternalSpeaker);
+        st.outputDevices["win::dac"] = { 73, 73, false, { 2, "win" } };
+        auto const rOutUnrouted = AudioMixer::ResolveSliderHudTarget(
+            AudioMixer::SliderHudControlKind::OutputControl, "win::dac", "win", st, onlineHosts);
+        EXPECT_TRUE(rOutUnrouted.useDirectUnroutedOutput);
+        auto const hudDirect = AudioMixer::FormatDirectUnroutedOutputHudPresentation(unroutedOut, false, st);
+        EXPECT_EQ(hudDirect.label, "OfficePC · USB DAC");
+        EXPECT_EQ(hudDirect.value, 73);
+        EXPECT_TRUE(!hudDirect.muted);
+
+        // 5) AudioHudPresentThrottle：800ms 语义去重 + 33ms 滑块尾沿合并 + 静音/极值/快捷键穿透
+        AudioMixer::AudioHudPresentThrottle throttle;
+        AudioMixer::AudioHudPresentKey k40{ "Windows · Speakers", 40, false, "disp1" };
+        AudioMixer::AudioHudPresentKey k42{ "Windows · Speakers", 42, false, "disp1" };
+        AudioMixer::AudioHudPresentKey k46{ "Windows · Speakers", 46, false, "disp1" };
+        AudioMixer::AudioHudPresentKey k100{ "Windows · Speakers", 100, false, "disp1" };
+        AudioMixer::AudioHudPresentKey kMuted{ "Windows · Speakers", 0, true, "disp1" };
+
+        EXPECT_EQ(throttle.Evaluate(k40, 1000u, false).action, AudioMixer::AudioHudPresentAction::PresentNow);
+        // 800ms 内相同载荷跳过
+        EXPECT_EQ(throttle.Evaluate(k40, 1500u, false).action, AudioMixer::AudioHudPresentAction::Skip);
+        // 快捷键 forceImmediate 立即穿透
+        EXPECT_EQ(throttle.Evaluate(k40, 1510u, true).action, AudioMixer::AudioHudPresentAction::PresentNow);
+        // 33ms 窗口内中间滑块帧合并延迟并保留最新帧
+        auto const d1 = throttle.Evaluate(k42, 1520u, false);
+        EXPECT_EQ(d1.action, AudioMixer::AudioHudPresentAction::DeferTrailing);
+        EXPECT_EQ(d1.deferDelayMs, 23u);
+        auto const d2 = throttle.Evaluate(k46, 1530u, false);
+        EXPECT_EQ(d2.action, AudioMixer::AudioHudPresentAction::DeferTrailing);
+        EXPECT_EQ(d2.deferDelayMs, 13u);
+        EXPECT_TRUE(throttle.HasPendingTrailing());
+        auto flushed = throttle.FlushTrailing(1543u);
+        EXPECT_TRUE(flushed.has_value());
+        EXPECT_EQ(*flushed, k46);
+        EXPECT_TRUE(!throttle.HasPendingTrailing());
+        // 100% 极值立即穿透
+        EXPECT_EQ(throttle.Evaluate(k100, 1550u, false).action, AudioMixer::AudioHudPresentAction::PresentNow);
+        // 静音翻转立即穿透
+        EXPECT_EQ(throttle.Evaluate(kMuted, 1555u, false).action, AudioMixer::AudioHudPresentAction::PresentNow);
+        // 超过 800ms 相同载荷重新放行
+        EXPECT_EQ(throttle.Evaluate(kMuted, 2356u, false).action, AudioMixer::AudioHudPresentAction::PresentNow);
+
+        // 6) 跨机 Sender / Receiver HUD 落屏门控
+        EXPECT_TRUE(AudioMixer::ShouldPresentVolumeHudOnSender("win-1", "win-1"));
+        EXPECT_TRUE(!AudioMixer::ShouldPresentVolumeHudOnSender("mac-2", "win-1"));
+        EXPECT_TRUE(AudioMixer::ShouldPresentVolumeHudOnSender("", "win-1"));
+        EXPECT_TRUE(AudioMixer::ShouldPresentVolumeHudOnReceiver("win-1", "win-1"));
+        EXPECT_TRUE(!AudioMixer::ShouldPresentVolumeHudOnReceiver("mac-2", "win-1"));
+        EXPECT_TRUE(!AudioMixer::ShouldPresentVolumeHudOnReceiver("", "win-1"));
+        EXPECT_TRUE(!AudioMixer::ShouldPresentVolumeHudOnReceiver("   ", "win-1"));
+    }
 } // namespace
 
 int main()
@@ -4507,6 +5007,10 @@ int main()
     RunTest("Level3VirtualBusRoleIsolationPolicyAndWal", TestLevel3VirtualBusRoleIsolationPolicyAndWal);
     RunTest("MicLevelEnvelopeAndStablePostBufferLatency", TestMicLevelEnvelopeAndStablePostBufferLatency);
     RunTest("Wave3AuditFixesMicTombstoneAndWiredStereoGuard", TestWave3AuditFixesMicTombstoneAndWiredStereoGuard);
+    RunTest("AudioGlobalVolumeStepTargetHostIdCodecCompat", TestAudioGlobalVolumeStepTargetHostIdCodecCompat);
+    RunTest("TargetedGlobalVolumeStepAndPhysicalTopologyFilter", TestTargetedGlobalVolumeStepAndPhysicalTopologyFilter);
+    RunTest("AllMutedVolumeUpAutoUnmuteAndPerHostIsolation", TestAllMutedVolumeUpAutoUnmuteAndPerHostIsolation);
+    RunTest("MinimalVolumeHudFormattingThrottleAndCrossHostGating", TestMinimalVolumeHudFormattingThrottleAndCrossHostGating);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
