@@ -165,6 +165,7 @@ final class SoftKvmController: ObservableObject {
 
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
     private var lastOutboundCrossingEpochMs: Int64 = 0
+    private var lastSyntheticHidPostNowMs: Int64 = 0
     private var lastRemoteFocusInboundBatchWarnMs: Int64 = 0
     private var canonicalWallEpochOffsetMs: Int64 = PeerLayoutEngine.currentEpochMs() - Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
     private var lastStateMachineNowMs: Int64 = 0
@@ -396,6 +397,8 @@ final class SoftKvmController: ObservableObject {
     private var coalesceTimerDeadlineMs: Double?
     private var heartbeatTimer: DispatchSourceTimer?
     private var heartbeatTimerIntervalMs: Int = 0
+    private let transportKeepaliveTracker = SoftKvmTransportKeepaliveTracker()
+    private var heartbeatStallGuard = SoftKvmHeartbeatStallGuard()
     private var backgroundKeepaliveTimer: DispatchSourceTimer?
     private let keepalivePumpQueue = DispatchQueue(label: "com.midisplay.softkvm.keepalive", qos: .userInteractive)
     private let keepalivePumpBox: OutboundKeepalivePumpBox
@@ -639,10 +642,11 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func syncSecureEventInputBoundary(forceNotify: Bool = false) {
-        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
         let isSecure = IsSecureEventInputEnabled()
-        guard forceNotify || isSecure != lastSecureEventInputEnabled else { return }
+        let changed = (isSecure != lastSecureEventInputEnabled)
         lastSecureEventInputEnabled = isSecure
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
+        guard forceNotify || changed else { return }
         let kind = isSecure ? MdSensitiveBoundaryKind.secureEventInput : MdSensitiveBoundaryKind.cleared
         let detail = isSecure ? "IsSecureEventInputEnabled=true" : "IsSecureEventInputEnabled=false"
         bridge.notifySensitiveBoundary(kind: kind, detail: detail, nowMonoUs: PeerClockSync.monotonicNowUs())
@@ -742,6 +746,14 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func postSyntheticHidEvent(_ event: CGEvent) {
+        let nowMs = currentStateMachineNowMs()
+        if nowMs > lastSyntheticHidPostNowMs {
+            lastSyntheticHidPostNowMs = nowMs
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
     private func drainRustInjectBatch() {
         guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
         let batch = bridge.popInjectBatch(maxCount: 128)
@@ -758,7 +770,7 @@ final class SoftKvmController: ObservableObject {
                 } else if let keyCode = HidKeyMap.cgKeyCode(for: ev.hid_usage),
                           let cg = CGEvent(keyboardEventSource: injectedEventSource, virtualKey: keyCode, keyDown: true) {
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             case MdInjectKind.keyUpSweep:
                 executeLocalKeyUpSweep(keys: [], buttons: [])
@@ -778,7 +790,7 @@ final class SoftKvmController: ObservableObject {
                     cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(ev.param1))
                     cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(ev.param2))
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             case MdInjectKind.moveAbsWarp:
                 let target = clampToActiveLocalDisplays(CGPoint(x: CGFloat(ev.param1), y: CGFloat(ev.param2)))
@@ -803,7 +815,7 @@ final class SoftKvmController: ObservableObject {
                 ) {
                     cg.setIntegerValueField(.mouseEventButtonNumber, value: button.cgButtonNumber)
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             case MdInjectKind.wheel:
                 let isSmooth = (ev.flags & MdLocalHidFlag.touchpadSmooth) != 0
@@ -816,7 +828,7 @@ final class SoftKvmController: ObservableObject {
                     wheel3: 0
                 ) {
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             default:
                 break
@@ -1435,8 +1447,10 @@ final class SoftKvmController: ObservableObject {
             }
         }
 
-        peerLink.connection.registerControlHandler(for: .kvmInputBatch) { [weak self] _, payload in
+        peerLink.connection.registerControlHandler(for: .kvmInputBatch) { [weak self, transportKeepaliveTracker] _, payload in
             guard (8...(28 + 16 * SoftKvmWireConstants.maxBatchEvents)).contains(payload.count) else { return }
+            let recvMonoMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+            transportKeepaliveTracker.recordValidRawBatchPayload(payload, monoMs: recvMonoMs)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let decoded = self.kvmEngineBackend == .rustCoreV3
@@ -1485,6 +1499,8 @@ final class SoftKvmController: ObservableObject {
                     self.evaluateAutoPoolIfNeeded(trigger: newlyConnected ? "peer_connected" : "peer_status")
                 } else {
                     self.wasPeerConnected = false
+                    self.transportKeepaliveTracker.reset()
+                    self.heartbeatStallGuard.reset()
                     self.stateMachine.clearEmergencyReclaimPause()
                     self.autoPoolBackoffUntilMs = 0
                     self.calibrationAbortCooldownUntilMs = 0
@@ -1992,9 +2008,11 @@ final class SoftKvmController: ObservableObject {
               !stateMachine.emergencyReclaimPausedAutoPool else {
             return
         }
+        let isSecureInput = IsSecureEventInputEnabled()
+        lastSecureEventInputEnabled = isSecureInput
         if SoftKvmSessionUnlockGate.shouldBlockAutoPool(
             isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
-            isSecureEventInputEnabled: IsSecureEventInputEnabled(),
+            isSecureEventInputEnabled: isSecureInput,
             isStateLocked: stateMachine.state == .locked
         ) {
             return
@@ -2271,6 +2289,17 @@ final class SoftKvmController: ObservableObject {
         // CRITICAL: 无条件放行由本应用注入的事件（magic tag 0x4D494453 "MIDS"），杜绝自反馈循环
         if event.getIntegerValueField(.eventSourceUserData) == SoftKvmWireConstants.selfInjectedMagicTag {
             return Unmanaged.passUnretained(event)
+        }
+
+        // 记录真实本地物理键鼠输入时间戳，供 `.locked` 态下防对端 `auto_pool` 无故抢焦点使用
+        switch type {
+        case .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+             .scrollWheel, .keyDown, .keyUp, .flagsChanged:
+            stateMachine.recordLocalPhysicalInput(nowMs: currentStateMachineNowMs())
+        default:
+            break
         }
 
         // 最高优先级前置拦截：实屏校准态（及刚退出校准等待配对 keyUp 期间）单按 ESC 100% 截停，零泄漏给本机或对端
@@ -3296,7 +3325,7 @@ final class SoftKvmController: ObservableObject {
             ) {
                 cg.setIntegerValueField(.mouseEventButtonNumber, value: btn.cgButtonNumber)
                 cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
         }
     }
@@ -3616,7 +3645,7 @@ final class SoftKvmController: ObservableObject {
                     forKeyCode: keyCode
                 )
                 cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
             return
         }
@@ -3640,7 +3669,7 @@ final class SoftKvmController: ObservableObject {
                 cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
             }
             cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            cg.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(cg)
         }
     }
 
@@ -3862,7 +3891,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
             AppLogger.shared.info(
                 "Path A 收到 0x30 CrossEnter，已无缝恢复挂起的反向拖拽会话 (session=#\(payload.sessionId))",
@@ -4271,11 +4300,13 @@ final class SoftKvmController: ObservableObject {
 
             // Fix 3 (P1)：锁屏 / 会话非活跃 / SecureEventInput / 刚解锁 2000ms 本地焦点保护窗拦截，
             // 防止解锁瞬间被对端 unsolicited auto_pool 强行带入 .pooledRemoteFocus 并在 entry=nil 处吞没本地光标
+            let isSecureInput = IsSecureEventInputEnabled()
+            lastSecureEventInputEnabled = isSecureInput
             if case .reject(let wireReason, let diagnosticReason) = SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
                 crossingActive: true,
                 isStateLocked: stateMachine.state == .locked,
                 isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
-                isSecureEventInputEnabled: IsSecureEventInputEnabled(),
+                isSecureEventInputEnabled: isSecureInput,
                 nowMs: nowMs,
                 recentUnlockLocalFocusUntilMs: recentUnlockLocalFocusUntilMs,
                 localHostId: localHostId,
@@ -4305,9 +4336,23 @@ final class SoftKvmController: ObservableObject {
                 }
                 return
             }
+
+            // `.locked` 态下 eventTap 仅监听热键（不监听鼠标），收到对端 `auto_pool` 时补充一次零轮询开销的硬件空闲时间探查
+            if stateMachine.state == .locked,
+               (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto_pool" {
+                let anyInputType = CGEventType(rawValue: ~0) ?? .mouseMoved
+                let idleSec = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInputType)
+                if idleSec >= 0 && idleSec.isFinite && idleSec * 1000.0 <= Double(SoftKvmWireConstants.autoPoolLocalFocusGuardMs) {
+                    let idleMs = Int64((idleSec * 1000.0).rounded())
+                    let candidateMs = max(1, nowMs - idleMs)
+                    if candidateMs > lastSyntheticHidPostNowMs + 50 {
+                        stateMachine.recordLocalPhysicalInput(nowMs: candidateMs)
+                    }
+                }
+            }
         }
         let prevArmedOnRemote = stateMachine.isCrossingArmedOnRemote
-        let ctx = buildContext()
+        let ctx = buildContext(refreshSecureEventInput: payload.action == KvmControlSyncPayload.actionCrossingModeSync)
         var preferredReturnPoint: CGPoint?
         var hadActiveDrag = false
         if payload.action == KvmControlSyncPayload.actionEmergencyReclaim {
@@ -4335,6 +4380,9 @@ final class SoftKvmController: ObservableObject {
             localCursor: currentCursorCGPoint(),
             hasActiveDrag: hadActiveDrag
         )
+        if stateMachine.lastCrossingSyncEpochMs > lastOutboundCrossingEpochMs {
+            lastOutboundCrossingEpochMs = stateMachine.lastCrossingSyncEpochMs
+        }
         applyEffects(effects)
 
         // 若 crossing_mode_sync 携带了租约持有者，顺带对账镜像
@@ -4424,7 +4472,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
 
             if isCalibrationSessionActive {
@@ -4618,7 +4666,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
 
         case .mouseWheel:
@@ -4643,7 +4691,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
 
         case .keyEvent:
@@ -4672,7 +4720,7 @@ final class SoftKvmController: ObservableObject {
                     forKeyCode: keyCode
                 )
                 cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
         }
         if clearAllTrackers {
@@ -4699,7 +4747,7 @@ final class SoftKvmController: ObservableObject {
                 ) {
                     cg.setIntegerValueField(.mouseEventButtonNumber, value: button.cgButtonNumber)
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             }
         }
@@ -4960,6 +5008,7 @@ final class SoftKvmController: ObservableObject {
                     let baseEpoch = payload.epochMs ?? currentStateMachineNowMs()
                     let monotonicWall = max(baseEpoch, lastOutboundCrossingEpochMs + 1)
                     lastOutboundCrossingEpochMs = monotonicWall
+                    stateMachine.advancePoolEpochWatermark(monotonicWall)
                     let activeLease = motionLease.activeHolder(atMonoUs: PeerClockSync.monotonicNowUs())
                     wirePayload = KvmControlSyncPayload(
                         sessionId: payload.sessionId,
@@ -5354,6 +5403,8 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func emergencyReleaseAndReset(reason: String) {
+        transportKeepaliveTracker.reset()
+        heartbeatStallGuard.reset()
         pendingSwitchFocusHandoff = nil
         abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
         abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
@@ -5583,12 +5634,12 @@ final class SoftKvmController: ObservableObject {
         if let escDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: true) {
             escDown.flags = []
             escDown.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            escDown.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(escDown)
         }
         if let escUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: false) {
             escUp.flags = []
             escUp.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            escUp.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(escUp)
         }
     }
 
@@ -5603,7 +5654,7 @@ final class SoftKvmController: ObservableObject {
             upEvent.flags = []
             upEvent.setIntegerValueField(.mouseEventButtonNumber, value: 0)
             upEvent.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            upEvent.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(upEvent)
         }
     }
 
@@ -5678,6 +5729,8 @@ final class SoftKvmController: ObservableObject {
             heartbeatTimer?.cancel()
             heartbeatTimer = nil
             heartbeatTimerIntervalMs = desiredHeartbeatIntervalMs
+            let isFastTimer = desiredHeartbeatIntervalMs > 0 && desiredHeartbeatIntervalMs <= 50
+            heartbeatStallGuard.reset(nowMonoMs: isFastTimer ? currentUptimeMs() : 0)
             if desiredHeartbeatIntervalMs > 0 {
                 let flags: DispatchSource.TimerFlags = desiredHeartbeatIntervalMs <= 50 ? .strict : []
                 let leewayMs = desiredHeartbeatIntervalMs <= 50 ? 5 : 500
@@ -5711,6 +5764,7 @@ final class SoftKvmController: ObservableObject {
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         heartbeatTimerIntervalMs = 0
+        heartbeatStallGuard.reset()
         if let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil
@@ -5812,6 +5866,7 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleSessionHeartbeatTick() {
+        let nowMonoMs = currentUptimeMs()
         let nowMs = currentStateMachineNowMs()
         if stateMachine.state.isPooledRemoteFocus || isMouseDissociated {
             let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -5838,7 +5893,27 @@ final class SoftKvmController: ObservableObject {
             }
         }
         let prevState = stateMachine.state
-        let effects = stateMachine.tick(nowMs: nowMs, context: buildContext())
+        let isArmedWatchdog = stateMachine.state.isPooledLocalFocus && stateMachine.remoteSessionWatchdogArmed
+        let transportFresh: Bool
+        let stallRecovered: Bool
+        if isArmedWatchdog {
+            let activeSid = stateMachine.activeSessionId ?? 0
+            transportFresh = transportKeepaliveTracker.hasFreshActivity(
+                forSessionId: activeSid,
+                nowMonoMs: nowMonoMs
+            )
+            stallRecovered = heartbeatStallGuard.observeFastWatchdogTick(nowMonoMs: nowMonoMs)
+        } else {
+            heartbeatStallGuard.reset()
+            transportFresh = false
+            stallRecovered = false
+        }
+        let effects = stateMachine.tick(
+            nowMs: nowMs,
+            context: buildContext(),
+            transportFreshForActiveSession: transportFresh,
+            mainThreadStallRecovered: stallRecovered
+        )
         if !effects.isEmpty {
             let newState = stateMachine.state
             if prevState.isPooled && !newState.isPooled {
@@ -5890,6 +5965,7 @@ final class SoftKvmController: ObservableObject {
         guard !isCalibrationSessionActive else { return }
         switch effect {
         case .notifyCrossingModeChanged(let active, let cursorLockedOnPeer, let reason):
+            let normalizedReason = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if active && cursorLockedOnPeer {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
                     title: "共享光标已锁定",
@@ -5897,14 +5973,14 @@ final class SoftKvmController: ObservableObject {
                     active: true,
                     isWarning: false
                 )
-            } else if active && reason == "cursor_unlock" {
+            } else if active && normalizedReason == "cursor_unlock" {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
                     title: "跨屏接缝已解锁",
                     subtitle: "可自由推过屏幕边缘",
                     active: true,
                     isWarning: false
                 )
-            } else if active && reason == "auto_pool" {
+            } else if active && (normalizedReason == "auto_pool" || normalizedReason == "auto_pool_keep_focus") {
                 return
             } else if active {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
@@ -6626,7 +6702,7 @@ final class SoftKvmController: ObservableObject {
         return "transport=\(transportPart) ip=\(ipPart) rtt=\(diag.rttSummary) awdl=\(awdlPart)"
     }
 
-    private func buildContext() -> SoftKvmContext {
+    private func buildContext(refreshSecureEventInput: Bool = false) -> SoftKvmContext {
         let localTopo = peerLink.localTopology
         let peerTopo = peerLink.peerTopology
         let localActiveKeys = Set((localTopo?.displays ?? []).filter(\.isActive).map(\.displayKey))
@@ -6639,6 +6715,9 @@ final class SoftKvmController: ObservableObject {
             localTopology: localTopo
         )
         let peerName = peerTopo?.hostName ?? peerLink.pairedPeer?.peerHostName ?? "对端设备"
+        if refreshSecureEventInput {
+            lastSecureEventInputEnabled = IsSecureEventInputEnabled()
+        }
 
         return SoftKvmContext(
             isEnabled: effectiveEnabled,
@@ -6653,6 +6732,8 @@ final class SoftKvmController: ObservableObject {
             portHostAllSharedDisplaysOnLocal: portHostEval.allSharedOnLocal,
             peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount,
             isCalibrationFreeCrossActive: stateMachine.isCalibrationFreeCrossActive || (isCalibrationSessionActive && calibrationIsDriver),
+            isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
+            isSecureEventInputEnabled: lastSecureEventInputEnabled,
             localOs: "macos",
             peerOs: peerTopo?.os ?? peerLink.pairedPeer?.peerOs
         )

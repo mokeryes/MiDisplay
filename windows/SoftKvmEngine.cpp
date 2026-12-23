@@ -365,10 +365,25 @@ namespace SoftKvm
             size_t queueDelayCount{ 0 };
         };
 
+        std::atomic<int64_t> g_lastSyntheticSendInputMonoMs{ 0 };
+
+        void NoteSyntheticSendInputAtomic() noexcept
+        {
+            int64_t const nowMs = static_cast<int64_t>(MonotonicNowMs());
+            int64_t prev = g_lastSyntheticSendInputMonoMs.load(std::memory_order_relaxed);
+            while (nowMs > prev
+                && !g_lastSyntheticSendInputMonoMs.compare_exchange_weak(
+                    prev, nowMs, std::memory_order_release, std::memory_order_relaxed))
+            {
+            }
+        }
+
         UINT TimedSendInput(UINT count, INPUT* inputs, InjectStats& stats) noexcept
         {
+            NoteSyntheticSendInputAtomic();
             uint64_t const t0 = MonotonicNowUs();
             UINT const sent = SendInput(count, inputs, sizeof(INPUT));
+            NoteSyntheticSendInputAtomic();
             uint64_t const t1 = MonotonicNowUs();
             uint64_t const dt = (t1 >= t0) ? (t1 - t0) : 0;
             if (dt > stats.maxSendUs)
@@ -1045,6 +1060,36 @@ namespace SoftKvm
         std::atomic<uint8_t> atomicServiceDesktopKind{ 0 };
         std::atomic<bool> atomicServiceHookRelayActive{ false };
         std::atomic<bool> atomicUipiBlockedHint{ false };
+        std::atomic<int64_t> atomicLastLocalPhysicalInputMs{ 0 };
+        std::atomic<bool> atomicWtsSessionLocked{ false };
+        std::atomic<bool> atomicServiceSessionLocked{ false };
+
+        void NoteLocalPhysicalInputAtomic() noexcept
+        {
+            int64_t const nowMs = static_cast<int64_t>(MonotonicNowMs());
+            int64_t prev = atomicLastLocalPhysicalInputMs.load(std::memory_order_relaxed);
+            while (nowMs > prev
+                && !atomicLastLocalPhysicalInputMs.compare_exchange_weak(
+                    prev, nowMs, std::memory_order_release, std::memory_order_relaxed))
+            {
+            }
+        }
+
+        void SyncSessionSecurityStateToSmLocked() noexcept
+        {
+            bool const wtsLocked = atomicWtsSessionLocked.load(std::memory_order_acquire);
+            bool const svcLocked = atomicServiceSessionLocked.load(std::memory_order_acquire);
+            auto const desktopKind = static_cast<MiDisplay::InputService::DesktopKind>(
+                atomicServiceDesktopKind.load(std::memory_order_acquire));
+            bool secureDesktop =
+                (desktopKind == MiDisplay::InputService::DesktopKind::Winlogon)
+                || (desktopKind == MiDisplay::InputService::DesktopKind::ScreenSaver);
+            if (!atomicServiceConnected.load(std::memory_order_acquire))
+            {
+                secureDesktop = secureDesktop || !IsInputDesktopAccessible();
+            }
+            sm.SetSessionSecurityState(wtsLocked || svcLocked, secureDesktop);
+        }
 
         // Phase 3 Rust core-rs 协同引擎后端（默认 RustCoreV3；初始化失败或开关切换时自动回退 Legacy）
         std::atomic<bool> persistedV3Enabled{ true };
@@ -1841,6 +1886,7 @@ namespace SoftKvm
                 {
                     atomicServiceHookRelayActive.store(false, std::memory_order_release);
                 }
+                atomicServiceSessionLocked.store(false, std::memory_order_release);
                 merged.uipiBlockedHint = incoming.uipiBlockedHint
                     || atomicUipiBlockedHint.load(std::memory_order_acquire);
             }
@@ -1874,6 +1920,7 @@ namespace SoftKvm
         {
             atomicServiceDesktopKind.store(static_cast<uint8_t>(dc.desktopKind), std::memory_order_release);
             atomicServiceDesktopAttached.store(dc.desktopAttached, std::memory_order_release);
+            atomicServiceSessionLocked.store(dc.sessionLocked, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(serviceStatusMutex);
                 cachedServiceStatus.desktopKind = static_cast<uint8_t>(dc.desktopKind);
@@ -3552,12 +3599,14 @@ namespace SoftKvm
             PostSyncServicePolicy();
         }
 
-        int64_t NextOutboundCrossingEpochMsLocked() noexcept
+        int64_t NextOutboundCrossingEpochMsLocked(int64_t minimumEpochMs = 0) noexcept
         {
             int64_t const wallNow = WallClockNowMs();
-            int64_t const nextEpoch = (wallNow > lastOutboundCrossingEpochMs)
-                ? wallNow
-                : (lastOutboundCrossingEpochMs + 1);
+            int64_t nextEpoch = (std::max)(wallNow, lastOutboundCrossingEpochMs + 1);
+            if (minimumEpochMs > nextEpoch)
+            {
+                nextEpoch = minimumEpochMs;
+            }
             lastOutboundCrossingEpochMs = nextEpoch;
             return nextEpoch;
         }
@@ -3737,7 +3786,8 @@ namespace SoftKvm
                 if (msg.action == kControlActionCrossingModeSync
                     || msg.action == kControlActionCrossingModeReject)
                 {
-                    msg.epochMs = NextOutboundCrossingEpochMsLocked();
+                    msg.epochMs = NextOutboundCrossingEpochMsLocked(msg.epochMs);
+                    sm.AdvancePoolEpochWatermark(msg.epochMs);
                     if (msg.action == kControlActionCrossingModeSync && msg.pollingHz <= 0)
                     {
                         msg.pollingHz = PollingRateTierNominalHz(pollingController.ActiveTier());
@@ -3763,13 +3813,21 @@ namespace SoftKvm
             }
             if (fx.notifyCrossing.has_value() && fx.notifyCrossing->kind != CrossingNotificationKind::None)
             {
-                std::string focusName = peerDisplayName;
-                if (sm.State() == KvmState::PooledLocalFocus || sm.ActiveFocusHostId() == localHostId)
+                std::string const normNotifyReason = SoftKvmStateMachine::NormalizeAsciiTrimLower(fx.notifyCrossing->reason);
+                bool const suppressSilentAutoPoolToast =
+                    (fx.notifyCrossing->kind == CrossingNotificationKind::Activated)
+                    && (normNotifyReason == "auto_pool"
+                        || normNotifyReason == "auto_pool_keep_focus");
+                if (!suppressSilentAutoPoolToast)
                 {
-                    focusName = "本机";
+                    std::string focusName = peerDisplayName;
+                    if (sm.State() == KvmState::PooledLocalFocus || sm.ActiveFocusHostId() == localHostId)
+                    {
+                        focusName = "本机";
+                    }
+                    auto toast = FormatCrossingToast(*fx.notifyCrossing, focusName, localHostId);
+                    PostCrossingToastToHookThread(std::move(toast));
                 }
-                auto toast = FormatCrossingToast(*fx.notifyCrossing, focusName, localHostId);
-                PostCrossingToastToHookThread(std::move(toast));
             }
         }
 
@@ -4066,8 +4124,10 @@ namespace SoftKvm
                         svcBatch.sessionId = activeControlledSid;
                         svcBatch.requestCursorSample = requestCursorSample;
                         MiDisplay::InputService::InjectAckPayload ack{};
+                        NoteSyntheticSendInputAtomic();
                         if (inputServiceClient.SubmitInjectBatch(svcBatch, ack, 100u))
                         {
+                            NoteSyntheticSendInputAtomic();
                             ++stats.sendBatches;
                             if (ack.maxSendUs > stats.maxSendUs)
                             {
@@ -4426,7 +4486,8 @@ namespace SoftKvm
                                             isRemoteDragging,
                                             crossUnifiedTsUs,
                                             motionLease.HolderHostId(),
-                                            motionLease.HolderButtonsMask());
+                                            motionLease.HolderButtonsMask(),
+                                            /*isPhysicalLocalInput=*/false);
 
                                         bool const crossedOut = retFx.sendCrossLeave.has_value() || retFx.sendCrossEnter.has_value();
                                         bool const reverseDragCrossOut = crossedOut
@@ -5316,6 +5377,10 @@ namespace SoftKvm
                 bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
                 if (isDown || isUp)
                 {
+                    if ((kb.flags & LLKHF_INJECTED) == 0)
+                    {
+                        self->NoteLocalPhysicalInputAtomic();
+                    }
                     bool consume = false;
                     bool stateChanged = false;
                     KvmState nextState = KvmState::Locked;
@@ -5704,6 +5769,11 @@ namespace SoftKvm
                         return 1;
                     }
                     return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+
+                if ((ms.flags & LLMHF_INJECTED) == 0)
+                {
+                    self->NoteLocalPhysicalInputAtomic();
                 }
 
                 bool consume = false;
@@ -6498,6 +6568,7 @@ namespace SoftKvm
                     case HookEventKind::KeyDown:
                     case HookEventKind::KeyUp:
                     {
+                        NoteLocalPhysicalInputAtomic();
                         bool const isDown = (ev.kind == HookEventKind::KeyDown);
                         UINT const vk = static_cast<UINT>(ev.code);
                         uint16_t const scanCode = static_cast<uint16_t>(ev.dx & 0xFFFF);
@@ -6626,6 +6697,7 @@ namespace SoftKvm
                     case HookEventKind::MouseMoveAbs:
                     case HookEventKind::MouseMoveRel:
                     {
+                        NoteLocalPhysicalInputAtomic();
                         POINT const pt{ static_cast<LONG>(ev.x), static_cast<LONG>(ev.y) };
                         KvmState const curState = sm.State();
                         bool calibrationHandled = false;
@@ -6941,6 +7013,7 @@ namespace SoftKvm
                         {
                             break;
                         }
+                        NoteLocalPhysicalInputAtomic();
                         POINT const pt{ static_cast<LONG>(ev.x), static_cast<LONG>(ev.y) };
                         KvmState const curState = sm.State();
                         uint8_t nextLocalBtnMask = localMouseButtonsMask;
@@ -7163,6 +7236,10 @@ namespace SoftKvm
                     }
                     case HookEventKind::MouseWheel:
                     {
+                        if (ev.dx != 0 || ev.dy != 0)
+                        {
+                            NoteLocalPhysicalInputAtomic();
+                        }
                         if (sm.State() == KvmState::PooledRemoteFocus)
                         {
                             int32_t const hUnits = ev.dx;
@@ -7818,6 +7895,7 @@ namespace SoftKvm
             {
                 if (wParam == WTS_SESSION_LOCK)
                 {
+                    self->atomicWtsSessionLocked.store(true, std::memory_order_release);
                     bool const svcConnected = self->atomicServiceConnected.load(std::memory_order_acquire);
                     bool notifyCalAbort = false;
                     bool needServiceUnlock = false;
@@ -7827,6 +7905,7 @@ namespace SoftKvm
                     OutboundNetworkBatch out{};
                     {
                         std::lock_guard lock(self->stateMutex);
+                        self->SyncSessionSecurityStateToSmLocked();
                         prevState = self->sm.State();
                         auto const lockAction = MiDisplay::InputService::DesktopSwitchPolicy::EvaluateSessionLock(
                             prevState == KvmState::PooledRemoteFocus,
@@ -7911,6 +7990,7 @@ namespace SoftKvm
                     }
                     if (needServiceSweep)
                     {
+                        NoteSyntheticSendInputAtomic();
                         (void)self->inputServiceClient.SendKeyUpSweep(0);
                     }
                     if (!out.Empty())
@@ -7922,6 +8002,12 @@ namespace SoftKvm
                     {
                         self->callbacks.onCalibrationAbortRequested("abort_safety");
                     }
+                }
+                else if (wParam == WTS_SESSION_UNLOCK)
+                {
+                    self->atomicWtsSessionLocked.store(false, std::memory_order_release);
+                    std::lock_guard lock(self->stateMutex);
+                    self->SyncSessionSecurityStateToSmLocked();
                 }
                 else if (wParam == WTS_CONSOLE_DISCONNECT || wParam == WTS_REMOTE_DISCONNECT)
                 {
@@ -7951,6 +8037,7 @@ namespace SoftKvm
                     if (self->atomicServiceConnected.load(std::memory_order_acquire))
                     {
                         (void)self->inputServiceClient.SendEmergencyUnlock(0);
+                        NoteSyntheticSendInputAtomic();
                         (void)self->inputServiceClient.SendKeyUpSweep(0);
                         self->SyncCapturePolicyToService(/*force=*/false);
                     }
@@ -7996,6 +8083,7 @@ namespace SoftKvm
                     if (self->atomicServiceConnected.load(std::memory_order_acquire))
                     {
                         (void)self->inputServiceClient.SendEmergencyUnlock(0);
+                        NoteSyntheticSendInputAtomic();
                         (void)self->inputServiceClient.SendKeyUpSweep(0);
                         self->SyncCapturePolicyToService(/*force=*/false);
                     }
@@ -8682,6 +8770,7 @@ namespace SoftKvm
         m_impl->atomicServiceDesktopKind.store(0, std::memory_order_release);
         m_impl->atomicServiceHookRelayActive.store(false, std::memory_order_release);
         m_impl->atomicUipiBlockedHint.store(false, std::memory_order_release);
+        m_impl->atomicServiceSessionLocked.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> rlk(m_impl->relayedHookMutex);
             m_impl->relayedHookQueue.clear();
@@ -8774,6 +8863,7 @@ namespace SoftKvm
         if (m_impl->atomicServiceConnected.load(std::memory_order_acquire))
         {
             (void)m_impl->inputServiceClient.SendEmergencyUnlock(0);
+            NoteSyntheticSendInputAtomic();
             (void)m_impl->inputServiceClient.SendKeyUpSweep(0);
         }
         m_impl->inputServiceClient.Stop();
@@ -8781,6 +8871,7 @@ namespace SoftKvm
         m_impl->atomicServiceDesktopAttached.store(false, std::memory_order_release);
         m_impl->atomicServiceDesktopKind.store(0, std::memory_order_release);
         m_impl->atomicServiceHookRelayActive.store(false, std::memory_order_release);
+        m_impl->atomicServiceSessionLocked.store(false, std::memory_order_release);
 
         m_impl->dragMonitor.Stop();
         EmergencyUnlockCursorAtomic();
@@ -8980,7 +9071,12 @@ namespace SoftKvm
             m_impl->AbortSuspendedReverseSourceDragLocked("tray_reclaim", /*deferNetworkSend=*/false);
             m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
             bool const sweptHeld = m_impl->RunLocalKeyUpSweepLocked();
-            auto fx = m_impl->sm.OnEmergencyReclaim(WallClockNowMs(), "tray_reclaim", sweptHeld, hadDrag);
+            auto fx = m_impl->sm.OnEmergencyReclaim(
+                WallClockNowMs(),
+                "tray_reclaim",
+                sweptHeld,
+                hadDrag,
+                static_cast<int64_t>(MonotonicNowMs()));
             m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/false);
             m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
             cur = m_impl->sm.State();
@@ -9691,6 +9787,13 @@ namespace SoftKvm
                     }
                     else if (msg->action == "emergency_reclaim")
                     {
+                        m_impl->SyncSessionSecurityStateToSmLocked();
+                        int64_t const lastAtomicInputMs =
+                            m_impl->atomicLastLocalPhysicalInputMs.load(std::memory_order_acquire);
+                        if (lastAtomicInputMs > 0)
+                        {
+                            m_impl->sm.RecordLocalPhysicalInput(lastAtomicInputMs);
+                        }
                         bool const isUserEmergency = !IsInternalEmergencyReclaimReason(msg->reason);
                         bool const hadDrag = m_impl->dragCoordinator.IsCrossedDragActive()
                             || m_impl->reverseSourceCoordinator.IsActive()
@@ -9708,7 +9811,43 @@ namespace SoftKvm
                     }
                     else
                     {
+                        m_impl->SyncSessionSecurityStateToSmLocked();
+                        int64_t const lastAtomicInputMs =
+                            m_impl->atomicLastLocalPhysicalInputMs.load(std::memory_order_acquire);
+                        if (lastAtomicInputMs > 0)
+                        {
+                            m_impl->sm.RecordLocalPhysicalInput(lastAtomicInputMs);
+                        }
+                        if (m_impl->sm.State() == KvmState::Locked
+                            && msg->action == kControlActionCrossingModeSync
+                            && msg->crossingActive.value_or(false))
+                        {
+                            LASTINPUTINFO lii{};
+                            lii.cbSize = sizeof(lii);
+                            if (::GetLastInputInfo(&lii) != FALSE)
+                            {
+                                uint32_t const idleMs = static_cast<uint32_t>(::GetTickCount() - lii.dwTime);
+                                if (idleMs <= static_cast<uint32_t>(kAutoPoolLocalFocusGuardMs)
+                                    && nowMs >= static_cast<uint64_t>(idleMs))
+                                {
+                                    int64_t const candidateInputMs =
+                                        static_cast<int64_t>(nowMs - static_cast<uint64_t>(idleMs));
+                                    int64_t const lastSyntheticMs =
+                                        g_lastSyntheticSendInputMonoMs.load(std::memory_order_acquire);
+                                    if (candidateInputMs > lastSyntheticMs + 50)
+                                    {
+                                        m_impl->sm.RecordLocalPhysicalInput(candidateInputMs);
+                                    }
+                                }
+                            }
+                        }
                         auto fx = m_impl->sm.OnRemoteControlSync(*msg, nowMs);
+                        if (msg->action == kControlActionCrossingModeSync
+                            && msg->epochMs > m_impl->lastOutboundCrossingEpochMs
+                            && m_impl->sm.LastCrossingSyncEpochMs() >= msg->epochMs)
+                        {
+                            m_impl->lastOutboundCrossingEpochMs = msg->epochMs;
+                        }
                         m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                     }
                 }
@@ -9936,6 +10075,7 @@ namespace SoftKvm
         if (m_impl->atomicServiceConnected.load(std::memory_order_acquire))
         {
             (void)m_impl->inputServiceClient.SendEmergencyUnlock(0);
+            NoteSyntheticSendInputAtomic();
             (void)m_impl->inputServiceClient.SendKeyUpSweep(0);
             m_impl->SyncCapturePolicyToService(/*force=*/false);
         }

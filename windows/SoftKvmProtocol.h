@@ -43,6 +43,7 @@ namespace SoftKvm
 
     inline constexpr uint64_t kKeepaliveIntervalMs = 100;
     inline constexpr uint64_t kWatchdogTimeoutMs = 1500;
+    inline constexpr int64_t kAutoPoolLocalFocusGuardMs = 5000;
     inline constexpr uint64_t kOrphanReclaimGraceMs = 300;
     inline constexpr uint64_t kCoalesceWindowDirect1000HzUs = 0ULL;    // 0us (1000Hz 原生直通)
     inline constexpr uint64_t kCoalesceWindow500HzUs = 2000ULL;        // 2.0ms (500Hz 优质 Wi-Fi)
@@ -4527,6 +4528,60 @@ namespace SoftKvm
             return (m_ledger.poolMode == PoolMode::PooledOpen) || m_calibrationFreeCross;
         }
         int64_t LastCrossingSyncEpochMs() const noexcept { return m_lastCrossingSyncEpochMs; }
+        int64_t LastLocalPhysicalInputMs() const noexcept { return m_lastLocalPhysicalInputMs; }
+        int64_t RecentLocalFocusGuardUntilMs() const noexcept { return m_recentLocalFocusGuardUntilMs; }
+        void RecordLocalPhysicalInput(int64_t nowMs) noexcept
+        {
+            if (nowMs > m_lastLocalPhysicalInputMs)
+            {
+                m_lastLocalPhysicalInputMs = nowMs;
+            }
+        }
+        void SetSessionSecurityState(bool sessionLocked, bool secureInputOrDesktopActive) noexcept
+        {
+            m_sessionLocked = sessionLocked;
+            m_secureInputOrDesktopActive = secureInputOrDesktopActive;
+        }
+        void AdvancePoolEpochWatermark(int64_t epochMs) noexcept
+        {
+            if (epochMs > m_ledger.poolEpochMs)
+            {
+                m_ledger.poolEpochMs = epochMs;
+                m_lastCrossingSyncEpochMs = (std::max)(m_lastCrossingSyncEpochMs, epochMs);
+            }
+            else if (epochMs > m_lastCrossingSyncEpochMs)
+            {
+                m_lastCrossingSyncEpochMs = epochMs;
+            }
+        }
+        static std::string NormalizeAsciiTrimLower(std::string_view sv)
+        {
+            auto isAsciiSpace = [](unsigned char c) noexcept -> bool {
+                return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+            };
+            size_t start = 0;
+            while (start < sv.size() && isAsciiSpace(static_cast<unsigned char>(sv[start])))
+            {
+                ++start;
+            }
+            size_t end = sv.size();
+            while (end > start && isAsciiSpace(static_cast<unsigned char>(sv[end - 1])))
+            {
+                --end;
+            }
+            std::string out;
+            out.reserve(end - start);
+            for (size_t i = start; i < end; ++i)
+            {
+                unsigned char c = static_cast<unsigned char>(sv[i]);
+                if (c >= 'A' && c <= 'Z')
+                {
+                    c = static_cast<unsigned char>(c - 'A' + 'a');
+                }
+                out.push_back(static_cast<char>(c));
+            }
+            return out;
+        }
         bool HasResidualCrossingSyncState() const noexcept
         {
             return m_ledger.poolMode != PoolMode::Locked
@@ -4589,6 +4644,11 @@ namespace SoftKvm
             m_lastRemoteRealInputMs = 0;
             m_lastOutboundSessionEndMs = 0;
             m_hasOutboundSessionEnd = false;
+            m_lastLocalPhysicalInputMs = 0;
+            m_recentLocalFocusGuardUntilMs = 0;
+            m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
+            m_sessionLocked = false;
+            m_secureInputOrDesktopActive = false;
             ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
@@ -4684,6 +4744,8 @@ namespace SoftKvm
             else if (!IsPooled() && m_state != KvmState::Locked)
             {
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_bounceGuard.Reset();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
@@ -4758,6 +4820,8 @@ namespace SoftKvm
                 if (!m_calibrationFreeCross)
                 {
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     SetVisual(fx, MakeHiddenVisual());
                 }
                 else
@@ -4803,6 +4867,8 @@ namespace SoftKvm
                 if (!m_calibrationFreeCross)
                 {
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     SetVisual(fx, MakeHiddenVisual());
                 }
                 m_crossingToggleActive = false;
@@ -4816,48 +4882,7 @@ namespace SoftKvm
                 return fx;
             }
 
-            int64_t const nextEpoch = NextPoolEpochMs(nowMs);
-            m_activeSessionId = NextSessionId();
-            m_ledger.poolEpochMs = nextEpoch;
-            m_ledger.poolWriterHostId = m_localHostId;
-            m_ledger.poolWriterOs = LocalOs();
-            m_ledger.poolMode = PoolMode::PooledOpen;
-            m_ledger.initiatorHostId = m_localHostId;
-            m_ledger.activeFocusHostId = m_localHostId;
-            m_ledger.sessionId = m_activeSessionId;
-
-            m_state = KvmState::PooledLocalFocus;
-            m_emergencyReclaimPausedAutoPool = false;
-            m_crossingToggleActive = true;
-            m_remoteCrossingActive = true;
-            m_crossingArmedOnRemote = true;
-            m_hasAuthoritativeCrossingSync = true;
-            m_lastCrossingSyncEpochMs = nextEpoch;
-            m_lastRemoteActivityMs = 0;
-            m_lastRemoteRealInputMs = 0;
-            ResetPendingOutboundCross();
-            ResetLocalDragSeamHysteresis();
-            ResetLastCursor();
-
-            fx.sendControlSync = MakeCrossingModeSyncMessage(
-                m_activeSessionId,
-                true,
-                false,
-                nextEpoch,
-                "toggle_on",
-                PeerProtocol::kKvmSymmetricProtocolVersion,
-                m_localHostId,
-                m_localHostId,
-                m_localHostId);
-            fx.crossingActiveChanged = true;
-            fx.notifyCrossing = CrossingNotification{
-                CrossingNotificationKind::Activated,
-                ToggleRejectReason::None,
-                "toggle_on",
-                std::nullopt, std::nullopt, std::nullopt
-            };
-            SetVisual(fx, MakeArmedSeamVisual(m_geometry));
-            return fx;
+            return EnterPooledLocalFocusFromLocked(nowMs, "toggle_on");
         }
 
         StateMachineEffects SetCrossingMode(
@@ -4951,7 +4976,7 @@ namespace SoftKvm
             {
                 return StateMachineEffects{};
             }
-            return ToggleCrossingMode(nowMs);
+            return EnterPooledLocalFocusFromLocked(nowMs, "auto_pool");
         }
 
         // 本机光标移动（§1.4 对称无主从：PooledLocalFocus 在 PooledOpen 下检测跨出并发送 0x30，携带统一时标与运动锁）
@@ -4965,12 +4990,21 @@ namespace SoftKvm
             bool isLocalDragging = false,
             std::optional<int64_t> unifiedTsUs = std::nullopt,
             std::string_view leaseOwnerHostId = {},
-            uint8_t heldButtonsMask = 0u)
+            uint8_t heldButtonsMask = 0u,
+            bool isPhysicalLocalInput = true)
         {
             StateMachineEffects fx{};
             uint64_t const effectiveNowMs = (nowMs > 0)
                 ? nowMs
                 : (wallClockMs > 0 ? static_cast<uint64_t>(wallClockMs) : 0ULL);
+            // 严禁使用远端注入、对端租约或墙钟兜底污染本机单调物理输入时间戳
+            bool const leaseOwnedByLocalOrNone = leaseOwnerHostId.empty()
+                || (!m_localHostId.empty()
+                    && UnifiedEventPrecedence::CompareAsciiLower(leaseOwnerHostId, m_localHostId) == 0);
+            if (isPhysicalLocalInput && nowMs > 0ULL && leaseOwnedByLocalOrNone)
+            {
+                RecordLocalPhysicalInput(static_cast<int64_t>(nowMs));
+            }
 
             std::optional<std::pair<double, double>> prevPt;
             if (m_hasLastCursor)
@@ -4996,6 +5030,8 @@ namespace SoftKvm
                 {
                     bool const wasPooled = IsCrossingToggleActive();
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     m_ledger.poolMode = PoolMode::Locked;
                     m_ledger.activeFocusHostId.clear();
                     m_ledger.initiatorHostId.clear();
@@ -5162,6 +5198,8 @@ namespace SoftKvm
 
                         RecordOutboundSessionEnd(effectiveNowMs > 0 ? effectiveNowMs : m_lastRemoteActivityMs);
                         m_state = KvmState::Locked;
+                        m_recentLocalFocusGuardUntilMs = 0;
+                        m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                         m_activeSessionId = 0;
                         m_crossingArmedOnRemote = false;
                         m_lastRemoteActivityMs = 0;
@@ -5283,6 +5321,7 @@ namespace SoftKvm
             }
 
             m_state = KvmState::PooledLocalFocus;
+            m_recentLocalFocusGuardUntilMs = 0;
             m_crossingToggleActive = true;
             m_remoteCrossingActive = (m_ledger.poolMode == PoolMode::PooledOpen);
             m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
@@ -5400,6 +5439,8 @@ namespace SoftKvm
                 {
                     bool const wasPooled = IsCrossingToggleActive();
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     m_ledger.poolMode = PoolMode::Locked;
                     m_ledger.activeFocusHostId.clear();
                     m_ledger.initiatorHostId.clear();
@@ -5436,6 +5477,8 @@ namespace SoftKvm
                     return fx;
                 }
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_ledger.poolMode = PoolMode::Locked;
                 m_ledger.activeFocusHostId.clear();
                 m_ledger.sessionId = 0;
@@ -5596,6 +5639,7 @@ namespace SoftKvm
                     bool const wasAnyActive = (m_ledger.poolMode != PoolMode::Locked)
                         || m_crossingToggleActive
                         || m_remoteCrossingActive;
+                    bool const wasLocked = (m_state == KvmState::Locked);
                     bool const prevCursorLocked = (m_ledger.poolMode == PoolMode::PooledCursorLocked);
                     bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
 
@@ -5623,6 +5667,17 @@ namespace SoftKvm
                     if (!m_calibrationFreeCross)
                     {
                         m_state = KvmState::Locked;
+                        std::string const normReason = NormalizeAsciiTrimLower(msg.reason);
+                        bool const isInternalSelfHealEcho = wasLocked
+                            && (normReason == "watchdog_timeout"
+                                || normReason == "controlled_idle_preempt"
+                                || normReason == "tray_reclaim"
+                                || normReason == "manual_reclaim");
+                        if (!isInternalSelfHealEcho)
+                        {
+                            m_recentLocalFocusGuardUntilMs = 0;
+                        }
+                        m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     }
                     if (wasRemoteFocus)
                     {
@@ -5697,6 +5752,7 @@ namespace SoftKvm
                 }
 
                 // 分支 C：合体激活（PooledOpen 或 PooledCursorLocked）
+                bool const wasLockedState = (m_state == KvmState::Locked);
                 PoolMode const prevMode = m_ledger.poolMode;
                 bool const wasPooled = (prevMode != PoolMode::Locked);
                 PoolMode const nextMode = lockedOnScreen ? PoolMode::PooledCursorLocked : PoolMode::PooledOpen;
@@ -5719,6 +5775,84 @@ namespace SoftKvm
                     targetFocus = PeerHostId();
                 }
 
+                bool const focusIsLocal = !m_localHostId.empty()
+                    && UnifiedEventPrecedence::CompareAsciiLower(targetFocus, m_localHostId) == 0;
+
+                // 防抢焦点拦截：本机 Locked 且处于本地活跃/内部自愈保护窗内，拒绝被对端 unsolicited auto_pool 劫持焦点并单次反推收敛
+                if (wasLockedState
+                    && NormalizeAsciiTrimLower(msg.reason) == "auto_pool"
+                    && !lockedOnScreen
+                    && !focusIsLocal
+                    && !m_localHostId.empty()
+                    && m_localTopology.activeDisplayCount > 0
+                    && CountActiveDisplays(m_localTopology) > 0
+                    && !m_sessionLocked
+                    && !m_secureInputOrDesktopActive
+                    && !m_autoPoolKeepFocusUsedInCurrentLockedEpoch)
+                {
+                    int64_t const nowSigned = static_cast<int64_t>(nowMs);
+                    bool const inGuardWindow = (m_recentLocalFocusGuardUntilMs > 0
+                        && nowSigned < m_recentLocalFocusGuardUntilMs);
+                    bool const hasRecentInput = (m_lastLocalPhysicalInputMs > 0
+                        && nowSigned >= m_lastLocalPhysicalInputMs
+                        && (nowSigned - m_lastLocalPhysicalInputMs) <= kAutoPoolLocalFocusGuardMs);
+                    if (inGuardWindow || hasRecentInput)
+                    {
+                        m_autoPoolKeepFocusUsedInCurrentLockedEpoch = true;
+                        m_recentLocalFocusGuardUntilMs = 0;
+
+                        int64_t const keepFocusEpoch = (std::max)(msg.epochMs + 1, NextPoolEpochMs(nowSigned));
+                        m_activeSessionId = NextSessionId();
+                        m_ledger.poolEpochMs = keepFocusEpoch;
+                        m_lastCrossingSyncEpochMs = keepFocusEpoch;
+                        m_hasAuthoritativeCrossingSync = true;
+                        m_ledger.poolWriterHostId = m_localHostId;
+                        m_ledger.poolWriterOs = LocalOs();
+                        m_ledger.poolMode = PoolMode::PooledOpen;
+                        m_ledger.initiatorHostId = m_localHostId;
+                        m_ledger.activeFocusHostId = m_localHostId;
+                        m_ledger.sessionId = m_activeSessionId;
+
+                        m_state = KvmState::PooledLocalFocus;
+                        m_crossingToggleActive = true;
+                        m_emergencyReclaimPausedAutoPool = false;
+                        m_remoteCrossingActive = true;
+                        m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
+                        m_lastRemoteActivityMs = 0;
+                        m_lastRemoteRealInputMs = 0;
+                        ResetPendingOutboundCross();
+                        ResetLocalDragSeamHysteresis();
+                        ResetLastCursor();
+
+                        fx.sendControlSync = MakeCrossingModeSyncMessage(
+                            m_activeSessionId,
+                            true,
+                            false,
+                            keepFocusEpoch,
+                            "auto_pool_keep_focus",
+                            PeerProtocol::kKvmSymmetricProtocolVersion,
+                            m_localHostId,
+                            m_localHostId,
+                            m_localHostId);
+                        fx.crossingActiveChanged = true;
+                        fx.notifyCrossing = CrossingNotification{
+                            CrossingNotificationKind::Activated,
+                            ToggleRejectReason::None,
+                            "auto_pool_keep_focus",
+                            std::nullopt, std::nullopt, std::nullopt
+                        };
+                        if (IsEffectiveCrossingOpen() && m_geometry.valid)
+                        {
+                            SetVisual(fx, MakeArmedSeamVisual(m_geometry));
+                        }
+                        else
+                        {
+                            SetVisual(fx, MakeHiddenVisual());
+                        }
+                        return fx;
+                    }
+                }
+
                 m_ledger.poolMode = nextMode;
                 m_ledger.activeFocusHostId = targetFocus;
                 if (msg.initiatorHostId.has_value() && !msg.initiatorHostId->empty())
@@ -5736,6 +5870,7 @@ namespace SoftKvm
                 }
                 m_crossingToggleActive = true;
                 m_emergencyReclaimPausedAutoPool = false;
+                m_recentLocalFocusGuardUntilMs = 0;
                 m_remoteCrossingActive = (nextMode == PoolMode::PooledOpen);
                 m_crossingArmedOnRemote = IsEffectiveCrossingOpen();
                 ResetPendingOutboundCross();
@@ -5744,8 +5879,6 @@ namespace SoftKvm
                     fx.inheritedLeaseOwnerHostId = msg.leaseOwnerHostId;
                 }
 
-                bool const focusIsLocal = !m_localHostId.empty()
-                    && UnifiedEventPrecedence::CompareAsciiLower(targetFocus, m_localHostId) == 0;
                 if (focusIsLocal)
                 {
                     bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
@@ -5824,6 +5957,8 @@ namespace SoftKvm
                 if (!m_calibrationFreeCross)
                 {
                     m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                     m_bounceGuard.Reset();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
@@ -5858,6 +5993,7 @@ namespace SoftKvm
                     return fx;
                 }
                 bool const isUserEmergency = !IsInternalEmergencyReclaimReason(msg.reason);
+                bool const wasLocalFocus = (m_state == KvmState::PooledLocalFocus || m_state == KvmState::ControlledByPeer);
                 bool const wasCrossing = (m_state != KvmState::Locked)
                     || IsCrossingToggleActive()
                     || m_remoteCrossingActive;
@@ -5924,6 +6060,15 @@ namespace SoftKvm
                 m_ledger.initiatorHostId.clear();
                 m_ledger.sessionId = 0;
                 m_state = KvmState::Locked;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
+                if (wasLocalFocus && IsInternalEmergencyReclaimReason(msg.reason))
+                {
+                    ArmRecentLocalFocusGuard(static_cast<int64_t>(nowMs));
+                }
+                else
+                {
+                    m_recentLocalFocusGuardUntilMs = 0;
+                }
                 m_activeSessionId = 0;
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
@@ -5984,6 +6129,7 @@ namespace SoftKvm
         // 兼容过渡接口（v2 中 1200ms 抢占已正式由 150ms MotionLease 仲裁器替代，保留仅兼容旧单测/调用点）
         StateMachineEffects OnLocalPhysicalActivityWhileControlled(uint64_t nowMs, bool hasPressedRemoteInputs)
         {
+            RecordLocalPhysicalInput(static_cast<int64_t>(nowMs));
             if (m_state == KvmState::ControlledByPeer
                 && !hasPressedRemoteInputs
                 && nowMs >= m_lastRemoteRealInputMs
@@ -6000,11 +6146,13 @@ namespace SoftKvm
             int64_t nowMs = 0,
             std::string reason = "emergency_reclaim",
             bool hasHeldInputs = false,
-            bool hasActiveDrag = false)
+            bool hasActiveDrag = false,
+            std::optional<int64_t> guardNowMs = std::nullopt)
         {
             StateMachineEffects fx{};
             uint32_t const oldSession = m_activeSessionId;
             bool const isUserEmergency = !IsInternalEmergencyReclaimReason(reason);
+            bool const wasLocalFocus = (m_state == KvmState::PooledLocalFocus || m_state == KvmState::ControlledByPeer);
             bool const wasCrossing = (m_state != KvmState::Locked) || IsCrossingToggleActive() || m_remoteCrossingActive;
             bool const wasCursorLocked = (m_ledger.poolMode == PoolMode::PooledCursorLocked);
             bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
@@ -6091,6 +6239,15 @@ namespace SoftKvm
             m_ledger.sessionId = 0;
 
             m_state = KvmState::Locked;
+            m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
+            if (wasLocalFocus && IsInternalEmergencyReclaimReason(effReason))
+            {
+                ArmRecentLocalFocusGuard(guardNowMs.value_or(nowMs));
+            }
+            else
+            {
+                m_recentLocalFocusGuardUntilMs = 0;
+            }
             m_activeSessionId = 0;
             m_crossingToggleActive = false;
             m_remoteCrossingActive = false;
@@ -6201,6 +6358,8 @@ namespace SoftKvm
             m_ledger.initiatorHostId.clear();
             m_ledger.sessionId = 0;
             m_state = KvmState::Locked;
+            m_recentLocalFocusGuardUntilMs = 0;
+            m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
             m_activeSessionId = 0;
             m_crossingToggleActive = false;
             m_remoteCrossingActive = false;
@@ -6240,6 +6399,8 @@ namespace SoftKvm
             }
             m_ledger = {};
             m_state = KvmState::Locked;
+            m_recentLocalFocusGuardUntilMs = 0;
+            m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
             m_activeSessionId = 0;
             m_crossingToggleActive = false;
             m_remoteCrossingActive = false;
@@ -6277,12 +6438,17 @@ namespace SoftKvm
             {
                 uint32_t const expiredSession = m_activeSessionId;
                 bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
+                int64_t const epochMs = NextPoolEpochMs(static_cast<int64_t>(nowMs));
                 RecordOutboundSessionEnd(nowMs);
+                m_ledger.poolEpochMs = epochMs;
+                m_lastCrossingSyncEpochMs = epochMs;
                 m_ledger.poolMode = PoolMode::Locked;
                 m_ledger.activeFocusHostId.clear();
                 m_ledger.initiatorHostId.clear();
                 m_ledger.sessionId = 0;
                 m_state = KvmState::Locked;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
+                ArmRecentLocalFocusGuard(static_cast<int64_t>(nowMs));
                 m_activeSessionId = 0;
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
@@ -6295,7 +6461,12 @@ namespace SoftKvm
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
-                fx.sendControlSync = MakeEmergencyReclaimMessage(expiredSession);
+                fx.sendControlSync = MakeEmergencyReclaimMessage(
+                    expiredSession,
+                    "watchdog_timeout",
+                    epochMs,
+                    PeerProtocol::kKvmSymmetricProtocolVersion,
+                    m_localHostId);
                 if (wasAnyActive)
                 {
                     fx.crossingActiveChanged = false;
@@ -6322,6 +6493,8 @@ namespace SoftKvm
                 m_ledger.initiatorHostId.clear();
                 m_ledger.sessionId = 0;
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_activeSessionId = 0;
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
@@ -6358,6 +6531,8 @@ namespace SoftKvm
                 m_ledger.initiatorHostId.clear();
                 m_ledger.sessionId = 0;
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_activeSessionId = 0;
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
@@ -6401,6 +6576,8 @@ namespace SoftKvm
                 m_ledger.initiatorHostId.clear();
                 m_ledger.sessionId = 0;
                 m_state = KvmState::Locked;
+                m_recentLocalFocusGuardUntilMs = 0;
+                m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
                 m_activeSessionId = 0;
                 m_crossingToggleActive = false;
                 m_remoteCrossingActive = false;
@@ -6553,6 +6730,64 @@ namespace SoftKvm
         }
 
     private:
+        StateMachineEffects EnterPooledLocalFocusFromLocked(int64_t nowMs, std::string const& reason)
+        {
+            StateMachineEffects fx{};
+            int64_t const nextEpoch = NextPoolEpochMs(nowMs);
+            m_activeSessionId = NextSessionId();
+            m_ledger.poolEpochMs = nextEpoch;
+            m_ledger.poolWriterHostId = m_localHostId;
+            m_ledger.poolWriterOs = LocalOs();
+            m_ledger.poolMode = PoolMode::PooledOpen;
+            m_ledger.initiatorHostId = m_localHostId;
+            m_ledger.activeFocusHostId = m_localHostId;
+            m_ledger.sessionId = m_activeSessionId;
+
+            m_state = KvmState::PooledLocalFocus;
+            m_recentLocalFocusGuardUntilMs = 0;
+            m_emergencyReclaimPausedAutoPool = false;
+            m_crossingToggleActive = true;
+            m_remoteCrossingActive = true;
+            m_crossingArmedOnRemote = true;
+            m_hasAuthoritativeCrossingSync = true;
+            m_lastCrossingSyncEpochMs = nextEpoch;
+            m_lastRemoteActivityMs = 0;
+            m_lastRemoteRealInputMs = 0;
+            ResetPendingOutboundCross();
+            ResetLocalDragSeamHysteresis();
+            ResetLastCursor();
+
+            fx.sendControlSync = MakeCrossingModeSyncMessage(
+                m_activeSessionId,
+                true,
+                false,
+                nextEpoch,
+                reason,
+                PeerProtocol::kKvmSymmetricProtocolVersion,
+                m_localHostId,
+                m_localHostId,
+                m_localHostId);
+            fx.crossingActiveChanged = true;
+            fx.notifyCrossing = CrossingNotification{
+                CrossingNotificationKind::Activated,
+                ToggleRejectReason::None,
+                reason,
+                std::nullopt, std::nullopt, std::nullopt
+            };
+            SetVisual(fx, MakeArmedSeamVisual(m_geometry));
+            return fx;
+        }
+
+        void ArmRecentLocalFocusGuard(int64_t nowMs) noexcept
+        {
+            if (nowMs > 0)
+            {
+                m_recentLocalFocusGuardUntilMs = (std::max)(
+                    m_recentLocalFocusGuardUntilMs,
+                    nowMs + kAutoPoolLocalFocusGuardMs);
+            }
+        }
+
         std::string LocalOs() const
         {
             if (!m_localOsOverride.empty()) return m_localOsOverride;
@@ -6966,6 +7201,11 @@ namespace SoftKvm
         uint64_t m_lastRemoteRealInputMs{ 0 };
         uint64_t m_lastOutboundSessionEndMs{ 0 };
         bool m_hasOutboundSessionEnd{ false };
+        int64_t m_lastLocalPhysicalInputMs{ 0 };
+        int64_t m_recentLocalFocusGuardUntilMs{ 0 };
+        bool m_autoPoolKeepFocusUsedInCurrentLockedEpoch{ false };
+        bool m_sessionLocked{ false };
+        bool m_secureInputOrDesktopActive{ false };
         std::optional<int64_t> m_pendingOutboundCrossUnifiedTsUs;
         std::optional<uint64_t> m_pendingOutboundCrossLocalMs;
         void ResetPendingOutboundCross() noexcept
