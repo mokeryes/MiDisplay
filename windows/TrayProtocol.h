@@ -325,6 +325,7 @@ namespace TrayProtocol
         AudioUiOp op{ AudioUiOp::SelectActiveMic };
         int value{ 0 };
         bool isPreview{ false };
+        bool suppressHud{ false };
         char targetId[128]{};
         char secondaryId[48]{};
     };

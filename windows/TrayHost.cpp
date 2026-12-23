@@ -404,6 +404,15 @@ namespace
                         try { eval = self->m_evaluateCapture(pt); }
                         catch (...) {}
                     }
+                    if (eval.deferToSoftKvm)
+                    {
+                        if (!isDown)
+                        {
+                            auto cleanup = self->m_policy.Decide(*key, false, modified, false);
+                            if (cleanup.consume) return 1;
+                        }
+                        return CallNextHookEx(nullptr, code, message, data);
+                    }
                     AudioOutputEndpointInfo activeOut{};
                     activeOut.category = eval.activeAudioCategory;
 
@@ -566,6 +575,7 @@ namespace
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
             if (Config::EffectiveCaptureVolumeKeys() && !SetCapture(true))
                 Log::Line(L"Volume key listener could not start");
+            state->SetCaptureVolumeKeys(capture);
 
             {
                 auto const& hk = state->HotkeyConfig();
@@ -2821,7 +2831,9 @@ namespace
                         {
                             if (unmuteHostIfMuted)
                             {
-                                app.HandleAudioMixerCommand(MakePayload(AudioUiOp::ToggleHostMute, 0, hostId));
+                                auto unmutePayload = MakePayload(AudioUiOp::ToggleHostMute, 0, hostId);
+                                unmutePayload.suppressHud = true;
+                                app.HandleAudioMixerCommand(unmutePayload);
                             }
                             app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SetOutputHostRoute, 1, outputGlobalId, hostId));
                             return true;
@@ -4112,6 +4124,7 @@ namespace
                 state->ReloadHotkeyConfig();
                 ApplyActiveHotkeys();
                 keys.SetCaptureEnabled(capture);
+                if (state) state->SetCaptureVolumeKeys(capture);
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
             case Command::ReloadOffHostAutoDisconnect: state->ReloadOffHostAutoDisconnectSetting(); break;
@@ -4127,6 +4140,7 @@ namespace
             case Command::ReloadExternalDisplayPrefs:
                 state->ReloadExternalDisplayPrefs();
                 keys.SetCaptureEnabled(capture);
+                if (state) state->SetCaptureVolumeKeys(capture);
                 break;
             case Command::PeerScanNow: state->ScanPeersNow(); break;
             case Command::PeerConnectDiscovered: state->ConnectPeerByDiscoveredIndex(value); break;
@@ -4201,6 +4215,7 @@ namespace
             }
             capture = enabled;
             keys.SetCaptureEnabled(enabled);
+            if (state) state->SetCaptureVolumeKeys(enabled);
             if (!enabled)
             {
                 keys.Stop();
@@ -4299,6 +4314,7 @@ namespace
         void Changed()
         {
             keys.SetCaptureEnabled(capture);
+            if (state) state->SetCaptureVolumeKeys(capture);
             TrayVisualState visual = TrayVisualState::NotConfigured;
             if (state->AdbMissing())
             {

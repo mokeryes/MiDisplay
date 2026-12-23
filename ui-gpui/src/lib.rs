@@ -31,7 +31,7 @@ use scene::Surface;
 pub const PANEL: u32 = 1;
 pub const CENTER: u32 = 2;
 pub const HUD: u32 = 3;
-const HUD_WIDTH: f32 = 316.;
+const HUD_WIDTH: f32 = 356.;
 const HUD_HEIGHT: f32 = 68.;
 pub const RULERS: u32 = 4;
 pub const NOTICE: u32 = 16;
@@ -157,6 +157,18 @@ fn notice_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels
     }
 }
 
+fn hud_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels> {
+    Bounds::centered_at(
+        point(safe.center().x, safe.bottom() - px(108.)),
+        // Windows composites the whole popup backdrop, including shadow padding.
+        if is_windows {
+            size(px(HUD_WIDTH), px(HUD_HEIGHT))
+        } else {
+            size(px(HUD_WIDTH + 76.), px(HUD_HEIGHT + 76.))
+        },
+    )
+}
+
 fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let safe = display.visible_bounds();
     #[cfg(windows)]
@@ -166,15 +178,7 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     let mut rect = match role {
         RULERS => display.bounds(),
         NOTICE => notice_window_bounds(safe, cfg!(windows)),
-        HUD => Bounds::centered_at(
-            point(safe.center().x, safe.bottom() - px(108.)),
-            // Windows composites the whole popup backdrop, including shadow padding.
-            if cfg!(windows) {
-                size(px(HUD_WIDTH), px(HUD_HEIGHT))
-            } else {
-                size(px(392.), px(144.))
-            },
-        ),
+        HUD => hud_window_bounds(safe, cfg!(windows)),
         PANEL => Bounds::centered_at(
             safe.center(),
             size(
@@ -700,10 +704,40 @@ fn md_run_inner(callback: Event) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BRIGHTNESS, CLEAR, Message, NOTICE_HEIGHT, NOTICE_WIDTH, PANEL, QUIT, TX, ffi_guard,
-        md_name, md_request, notice_window_bounds, parse_name,
+        BRIGHTNESS, CLEAR, HUD_HEIGHT, HUD_WIDTH, Message, NOTICE_HEIGHT, NOTICE_WIDTH, PANEL,
+        QUIT, TX, center::HUD_LABEL_MAX_WIDTH, ffi_guard, hud_window_bounds, md_name, md_request,
+        notice_window_bounds, parse_name,
     };
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn hud_window_bounds_and_geometry_constants_match_contract() {
+        assert_eq!(HUD_WIDTH, 356.);
+        assert_eq!(HUD_HEIGHT, 68.);
+        assert_eq!(HUD_WIDTH + 76., 432.);
+        assert_eq!(HUD_HEIGHT + 76., 144.);
+        assert_eq!(HUD_LABEL_MAX_WIDTH, 212.);
+
+        // Right-column budget: capsule width (356) - pl(13) - bubble(42) - gap(14) - pr(22) = 265.
+        let right_budget = HUD_WIDTH - 13. - 42. - 14. - 22.;
+        assert_eq!(right_budget, 265.);
+        // Label max width (212) + gap (6) + "100%" readout (~45) fits cleanly inside 265px.
+        assert!(HUD_LABEL_MAX_WIDTH + 6. + 45. <= right_budget);
+
+        let safe = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1040.)),
+        };
+        let win_bounds = hud_window_bounds(safe, true);
+        assert_eq!(win_bounds.size.width, px(356.));
+        assert_eq!(win_bounds.size.height, px(68.));
+
+        let mac_bounds = hud_window_bounds(safe, false);
+        assert_eq!(mac_bounds.size.width, px(432.));
+        assert_eq!(mac_bounds.size.height, px(144.));
+        assert_eq!((f32::from(mac_bounds.size.width) - HUD_WIDTH) / 2., 38.);
+        assert_eq!((f32::from(mac_bounds.size.height) - HUD_HEIGHT) / 2., 38.);
+    }
 
     #[test]
     fn notice_window_bounds_tight_on_windows_and_padded_on_macos() {

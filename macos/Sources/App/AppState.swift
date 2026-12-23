@@ -427,6 +427,9 @@ final class AppState: ObservableObject {
         audioMixerCoordinator.systemDisplaysProvider = { [weak self] in
             self?.systemDisplays ?? []
         }
+        audioMixerCoordinator.cursorDisplayIdProvider = { [weak self] in
+            self?.displayIdUnderMouse()
+        }
         self.audioMixerCancellable = audioMixerCoordinator.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -5577,7 +5580,18 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 switch action {
                 case .volumeUp, .volumeDown, .mute:
-                    self.audioMixer.handleGlobalVolumeKey(action: action, displayId: nil)
+                    let targetHostId = AudioVolumeHudDisplayGate.resolveVolumeKeyTargetHostId(
+                        isPooledRemoteFocus: self.softKvm.liveStateMachineState.isPooledRemoteFocus,
+                        peerConnected: self.peerLink.isConnected,
+                        connectedPeerHostId: self.peerLink.connectedPeerHostId,
+                        localHostId: self.peerLink.localHostId,
+                        fallbackLocalHostId: self.audioMixer.localHostId
+                    )
+                    self.audioMixer.handleGlobalVolumeKey(
+                        action: action,
+                        targetHostId: targetHostId,
+                        displayId: self.displayIdUnderMouse()
+                    )
                 case .brightnessUp(let isRepeat):
                     if self.softKvm.liveStateMachineState.isPooledRemoteFocus && self.peerLink.isConnected {
                         for controller in self.controllers { controller.cancelBrightnessHoldCountdownIfNeeded() }

@@ -372,11 +372,37 @@ namespace AudioMixer
         std::map<std::string, std::vector<std::string>> outputRoutes;
         std::map<std::string, EntityVersionStamp> outputRouteStamps;
         std::vector<std::string> lastActiveOutputSet;
+        std::map<std::string, std::vector<std::string>> lastActiveOutputSetByHost;
 
         bool operator==(DistributedAudioMixerState const&) const = default;
     };
 
     using MixerState = DistributedAudioMixerState;
+
+    inline constexpr std::string_view TrimAsciiWhitespaceView(std::string_view raw) noexcept
+    {
+        size_t start = 0u;
+        size_t end = raw.size();
+        while (start < end
+            && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r'
+                || raw[start] == '\n' || raw[start] == '\v' || raw[start] == '\f'))
+        {
+            ++start;
+        }
+        while (end > start
+            && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t' || raw[end - 1u] == '\r'
+                || raw[end - 1u] == '\n' || raw[end - 1u] == '\v' || raw[end - 1u] == '\f'))
+        {
+            --end;
+        }
+        return raw.substr(start, end - start);
+    }
+
+    inline std::string TrimAsciiWhitespace(std::string_view raw)
+    {
+        auto const v = TrimAsciiWhitespaceView(raw);
+        return std::string(v.data(), v.size());
+    }
 
     // 规范化单台输出设备接入的主机 ID 列表：去首尾空白、过滤空串、去重、ASCII 升序
     inline std::vector<std::string> NormalizeRoutedHostIds(std::vector<std::string> const& rawHostIds)
@@ -385,23 +411,10 @@ namespace AudioMixer
         out.reserve(rawHostIds.size());
         for (auto const& raw : rawHostIds)
         {
-            size_t start = 0u;
-            size_t end = raw.size();
-            while (start < end
-                && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r'
-                    || raw[start] == '\n' || raw[start] == '\v' || raw[start] == '\f'))
+            std::string trimmed = TrimAsciiWhitespace(raw);
+            if (!trimmed.empty())
             {
-                ++start;
-            }
-            while (end > start
-                && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t' || raw[end - 1u] == '\r'
-                    || raw[end - 1u] == '\n' || raw[end - 1u] == '\v' || raw[end - 1u] == '\f'))
-            {
-                --end;
-            }
-            if (start < end)
-            {
-                out.emplace_back(raw.data() + start, end - start);
+                out.push_back(std::move(trimmed));
             }
         }
         std::sort(out.begin(), out.end());
@@ -3142,6 +3155,7 @@ namespace AudioMixer
         std::string action; // "up" | "down" | "mute"
         int deltaPct{ 0 };
         uint64_t eventId{ 0 };
+        std::string targetHostId{}; // 可选目标主机（空串表示 Legacy 全量路由模式）
 
         bool operator==(AudioGlobalVolumeStepPacket const&) const = default;
     };
@@ -3626,6 +3640,11 @@ namespace AudioMixer
         obj["action"] = Value(pkt.action);
         obj["deltaPct"] = Value(pkt.deltaPct);
         obj["eventId"] = Value(pkt.eventId);
+        std::string const cleanTarget = TrimAsciiWhitespace(pkt.targetHostId);
+        if (!cleanTarget.empty())
+        {
+            obj["targetHostId"] = Value(cleanTarget);
+        }
         return Stringify(Value(std::move(obj)));
     }
 
@@ -3639,6 +3658,10 @@ namespace AudioMixer
         if (pkt.senderHostId.empty() || pkt.action.empty()) return std::nullopt;
         if (auto const* f = root->Get("deltaPct")) pkt.deltaPct = static_cast<int>(f->AsInt64(0));
         if (auto const* f = root->Get("eventId")) pkt.eventId = static_cast<uint64_t>(std::max<int64_t>(0, f->AsInt64(0)));
+        if (auto const* f = root->Get("targetHostId"); f && f->IsString())
+        {
+            pkt.targetHostId = TrimAsciiWhitespace(f->AsString());
+        }
         return pkt;
     }
 
@@ -4736,85 +4759,885 @@ namespace AudioMixer
                 && activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId;
         }
 
-        // 全设备统一音量键步进与静音群组恢复（仅作用于 effectiveRoutedHosts 非空的在线未挂起输出设备）
+        // 定向输出列表解析（集成 PhysicalTopology 非活跃显示器扬声器过滤 + 名称投影 + 跨端对称稳定排序）
+        static std::vector<AudioEndpointDescriptor> ResolveTargetedRoutedOutputs(
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            DistributedAudioMixerState const& state,
+            std::vector<std::string> const& onlineHostIds,
+            std::string_view targetHostId,
+            std::string_view referenceHostId = {},
+            PhysicalTopologyAudioProjection const* topoProj = nullptr)
+        {
+            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
+            std::string const cleanTarget = TrimAsciiWhitespace(targetHostId);
+            std::string const cleanRef = !TrimAsciiWhitespace(referenceHostId).empty()
+                ? TrimAsciiWhitespace(referenceHostId)
+                : cleanTarget;
+
+            std::vector<AudioEndpointDescriptor> routed;
+            routed.reserve(catalog.size());
+            for (auto const& desc : catalog)
+            {
+                if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect)
+                {
+                    continue;
+                }
+                if (topoProj != nullptr && topoProj->IsEndpointInactive(desc.globalId))
+                {
+                    continue;
+                }
+                if (!std::binary_search(normalizedOnline.begin(), normalizedOnline.end(), desc.hostId))
+                {
+                    continue;
+                }
+                auto const effectiveHosts = ResolveEffectiveRoutedHosts(state, desc.globalId, normalizedOnline);
+                if (cleanTarget.empty())
+                {
+                    if (effectiveHosts.empty())
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (!std::binary_search(effectiveHosts.begin(), effectiveHosts.end(), cleanTarget))
+                    {
+                        continue;
+                    }
+                }
+
+                AudioEndpointDescriptor projected = desc;
+                if (topoProj != nullptr)
+                {
+                    projected.displayName = topoProj->ProjectedNameFor(desc);
+                }
+                routed.push_back(std::move(projected));
+            }
+
+            SortEndpointsByPhysicalHostStable(routed, cleanRef);
+            return routed;
+        }
+
+        // 全设备 / 定向目标主机统一音量键步进与静音群组恢复：
+        // - 支持可选 targetHostId 定向过滤（空串兼容 Legacy 全量路由模式）与 PhysicalTopology 非活跃显示器剔除
+        // - 按主机隔离 lastActiveOutputSetByHost，支持全静音按「音量+」自动解静音平滑起步
         static int ApplyGlobalVolumeStep(
             DistributedAudioMixerState& state,
             std::vector<AudioEndpointDescriptor> const& catalog,
             std::vector<std::string> const& onlineHostIds,
             std::string_view action,
             int deltaPct,
-            EntityVersionStamp const& stamp)
+            EntityVersionStamp const& stamp,
+            std::string_view targetHostId = {},
+            PhysicalTopologyAudioProjection const* topoProj = nullptr)
         {
-            auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
-            std::vector<std::string> activeIds;
-            for (auto const& desc : catalog)
+            std::string const cleanTarget = TrimAsciiWhitespace(targetHostId);
+            auto const routed = ResolveTargetedRoutedOutputs(
+                catalog,
+                state,
+                onlineHostIds,
+                cleanTarget,
+                cleanTarget,
+                topoProj);
+            if (routed.empty())
             {
-                if (desc.isInput || !desc.isOnline || desc.isSuspendedByDisconnect) continue;
-                if (ResolveEffectiveRoutedHosts(state, desc.globalId, normalizedOnline).empty()) continue;
+                return 0;
+            }
+
+            std::vector<std::string> routedIds;
+            routedIds.reserve(routed.size());
+            std::vector<std::string> unmutedIds;
+            unmutedIds.reserve(routed.size());
+            for (auto const& desc : routed)
+            {
+                routedIds.push_back(desc.globalId);
                 auto it = state.outputDevices.find(desc.globalId);
-                if (it != state.outputDevices.end() && !it->second.muted)
+                bool const isMuted = (it != state.outputDevices.end()) && it->second.muted;
+                if (!isMuted)
                 {
-                    activeIds.push_back(desc.globalId);
+                    unmutedIds.push_back(desc.globalId);
                 }
             }
 
+            auto ensureOutputState = [&](std::string const& id) -> VolumeMuteState& {
+                auto it = state.outputDevices.find(id);
+                if (it == state.outputDevices.end())
+                {
+                    it = state.outputDevices.emplace(
+                        id,
+                        VolumeMuteState{ kDefaultOutputRestoreVolume, kDefaultOutputRestoreVolume, false, {} }).first;
+                }
+                return it->second;
+            };
+
+            auto getSavedSet = [&]() -> std::vector<std::string> {
+                std::vector<std::string> const* rawSaved = nullptr;
+                if (cleanTarget.empty())
+                {
+                    rawSaved = &state.lastActiveOutputSet;
+                }
+                else
+                {
+                    auto it = state.lastActiveOutputSetByHost.find(cleanTarget);
+                    if (it != state.lastActiveOutputSetByHost.end())
+                    {
+                        rawSaved = &it->second;
+                    }
+                }
+                if (rawSaved == nullptr || rawSaved->empty())
+                {
+                    return {};
+                }
+                std::unordered_set<std::string> routedSet(routedIds.begin(), routedIds.end());
+                std::vector<std::string> intersection;
+                intersection.reserve(rawSaved->size());
+                for (auto const& id : *rawSaved)
+                {
+                    if (routedSet.contains(id)
+                        && std::find(intersection.begin(), intersection.end(), id) == intersection.end())
+                    {
+                        intersection.push_back(id);
+                    }
+                }
+                return intersection;
+            };
+
+            auto saveLastActiveSet = [&](std::vector<std::string> const& ids) {
+                if (cleanTarget.empty())
+                {
+                    state.lastActiveOutputSet = ids;
+                }
+                else
+                {
+                    state.lastActiveOutputSetByHost[cleanTarget] = ids;
+                }
+            };
+
+            int const step = (std::max)(1, std::abs(deltaPct));
+
             if (action == "mute")
             {
-                if (!activeIds.empty())
+                if (!unmutedIds.empty())
                 {
-                    state.lastActiveOutputSet = activeIds;
-                    for (auto const& id : activeIds)
+                    saveLastActiveSet(unmutedIds);
+                    for (auto const& id : unmutedIds)
                     {
-                        auto& st = state.outputDevices[id];
-                        if (st.volume > 0) st.preMuteVolume = st.volume;
+                        auto& st = ensureOutputState(id);
+                        if (st.volume > 0)
+                        {
+                            st.preMuteVolume = st.volume;
+                        }
+                        else if (st.preMuteVolume <= 0)
+                        {
+                            st.preMuteVolume = kDefaultOutputRestoreVolume;
+                        }
                         st.muted = true;
                         st.stamp = stamp;
                     }
-                    return static_cast<int>(activeIds.size());
+                    return static_cast<int>(unmutedIds.size());
                 }
-                int restored = 0;
-                for (auto const& id : state.lastActiveOutputSet)
+
+                auto const savedSet = getSavedSet();
+                auto const& restoreIds = !savedSet.empty() ? savedSet : routedIds;
+                for (auto const& id : restoreIds)
                 {
-                    bool online = false;
-                    for (auto const& desc : catalog)
-                    {
-                        if (desc.globalId == id && !desc.isInput && desc.isOnline && !desc.isSuspendedByDisconnect)
-                        {
-                            online = true;
-                            break;
-                        }
-                    }
-                    if (!online) continue;
-                    if (ResolveEffectiveRoutedHosts(state, id, normalizedOnline).empty()) continue;
-                    auto& st = state.outputDevices[id];
+                    auto& st = ensureOutputState(id);
                     st.muted = false;
                     if (st.volume <= 0)
                     {
                         st.volume = (st.preMuteVolume > 0) ? st.preMuteVolume : kDefaultOutputRestoreVolume;
+                        st.preMuteVolume = st.volume;
                     }
                     st.stamp = stamp;
-                    ++restored;
                 }
-                return restored;
+                return static_cast<int>(restoreIds.size());
             }
 
-            int signedDelta = deltaPct;
-            if (action == "down" && signedDelta > 0) signedDelta = -signedDelta;
-            if (action == "up" && signedDelta < 0) signedDelta = -signedDelta;
-
-            for (auto const& id : activeIds)
+            if (action == "up")
             {
-                auto& st = state.outputDevices[id];
-                int nextVol = std::clamp(st.volume + signedDelta, 0, 100);
-                st.volume = nextVol;
-                if (nextVol > 0)
+                if (!unmutedIds.empty())
                 {
-                    st.preMuteVolume = nextVol;
+                    for (auto const& id : unmutedIds)
+                    {
+                        auto& st = ensureOutputState(id);
+                        int const nextVol = (std::min)(100, (std::max)(0, st.volume) + step);
+                        st.volume = nextVol;
+                        st.preMuteVolume = nextVol;
+                        st.muted = false;
+                        st.stamp = stamp;
+                    }
+                    return static_cast<int>(unmutedIds.size());
                 }
-                st.stamp = stamp;
+
+                // 全静音状态下按「音量+」自动解静音并平滑步进
+                auto const savedSet = getSavedSet();
+                auto const& restoreIds = !savedSet.empty() ? savedSet : routedIds;
+                for (auto const& id : restoreIds)
+                {
+                    auto& st = ensureOutputState(id);
+                    int const baseVol = (std::max)(0, st.volume);
+                    int const nextVol = (std::min)(100, (std::max)(1, baseVol + step));
+                    st.volume = nextVol;
+                    st.preMuteVolume = nextVol;
+                    st.muted = false;
+                    st.stamp = stamp;
+                }
+                return static_cast<int>(restoreIds.size());
             }
-            return static_cast<int>(activeIds.size());
+
+            if (action == "down")
+            {
+                if (unmutedIds.empty())
+                {
+                    return 0;
+                }
+
+                bool anyStillUnmuted = false;
+                for (auto const& id : unmutedIds)
+                {
+                    auto& st = ensureOutputState(id);
+                    int const prevVol = std::clamp(st.volume, 0, 100);
+                    int const nextVol = (std::max)(0, prevVol - step);
+                    if (nextVol == 0)
+                    {
+                        if (prevVol > 0)
+                        {
+                            st.preMuteVolume = prevVol;
+                        }
+                        st.volume = 0;
+                        st.muted = true;
+                    }
+                    else
+                    {
+                        st.volume = nextVol;
+                        st.preMuteVolume = nextVol;
+                        st.muted = false;
+                        anyStillUnmuted = true;
+                    }
+                    st.stamp = stamp;
+                }
+                if (!anyStillUnmuted)
+                {
+                    saveLastActiveSet(unmutedIds);
+                }
+                return static_cast<int>(unmutedIds.size());
+            }
+
+            return 0;
         }
+    };
+
+    // =========================================================================
+    // 5.5 极简级联混音 HUD 格式化、滑块目标解析、33ms 节流与跨机落屏门控（与 macOS 位级对称）
+    // =========================================================================
+
+    inline std::vector<AudioEndpointDescriptor> ResolveTargetedRoutedOutputs(
+        std::vector<AudioEndpointDescriptor> const& catalog,
+        DistributedAudioMixerState const& state,
+        std::vector<std::string> const& onlineHostIds,
+        std::string_view targetHostId,
+        std::string_view referenceHostId = {},
+        PhysicalTopologyAudioProjection const* topoProj = nullptr)
+    {
+        return StateReducer::ResolveTargetedRoutedOutputs(
+            catalog, state, onlineHostIds, targetHostId, referenceHostId, topoProj);
+    }
+
+    inline std::vector<AudioEndpointDescriptor> ResolveTargetedRoutedOutputs(
+        std::vector<AudioEndpointDescriptor> const& catalog,
+        DistributedAudioMixerState const& state,
+        std::vector<std::string> const& onlineHostIds,
+        std::string_view targetHostId,
+        std::string_view referenceHostId,
+        PhysicalTopology::ResolvedPhysicalTopology const& topology)
+    {
+        auto const topoProj = ResolvePhysicalTopologyAudioVisibility(catalog, topology);
+        return StateReducer::ResolveTargetedRoutedOutputs(
+            catalog, state, onlineHostIds, targetHostId, referenceHostId, &topoProj);
+    }
+
+    namespace HudFormatDetail
+    {
+        inline constexpr bool IsEmojiOrPictographCodepoint(uint32_t cp) noexcept
+        {
+            return (cp >= 0x1F000u && cp <= 0x1FAFFu)
+                || (cp >= 0x2600u && cp <= 0x27BFu)
+                || (cp >= 0x2300u && cp <= 0x23FFu)
+                || cp == 0x200Du
+                || cp == 0xFE0Eu
+                || cp == 0xFE0Fu;
+        }
+
+        inline std::string StripEmojiUtf8(std::string_view input)
+        {
+            std::string out;
+            out.reserve(input.size());
+            size_t i = 0u;
+            while (i < input.size())
+            {
+                unsigned char const b0 = static_cast<unsigned char>(input[i]);
+                uint32_t cp = 0u;
+                size_t len = 1u;
+                if ((b0 & 0x80u) == 0u)
+                {
+                    cp = b0;
+                    len = 1u;
+                }
+                else if ((b0 & 0xE0u) == 0xC0u && i + 1u < input.size()
+                    && (static_cast<unsigned char>(input[i + 1u]) & 0xC0u) == 0x80u)
+                {
+                    cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1u]) & 0x3Fu);
+                    len = 2u;
+                }
+                else if ((b0 & 0xF0u) == 0xE0u && i + 2u < input.size()
+                    && (static_cast<unsigned char>(input[i + 1u]) & 0xC0u) == 0x80u
+                    && (static_cast<unsigned char>(input[i + 2u]) & 0xC0u) == 0x80u)
+                {
+                    cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1u]) & 0x3Fu) << 6)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(input[i + 2u]) & 0x3Fu);
+                    len = 3u;
+                }
+                else if ((b0 & 0xF8u) == 0xF0u && i + 3u < input.size()
+                    && (static_cast<unsigned char>(input[i + 1u]) & 0xC0u) == 0x80u
+                    && (static_cast<unsigned char>(input[i + 2u]) & 0xC0u) == 0x80u
+                    && (static_cast<unsigned char>(input[i + 3u]) & 0xC0u) == 0x80u)
+                {
+                    cp = (static_cast<uint32_t>(b0 & 0x07u) << 18)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1u]) & 0x3Fu) << 12)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 2u]) & 0x3Fu) << 6)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(input[i + 3u]) & 0x3Fu);
+                    len = 4u;
+                }
+                else
+                {
+                    ++i;
+                    continue;
+                }
+                if (!IsEmojiOrPictographCodepoint(cp))
+                {
+                    out.append(input.data() + i, len);
+                }
+                i += len;
+            }
+            return out;
+        }
+
+        inline std::string TruncateUtf8Codepoints(std::string_view input, size_t maxCodepoints)
+        {
+            size_t i = 0u;
+            size_t count = 0u;
+            while (i < input.size() && count < maxCodepoints)
+            {
+                unsigned char const b0 = static_cast<unsigned char>(input[i]);
+                size_t len = 1u;
+                if ((b0 & 0x80u) == 0u)
+                {
+                    len = 1u;
+                }
+                else if ((b0 & 0xE0u) == 0xC0u && i + 1u < input.size()
+                    && (static_cast<unsigned char>(input[i + 1u]) & 0xC0u) == 0x80u)
+                {
+                    len = 2u;
+                }
+                else if ((b0 & 0xF0u) == 0xE0u && i + 2u < input.size()
+                    && (static_cast<unsigned char>(input[i + 1u]) & 0xC0u) == 0x80u
+                    && (static_cast<unsigned char>(input[i + 2u]) & 0xC0u) == 0x80u)
+                {
+                    len = 3u;
+                }
+                else if ((b0 & 0xF8u) == 0xF0u && i + 3u < input.size()
+                    && (static_cast<unsigned char>(input[i + 1u]) & 0xC0u) == 0x80u
+                    && (static_cast<unsigned char>(input[i + 2u]) & 0xC0u) == 0x80u
+                    && (static_cast<unsigned char>(input[i + 3u]) & 0xC0u) == 0x80u)
+                {
+                    len = 4u;
+                }
+                else
+                {
+                    ++i;
+                    continue;
+                }
+                i += len;
+                ++count;
+            }
+            return std::string(input.data(), i);
+        }
+
+        inline std::string ToAsciiLower(std::string_view input)
+        {
+            std::string out;
+            out.reserve(input.size());
+            for (unsigned char ch : input)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                {
+                    out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(ch));
+                }
+            }
+            return out;
+        }
+    } // namespace HudFormatDetail
+
+    // 极简 HUD 电脑短名派生纯函数（与 macOS 100% 对称，零 Emoji，UTF-8 码点安全截断）
+    inline std::string DeriveHudHostShortName(std::string_view rawName, bool isMac)
+    {
+        std::string const fallback = isMac ? "Mac" : "Windows";
+        std::string cleaned = TrimAsciiWhitespace(HudFormatDetail::StripEmojiUtf8(rawName));
+
+        auto stripSuffixCI = [](std::string& s, std::string_view suffix) {
+            if (s.size() >= suffix.size()
+                && CompareAsciiCaseInsensitive(
+                       std::string_view(s).substr(s.size() - suffix.size()),
+                       suffix) == 0)
+            {
+                s.resize(s.size() - suffix.size());
+                s = TrimAsciiWhitespace(s);
+            }
+        };
+        stripSuffixCI(cleaned, ".local");
+        stripSuffixCI(cleaned, ".lan");
+
+        if (cleaned.empty())
+        {
+            return fallback;
+        }
+
+        std::string const lower = HudFormatDetail::ToAsciiLower(cleaned);
+        if (lower.find("macbook") != std::string::npos) return "MacBook";
+        if (lower.find("mac studio") != std::string::npos || lower.find("mac-studio") != std::string::npos) return "Mac Studio";
+        if (lower.find("mac mini") != std::string::npos || lower.find("mac-mini") != std::string::npos) return "Mac mini";
+        if (lower.find("imac") != std::string::npos) return "iMac";
+        if (lower.find("mac pro") != std::string::npos || lower.find("mac-pro") != std::string::npos) return "Mac Pro";
+
+        std::string truncated = HudFormatDetail::TruncateUtf8Codepoints(cleaned, 12u);
+        while (!truncated.empty()
+            && (truncated.back() == ' ' || truncated.back() == '\t' || truncated.back() == '-'
+                || truncated.back() == '\r' || truncated.back() == '\n'))
+        {
+            truncated.pop_back();
+        }
+        return truncated.empty() ? fallback : truncated;
+    }
+
+    // 与 macOS 对称的静音判定：宿主静音、输出静音或输出音量 <= 0
+    inline bool IsOutputSilent(
+        DistributedAudioMixerState const& state,
+        std::string const& hostId,
+        std::string const& outputGlobalId) noexcept
+    {
+        auto const hostIt = state.hostSources.find(hostId);
+        bool const hostMuted = (hostIt != state.hostSources.end()) && hostIt->second.muted;
+
+        auto const outIt = state.outputDevices.find(outputGlobalId);
+        bool const outMuted = (outIt != state.outputDevices.end()) && outIt->second.muted;
+        int const outVol = std::clamp(
+            (outIt != state.outputDevices.end()) ? outIt->second.volume : kDefaultOutputRestoreVolume,
+            0,
+            100);
+        return hostMuted || outMuted || outVol <= 0;
+    }
+
+    // 单路级联最终混音百分比（双端整数位级恒等：floor((hostVol * outVol + 50) / 100)）
+    inline int EffectiveCascadePercent(
+        DistributedAudioMixerState const& state,
+        std::string const& hostId,
+        std::string const& outputGlobalId) noexcept
+    {
+        if (IsOutputSilent(state, hostId, outputGlobalId))
+        {
+            return 0;
+        }
+        auto const hostIt = state.hostSources.find(hostId);
+        int const hostVol = std::clamp(
+            (hostIt != state.hostSources.end()) ? hostIt->second.volume : 100,
+            1,
+            100);
+
+        auto const outIt = state.outputDevices.find(outputGlobalId);
+        int const outVol = std::clamp(
+            (outIt != state.outputDevices.end()) ? outIt->second.volume : kDefaultOutputRestoreVolume,
+            0,
+            100);
+        return (hostVol * outVol + 50) / 100;
+    }
+
+    struct VolumeHudPresentation
+    {
+        std::string label;
+        int value{ 0 };
+        bool muted{ true };
+
+        bool operator==(VolumeHudPresentation const&) const = default;
+    };
+
+    inline VolumeHudPresentation FormatVolumeHudPresentation(
+        std::string_view rawHostName,
+        bool hostIsMac,
+        std::string const& targetHostId,
+        DistributedAudioMixerState const& state,
+        std::vector<AudioEndpointDescriptor> const& targetedRoutedOutputs,
+        std::string_view focusedOutputId = {})
+    {
+        std::string const hostShort = DeriveHudHostShortName(rawHostName, hostIsMac);
+        static constexpr std::string_view kSep = " \xC2\xB7 ";
+
+        if (targetedRoutedOutputs.empty())
+        {
+            return VolumeHudPresentation{
+                hostShort + std::string(kSep) + "\xE6\x9C\xAA\xE8\xBF\x9E\xE6\x8E\xA5\xE8\xBE\x93\xE5\x87\xBA", // "未连接输出"
+                0,
+                true
+            };
+        }
+
+        auto safeOutputName = [](AudioEndpointDescriptor const& d) -> std::string {
+            std::string cleaned = TrimAsciiWhitespace(HudFormatDetail::StripEmojiUtf8(d.displayName));
+            return cleaned.empty() ? std::string("\xE9\x9F\xB3\xE9\xA2\x91\xE8\xBE\x93\xE5\x87\xBA") : cleaned; // "音频输出"
+        };
+
+        if (targetedRoutedOutputs.size() == 1u)
+        {
+            bool const silent = IsOutputSilent(state, targetHostId, targetedRoutedOutputs[0].globalId);
+            int const pct = silent ? 0 : EffectiveCascadePercent(state, targetHostId, targetedRoutedOutputs[0].globalId);
+            return VolumeHudPresentation{
+                hostShort + std::string(kSep) + safeOutputName(targetedRoutedOutputs[0]),
+                pct,
+                silent
+            };
+        }
+
+        std::vector<size_t> liveIndices;
+        liveIndices.reserve(targetedRoutedOutputs.size());
+        int liveSum = 0;
+        for (size_t i = 0u; i < targetedRoutedOutputs.size(); ++i)
+        {
+            if (!IsOutputSilent(state, targetHostId, targetedRoutedOutputs[i].globalId))
+            {
+                int const pct = EffectiveCascadePercent(state, targetHostId, targetedRoutedOutputs[i].globalId);
+                liveIndices.push_back(i);
+                liveSum += pct;
+            }
+        }
+
+        std::string const cleanFocus = TrimAsciiWhitespace(focusedOutputId);
+        size_t primaryIdx = 0u;
+        if (!liveIndices.empty())
+        {
+            primaryIdx = liveIndices[0];
+            if (!cleanFocus.empty())
+            {
+                for (size_t idx : liveIndices)
+                {
+                    if (targetedRoutedOutputs[idx].globalId == cleanFocus)
+                    {
+                        primaryIdx = idx;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (!cleanFocus.empty())
+        {
+            for (size_t i = 0u; i < targetedRoutedOutputs.size(); ++i)
+            {
+                if (targetedRoutedOutputs[i].globalId == cleanFocus)
+                {
+                    primaryIdx = i;
+                    break;
+                }
+            }
+        }
+
+        std::string const label = hostShort
+            + std::string(kSep)
+            + safeOutputName(targetedRoutedOutputs[primaryIdx])
+            + " +"
+            + std::to_string(targetedRoutedOutputs.size() - 1u);
+
+        if (liveIndices.empty())
+        {
+            return VolumeHudPresentation{ label, 0, true };
+        }
+        int const liveCount = static_cast<int>(liveIndices.size());
+        int const avgPct = (liveSum + liveCount / 2) / liveCount;
+        return VolumeHudPresentation{
+            label,
+            std::clamp(avgPct, 0, 100),
+            false
+        };
+    }
+
+    inline VolumeHudPresentation FormatVolumeHudPresentation(
+        std::string_view rawHostName,
+        bool hostIsMac,
+        std::string const& targetHostId,
+        DistributedAudioMixerState const& state,
+        std::vector<AudioEndpointDescriptor> const& catalog,
+        std::vector<std::string> const& onlineHostIds,
+        std::string_view focusedOutputId = {},
+        PhysicalTopologyAudioProjection const* topoProj = nullptr)
+    {
+        auto const routed = ResolveTargetedRoutedOutputs(
+            catalog,
+            state,
+            onlineHostIds,
+            targetHostId,
+            targetHostId,
+            topoProj);
+        return FormatVolumeHudPresentation(
+            rawHostName,
+            hostIsMac,
+            targetHostId,
+            state,
+            routed,
+            focusedOutputId);
+    }
+
+    // 独立未连线输出设备滑块/静音直显格式："<设备归属主机短名> · <输出设备名>" + 设备自身音量/静音
+    inline VolumeHudPresentation FormatDirectUnroutedOutputHudPresentation(
+        AudioEndpointDescriptor const& outputDesc,
+        bool outputHostIsMac,
+        DistributedAudioMixerState const& state,
+        PhysicalTopologyAudioProjection const* topoProj = nullptr,
+        std::string_view fallbackHostName = {})
+    {
+        std::string const rawHost = !TrimAsciiWhitespace(outputDesc.hostShortName).empty()
+            ? outputDesc.hostShortName
+            : std::string(fallbackHostName);
+        std::string const hostShort = DeriveHudHostShortName(rawHost, outputHostIsMac);
+        std::string outName = topoProj != nullptr ? topoProj->ProjectedNameFor(outputDesc) : outputDesc.displayName;
+        outName = TrimAsciiWhitespace(HudFormatDetail::StripEmojiUtf8(outName));
+        if (outName.empty())
+        {
+            outName = "\xE9\x9F\xB3\xE9\xA2\x91\xE8\xBE\x93\xE5\x87\xBA"; // "音频输出"
+        }
+
+        auto const outIt = state.outputDevices.find(outputDesc.globalId);
+        bool const outMuted = (outIt != state.outputDevices.end()) && outIt->second.muted;
+        int const outVol = std::clamp(
+            (outIt != state.outputDevices.end()) ? outIt->second.volume : kDefaultOutputRestoreVolume,
+            0,
+            100);
+        bool const silent = outMuted || outVol <= 0;
+        return VolumeHudPresentation{
+            hostShort + " \xC2\xB7 " + outName,
+            silent ? 0 : outVol,
+            silent
+        };
+    }
+
+    enum class SliderHudControlKind : int
+    {
+        HostControl = 0,
+        OutputControl = 1,
+        CollapsedMasterControl = 2,
+    };
+
+    struct SliderHudTargetResolution
+    {
+        bool useDirectUnroutedOutput{ false };
+        std::string targetHostId;
+        std::string focusedOutputId;
+
+        bool operator==(SliderHudTargetResolution const&) const = default;
+    };
+
+    // 面板滑块/静音控件的 HUD 目标主机解析规则（与 macOS 100% 对称）
+    inline SliderHudTargetResolution ResolveSliderHudTarget(
+        SliderHudControlKind controlKind,
+        std::string_view controlEntityId,
+        std::string_view localHostId,
+        DistributedAudioMixerState const& state,
+        std::vector<std::string> const& onlineHostIds)
+    {
+        SliderHudTargetResolution res{};
+        std::string const cleanLocal = TrimAsciiWhitespace(localHostId);
+        switch (controlKind)
+        {
+        case SliderHudControlKind::HostControl:
+        {
+            std::string const hid = TrimAsciiWhitespace(controlEntityId);
+            res.targetHostId = !hid.empty() ? hid : cleanLocal;
+            return res;
+        }
+        case SliderHudControlKind::CollapsedMasterControl:
+            res.targetHostId = cleanLocal;
+            return res;
+        case SliderHudControlKind::OutputControl:
+        {
+            std::string const outId = TrimAsciiWhitespace(controlEntityId);
+            res.focusedOutputId = outId;
+            auto const routedHosts = StateReducer::ResolveEffectiveRoutedHosts(state, outId, onlineHostIds);
+            if (routedHosts.empty())
+            {
+                res.useDirectUnroutedOutput = true;
+                return res;
+            }
+            if (routedHosts.size() == 1u)
+            {
+                res.targetHostId = routedHosts[0];
+                return res;
+            }
+            if (!cleanLocal.empty()
+                && std::find(routedHosts.begin(), routedHosts.end(), cleanLocal) != routedHosts.end())
+            {
+                res.targetHostId = cleanLocal;
+            }
+            else
+            {
+                res.targetHostId = routedHosts[0];
+            }
+            return res;
+        }
+        }
+        res.targetHostId = cleanLocal;
+        return res;
+    }
+
+    // 跨机音量键 HUD 落屏门控（发起端 / 接收端解耦纯判定函数）
+    inline constexpr bool ShouldPresentVolumeHudOnSender(
+        std::string_view targetHostId,
+        std::string_view localHostId) noexcept
+    {
+        std::string_view const cleanTarget = TrimAsciiWhitespaceView(targetHostId);
+        std::string_view const cleanLocal = TrimAsciiWhitespaceView(localHostId);
+        if (cleanTarget.empty())
+        {
+            return true;
+        }
+        return !cleanLocal.empty() && cleanTarget == cleanLocal;
+    }
+
+    inline constexpr bool ShouldPresentVolumeHudOnReceiver(
+        std::string_view packetTargetHostId,
+        std::string_view localHostId) noexcept
+    {
+        std::string_view const cleanTarget = TrimAsciiWhitespaceView(packetTargetHostId);
+        std::string_view const cleanLocal = TrimAsciiWhitespaceView(localHostId);
+        return !cleanTarget.empty() && !cleanLocal.empty() && cleanTarget == cleanLocal;
+    }
+
+    struct AudioHudPresentKey
+    {
+        std::string label;
+        int value{ 0 };
+        bool muted{ false };
+        std::string displayKey;
+
+        bool operator==(AudioHudPresentKey const&) const = default;
+    };
+
+    enum class AudioHudPresentAction : uint8_t
+    {
+        Skip = 0,
+        PresentNow = 1,
+        DeferTrailing = 2,
+    };
+
+    struct AudioHudThrottleDecision
+    {
+        AudioHudPresentAction action{ AudioHudPresentAction::Skip };
+        uint64_t deferDelayMs{ 0u };
+
+        bool operator==(AudioHudThrottleDecision const&) const = default;
+    };
+
+    // 800ms 语义去重 + 33ms 滑块尾沿节流 + 静音/极值/快捷键立即穿透（纯 C++20 无 <windows.h> 依赖）
+    class AudioHudPresentThrottle
+    {
+    public:
+        static constexpr uint64_t kSemanticDedupWindowMs = 800u;
+        static constexpr uint64_t kSliderThrottleIntervalMs = 33u;
+
+        AudioHudThrottleDecision Evaluate(
+            AudioHudPresentKey const& key,
+            uint64_t nowMs,
+            bool forceImmediate)
+        {
+            if (forceImmediate)
+            {
+                m_hasPresented = true;
+                m_lastPresented = key;
+                m_lastPresentedMs = nowMs;
+                m_pendingTrailing.reset();
+                return AudioHudThrottleDecision{ AudioHudPresentAction::PresentNow, 0u };
+            }
+
+            if (m_hasPresented
+                && m_lastPresented == key
+                && nowMs >= m_lastPresentedMs
+                && (nowMs - m_lastPresentedMs) < kSemanticDedupWindowMs)
+            {
+                m_pendingTrailing.reset();
+                return AudioHudThrottleDecision{ AudioHudPresentAction::Skip, 0u };
+            }
+
+            bool const isMuteFlip = !m_hasPresented || (m_lastPresented.muted != key.muted);
+            bool const isExtreme = (key.value <= 0 || key.value >= 100);
+            bool const isDisplaySwitch = m_hasPresented && (m_lastPresented.displayKey != key.displayKey);
+            bool const isWindowElapsed = !m_hasPresented
+                || nowMs < m_lastPresentedMs
+                || (nowMs - m_lastPresentedMs) >= kSliderThrottleIntervalMs;
+
+            if (isMuteFlip || isExtreme || isDisplaySwitch || isWindowElapsed)
+            {
+                m_hasPresented = true;
+                m_lastPresented = key;
+                m_lastPresentedMs = nowMs;
+                m_pendingTrailing.reset();
+                return AudioHudThrottleDecision{ AudioHudPresentAction::PresentNow, 0u };
+            }
+
+            m_pendingTrailing = key;
+            uint64_t const elapsed = nowMs - m_lastPresentedMs;
+            uint64_t const remaining = (elapsed < kSliderThrottleIntervalMs)
+                ? (kSliderThrottleIntervalMs - elapsed)
+                : 1u;
+            return AudioHudThrottleDecision{ AudioHudPresentAction::DeferTrailing, remaining };
+        }
+
+        std::optional<AudioHudPresentKey> FlushTrailing(uint64_t nowMs)
+        {
+            if (!m_pendingTrailing.has_value())
+            {
+                return std::nullopt;
+            }
+            AudioHudPresentKey pending = std::move(*m_pendingTrailing);
+            m_pendingTrailing.reset();
+            if (m_hasPresented
+                && m_lastPresented == pending
+                && nowMs >= m_lastPresentedMs
+                && (nowMs - m_lastPresentedMs) < kSemanticDedupWindowMs)
+            {
+                return std::nullopt;
+            }
+            m_hasPresented = true;
+            m_lastPresented = pending;
+            m_lastPresentedMs = nowMs;
+            return pending;
+        }
+
+        bool HasPendingTrailing() const noexcept { return m_pendingTrailing.has_value(); }
+
+        void Reset() noexcept
+        {
+            m_hasPresented = false;
+            m_lastPresented = {};
+            m_lastPresentedMs = 0u;
+            m_pendingTrailing.reset();
+        }
+
+    private:
+        bool m_hasPresented{ false };
+        AudioHudPresentKey m_lastPresented{};
+        uint64_t m_lastPresentedMs{ 0u };
+        std::optional<AudioHudPresentKey> m_pendingTrailing;
     };
 
     // =========================================================================

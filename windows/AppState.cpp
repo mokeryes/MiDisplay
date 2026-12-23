@@ -3615,20 +3615,51 @@ void AppState::SetVolume(int target)
     ApplyVolume(target, debounce);
 }
 
+std::string AppState::ResolveVolumeKeyTargetHostId() const
+{
+    if (m_softKvm
+        && m_softKvm->CurrentState() == SoftKvm::KvmState::PooledRemoteFocus
+        && m_peerState.controlConnected
+        && !m_peerState.peerHostId.empty())
+    {
+        return m_peerState.peerHostId;
+    }
+    return LocalAudioHostId();
+}
+
+void AppState::HandleRemoteVolumeKeyFromSoftKvm(uint32_t vk, bool isRepeat, bool isRemoteFocus)
+{
+    auto const keyOpt = RemoteVolumeKeyTracker::VkToVolumeKey(vk);
+    if (!keyOpt.has_value())
+    {
+        return;
+    }
+    std::string targetHostId = LocalAudioHostId();
+    if (isRemoteFocus
+        && m_peerState.controlConnected
+        && !m_peerState.peerHostId.empty())
+    {
+        targetHostId = m_peerState.peerHostId;
+    }
+    HandleVolumeKeyForTargetHost(VolumeKeyAction{ *keyOpt, isRepeat }, targetHostId);
+}
+
 void AppState::HandleVolumeKey(VolumeKeyAction action)
 {
-    // Phase 5 统一键盘音量键：同步步进第 3 栏所有当前开启的发声设备（保持第 2 栏音源比例不变）
+    HandleVolumeKeyForTargetHost(action, ResolveVolumeKeyTargetHostId());
+}
+
+void AppState::HandleVolumeKeyForTargetHost(VolumeKeyAction action, std::string const& targetHostId)
+{
+    // Phase 5 / Mission 3 统一键盘音量键：严格绑定光标归属目标主机，步进其有效路由输出并单通道下发 0x44
     auto const catalog = BuildCombinedAudioCatalog();
-    bool hasAnyOutput = false;
-    for (auto const& d : catalog)
-    {
-        if (!d.isInput && d.isOnline && !d.isSuspendedByDisconnect)
-        {
-            hasAnyOutput = true;
-            break;
-        }
-    }
-    if (m_audioEngine && hasAnyOutput)
+    std::string const localHostId = LocalAudioHostId();
+    std::string const effectiveTargetHostId = targetHostId.empty() ? localHostId : targetHostId;
+    bool const isRemoteTarget = !effectiveTargetHostId.empty() && effectiveTargetHostId != localHostId;
+    bool const audioMixerReady = m_audioEngine
+        && (m_audioEngine->IsRunning() || !catalog.empty() || isRemoteTarget);
+
+    if (audioMixerReady)
     {
         std::string actionStr;
         int deltaPct = 0;
@@ -3648,28 +3679,45 @@ void AppState::HandleVolumeKey(VolumeKeyAction action)
             deltaPct = (*step) * 2;
         }
 
+        auto const onlineHostIds = OnlineAudioHostIds();
+        auto const resolvedTopo = BuildResolvedPhysicalTopology();
+        auto const topoProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolvedTopo);
         AudioMixer::StateReducer::ApplyGlobalVolumeStep(
             m_audioState,
             catalog,
-            OnlineAudioHostIds(),
+            onlineHostIds,
             actionStr,
             deltaPct,
-            NextAudioStamp());
+            NextAudioStamp(),
+            effectiveTargetHostId,
+            &topoProj);
         SyncAudioMixerRoutingAndHardware();
 
         if (m_peerLink && m_peerState.controlConnected)
         {
             AudioMixer::AudioGlobalVolumeStepPacket pkt{};
-            pkt.senderHostId = LocalAudioHostId();
+            pkt.senderHostId = localHostId;
             pkt.action = actionStr;
             pkt.deltaPct = deltaPct;
             pkt.eventId = ++m_audioGlobalStepSeq;
+            pkt.targetHostId = effectiveTargetHostId;
             m_peerLink->SendControlJson(
                 PeerProtocol::PeerMessageType::AudioGlobalVolumeStep,
                 AudioMixer::SerializeAudioGlobalVolumeStep(pkt));
         }
 
-        PublishAudioMixerVolumeHud();
+        // Sender HUD 门控：仅当目标主机为本机时在本机光标所在屏幕弹最终混音 HUD；目标为对端时绝不弹本机 HUD
+        if (AudioMixer::ShouldPresentVolumeHudOnSender(effectiveTargetHostId, localHostId))
+        {
+            if (!PublishAudioMixerVolumeHudForTarget(effectiveTargetHostId, std::nullopt, /*forceImmediate=*/true))
+            {
+                Notify();
+            }
+        }
+        else
+        {
+            Notify();
+        }
         return;
     }
 
@@ -11719,6 +11767,17 @@ void AppState::StartSoftKvm()
             });
         }
     };
+    cbs.onRemoteVolumeKey = [weakSelf, dispatch](uint32_t vk, bool isRepeat, bool isRemoteFocus) {
+        if (dispatch)
+        {
+            dispatch([weakSelf, vk, isRepeat, isRemoteFocus]() {
+                if (auto self = weakSelf.lock())
+                {
+                    self->HandleRemoteVolumeKeyFromSoftKvm(vk, isRepeat, isRemoteFocus);
+                }
+            });
+        }
+    };
 
     if (m_calibrationOverlay)
     {
@@ -11793,6 +11852,7 @@ void AppState::StartSoftKvm()
 
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
     m_softKvm->SetBrightnessHotkeyMatcher(m_brightnessHotkeyMatcher);
+    m_softKvm->SetCaptureVolumeKeys(m_captureVolumeKeysEnabled);
     if (m_peerLink)
     {
         m_peerLink->AttachSynergyBridge(
@@ -12194,6 +12254,15 @@ void AppState::SetSoftKvmBrightnessHotkeyMatcher(SoftKvm::BrightnessHotkeyMatche
     if (m_softKvm)
     {
         m_softKvm->SetBrightnessHotkeyMatcher(matcher);
+    }
+}
+
+void AppState::SetCaptureVolumeKeys(bool enabled)
+{
+    m_captureVolumeKeysEnabled = enabled;
+    if (m_softKvm)
+    {
+        m_softKvm->SetCaptureVolumeKeys(enabled);
     }
 }
 
@@ -15979,6 +16048,12 @@ void AppState::RefreshVolumeHookCache()
 AppState::VolumeHookEvalResult AppState::EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept
 {
     VolumeHookEvalResult res{};
+    if (m_softKvm && m_softKvm->CurrentState() == SoftKvm::KvmState::PooledRemoteFocus)
+    {
+        // 光标在远端主机时统一交由 SoftKvm 依据真实 heldMods 裁决（避免 GetAsyncKeyState 漏判已吞修饰键）
+        res.deferToSoftKvm = true;
+        return res;
+    }
     if (m_audioEngine && m_audioEngine->IsRunning())
     {
         // Phase 5 统一全局音量键：直接由混合器统一作用于第 3 栏激活发声设备（Alt+音量键仍由 VolumeKeyPolicy 透传）
@@ -18171,6 +18246,9 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     bool sendFullSync = false;
     bool sendTileMut = false;
     bool skipRoutingSync = false;
+    std::optional<AudioMixer::SliderHudControlKind> hudControlKind;
+    std::string hudControlEntityId;
+    bool hudForceImmediate = false;
 
     switch (payload.op)
     {
@@ -18344,6 +18422,9 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
             mut.preMuteVolume = st.preMuteVolume;
             mut.muted = st.muted;
             sendTileMut = true;
+            hudControlKind = AudioMixer::SliderHudControlKind::HostControl;
+            hudControlEntityId = targetId;
+            hudForceImmediate = true;
         }
         break;
     case TrayProtocol::AudioUiOp::SetHostVolume:
@@ -18356,6 +18437,9 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
             mut.preMuteVolume = st.preMuteVolume;
             mut.muted = st.muted;
             sendTileMut = true;
+            hudControlKind = AudioMixer::SliderHudControlKind::HostControl;
+            hudControlEntityId = targetId;
+            hudForceImmediate = false;
         }
         break;
     case TrayProtocol::AudioUiOp::ToggleOutputMute:
@@ -18369,6 +18453,9 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
             mut.preMuteVolume = st.preMuteVolume;
             mut.muted = st.muted;
             sendTileMut = true;
+            hudControlKind = AudioMixer::SliderHudControlKind::OutputControl;
+            hudControlEntityId = targetId;
+            hudForceImmediate = true;
         }
         break;
     case TrayProtocol::AudioUiOp::SetOutputVolume:
@@ -18382,6 +18469,9 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
             mut.preMuteVolume = st.preMuteVolume;
             mut.muted = st.muted;
             sendTileMut = true;
+            hudControlKind = AudioMixer::SliderHudControlKind::OutputControl;
+            hudControlEntityId = targetId;
+            hudForceImmediate = false;
         }
         break;
     case TrayProtocol::AudioUiOp::ToggleOutputHostRoute:
@@ -18578,11 +18668,15 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
         {
             m_masterDragStartVolumes.clear();
         }
+        hudControlKind = AudioMixer::SliderHudControlKind::CollapsedMasterControl;
+        hudForceImmediate = false;
         break;
     }
     case TrayProtocol::AudioUiOp::ToggleMasterOutputMute:
     {
         m_masterDragStartVolumes.clear();
+        hudControlKind = AudioMixer::SliderHudControlKind::CollapsedMasterControl;
+        hudForceImmediate = true;
         auto const [routedOutputs, fallbackId] = collectMasterTargets();
         if (!routedOutputs.empty())
         {
@@ -18662,7 +18756,35 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
         }
         SendAudioTileMutationToPeer(mut);
     }
-    Notify();
+    bool hudPresented = false;
+    if (hudControlKind.has_value() && !payload.suppressHud)
+    {
+        auto const resolved = AudioMixer::ResolveSliderHudTarget(
+            *hudControlKind,
+            hudControlEntityId,
+            LocalAudioHostId(),
+            m_audioState,
+            OnlineAudioHostIds());
+        if (resolved.useDirectUnroutedOutput)
+        {
+            hudPresented = PublishAudioMixerVolumeHudForTarget(
+                std::string{},
+                resolved.focusedOutputId,
+                hudForceImmediate);
+        }
+        else
+        {
+            hudPresented = PublishAudioMixerVolumeHudForTarget(
+                resolved.targetHostId,
+                std::nullopt,
+                hudForceImmediate,
+                resolved.focusedOutputId);
+        }
+    }
+    if (!hudPresented)
+    {
+        Notify();
+    }
 }
 
 void AppState::SetShowAudioMixerInPanel(bool show)
@@ -19420,15 +19542,36 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
     case PeerProtocol::PeerMessageType::AudioGlobalVolumeStep:
         if (auto pkt = AudioMixer::ParseAudioGlobalVolumeStep(json))
         {
-            if (!AudioMixer::ShouldAcceptGlobalVolumeStep(*pkt, LocalAudioHostId(), m_audioStepDedupWindow))
+            std::string const localHostId = LocalAudioHostId();
+            if (!AudioMixer::ShouldAcceptGlobalVolumeStep(*pkt, localHostId, m_audioStepDedupWindow))
             {
                 break;
             }
             auto const catalog = BuildCombinedAudioCatalog();
+            auto const onlineHostIds = OnlineAudioHostIds();
+            auto const resolvedTopo = BuildResolvedPhysicalTopology();
+            auto const topoProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolvedTopo);
             AudioMixer::StateReducer::ApplyGlobalVolumeStep(
-                m_audioState, catalog, OnlineAudioHostIds(), pkt->action, pkt->deltaPct, NextAudioStamp());
+                m_audioState,
+                catalog,
+                onlineHostIds,
+                pkt->action,
+                pkt->deltaPct,
+                NextAudioStamp(),
+                pkt->targetHostId,
+                &topoProj);
             SyncAudioMixerRoutingAndHardware();
-            Notify();
+            if (AudioMixer::ShouldPresentVolumeHudOnReceiver(pkt->targetHostId, localHostId))
+            {
+                if (!PublishAudioMixerVolumeHudForTarget(pkt->targetHostId, std::nullopt, /*forceImmediate=*/true))
+                {
+                    Notify();
+                }
+            }
+            else
+            {
+                Notify();
+            }
         }
         else
         {
@@ -19635,61 +19778,230 @@ void AppState::HandleAudioMicHardwareVolumeChanged(std::string const& endpointGl
     Notify();
 }
 
-void AppState::PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline)
+std::pair<std::string, bool> AppState::ResolveAudioHostHudIdentity(std::string const& hostId) const
 {
-    auto const catalog = BuildCombinedAudioCatalog();
-    auto const onlineHostIds = OnlineAudioHostIds();
-    int activeCount = 0;
-    int volSum = 0;
-    std::wstring singleName;
-
-    for (auto const& d : catalog)
+    std::string const localHostId = LocalAudioHostId();
+    if (hostId.empty() || hostId == localHostId)
     {
-        if (d.isInput || !d.isOnline || d.isSuspendedByDisconnect) continue;
-        if (AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(m_audioState, d.globalId, onlineHostIds).empty())
+        return { Config::LocalComputerNameUtf8(), false };
+    }
+    if (hostId == m_peerState.peerHostId)
+    {
+        std::string name = m_peerState.peerHostName;
+        std::string os = m_peerState.peerOs;
+        if (name.empty() && m_peerConfig.trustedPeer.has_value()
+            && m_peerConfig.trustedPeer->peerHostId == hostId)
         {
-            continue;
+            name = m_peerConfig.trustedPeer->peerHostName;
         }
-        auto it = m_audioState.outputDevices.find(d.globalId);
-        if (it != m_audioState.outputDevices.end() && !it->second.muted)
+        if (os.empty() && m_peerConfig.trustedPeer.has_value()
+            && m_peerConfig.trustedPeer->peerHostId == hostId)
         {
-            ++activeCount;
-            volSum += std::clamp(it->second.volume, 0, 100);
-            if (activeCount == 1)
+            os = m_peerConfig.trustedPeer->peerOs;
+        }
+        return { std::move(name), PhysicalTopology::Detail::IsMacOsTag(os) };
+    }
+    if (m_peerConfig.trustedPeer.has_value() && m_peerConfig.trustedPeer->peerHostId == hostId)
+    {
+        return {
+            m_peerConfig.trustedPeer->peerHostName,
+            PhysicalTopology::Detail::IsMacOsTag(m_peerConfig.trustedPeer->peerOs)
+        };
+    }
+    if (auto it = m_remoteAudioCatalogs.find(hostId); it != m_remoteAudioCatalogs.end())
+    {
+        for (auto const& o : it->second.outputs)
+        {
+            if (!o.hostShortName.empty())
             {
-                singleName = Util::Utf8ToWide(d.displayName);
+                return { o.hostShortName, false };
             }
         }
     }
+    return { {}, false };
+}
 
+void AppState::PresentAudioHudNow(
+    std::string const& labelUtf8,
+    int value0To100,
+    bool muted,
+    std::optional<SystemDisplay::DisplayInfo> const& targetDisplay)
+{
     HudPayload hud{};
     hud.mode = TrayProtocol::HudMode::Volume;
     hud.max = 100;
-    if (!overrideHeadline.empty())
+    hud.headline = Util::Utf8ToWide(labelUtf8);
+    hud.subtitle.clear();
+    hud.value = std::clamp(value0To100, 0, 100);
+    hud.muted = muted;
+    FillHudTarget(hud, ActiveEntry(), targetDisplay);
+    m_hud = std::move(hud);
+    PublishHud();
+}
+
+void AppState::ScheduleAudioHudTrailingFlush(uint64_t delayMs)
+{
+    if (m_audioHudTrailingScheduled)
     {
-        hud.headline = overrideHeadline;
-        hud.value = 0;
-        hud.muted = true;
+        return;
     }
-    else if (activeCount == 0)
+    m_audioHudTrailingScheduled = true;
+    uint64_t const token = ++m_audioHudTrailingToken;
+    uint64_t const waitMs = std::clamp<uint64_t>(delayMs, 1u, 100u);
+    auto weakSelf = weak_from_this();
+    auto dispatch = m_dispatch;
+    try
     {
-        hud.headline = L"已静音";
-        hud.value = 0;
-        hud.muted = true;
+        std::thread([weakSelf, dispatch, token, waitMs] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+            if (dispatch)
+            {
+                dispatch([weakSelf, token] {
+                    auto self = weakSelf.lock();
+                    if (!self || self->m_audioHudTrailingToken != token) return;
+                    self->m_audioHudTrailingScheduled = false;
+                    auto flushed = self->m_audioHudThrottle.FlushTrailing(self->MonotonicNowMs());
+                    if (!flushed.has_value())
+                    {
+                        self->m_pendingAudioHudDisplay.reset();
+                        return;
+                    }
+                    auto targetDisplay = SystemDisplay::DisplayAtCursor();
+                    if (!targetDisplay.has_value())
+                    {
+                        targetDisplay = self->m_pendingAudioHudDisplay.has_value()
+                            ? self->m_pendingAudioHudDisplay
+                            : self->CachedDisplayAtCursor();
+                    }
+                    self->m_pendingAudioHudDisplay.reset();
+                    self->PresentAudioHudNow(
+                        flushed->label,
+                        flushed->value,
+                        flushed->muted,
+                        targetDisplay);
+                });
+            }
+        }).detach();
     }
-    else if (activeCount == 1)
+    catch (...)
     {
-        hud.headline = singleName.empty() ? L"音频输出" : singleName;
-        hud.value = std::clamp(volSum, 0, 100);
-        hud.muted = (hud.value == 0);
+        m_audioHudTrailingScheduled = false;
+    }
+}
+
+bool AppState::PublishAudioMixerVolumeHudForTarget(
+    std::string const& targetHostId,
+    std::optional<std::string> const& directUnroutedOutputId,
+    bool forceImmediate,
+    std::string const& preferredFocusedOutputId)
+{
+    auto const catalog = BuildCombinedAudioCatalog();
+    auto const onlineHostIds = OnlineAudioHostIds();
+    auto const resolvedTopo = BuildResolvedPhysicalTopology();
+    auto const topoProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolvedTopo);
+
+    AudioMixer::VolumeHudPresentation pres{};
+    if (directUnroutedOutputId.has_value() && !directUnroutedOutputId->empty())
+    {
+        AudioMixer::AudioEndpointDescriptor const* found = nullptr;
+        for (auto const& d : catalog)
+        {
+            if (!d.isInput && d.globalId == *directUnroutedOutputId)
+            {
+                found = &d;
+                break;
+            }
+        }
+        if (found == nullptr)
+        {
+            return false;
+        }
+        auto const [rawHostName, hostIsMac] = ResolveAudioHostHudIdentity(found->hostId);
+        pres = AudioMixer::FormatDirectUnroutedOutputHudPresentation(
+            *found,
+            hostIsMac,
+            m_audioState,
+            &topoProj,
+            rawHostName);
     }
     else
     {
-        hud.headline = L"混合输出 · " + std::to_wstring(activeCount) + L" 路";
-        hud.value = std::clamp(volSum / activeCount, 0, 100);
-        hud.muted = false;
+        std::string const effectiveHostId = targetHostId.empty() ? LocalAudioHostId() : targetHostId;
+        auto const [rawHostName, hostIsMac] = ResolveAudioHostHudIdentity(effectiveHostId);
+        std::string const effectiveFocus = !preferredFocusedOutputId.empty()
+            ? preferredFocusedOutputId
+            : m_audioFocusedOutputId;
+        pres = AudioMixer::FormatVolumeHudPresentation(
+            rawHostName,
+            hostIsMac,
+            effectiveHostId,
+            m_audioState,
+            catalog,
+            onlineHostIds,
+            effectiveFocus,
+            &topoProj);
     }
-    FillHudTarget(hud, ActiveEntry(), CachedDisplayAtCursor());
-    m_hud = std::move(hud);
-    PublishHud();
+
+    auto targetDisplay = SystemDisplay::DisplayAtCursor();
+    if (!targetDisplay.has_value())
+    {
+        targetDisplay = CachedDisplayAtCursor();
+    }
+    std::string const displayKey = targetDisplay.has_value()
+        ? Util::WideToUtf8(targetDisplay->stableKey)
+        : std::string{};
+
+    AudioMixer::AudioHudPresentKey key{};
+    key.label = pres.label;
+    key.value = pres.value;
+    key.muted = pres.muted;
+    key.displayKey = displayKey;
+
+    auto const decision = m_audioHudThrottle.Evaluate(key, MonotonicNowMs(), forceImmediate);
+    if (decision.action == AudioMixer::AudioHudPresentAction::Skip)
+    {
+        return false;
+    }
+    if (decision.action == AudioMixer::AudioHudPresentAction::DeferTrailing)
+    {
+        m_pendingAudioHudDisplay = targetDisplay;
+        ScheduleAudioHudTrailingFlush(decision.deferDelayMs);
+        return false;
+    }
+
+    ++m_audioHudTrailingToken;
+    m_audioHudTrailingScheduled = false;
+    m_pendingAudioHudDisplay.reset();
+    PresentAudioHudNow(pres.label, pres.value, pres.muted, targetDisplay);
+    return true;
+}
+
+void AppState::PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline)
+{
+    if (!overrideHeadline.empty())
+    {
+        auto targetDisplay = SystemDisplay::DisplayAtCursor();
+        if (!targetDisplay.has_value())
+        {
+            targetDisplay = CachedDisplayAtCursor();
+        }
+        ++m_audioHudTrailingToken;
+        m_audioHudTrailingScheduled = false;
+        m_pendingAudioHudDisplay.reset();
+        m_audioHudThrottle.Reset();
+
+        HudPayload hud{};
+        hud.mode = TrayProtocol::HudMode::Volume;
+        hud.max = 100;
+        hud.headline = overrideHeadline;
+        hud.subtitle.clear();
+        hud.value = 0;
+        hud.muted = true;
+        FillHudTarget(hud, ActiveEntry(), targetDisplay);
+        m_hud = std::move(hud);
+        PublishHud();
+        return;
+    }
+
+    (void)PublishAudioMixerVolumeHudForTarget(LocalAudioHostId(), std::nullopt, /*forceImmediate=*/true);
 }
