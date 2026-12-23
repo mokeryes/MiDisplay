@@ -17,6 +17,7 @@ final class AppState: ObservableObject {
     enum MediaKeyTargetController {
         case smart(MonitorController, displayId: CGDirectDisplayID?)
         case external(ExternalDisplayController, displayId: CGDirectDisplayID)
+        case peerSmartRelay(groupId: String, peerDisplayKey: String, localDisplayId: CGDirectDisplayID, monitorName: String)
     }
 
     struct TrustedPeerSlot: Codable, Equatable, Identifiable {
@@ -102,6 +103,13 @@ final class AppState: ObservableObject {
         didSet {
             guard showMonitorVolumeOsd != oldValue else { return }
             Config.showMonitorVolumeOsd = showMonitorVolumeOsd
+        }
+    }
+
+    @Published var showScreenHudOverlay: Bool {
+        didSet {
+            guard showScreenHudOverlay != oldValue else { return }
+            Config.showScreenHudOverlay = showScreenHudOverlay
         }
     }
 
@@ -269,10 +277,30 @@ final class AppState: ObservableObject {
     private var localSeamGlobalMouseMonitor: Any?
     private var localSeamLocalMouseMonitor: Any?
     private var localNetworkRecoveryGate = LocalNetworkAdbRecoveryGate()
-    /// GPUI 宿主注入的界面导航与优雅退出回调（替代旧版 SwiftUI 窗口控制器）
+    /// GPUI 宿主注入的界面导航、通知与优雅退出回调（替代旧版 SwiftUI 窗口控制器）
     var onOpenControlCenterPage: ((Int) -> Void)?
     var onDismissQuickPanel: (() -> Void)?
     var onRequestGracefulQuit: (() -> Void)?
+    var onNotifyUser: ((Int, String, String, Int) -> Void)?
+
+    private struct PendingDdcRelayContext {
+        let requestId: String
+        let revision: UInt64
+        let groupId: String
+        let displayIdsToDisable: [CGDirectDisplayID]
+        let localDisplayKeysForAnchor: [String]
+        let targetIsLocal: Bool
+        let requestedInputCode: UInt16
+        let previousConfig: PhysicalTopologyConfig
+        let displayLabel: String
+        let timeoutWorkItem: DispatchWorkItem
+    }
+    private var pendingDdcRelayContexts: [String: PendingDdcRelayContext] = [:]
+    private var peerBrightnessSyncWorkItem: DispatchWorkItem?
+    private var remoteBuiltinBrightnessAccelerator = VolumeStepAccelerator()
+    private var relaySmartBrightnessAccelerator = VolumeStepAccelerator()
+    private var activeRemoteBrightnessForwardDirection: Int?
+    private var activePeerSmartRelayTarget: (groupId: String, peerDisplayKey: String, localDisplayId: CGDirectDisplayID)?
     private let deferStartupServices: Bool
     private var hasStartedDeferredServices = false
     private var hasLoadedMonitors = false
@@ -338,6 +366,7 @@ final class AppState: ObservableObject {
         self.volumeKeyTarget = Config.volumeKeyTarget
         self.brightnessKeyTarget = Config.brightnessKeyTarget
         self.showMonitorVolumeOsd = Config.showMonitorVolumeOsd
+        self.showScreenHudOverlay = Config.showScreenHudOverlay
         self.showPictureControlsInPanel = Config.showPictureControlsInPanel
         self.showDisplayPowerInPanel = Config.showDisplayPowerInPanel
         self.showTopologyRebuildInPanel = Config.showTopologyRebuildInPanel
@@ -548,6 +577,37 @@ final class AppState: ObservableObject {
         let clamped = min(max(percent, 0), 100)
         if BuiltinDisplayServicesDriver.shared.writeBrightnessPercent(clamped, for: displayId) {
             builtinBrightnessByDisplayId[displayId] = clamped
+            schedulePeerTopologyBrightnessSync()
+        }
+    }
+
+    func schedulePeerTopologyBrightnessSync() {
+        peerBrightnessSyncWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.peerBrightnessSyncWorkItem = nil
+                self.syncPeerLinkTopology(fromOsDisplayChange: false)
+            }
+        }
+        peerBrightnessSyncWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+    }
+
+    func persistAnchoredVcp60IfNeeded(for display: SystemDisplayInfo, inputCode: UInt16) {
+        guard !display.isBuiltin, !display.isSmartMonitor, inputCode != 0 else { return }
+        var saved = DdcSettingsStore.shared.settings(for: display)
+        let changed = (saved.lastAnchoredLocalInputCode != inputCode)
+        if changed {
+            saved.lastAnchoredLocalInputCode = inputCode
+            DdcSettingsStore.shared.save(saved)
+        }
+        if let ext = externalController(forDisplayId: display.id),
+           ext.settings.lastAnchoredLocalInputCode != inputCode {
+            ext.settings.lastAnchoredLocalInputCode = inputCode
+        }
+        if changed {
+            syncPeerLinkTopology(fromOsDisplayChange: false)
         }
     }
 
@@ -650,13 +710,6 @@ final class AppState: ObservableObject {
         ddcRelayTargetSnapshot.replace(with: keys)
     }
 
-    private var fallbackOnlineController: MonitorController? {
-        if let selected = selectedController, selected.online {
-            return selected
-        }
-        return controllers.first(where: \.online)
-    }
-
     private func resolveMediaKeyTarget(for policy: VolumeKeyTarget) -> MonitorController? {
         if case .smart(let controller, _) = resolveUnifiedMediaKeyTarget(for: policy, isVolumeKey: false) {
             return controller
@@ -664,40 +717,74 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    private func buildSmartCursorBindings() -> [DisplayCursorResolver.MonitorBinding] {
+        controllers.map {
+            DisplayCursorResolver.MonitorBinding(
+                monitorId: $0.id,
+                linkedDisplayId: $0.profile.linkedDisplayId,
+                isOnline: $0.online,
+                displayName: $0.profile.displayName,
+                linkedDisplayUUID: $0.profile.linkedDisplayUUID,
+                manualDisplayOverride: $0.profile.manualDisplayOverride == true
+            )
+        }
+    }
+
     func resolveUnifiedMediaKeyTarget(for policy: VolumeKeyTarget, isVolumeKey: Bool) -> MediaKeyTargetController? {
         let target: MediaKeyTargetController? = {
             switch policy {
             case .cursor:
                 guard let displayId = displayIdUnderMouse() else {
-                    let hasActiveBuiltin = systemDisplays.contains(where: { $0.isBuiltin && $0.isActive })
-                    if hasActiveBuiltin { return nil }
-                    if let smart = fallbackOnlineController {
-                        return .smart(smart, displayId: hudDisplayId(for: smart, policy: policy))
-                    }
-                    if let ext = externalControllers.first(where: { isVolumeKey ? $0.canHandleVolumeKey : $0.canHandleBrightnessKey }) {
-                        return .external(ext, displayId: ext.displayId)
-                    }
                     return nil
                 }
+                let bindings = buildSmartCursorBindings()
                 if !isVolumeKey {
-                    if let disp = systemDisplays.first(where: { $0.id == displayId }),
-                       BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: disp) {
-                        return nil
-                    }
-                    if BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: displayId) {
-                        return nil
-                    }
-                }
-                let bindings = controllers.map {
-                    DisplayCursorResolver.MonitorBinding(
-                        monitorId: $0.id,
-                        linkedDisplayId: $0.profile.linkedDisplayId,
-                        isOnline: $0.online,
-                        displayName: $0.profile.displayName,
-                        linkedDisplayUUID: $0.profile.linkedDisplayUUID,
-                        manualDisplayOverride: $0.profile.manualDisplayOverride == true
+                    let shouldPassBuiltinOrApple: Bool = {
+                        if let disp = systemDisplays.first(where: { $0.id == displayId }),
+                           BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: disp) {
+                            return true
+                        }
+                        return BuiltinDisplayServicesDriver.shouldAvoidDoubleBrightnessStep(for: displayId)
+                    }()
+                    let controllableExternalIds = Set(
+                        externalControllers
+                            .filter(\.canHandleBrightnessKey)
+                            .map(\.displayId)
                     )
+                    let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+                    let resolvedTopo = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+                    switch PhysicalTopologyEngine.routeCursorBrightnessKey(
+                        isPooledRemoteFocus: softKvm.liveStateMachineState.isPooledRemoteFocus,
+                        peerConnected: peerLink.isConnected,
+                        cursorDisplayId: displayId,
+                        displays: systemDisplays,
+                        localHostId: peerLink.localHostId,
+                        smartBindings: bindings,
+                        controllableExternalDisplayIds: controllableExternalIds,
+                        shouldPassThroughBuiltinOrAppleNative: shouldPassBuiltinOrApple,
+                        resolvedTopology: resolvedTopo,
+                        peerTopology: peerLink.peerTopology
+                    ) {
+                    case .passThrough, .remoteKvmForward:
+                        return nil
+                    case .localSmart(let id, let targetDisplayId):
+                        guard let smart = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
+                        return .smart(smart, displayId: targetDisplayId)
+                    case .localExternal(let targetDisplayId):
+                        guard let ext = externalController(forDisplayId: targetDisplayId),
+                              ext.canHandleBrightnessKey else { return nil }
+                        return .external(ext, displayId: targetDisplayId)
+                    case .peerSmartRelay(let groupId, let peerDisplayKey, let localDisplayId, let monitorName):
+                        return .peerSmartRelay(
+                            groupId: groupId,
+                            peerDisplayKey: peerDisplayKey,
+                            localDisplayId: localDisplayId,
+                            monitorName: monitorName
+                        )
+                    }
                 }
+
+                // 音量键 .cursor 路由：同样严禁跨屏乱跳回退到其他在线屏
                 switch DisplayCursorResolver.classifyScreen(
                     atDisplayId: displayId,
                     displays: systemDisplays,
@@ -706,42 +793,16 @@ final class AppState: ObservableObject {
                 case .builtin:
                     return nil
                 case .smartMonitor(let id):
-                    guard let smart = controllers.first(where: { $0.id == id && $0.online }) else { return nil }
-                    if isVolumeKey && !smart.canHandleVolumeKey { return nil }
+                    guard let smart = controllers.first(where: { $0.id == id && $0.online }),
+                          smart.canHandleVolumeKey else { return nil }
                     return .smart(smart, displayId: displayId)
-                case .ordinaryExternal:
-                    if let ext = externalController(forDisplayId: displayId) {
-                        if isVolumeKey {
-                            return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
-                        }
-                        return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
-                    }
-                    if isVolumeKey { return nil }
-                    guard let fallback = fallbackOnlineController else { return nil }
-                    return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
-                case .offlineOrUnboundSmartMonitor:
-                    if !isVolumeKey,
-                       resolvedMonitor(for: displayId) == nil,
-                       let ext = externalController(forDisplayId: displayId),
-                       ext.canHandleBrightnessKey {
-                        return .external(ext, displayId: displayId)
-                    }
-                    guard let fallback = fallbackOnlineController else { return nil }
-                    if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
-                    return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
-                case .unknown:
+                case .ordinaryExternal, .offlineOrUnboundSmartMonitor, .unknown:
                     if CGDisplayIsBuiltin(displayId) != 0 {
                         return nil
                     }
-                    if let ext = externalController(forDisplayId: displayId) {
-                        if isVolumeKey {
-                            return ext.canHandleVolumeKey ? .external(ext, displayId: displayId) : nil
-                        }
-                        return ext.canHandleBrightnessKey ? .external(ext, displayId: displayId) : nil
-                    }
-                    guard let fallback = fallbackOnlineController else { return nil }
-                    if isVolumeKey && !fallback.canHandleVolumeKey { return nil }
-                    return .smart(fallback, displayId: hudDisplayId(for: fallback, policy: policy))
+                    guard let ext = externalController(forDisplayId: displayId),
+                          ext.canHandleVolumeKey else { return nil }
+                    return .external(ext, displayId: displayId)
                 }
             case .selected:
                 switch activePanelSelection {
@@ -1079,11 +1140,54 @@ final class AppState: ObservableObject {
         clipboardSync.onReverseDragSyncReceived = { [weak self] payload in
             self?.softKvm.handleIncomingReverseDragSync(payload)
         }
+        softKvm.shouldPassThroughCrossedBrightnessFunctionKeys = { [weak self] in
+            guard let self else { return false }
+            return self.captureBrightnessKeys && self.volumeKeyInterceptor.isRunning && self.peerLink.isConnected
+        }
+        peerLink.pairedSmartMonitorIdsProvider = { [weak self] in
+            guard let self else { return [] }
+            return Set(self.controllers.filter(\.online).compactMap {
+                Config.normalizeDeviceId($0.profile.bluetooth.deviceId)
+            })
+        }
+        peerLink.pairedSmartLocalDisplayKeysProvider = { [weak self] in
+            guard let self else { return [] }
+            let mapping = self.displayIdentityMapping.displayIdByMonitorId
+            var keys = Set<String>()
+            for controller in self.controllers where controller.online {
+                if let disp = self.resolvedSystemDisplay(for: controller) {
+                    keys.insert(disp.stableSettingsKey.lowercased())
+                } else if let did = mapping[controller.id],
+                          let disp = self.systemDisplays.first(where: { $0.id == did }) {
+                    keys.insert(disp.stableSettingsKey.lowercased())
+                }
+                if let uuid = controller.profile.linkedDisplayUUID, !uuid.isEmpty {
+                    keys.insert(uuid.lowercased())
+                }
+            }
+            return keys
+        }
         peerLink.onIncomingDdcRelayRequest = { [weak self] request in
             guard let self else {
                 return DdcRelayAck(requestId: request.requestId, ok: false, error: "app_state_unavailable")
             }
             return self.handleIncomingDdcRelayRequest(request)
+        }
+        peerLink.onIncomingDdcRelayRequestAsync = { [weak self] request, completion in
+            guard let self else {
+                completion(DdcRelayAck(requestId: request.requestId, ok: false, error: "app_state_unavailable"))
+                return
+            }
+            self.handleIncomingDdcRelayRequestAsync(request, completion: completion)
+        }
+        peerLink.onIncomingDdcRelayAck = { [weak self] ack in
+            self?.handleIncomingDdcRelayAck(ack)
+        }
+        peerLink.onIncomingDisplayBrightnessStep = { [weak self] step in
+            self?.handleIncomingDisplayBrightnessStep(step)
+        }
+        peerLink.onIncomingDisplayBrightnessHud = { [weak self] hud in
+            self?.handleIncomingDisplayBrightnessHud(hud)
         }
         peerLink.onApplyLocalDisplayOrigins = { [weak self] origins, configureOption in
             guard let self else { return false }
@@ -1097,13 +1201,15 @@ final class AppState: ObservableObject {
             }
             self.evaluateOffHostDisconnect()
         }
-        peerLink.onPhysicalTopologyActivePortChanged = { [weak self] config, changedGroups, targetStandaloneEndpointKey, isLocalInitiated in
+        peerLink.onPhysicalTopologyActivePortChanged = { [weak self] config, prevConfig, changedGroups, targetStandaloneEndpointKey, isLocalInitiated, manualMarkOnly in
             guard let self else { return .denied }
             return self.reconcilePhysicalTopologyActivePorts(
                 config: config,
+                previousConfig: prevConfig,
                 changedGroups: changedGroups,
                 targetStandaloneEndpointKey: targetStandaloneEndpointKey,
-                isLocalInitiated: isLocalInitiated
+                isLocalInitiated: isLocalInitiated,
+                manualMarkOnly: manualMarkOnly
             )
         }
 
@@ -1362,7 +1468,9 @@ final class AppState: ObservableObject {
                 displayId: displayId,
                 smartMonitorId: smartMonitorId,
                 isVisiblyOnOtherHost: isVisiblyOnOtherHost,
-                displayName: controller.profile.displayName
+                displayName: controller.profile.displayName,
+                isOnline: controller.online,
+                brightnessPercent: controller.online ? Int(controller.backlight.rounded()) : nil
             ))
         }
         return bindings
@@ -1425,6 +1533,7 @@ final class AppState: ObservableObject {
             externalControllers: externalControllers,
             smartMonitorBindings: buildPeerSmartMonitorBindings(),
             smartPortClaims: buildPeerSmartPortClaims(),
+            builtinBrightnessByDisplayId: builtinBrightnessByDisplayId,
             fromOsDisplayChange: fromOsDisplayChange
         )
         syncLocalSeamWarpLayout()
@@ -1733,9 +1842,35 @@ final class AppState: ObservableObject {
         return markdown
     }
 
+    private func handleIncomingDdcRelayRequestAsync(
+        _ request: DdcRelayRequest,
+        completion: @escaping (DdcRelayAck) -> Void
+    ) {
+        let initialAck = handleIncomingDdcRelayRequest(request)
+        if initialAck.ok || (initialAck.error != "display_not_found" && initialAck.error != "ddc_write_unavailable") {
+            completion(initialAck)
+            return
+        }
+        // 若刚收到 0x11 唤醒该屏幕处于 350ms 过渡期，刷新一次系统屏并在短延迟后重试一次
+        refreshSystemDisplays()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else {
+                completion(initialAck)
+                return
+            }
+            self.refreshSystemDisplays()
+            let retryAck = self.handleIncomingDdcRelayRequest(request)
+            completion(retryAck)
+        }
+    }
+
     private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) -> DdcRelayAck {
         guard request.vcpCode == DdcVcpCode.inputSource else {
             return DdcRelayAck(requestId: request.requestId, ok: false, error: "unsupported_vcp")
+        }
+        // 严格门控：排除白名单智能显示器与无 DDC 切源能力的外接屏
+        let eligibleControllers = externalControllers.filter {
+            !$0.display.isSmartMonitor && $0.canExecuteRelayInputSwitch
         }
         if softKvm.kvmEngineBackend == .rustCoreV3, let bridge = softKvm.rustSynergyBridge {
             let numericReqId = UInt64(bitPattern: Int64(request.requestId.hashValue))
@@ -1748,7 +1883,7 @@ final class AppState: ObservableObject {
                 targetValue: request.targetInputCode,
                 timeoutMs: 2_500
             )
-            let localMons: [RustDdcMonitorDescriptor] = externalControllers.map { ext in
+            let localMons: [RustDdcMonitorDescriptor] = eligibleControllers.map { ext in
                 RustDdcMonitorDescriptor(
                     hostId: peerLink.localHostId,
                     displayKey: ext.displayKey,
@@ -1789,6 +1924,14 @@ final class AppState: ObservableObject {
         let controller = externalControllers.first(where: { $0.displayKey == matched.displayKey }) else {
             return DdcRelayAck(requestId: request.requestId, ok: false, error: "display_not_found")
         }
+        guard !controller.display.isSmartMonitor && controller.canExecuteRelayInputSwitch else {
+            return DdcRelayAck(
+                requestId: request.requestId,
+                ok: false,
+                error: "ddc_unsupported",
+                matchedDisplayKey: controller.displayKey
+            )
+        }
         let ok = controller.executeRelayInputSwitch(to: request.targetInputCode)
         return DdcRelayAck(
             requestId: request.requestId,
@@ -1797,6 +1940,87 @@ final class AppState: ObservableObject {
             matchedDisplayKey: controller.displayKey,
             appliedInputCode: ok ? request.targetInputCode : nil
         )
+    }
+
+    private func handleIncomingDdcRelayAck(_ ack: DdcRelayAck) {
+        guard let ctx = pendingDdcRelayContexts.removeValue(forKey: ack.requestId) else {
+            return
+        }
+        ctx.timeoutWorkItem.cancel()
+        guard peerLink.physicalTopology.revision == ctx.revision else {
+            AppLogger.shared.info(
+                "PhysicalTopology 丢弃过期 0x13 DdcRelayAck (reqId=\(ack.requestId), pendingRev=\(ctx.revision), currentRev=\(peerLink.physicalTopology.revision))",
+                category: .peer
+            )
+            return
+        }
+        if ack.ok {
+            if ctx.targetIsLocal {
+                let confirmedCode = ack.appliedInputCode ?? ctx.requestedInputCode
+                if confirmedCode != 0 {
+                    for localKey in ctx.localDisplayKeysForAnchor {
+                        if let disp = systemDisplays.first(where: {
+                            $0.stableSettingsKey.caseInsensitiveCompare(localKey) == .orderedSame
+                        }) {
+                            persistAnchoredVcp60IfNeeded(for: disp, inputCode: confirmedCode)
+                        }
+                    }
+                }
+            }
+            var disabledAny = false
+            for displayId in ctx.displayIdsToDisable {
+                if disabledAny {
+                    refreshSystemDisplays()
+                }
+                guard DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays) else {
+                    AppLogger.shared.info(
+                        "PhysicalTopology 0x13 ACK 成功，但关闭 displayId=\(displayId) 将使本机无活跃物理屏，底层静默跳过 0-屏 CGS 禁用",
+                        category: .displayPower
+                    )
+                    continue
+                }
+                peerLink.suppressOsLayoutPush(for: 3.0)
+                setSystemDisplayEnabled(displayId, enabled: false, syncTopologyActivePort: false)
+                disabledAny = true
+            }
+            if disabledAny {
+                refreshSystemDisplays()
+            }
+        } else {
+            let reason = Self.localizedDdcRelayError(ack.error)
+            rollbackPendingDdcRelayContext(ctx, reason: reason)
+        }
+    }
+
+    private func rollbackPendingDdcRelayContext(_ ctx: PendingDdcRelayContext, reason: String) {
+        guard peerLink.physicalTopology.revision == ctx.revision else { return }
+        let rolledBack = PhysicalTopologyEngine.rollbackFailedActivation(
+            previous: ctx.previousConfig,
+            failed: peerLink.physicalTopology,
+            localHostId: peerLink.localHostId,
+            nowMs: peerLink.canonicalNowMs()
+        )
+        peerLink.commitRollbackPhysicalTopology(rolledBack)
+        AppLogger.shared.warning(
+            "PhysicalTopology DDC 中继失败，已回滚 activePortId (reqId=\(ctx.requestId), group=\(ctx.groupId), rev \(ctx.revision)->\(rolledBack.revision), reason=\(reason))",
+            category: .peer
+        )
+        onNotifyUser?(2, "信号源切换失败", "\(ctx.displayLabel)：\(reason)", 1)
+    }
+
+    private static func localizedDdcRelayError(_ error: String?) -> String {
+        switch error {
+        case "ddc_unsupported":
+            return "对端显示器未开启 DDC/CI"
+        case "display_not_found":
+            return "对端未找到对应活跃显示器"
+        case "ddc_write_unavailable":
+            return "对端 DDC 写入通道不可用"
+        case "timeout":
+            return "对端 DDC 切源响应超时"
+        default:
+            return error ?? "请确认显示器已开启 DDC/CI"
+        }
     }
 
     /// 切换非智能外接屏输入源（`UInt16` 便捷重载，自动匹配自定义 16-bit / 0xF4 端口规格）。
@@ -1826,7 +2050,13 @@ final class AppState: ObservableObject {
             }
             return
         }
-        if peerLink.isConnected, let peerMatch, peerMatch.peerDisplay.isActive {
+        if let peerMatch,
+           peerMatch.peerDisplay.isActive,
+           PhysicalTopologyEngine.canSendDdcRelayRequest(
+               localIsSmartMonitor: controller.display.isSmartMonitor,
+               peerDisplay: peerMatch.peerDisplay,
+               peerOnline: peerLink.isConnected
+           ) {
             peerLink.requestPeerDdcSwitch(
                 pnpId: controller.display.pnpHardwareId,
                 serialNumber: controller.display.serialNumber,
@@ -1894,6 +2124,16 @@ final class AppState: ObservableObject {
     }
 
     func pullBackDdcMonitorFromPeer(_ match: PeerMatchedDdcMonitor) {
+        let localDisp = systemDisplays.first {
+            $0.stableSettingsKey.caseInsensitiveCompare(match.local.displayKey) == .orderedSame
+        }
+        guard PhysicalTopologyEngine.canSendDdcRelayRequest(
+            localIsSmartMonitor: localDisp?.isSmartMonitor ?? false,
+            peerDisplay: match.peerDisplay,
+            peerOnline: peerLink.isConnected
+        ) else {
+            return
+        }
         peerLink.pullBackMonitorToLocal(match)
     }
 
@@ -2100,7 +2340,28 @@ final class AppState: ObservableObject {
     }
 
     func canDisableSystemDisplay(_ displayId: CGDirectDisplayID) -> Bool {
-        DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays)
+        if DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays) {
+            return true
+        }
+        let hasPeerActive = (peerLink.peerTopology?.activeDisplayCount ?? 0) >= 1
+        let isSwitchableOrMerged: Bool = {
+            guard let disp = systemDisplays.first(where: { $0.id == displayId }) else { return false }
+            let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+            let resolved = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+            return resolved.monitors.contains { mon in
+                guard let lk = mon.localDisplayKey,
+                      lk.caseInsensitiveCompare(disp.stableSettingsKey) == .orderedSame else {
+                    return false
+                }
+                return mon.merged || mon.hardwareSwitchKind != .none
+            }
+        }()
+        return PhysicalTopologyEngine.canDisableSystemDisplayForPowerControl(
+            displayId: displayId,
+            among: systemDisplays,
+            peerConnected: peerLink.isConnected,
+            hasCrossHostDisplayOrSwitch: hasPeerActive || isSwitchableOrMerged
+        )
     }
 
     func setSystemDisplayEnabled(
@@ -2117,6 +2378,18 @@ final class AppState: ObservableObject {
         }
         let targetController = resolvedMonitor(for: displayId)
         let displayKeyBefore = systemDisplays.first(where: { $0.id == displayId })?.stableSettingsKey
+        if !enabled && !DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays) {
+            // 互联在线下关闭本机最后 1 块活跃物理屏：底层静默跳过会引发 0-屏错误的 CGSConfigureDisplayEnabled(false)
+            AppLogger.shared.info(
+                "互联在线下关闭最后 1 块活跃物理屏 displayId=\(displayId)，底层静默跳过 0-屏 CGS 禁用",
+                category: .displayPower
+            )
+            if syncTopologyActivePort,
+               let key = displayKeyBefore, !key.isEmpty, key != "0000:0000:00000000" {
+                peerLink.noteManualLocalDisplayPowerChanged(displayKey: key, enabled: false)
+            }
+            return
+        }
         let ok = displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: systemDisplays)
         var deferredManualToggleSync = false
         if ok {
@@ -2203,25 +2476,65 @@ final class AppState: ObservableObject {
         }
     }
 
+    private enum HardwareSwitchDispatchResult {
+        case notAttempted
+        case switchedLocally
+        case pendingPeerDdcRelay(
+            requestId: String,
+            groupId: String,
+            localDisplayKeys: [String],
+            targetIsLocal: Bool,
+            requestedInputCode: UInt16,
+            displayLabel: String
+        )
+    }
+
     func reconcilePhysicalTopologyActivePorts(
         config: PhysicalTopologyConfig,
+        previousConfig: PhysicalTopologyConfig,
         changedGroups: [PhysicalMergedGroup],
         targetStandaloneEndpointKey: String?,
-        isLocalInitiated: Bool
+        isLocalInitiated: Bool,
+        manualMarkOnly: Bool = false
     ) -> PhysicalTopologyActivateOutcome {
-        var hardwareSwitched = false
-        for group in changedGroups {
-            if attemptHardwareSwitchForMergedGroup(group, isLocalInitiated: isLocalInitiated) {
-                hardwareSwitched = true
+        let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+        let resolvedTopo = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+
+        var switchedGroupIds = Set<String>()
+        var pendingRelaysByGroupId: [String: (
+            requestId: String,
+            localDisplayKeys: [String],
+            targetIsLocal: Bool,
+            requestedInputCode: UInt16,
+            displayLabel: String
+        )] = [:]
+        var hardwareSwitchedAny = false
+
+        if !manualMarkOnly {
+            for group in changedGroups {
+                switch attemptHardwareSwitchForMergedGroup(group, isLocalInitiated: isLocalInitiated) {
+                case .switchedLocally:
+                    switchedGroupIds.insert(group.groupId)
+                    hardwareSwitchedAny = true
+                case .pendingPeerDdcRelay(let reqId, let gid, let localKeys, let targetIsLocal, let code, let label):
+                    pendingRelaysByGroupId[gid] = (reqId, localKeys, targetIsLocal, code, label)
+                case .notAttempted:
+                    break
+                }
             }
-        }
-        if changedGroups.isEmpty, let standaloneEp = targetStandaloneEndpointKey {
-            if attemptHardwareSwitchForStandaloneEndpoint(
-                standaloneEp,
-                config: config,
-                isLocalInitiated: isLocalInitiated
-            ) {
-                hardwareSwitched = true
+            if changedGroups.isEmpty, let standaloneEp = targetStandaloneEndpointKey {
+                switch attemptHardwareSwitchForStandaloneEndpoint(
+                    standaloneEp,
+                    config: config,
+                    isLocalInitiated: isLocalInitiated
+                ) {
+                case .switchedLocally:
+                    hardwareSwitchedAny = true
+                case .pendingPeerDdcRelay(let reqId, let gid, let localKeys, let targetIsLocal, let code, let label):
+                    pendingRelaysByGroupId[gid] = (reqId, localKeys, targetIsLocal, code, label)
+                case .notAttempted:
+                    break
+                }
             }
         }
 
@@ -2234,26 +2547,83 @@ final class AppState: ObservableObject {
                 self?.displayManager.isTrackedDisabled(id) ?? false
             }
         )
-        guard !actions.isEmpty else {
-            return .applied
+
+        // 先为本机每个 displayKey 建立其所属 changedGroup 索引
+        var groupByLowerLocalKey: [String: PhysicalMergedGroup] = [:]
+        for group in changedGroups {
+            for k in localDisplayKeys(in: group) {
+                groupByLowerLocalKey[k.lowercased()] = group
+            }
         }
 
+        var deferredDisableIdsByGroupId: [String: [CGDirectDisplayID]] = [:]
         var blockedByAntiHeadless = false
         var performedAny = false
+
         for action in actions {
             switch action {
             case .enable(let displayId, _):
                 peerLink.suppressOsLayoutPush(for: 3.0)
                 setSystemDisplayEnabled(displayId, enabled: true, syncTopologyActivePort: false)
                 performedAny = true
-            case .disable(let displayId, _):
+
+            case .disable(let displayId, let displayKey):
+                if manualMarkOnly {
+                    AppLogger.shared.info(
+                        "PhysicalTopology 纯手动归属校正 (value=2)，跳过 OS 软断开 displayId=\(displayId)",
+                        category: .displayPower
+                    )
+                    continue
+                }
+
+                let group = groupByLowerLocalKey[displayKey.lowercased()]
+                if let gid = group?.groupId, pendingRelaysByGroupId[gid] != nil {
+                    // 等待对端 0x13 DdcRelayAck 确认后再决定是否执行本机软断开
+                    deferredDisableIdsByGroupId[gid, default: []].append(displayId)
+                    continue
+                }
+
+                let groupHardwareSwitched: Bool = {
+                    if let gid = group?.groupId {
+                        return switchedGroupIds.contains(gid)
+                    }
+                    return hardwareSwitchedAny
+                }()
+                let switchKind: HardwareSwitchKind = {
+                    if let gid = group?.groupId,
+                       let mon = resolvedTopo.monitors.first(where: { $0.groupId == gid || $0.stableKey == "grp:\(gid)" }) {
+                        return mon.hardwareSwitchKind
+                    }
+                    if let mon = resolvedTopo.monitors.first(where: {
+                        $0.localDisplayKey?.caseInsensitiveCompare(displayKey) == .orderedSame
+                    }) {
+                        return mon.hardwareSwitchKind
+                    }
+                    return .none
+                }()
+
+                // 绝对红线：hardwareSwitched == false 且无硬件切源通道时，严禁调用 OS 软断开！
+                guard PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(
+                    hardwareSwitched: groupHardwareSwitched,
+                    isLocalInitiated: isLocalInitiated,
+                    hardwareSwitchKind: switchKind,
+                    manualMarkOnly: manualMarkOnly
+                ) else {
+                    AppLogger.shared.info(
+                        "PhysicalTopology 拦截无硬件切源的 OS 软断开 (displayId=\(displayId), hardwareSwitched=\(groupHardwareSwitched), localInitiated=\(isLocalInitiated), switchKind=\(switchKind.rawValue))",
+                        category: .displayPower
+                    )
+                    continue
+                }
+
                 if performedAny {
                     refreshSystemDisplays()
                 }
-                guard canDisableSystemDisplay(displayId) else {
+                // 切源导致最后 1 块活跃物理屏需断开时：底层静默跳过 0-屏 CGS API，不报错、不回滚
+                guard DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays) else {
                     blockedByAntiHeadless = true
-                    AppLogger.shared.warning(
-                        "PhysicalTopology activePortId (rev=\(config.revision)) 软断开 displayId=\(displayId) 触发防全黑保护，已跳过 (hardwareSwitched=\(hardwareSwitched), localInitiated=\(isLocalInitiated))",
+                    AppLogger.shared.info(
+                        "PhysicalTopology activePortId (rev=\(config.revision)) 切源至对端涉及本机最后 1 块活跃屏 displayId=\(displayId)，底层静默跳过 0-屏 CGS 禁用并保持切源归属转移",
                         category: .displayPower
                     )
                     continue
@@ -2263,11 +2633,41 @@ final class AppState: ObservableObject {
                 performedAny = true
             }
         }
+
+        // 登记异步 0x13 DdcRelayAck 等待上下文与 3.0s 超时回滚任务
+        for (gid, relay) in pendingRelaysByGroupId {
+            let disableIds = deferredDisableIdsByGroupId[gid] ?? []
+            let reqId = relay.requestId
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let expired = self.pendingDdcRelayContexts.removeValue(forKey: reqId) else {
+                        return
+                    }
+                    self.rollbackPendingDdcRelayContext(expired, reason: Self.localizedDdcRelayError("timeout"))
+                }
+            }
+            let ctx = PendingDdcRelayContext(
+                requestId: reqId,
+                revision: config.revision,
+                groupId: gid,
+                displayIdsToDisable: disableIds,
+                localDisplayKeysForAnchor: relay.localDisplayKeys,
+                targetIsLocal: relay.targetIsLocal,
+                requestedInputCode: relay.requestedInputCode,
+                previousConfig: previousConfig,
+                displayLabel: relay.displayLabel,
+                timeoutWorkItem: timeoutItem
+            )
+            pendingDdcRelayContexts[reqId] = ctx
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeoutItem)
+        }
+
         if performedAny {
             refreshSystemDisplays()
         }
         return PhysicalTopologyEngine.evaluateActivationOutcome(
-            hardwareSwitched: hardwareSwitched,
+            hardwareSwitched: hardwareSwitchedAny,
             blockedByAntiHeadless: blockedByAntiHeadless,
             isLocalInitiated: isLocalInitiated
         )
@@ -2315,22 +2715,38 @@ final class AppState: ObservableObject {
         guard !localKeys.isEmpty else { return nil }
         let loweredSet = Set(localKeys.map { $0.lowercased() })
         return externalControllers.first { ext in
-            loweredSet.contains(ext.displayKey.lowercased())
+            !ext.display.isSmartMonitor
+                && loweredSet.contains(ext.displayKey.lowercased())
                 && ext.backendKind == .ddc
                 && ext.capabilities.supportsInputSwitch
         }
     }
 
+    private func peerDescriptor(in group: PhysicalMergedGroup) -> PeerDisplayDescriptor? {
+        guard let peerTopo = peerLink.peerTopology else { return nil }
+        let peerEps = (group.endpointKeys + group.ports.compactMap(\.endpointKey))
+            .compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+            .filter { $0.hostId != peerLink.localHostId }
+        for ep in peerEps {
+            if let desc = peerTopo.displays.first(where: {
+                $0.displayKey.caseInsensitiveCompare(ep.displayKey) == .orderedSame
+            }) {
+                return desc
+            }
+        }
+        return nil
+    }
+
     private func attemptHardwareSwitchForMergedGroup(
         _ group: PhysicalMergedGroup,
         isLocalInitiated: Bool
-    ) -> Bool {
+    ) -> HardwareSwitchDispatchResult {
         guard let activePortId = group.activePortId,
               let targetPort = group.ports.first(where: { $0.portId == activePortId }) else {
-            return false
+            return .notAttempted
         }
         let localKeys = localDisplayKeys(in: group)
-        guard !localKeys.isEmpty else { return false }
+        guard !localKeys.isEmpty else { return .notAttempted }
         let targetIsLocal = (targetPort.hostId == peerLink.localHostId)
 
         // Tier 1: 已配对且在线的智能屏（BLE / ADB 硬件切源）
@@ -2349,58 +2765,74 @@ final class AppState: ObservableObject {
                     "PhysicalTopology Tier 1 智能屏硬件切源: [\(smart.profile.displayName)] -> \(targetSource.displayName) (port=\(targetPort.label), localInitiated=\(isLocalInitiated))",
                     category: .peer
                 )
-                return true
+                return .switchedLocally
             }
+        }
+
+        let localDisp = systemDisplays.first { disp in
+            localKeys.contains { $0.caseInsensitiveCompare(disp.stableSettingsKey) == .orderedSame }
+        }
+        let peerMatch = localKeys.compactMap { peerLink.peerMatch(forDisplayKey: $0) }.first
+        let peerDesc = peerMatch?.peerDisplay ?? peerDescriptor(in: group)
+
+        // 严禁对未配对白名单智能显示器发送本地 DDC 或跨机 0x12 中继
+        if localDisp?.isSmartMonitor == true || peerDesc?.isSmartMonitor == true {
+            return .notAttempted
         }
 
         // Tier 2: DDC/CI VCP 0x60 本机直发或 Peer 中继切源
         let ext = findExternalDdcController(matchingDisplayKeys: localKeys)
-        let peerMatch = localKeys.compactMap { peerLink.peerMatch(forDisplayKey: $0) }.first
         let spec = PhysicalTopologyHardwareSwitchMapper.resolveDdcInputSpec(
             portKind: targetPort.kind,
             label: targetPort.label,
             availableOptions: ext?.inputOptions ?? [],
             targetIsLocal: targetIsLocal,
-            anchoredLocalCode: ext?.anchoredLocalInputCode ?? peerMatch?.local.anchoredLocalVcp60,
-            peerAnchoredCode: peerMatch?.peerAnchoredVcp60
+            anchoredLocalCode: ext?.anchoredLocalInputCode ?? ext?.settings.lastAnchoredLocalInputCode ?? peerMatch?.local.anchoredLocalVcp60,
+            peerAnchoredCode: peerMatch?.peerAnchoredVcp60 ?? (peerDesc?.anchoredVcp60 != 0 ? peerDesc?.anchoredVcp60 : nil)
         )
 
         if let ext, ext.display.isActive, let spec {
             if ext.switchInputSource(to: spec) {
+                if targetIsLocal, spec.isStandardInputVcp, spec.value != 0 {
+                    persistAnchoredVcp60IfNeeded(for: ext.display, inputCode: spec.value)
+                }
                 AppLogger.shared.info(
                     "PhysicalTopology Tier 2 DDC 本机直发切源: [\(ext.displayName)] -> \(spec.displayCodeString) (port=\(targetPort.label), localInitiated=\(isLocalInitiated))",
                     category: .peer
                 )
-                return true
+                return .switchedLocally
             }
-        } else if isLocalInitiated && peerLink.isConnected {
+        } else if isLocalInitiated,
+                  PhysicalTopologyEngine.canSendDdcRelayRequest(
+                      localIsSmartMonitor: localDisp?.isSmartMonitor ?? false,
+                      peerDisplay: peerDesc,
+                      peerOnline: peerLink.isConnected
+                  ) {
             if targetIsLocal,
                let peerMatch,
                let localAnchored = peerMatch.local.anchoredLocalVcp60,
                localAnchored != 0 {
-                if peerLink.pullBackMonitorToLocal(peerMatch) {
+                if let reqId = peerLink.pullBackMonitorToLocalWithRequestId(peerMatch) {
                     AppLogger.shared.info(
-                        "PhysicalTopology Tier 2 DDC Peer 接力拉回本机: [\(peerMatch.local.displayName)] -> 0x\(String(format: "%02X", localAnchored))",
+                        "PhysicalTopology Tier 2 DDC Peer 接力拉回本机 (等待 0x13 ACK): [\(peerMatch.local.displayName)] -> 0x\(String(format: "%02X", localAnchored))",
                         category: .peer
                     )
-                    return true
+                    return .pendingPeerDdcRelay(
+                        requestId: reqId,
+                        groupId: group.groupId,
+                        localDisplayKeys: localKeys,
+                        targetIsLocal: true,
+                        requestedInputCode: localAnchored,
+                        displayLabel: peerMatch.local.displayName
+                    )
                 }
             } else if let spec, spec.value != 0 {
-                let peerEpDisplayKey: String = {
-                    if let peerMatch { return peerMatch.peerDisplay.displayKey }
-                    let peerEps = (group.endpointKeys + group.ports.compactMap(\.endpointKey))
-                        .compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
-                        .filter { $0.hostId != peerLink.localHostId }
-                    return peerEps.first?.displayKey ?? ""
-                }()
-                let localDisp = systemDisplays.first { disp in
-                    localKeys.contains { $0.caseInsensitiveCompare(disp.stableSettingsKey) == .orderedSame }
-                }
+                let peerEpDisplayKey = peerDesc?.displayKey ?? ""
                 let pnpId = peerMatch?.local.pnpId ?? ext?.display.pnpHardwareId ?? localDisp?.pnpHardwareId ?? ""
                 let serial = peerMatch?.local.serialNumber ?? ext?.display.serialNumber ?? localDisp?.serialNumber ?? 0
                 let label = ext?.displayName ?? peerMatch?.local.displayName ?? localDisp?.name ?? "外接显示器"
                 if !pnpId.isEmpty || !peerEpDisplayKey.isEmpty {
-                    if peerLink.requestPeerDdcSwitch(
+                    if let reqId = peerLink.sendPeerDdcRelayRequest(
                         pnpId: pnpId,
                         serialNumber: serial,
                         targetDisplayKey: peerEpDisplayKey,
@@ -2408,35 +2840,39 @@ final class AppState: ObservableObject {
                         displayLabel: label
                     ) {
                         AppLogger.shared.info(
-                            "PhysicalTopology Tier 2 DDC Peer 接力切源: [\(label)] -> \(spec.displayCodeString) (port=\(targetPort.label))",
+                            "PhysicalTopology Tier 2 DDC Peer 接力切源 (等待 0x13 ACK): [\(label)] -> \(spec.displayCodeString) (port=\(targetPort.label))",
                             category: .peer
                         )
-                        return true
+                        return .pendingPeerDdcRelay(
+                            requestId: reqId,
+                            groupId: group.groupId,
+                            localDisplayKeys: localKeys,
+                            targetIsLocal: targetIsLocal,
+                            requestedInputCode: spec.value,
+                            displayLabel: label
+                        )
                     }
                 }
             }
         }
 
         if !isLocalInitiated {
-            let localDisp = systemDisplays.first { disp in
-                localKeys.contains { $0.caseInsensitiveCompare(disp.stableSettingsKey) == .orderedSame }
-            }
             AppLogger.shared.info(
-                "PhysicalTopology 对端发起切源，本机屏幕无可用硬件切源通道 (display=\(localDisp?.name ?? localKeys.first ?? "unknown"), isSmart=\(localDisp?.isSmartMonitor ?? false), ddc=\(ext != nil))，仅尝试 OS 软断开/唤醒",
+                "PhysicalTopology 对端发起切源，本机屏幕无可用硬件切源通道 (display=\(localDisp?.name ?? localKeys.first ?? "unknown"), isSmart=\(localDisp?.isSmartMonitor ?? false), ddc=\(ext != nil))",
                 category: .peer
             )
         }
-        return false
+        return .notAttempted
     }
 
     private func attemptHardwareSwitchForStandaloneEndpoint(
         _ endpointKey: String,
         config: PhysicalTopologyConfig,
         isLocalInitiated: Bool
-    ) -> Bool {
+    ) -> HardwareSwitchDispatchResult {
         guard let parsed = PhysicalTopologyConfig.parseEndpointKey(endpointKey),
               parsed.hostId == peerLink.localHostId else {
-            return false
+            return .notAttempted
         }
         let localKeys = [parsed.displayKey]
         let override = config.standaloneOverrides.first(where: { $0.endpointKey == endpointKey })
@@ -2461,17 +2897,33 @@ final class AppState: ObservableObject {
             }
             if let targetSource {
                 smart.switchSource(targetSource.sourceId)
-                return true
+                return .switchedLocally
             }
         }
 
-        if isLocalInitiated && peerLink.isConnected,
-           let peerMatch = peerLink.peerMatch(forDisplayKey: parsed.displayKey),
-           let localAnchored = peerMatch.local.anchoredLocalVcp60,
-           localAnchored != 0 {
-            return peerLink.pullBackMonitorToLocal(peerMatch)
+        let localDisp = systemDisplays.first {
+            $0.stableSettingsKey.caseInsensitiveCompare(parsed.displayKey) == .orderedSame
         }
-        return false
+        if isLocalInitiated,
+           let peerMatch = peerLink.peerMatch(forDisplayKey: parsed.displayKey),
+           PhysicalTopologyEngine.canSendDdcRelayRequest(
+               localIsSmartMonitor: localDisp?.isSmartMonitor ?? false,
+               peerDisplay: peerMatch.peerDisplay,
+               peerOnline: peerLink.isConnected
+           ),
+           let localAnchored = peerMatch.local.anchoredLocalVcp60,
+           localAnchored != 0,
+           let reqId = peerLink.pullBackMonitorToLocalWithRequestId(peerMatch) {
+            return .pendingPeerDdcRelay(
+                requestId: reqId,
+                groupId: endpointKey,
+                localDisplayKeys: localKeys,
+                targetIsLocal: true,
+                requestedInputCode: localAnchored,
+                displayLabel: peerMatch.local.displayName
+            )
+        }
+        return .notAttempted
     }
 
     // MARK: - 异机分屏自动软断开与立即重连调度
@@ -4443,12 +4895,408 @@ final class AppState: ObservableObject {
         let loc = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(loc) })
             ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(loc) })
-            ?? NSScreen.main
         guard let screen,
               let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
             return nil
         }
         return num.uint32Value
+    }
+
+    // MARK: - 物理拓扑归属查询与跨机亮度 0x16 / 0x17 协同闭环
+
+    func resolvedMonitor(forLocalDisplay display: SystemDisplayInfo) -> ResolvedPhysicalMonitor? {
+        let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+        let resolved = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        let key = display.stableSettingsKey
+        let expectedEp = PhysicalTopologyConfig.endpointKey(hostId: peerLink.localHostId, displayKey: key)
+        return resolved.monitors.first { mon in
+            if let lk = mon.localDisplayKey, lk.caseInsensitiveCompare(key) == .orderedSame {
+                return true
+            }
+            return mon.endpointKeys.contains { $0.caseInsensitiveCompare(expectedEp) == .orderedSame }
+        }
+    }
+
+    func peerDisplayKey(for monitor: ResolvedPhysicalMonitor) -> String? {
+        monitor.endpointKeys
+            .compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+            .first(where: { $0.hostId != peerLink.localHostId })?
+            .displayKey
+    }
+
+    func peerSmartRelayTarget(for monitor: ResolvedPhysicalMonitor) -> (groupId: String, peerDisplayKey: String)? {
+        guard peerLink.isConnected,
+              monitor.merged,
+              let peerTopo = peerLink.peerTopology,
+              let peerKey = peerDisplayKey(for: monitor),
+              let peerDesc = peerTopo.displays.first(where: {
+                  $0.displayKey.caseInsensitiveCompare(peerKey) == .orderedSame
+              }) else {
+            return nil
+        }
+        let peerClaimedIds = Set((peerTopo.smartPortClaims ?? []).compactMap { Config.normalizeDeviceId($0.smartMonitorId) })
+        let peerSmartId = Config.normalizeDeviceId(peerDesc.smartMonitorId)
+        let hasSmart = (peerSmartId != nil && (peerClaimedIds.contains(peerSmartId!) || monitor.hardwareSwitchKind == .smart))
+        guard hasSmart else { return nil }
+        return (groupId: monitor.groupId ?? monitor.stableKey, peerDisplayKey: peerDesc.displayKey)
+    }
+
+    private func findLocalDisplay(matchingKey key: String?, physicalGroupId: String?) -> SystemDisplayInfo? {
+        if let key, !key.isEmpty {
+            if let exact = systemDisplays.first(where: {
+                $0.stableSettingsKey.caseInsensitiveCompare(key) == .orderedSame
+                    || ($0.displayUUID?.caseInsensitiveCompare(key) == .orderedSame)
+            }) {
+                return exact
+            }
+        }
+        if let gid = physicalGroupId, !gid.isEmpty {
+            let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+            let resolved = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+            if let mon = resolved.monitors.first(where: { $0.groupId == gid || $0.stableKey == gid || $0.stableKey == "grp:\(gid)" }),
+               let localKey = mon.localDisplayKey {
+                return systemDisplays.first(where: {
+                    $0.stableSettingsKey.caseInsensitiveCompare(localKey) == .orderedSame
+                })
+            }
+        }
+        return nil
+    }
+
+    private func findOnlineSmartController(forPhysicalGroupId groupId: String?, targetDisplayKey: String?) -> (controller: MonitorController, monitor: ResolvedPhysicalMonitor?, peerDisplayKey: String?)? {
+        let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+        let resolved = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+
+        if let gid = groupId, !gid.isEmpty,
+           let mon = resolved.monitors.first(where: { $0.groupId == gid || $0.stableKey == gid || $0.stableKey == "grp:\(gid)" }) {
+            let localKeys = [mon.localDisplayKey].compactMap { $0 }
+                + mon.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+                    .filter { $0.hostId == peerLink.localHostId }
+                    .map(\.displayKey)
+            if let smart = findSmartMonitorController(matchingDisplayKeys: localKeys), smart.online {
+                return (smart, mon, peerDisplayKey(for: mon))
+            }
+            if let peerKey = peerDisplayKey(for: mon),
+               let peerDesc = peerLink.peerTopology?.displays.first(where: {
+                   $0.displayKey.caseInsensitiveCompare(peerKey) == .orderedSame
+               }),
+               let sid = Config.normalizeDeviceId(peerDesc.smartMonitorId),
+               let smart = controllers.first(where: {
+                   $0.online && Config.normalizeDeviceId($0.profile.bluetooth.deviceId) == sid
+               }) {
+                return (smart, mon, peerKey)
+            }
+        }
+
+        if let disp = findLocalDisplay(matchingKey: targetDisplayKey, physicalGroupId: groupId),
+           let smart = resolvedMonitor(for: disp.id), smart.online {
+            let mon = resolvedMonitor(forLocalDisplay: disp)
+            return (smart, mon, mon.flatMap { peerDisplayKey(for: $0) })
+        }
+
+        if let key = targetDisplayKey, !key.isEmpty,
+           let peerDesc = peerLink.peerTopology?.displays.first(where: {
+               $0.displayKey.caseInsensitiveCompare(key) == .orderedSame
+           }),
+           let sid = Config.normalizeDeviceId(peerDesc.smartMonitorId),
+           let smart = controllers.first(where: {
+               $0.online && Config.normalizeDeviceId($0.profile.bluetooth.deviceId) == sid
+           }) {
+            return (smart, nil, key)
+        }
+        return nil
+    }
+
+    private func nextBuiltinStepDelta(direction: Int, isRepeat: Bool) -> Int? {
+        guard let rawStep = remoteBuiltinBrightnessAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
+            return nil
+        }
+        switch rawStep {
+        case 1: return 6
+        case 2: return 8
+        default: return 12
+        }
+    }
+
+    private func nextRelaySmartStepDelta(direction: Int, isRepeat: Bool) -> Int? {
+        guard let rawStep = relaySmartBrightnessAccelerator.nextStep(direction: direction, isRepeat: isRepeat) else {
+            return nil
+        }
+        switch rawStep {
+        case 1: return 5
+        case 2: return 8
+        default: return 12
+        }
+    }
+
+    /// 接收对端发来的 `0x16 DisplayBrightnessStep`（对端光标在 Mac / 对端滑块调 Mac 屏 / 借道本机智能屏 BLE 中继）
+    func handleIncomingDisplayBrightnessStep(_ step: PeerDisplayBrightnessStep) {
+        // 路径 1：借道 BLE/ADB 中继执行（画面在对端，本机严禁弹 HUD，执行后回发 0x17 给对端弹 HUD）
+        if step.relayExecutionOnly == true {
+            guard let found = findOnlineSmartController(
+                forPhysicalGroupId: step.physicalGroupId,
+                targetDisplayKey: step.targetDisplayKey
+            ) else {
+                return
+            }
+            let smart = found.controller
+            let replyTargetKey = found.peerDisplayKey ?? step.targetDisplayKey ?? ""
+            let groupId = step.physicalGroupId ?? found.monitor?.groupId ?? found.monitor?.stableKey
+            let monName = resolvedMonitorName(for: smart)
+            if let targetPct = step.targetPercent {
+                let clamped = min(max(targetPct, 1), 100)
+                smart.setBacklight(clamped)
+                schedulePeerTopologyBrightnessSync()
+                _ = peerLink.sendDisplayBrightnessHud(PeerDisplayBrightnessHud(
+                    senderHostId: peerLink.localHostId,
+                    targetDisplayKey: replyTargetKey,
+                    physicalGroupId: groupId,
+                    monitorName: monName,
+                    percent: clamped
+                ))
+                return
+            }
+            if step.released {
+                relaySmartBrightnessAccelerator.reset()
+                return
+            }
+            guard step.direction != 0,
+                  let delta = nextRelaySmartStepDelta(direction: step.direction, isRepeat: step.isRepeat) else {
+                return
+            }
+            let current = Int(smart.backlight.rounded())
+            let nextPct = min(max(current + step.direction * delta, 1), 100)
+            smart.setBacklight(nextPct)
+            schedulePeerTopologyBrightnessSync()
+            _ = peerLink.sendDisplayBrightnessHud(PeerDisplayBrightnessHud(
+                senderHostId: peerLink.localHostId,
+                targetDisplayKey: replyTargetKey,
+                physicalGroupId: groupId,
+                monitorName: monName,
+                percent: nextPct
+            ))
+            return
+        }
+
+        // 路径 2：定位本机目标屏幕（显式指定 key/groupId，或按实时光标所在屏）
+        let targetDisplay: SystemDisplayInfo?
+        if step.targetDisplayKey != nil || (step.physicalGroupId != nil && step.targetPercent != nil) {
+            targetDisplay = findLocalDisplay(
+                matchingKey: step.targetDisplayKey,
+                physicalGroupId: step.physicalGroupId
+            )
+        } else {
+            guard let cursorId = displayIdUnderMouse() else { return }
+            targetDisplay = systemDisplays.first(where: { $0.id == cursorId })
+        }
+        guard let disp = targetDisplay, disp.isActive else { return }
+
+        // 核对 PhysicalTopology 归属：合并屏非本机活跃归属时拒绝误调
+        let topoMon = resolvedMonitor(forLocalDisplay: disp)
+        if let topoMon, topoMon.merged && !topoMon.activeOnLocal {
+            return
+        }
+
+        let displayId = disp.id
+        // 2a. MacBook 内置屏 / Apple 原生控光屏：经 BuiltinDisplayServicesDriver 写入并在该块 Mac 屏弹 HUD
+        if disp.isBuiltin || BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay(disp) {
+            if step.released {
+                remoteBuiltinBrightnessAccelerator.reset()
+                return
+            }
+            let nextPct: Int
+            if let targetPct = step.targetPercent {
+                nextPct = min(max(targetPct, 1), 100)
+            } else {
+                guard step.direction != 0,
+                      let delta = nextBuiltinStepDelta(direction: step.direction, isRepeat: step.isRepeat) else {
+                    return
+                }
+                let current = BuiltinDisplayServicesDriver.shared.readBrightnessPercent(for: displayId)
+                    ?? builtinBrightnessPercent(for: displayId)
+                nextPct = min(max(current + step.direction * delta, 1), 100)
+            }
+            if disp.isBuiltin {
+                setBuiltinDisplayBrightness(nextPct, for: displayId)
+            } else {
+                _ = BuiltinDisplayServicesDriver.shared.writeBrightnessPercent(nextPct, for: displayId)
+                if let ext = externalController(forDisplayId: displayId) {
+                    ext.setBrightness(nextPct)
+                }
+                schedulePeerTopologyBrightnessSync()
+            }
+            VolumeHUDController.shared.showBrightness(
+                monitorName: resolvedDisplayName(for: disp),
+                brightness: nextPct,
+                targetDisplayId: displayId
+            )
+            return
+        }
+
+        // 2b. 本机已配对在线智能屏（Tier 1）
+        if let smart = resolvedMonitor(for: displayId), smart.online {
+            if let targetPct = step.targetPercent {
+                let clamped = min(max(targetPct, 1), 100)
+                smart.setBacklight(clamped)
+                schedulePeerTopologyBrightnessSync()
+                VolumeHUDController.shared.showBrightness(
+                    monitorName: resolvedMonitorName(for: smart),
+                    brightness: clamped,
+                    targetDisplayId: displayId
+                )
+            } else if step.released {
+                smart.handleBrightnessKeyReleased(direction: step.direction)
+            } else if step.direction != 0 {
+                for other in controllers where other.id != smart.id {
+                    other.cancelBrightnessHoldCountdownIfNeeded()
+                }
+                for ext in externalControllers {
+                    ext.cancelBrightnessHoldCountdownIfNeeded()
+                }
+                smart.handleBrightnessKeyPressed(direction: step.direction, isRepeat: step.isRepeat, displayId: displayId)
+                schedulePeerTopologyBrightnessSync()
+            }
+            return
+        }
+
+        // 2c. 合并屏归属本机，本机无智能屏控制器但对端有已配对在线智能屏 -> 借对端 BLE/ADB 执行（严禁递归）
+        if let topoMon, let relay = peerSmartRelayTarget(for: topoMon) {
+            _ = peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                senderHostId: peerLink.localHostId,
+                direction: step.direction,
+                isRepeat: step.isRepeat,
+                released: step.released,
+                targetDisplayKey: relay.peerDisplayKey,
+                physicalGroupId: relay.groupId,
+                targetPercent: step.targetPercent,
+                relayExecutionOnly: true
+            ))
+            return
+        }
+
+        // 2d. 普通外接屏（Tier 2 DDC / Tier 3 Gamma / Tier 4 Alpha）
+        if let ext = externalController(forDisplayId: displayId) {
+            if let targetPct = step.targetPercent {
+                let clamped = min(max(targetPct, 1), 100)
+                ext.setBrightness(clamped)
+                schedulePeerTopologyBrightnessSync()
+                VolumeHUDController.shared.showBrightness(
+                    monitorName: ext.displayName,
+                    brightness: clamped,
+                    targetDisplayId: displayId
+                )
+            } else if step.released {
+                ext.handleBrightnessKeyReleased(direction: step.direction)
+            } else if step.direction != 0 {
+                for controller in controllers {
+                    controller.cancelBrightnessHoldCountdownIfNeeded()
+                }
+                for other in externalControllers where other.id != ext.id {
+                    other.cancelBrightnessHoldCountdownIfNeeded()
+                }
+                ext.handleBrightnessKeyPressed(direction: step.direction, isRepeat: step.isRepeat, displayId: displayId)
+                schedulePeerTopologyBrightnessSync()
+            }
+        }
+    }
+
+    /// 接收对端发来的 `0x17 DisplayBrightnessHud`：定位本机对应屏幕并在该屏幕上直接弹亮度/倒计时 HUD
+    func handleIncomingDisplayBrightnessHud(_ hud: PeerDisplayBrightnessHud) {
+        let localDisplayId = findLocalDisplay(
+            matchingKey: hud.targetDisplayKey,
+            physicalGroupId: hud.physicalGroupId
+        )?.id ?? displayIdUnderMouse()
+
+        if let remaining = hud.holdRemainingSec {
+            if remaining <= 0 {
+                VolumeHUDController.shared.hideImmediately()
+            } else {
+                VolumeHUDController.shared.showHoldToScreenOff(
+                    monitorName: hud.monitorName,
+                    remainingSeconds: remaining,
+                    progress: CGFloat(hud.holdProgress ?? 1.0),
+                    targetDisplayId: localDisplayId
+                )
+            }
+            return
+        }
+        VolumeHUDController.shared.showBrightness(
+            monitorName: hud.monitorName,
+            brightness: max(1, hud.percent),
+            targetDisplayId: localDisplayId
+        )
+    }
+
+    /// 供 `Arrangement.swift` 的 `"layout.topo.light"` 跨机/拓扑滑块调用：按物理拓扑归属决定本机执行或跨机 `0x16`/`0x17`
+    @discardableResult
+    func applyTopologySliderBrightness(monitor: ResolvedPhysicalMonitor, percent: Int) -> Bool {
+        let clamped = min(max(percent, 1), 100)
+        if monitor.activeOnLocal {
+            guard let localKey = monitor.localDisplayKey,
+                  let disp = findLocalDisplay(matchingKey: localKey, physicalGroupId: monitor.groupId ?? monitor.stableKey) else {
+                return false
+            }
+            if disp.isBuiltin {
+                setBuiltinDisplayBrightness(clamped, for: disp.id)
+            } else if let smart = resolvedMonitor(for: disp.id), smart.online {
+                smart.setBacklight(clamped)
+                schedulePeerTopologyBrightnessSync()
+            } else if let relay = peerSmartRelayTarget(for: monitor) {
+                _ = peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                    senderHostId: peerLink.localHostId,
+                    direction: 0,
+                    isRepeat: false,
+                    released: false,
+                    targetDisplayKey: relay.peerDisplayKey,
+                    physicalGroupId: relay.groupId,
+                    targetPercent: clamped,
+                    relayExecutionOnly: true
+                ))
+                return true
+            } else if let ext = externalController(forDisplayId: disp.id) {
+                ext.setBrightness(clamped)
+                schedulePeerTopologyBrightnessSync()
+            } else {
+                return false
+            }
+            VolumeHUDController.shared.showBrightness(
+                monitorName: monitor.name,
+                brightness: clamped,
+                targetDisplayId: disp.id
+            )
+            return true
+        }
+
+        // 画面归属对端：若本机直连该合并屏在线智能控制器则本机写 BLE 并向对端发 0x17（本机不弹 HUD），否则发 0x16 给对端执行
+        let peerKey = peerDisplayKey(for: monitor)
+        let groupId = monitor.groupId ?? monitor.stableKey
+        if let found = findOnlineSmartController(forPhysicalGroupId: groupId, targetDisplayKey: monitor.localDisplayKey ?? peerKey) {
+            found.controller.setBacklight(clamped)
+            schedulePeerTopologyBrightnessSync()
+            if peerLink.isConnected {
+                _ = peerLink.sendDisplayBrightnessHud(PeerDisplayBrightnessHud(
+                    senderHostId: peerLink.localHostId,
+                    targetDisplayKey: peerKey ?? found.peerDisplayKey ?? "",
+                    physicalGroupId: groupId,
+                    monitorName: monitor.name,
+                    percent: clamped
+                ))
+            }
+            return true
+        }
+        guard peerLink.isConnected, let peerKey, !peerKey.isEmpty else {
+            return false
+        }
+        return peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+            senderHostId: peerLink.localHostId,
+            direction: 0,
+            isRepeat: false,
+            released: false,
+            targetDisplayKey: peerKey,
+            physicalGroupId: groupId,
+            targetPercent: clamped,
+            relayExecutionOnly: false
+        ))
     }
 
     func monitorTargetUnderMouse() -> (controller: MonitorController, displayId: CGDirectDisplayID)? {
@@ -4488,6 +5336,9 @@ final class AppState: ObservableObject {
         volumeKeyInterceptor.shouldCaptureBrightness = { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.captureBrightnessKeys else { return false }
+                if self.softKvm.liveStateMachineState.isPooledRemoteFocus && self.peerLink.isConnected {
+                    return true
+                }
                 return self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) != nil
             }
         }
@@ -4498,6 +5349,19 @@ final class AppState: ObservableObject {
                 case .volumeUp, .volumeDown, .mute:
                     self.audioMixer.handleGlobalVolumeKey(action: action, displayId: nil)
                 case .brightnessUp(let isRepeat):
+                    if self.softKvm.liveStateMachineState.isPooledRemoteFocus && self.peerLink.isConnected {
+                        for controller in self.controllers { controller.cancelBrightnessHoldCountdownIfNeeded() }
+                        for ext in self.externalControllers { ext.cancelBrightnessHoldCountdownIfNeeded() }
+                        self.activeRemoteBrightnessForwardDirection = 1
+                        _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                            senderHostId: self.peerLink.localHostId,
+                            direction: 1,
+                            isRepeat: isRepeat,
+                            released: false,
+                            targetDisplayKey: nil
+                        ))
+                        return
+                    }
                     switch self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) {
                     case .smart(let controller, let hudDisplay):
                         for other in self.controllers where other.id != controller.id {
@@ -4507,6 +5371,7 @@ final class AppState: ObservableObject {
                             ext.cancelBrightnessHoldCountdownIfNeeded()
                         }
                         controller.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: hudDisplay)
+                        self.schedulePeerTopologyBrightnessSync()
                     case .external(let ext, let hudDisplay):
                         for controller in self.controllers {
                             controller.cancelBrightnessHoldCountdownIfNeeded()
@@ -4515,10 +5380,36 @@ final class AppState: ObservableObject {
                             other.cancelBrightnessHoldCountdownIfNeeded()
                         }
                         ext.handleBrightnessKeyPressed(direction: 1, isRepeat: isRepeat, displayId: hudDisplay)
+                        self.schedulePeerTopologyBrightnessSync()
+                    case .peerSmartRelay(let groupId, let peerDisplayKey, let localDisplayId, _):
+                        self.activePeerSmartRelayTarget = (groupId, peerDisplayKey, localDisplayId)
+                        _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                            senderHostId: self.peerLink.localHostId,
+                            direction: 1,
+                            isRepeat: isRepeat,
+                            released: false,
+                            targetDisplayKey: peerDisplayKey,
+                            physicalGroupId: groupId,
+                            targetPercent: nil,
+                            relayExecutionOnly: true
+                        ))
                     case nil:
                         break
                     }
                 case .brightnessDown(let isRepeat):
+                    if self.softKvm.liveStateMachineState.isPooledRemoteFocus && self.peerLink.isConnected {
+                        for controller in self.controllers { controller.cancelBrightnessHoldCountdownIfNeeded() }
+                        for ext in self.externalControllers { ext.cancelBrightnessHoldCountdownIfNeeded() }
+                        self.activeRemoteBrightnessForwardDirection = -1
+                        _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                            senderHostId: self.peerLink.localHostId,
+                            direction: -1,
+                            isRepeat: isRepeat,
+                            released: false,
+                            targetDisplayKey: nil
+                        ))
+                        return
+                    }
                     switch self.resolveUnifiedMediaKeyTarget(for: self.brightnessKeyTarget, isVolumeKey: false) {
                     case .smart(let controller, let hudDisplay):
                         for other in self.controllers where other.id != controller.id {
@@ -4528,6 +5419,7 @@ final class AppState: ObservableObject {
                             ext.cancelBrightnessHoldCountdownIfNeeded()
                         }
                         controller.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: hudDisplay)
+                        self.schedulePeerTopologyBrightnessSync()
                     case .external(let ext, let hudDisplay):
                         for controller in self.controllers {
                             controller.cancelBrightnessHoldCountdownIfNeeded()
@@ -4536,10 +5428,49 @@ final class AppState: ObservableObject {
                             other.cancelBrightnessHoldCountdownIfNeeded()
                         }
                         ext.handleBrightnessKeyPressed(direction: -1, isRepeat: isRepeat, displayId: hudDisplay)
+                        self.schedulePeerTopologyBrightnessSync()
+                    case .peerSmartRelay(let groupId, let peerDisplayKey, let localDisplayId, _):
+                        self.activePeerSmartRelayTarget = (groupId, peerDisplayKey, localDisplayId)
+                        _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                            senderHostId: self.peerLink.localHostId,
+                            direction: -1,
+                            isRepeat: isRepeat,
+                            released: false,
+                            targetDisplayKey: peerDisplayKey,
+                            physicalGroupId: groupId,
+                            targetPercent: nil,
+                            relayExecutionOnly: true
+                        ))
                     case nil:
                         break
                     }
                 case .brightnessUpReleased:
+                    if (self.softKvm.liveStateMachineState.isPooledRemoteFocus || self.activeRemoteBrightnessForwardDirection != nil)
+                        && self.peerLink.isConnected {
+                        self.activeRemoteBrightnessForwardDirection = nil
+                        _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                            senderHostId: self.peerLink.localHostId,
+                            direction: 1,
+                            isRepeat: false,
+                            released: true,
+                            targetDisplayKey: nil
+                        ))
+                    }
+                    if let relay = self.activePeerSmartRelayTarget {
+                        self.activePeerSmartRelayTarget = nil
+                        if self.peerLink.isConnected {
+                            _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                                senderHostId: self.peerLink.localHostId,
+                                direction: 1,
+                                isRepeat: false,
+                                released: true,
+                                targetDisplayKey: relay.peerDisplayKey,
+                                physicalGroupId: relay.groupId,
+                                targetPercent: nil,
+                                relayExecutionOnly: true
+                            ))
+                        }
+                    }
                     for controller in self.controllers {
                         controller.handleBrightnessKeyReleased(direction: 1)
                     }
@@ -4547,6 +5478,32 @@ final class AppState: ObservableObject {
                         ext.handleBrightnessKeyReleased(direction: 1)
                     }
                 case .brightnessDownReleased:
+                    if (self.softKvm.liveStateMachineState.isPooledRemoteFocus || self.activeRemoteBrightnessForwardDirection != nil)
+                        && self.peerLink.isConnected {
+                        self.activeRemoteBrightnessForwardDirection = nil
+                        _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                            senderHostId: self.peerLink.localHostId,
+                            direction: -1,
+                            isRepeat: false,
+                            released: true,
+                            targetDisplayKey: nil
+                        ))
+                    }
+                    if let relay = self.activePeerSmartRelayTarget {
+                        self.activePeerSmartRelayTarget = nil
+                        if self.peerLink.isConnected {
+                            _ = self.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+                                senderHostId: self.peerLink.localHostId,
+                                direction: -1,
+                                isRepeat: false,
+                                released: true,
+                                targetDisplayKey: relay.peerDisplayKey,
+                                physicalGroupId: relay.groupId,
+                                targetPercent: nil,
+                                relayExecutionOnly: true
+                            ))
+                        }
+                    }
                     for controller in self.controllers {
                         controller.handleBrightnessKeyReleased(direction: -1)
                     }

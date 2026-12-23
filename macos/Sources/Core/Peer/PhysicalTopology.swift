@@ -318,6 +318,13 @@ struct ResolvedPhysicalPort: Equatable, Sendable {
     let canActivate: Bool
 }
 
+enum HardwareSwitchKind: String, Codable, Equatable, Sendable {
+    case none
+    case smart
+    case ddc
+    case peerDdc
+}
+
 struct ResolvedPhysicalMonitor: Equatable, Sendable {
     let stableKey: String
     let groupId: String?
@@ -340,6 +347,9 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
     let off: Bool
     let offline: Bool
     let activeOnLocal: Bool
+    let hardwareSwitchKind: HardwareSwitchKind
+    let needsSmartPairing: Bool
+    let remoteLight: Int32
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [ResolvedPhysicalPort]
@@ -366,6 +376,9 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
         off: Bool = false,
         offline: Bool = false,
         activeOnLocal: Bool = false,
+        hardwareSwitchKind: HardwareSwitchKind = .none,
+        needsSmartPairing: Bool = false,
+        remoteLight: Int32 = -1,
         suspectGroup: UInt32,
         suspectHint: String,
         ports: [ResolvedPhysicalPort]
@@ -391,6 +404,9 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
         self.off = off
         self.offline = offline
         self.activeOnLocal = activeOnLocal
+        self.hardwareSwitchKind = hardwareSwitchKind
+        self.needsSmartPairing = needsSmartPairing
+        self.remoteLight = remoteLight
         self.suspectGroup = suspectGroup
         self.suspectHint = suspectHint
         self.ports = ports
@@ -419,6 +435,9 @@ struct ResolvedPhysicalMonitor: Equatable, Sendable {
             off: off,
             offline: offline,
             activeOnLocal: activeOnLocal,
+            hardwareSwitchKind: hardwareSwitchKind,
+            needsSmartPairing: needsSmartPairing,
+            remoteLight: remoteLight,
             suspectGroup: suspectGroup,
             suspectHint: suspectHint,
             ports: ports
@@ -441,6 +460,7 @@ enum PhysicalTopologyActivateOutcome: Equatable, Sendable {
     case applied
     case protected
     case denied
+    case switchUnavailable(needsSmartPairing: Bool)
 }
 
 // MARK: - Pure Physical Topology Engine (Deterministic Grouping, Suspected-Duplicate Heuristic & Mutations)
@@ -462,6 +482,23 @@ enum PhysicalTopologyEngine {
         case 7: return "DP 2"
         default: return nil
         }
+    }
+
+    /// 根据实测 MCCS VCP 0x60 锚定输入码推导精确编号接口标签与类型（替代泛化 `"HDMI"` / `"DP"`）。
+    static func precisePortSpec(forAnchoredVcp60 code: UInt16) -> (kind: String, label: String)? {
+        switch code {
+        case 0x11: return ("hdmi", "HDMI 1")
+        case 0x12: return ("hdmi", "HDMI 2")
+        case 0x0F: return ("dp", "DP 1")
+        case 0x10: return ("dp", "DP 2")
+        case 0x1B: return ("usbc", "USB-C")
+        default: return nil
+        }
+    }
+
+    private static func isGenericPortLabel(_ label: String) -> Bool {
+        let trimmed = trimAsciiWhitespace(label)
+        return trimmed == "HDMI" || trimmed == "DP" || trimmed == "信号口" || trimmed.isEmpty
     }
 
     static func manualPortSpec(for kindCode: UInt32) -> (kind: String, label: String)? {
@@ -573,9 +610,25 @@ enum PhysicalTopologyEngine {
         peerOs: String? = "windows",
         peerOnline: Bool,
         config: PhysicalTopologyConfig,
-        activeLocalPhysicalCount: Int
+        activeLocalPhysicalCount: Int,
+        pairedSmartMonitorIds: Set<String> = [],
+        pairedSmartLocalDisplayKeys: Set<String> = []
     ) -> ResolvedPhysicalTopology {
         _ = activeLocalPhysicalCount
+
+        let normalizedPairedSmartIds: Set<String> = Set(
+            pairedSmartMonitorIds.compactMap { Config.normalizeDeviceId($0) }
+        )
+        let normalizedPairedLocalDisplayKeys: Set<String> = Set(
+            pairedSmartLocalDisplayKeys
+                .map { trimAsciiWhitespace($0).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let peerClaimedSmartIds: Set<String> = {
+            guard peerOnline, let claims = peerTopology?.smartPortClaims else { return [] }
+            return Set(claims.compactMap { Config.normalizeDeviceId($0.smartMonitorId) })
+        }()
+        let reachableSmartIds = normalizedPairedSmartIds.union(peerClaimedSmartIds)
 
         let resolvedPeerHostId: String? = {
             if let id = peerTopology?.hostId, !id.isEmpty { return id }
@@ -668,7 +721,16 @@ enum PhysicalTopologyEngine {
             rep: LiveEndpoint,
             resolvedPorts: [ResolvedPhysicalPort],
             needsActiveChoice: Bool
-        ) -> (hz: UInt32, localDisplayKey: String?, off: Bool, offline: Bool, activeOnLocal: Bool) {
+        ) -> (
+            hz: UInt32,
+            localDisplayKey: String?,
+            off: Bool,
+            offline: Bool,
+            activeOnLocal: Bool,
+            hardwareSwitchKind: HardwareSwitchKind,
+            needsSmartPairing: Bool,
+            remoteLight: Int32
+        ) {
             let rawHz: Int = {
                 if let repHz = rep.descriptor.refreshRateHz, repHz > 0 {
                     return repHz
@@ -695,7 +757,64 @@ enum PhysicalTopologyEngine {
                 }
                 return false
             }()
-            return (hz, localDisplayKey, off, offline, activeOnLocal)
+
+            let anySmartMonitor = endpoints.contains(where: { $0.descriptor.isSmartMonitor })
+            let hardwareSwitchKind: HardwareSwitchKind
+            let needsSmartPairing: Bool
+            if rep.descriptor.isBuiltin {
+                hardwareSwitchKind = .none
+                needsSmartPairing = false
+            } else {
+                let hasReachableSmart = endpoints.contains { ep in
+                    if let sid = Config.normalizeDeviceId(ep.descriptor.smartMonitorId),
+                       reachableSmartIds.contains(sid) {
+                        return true
+                    }
+                    if ep.isLocal,
+                       normalizedPairedLocalDisplayKeys.contains(ep.descriptor.displayKey.lowercased()) {
+                        return true
+                    }
+                    return false
+                }
+                if hasReachableSmart {
+                    hardwareSwitchKind = .smart
+                } else if !anySmartMonitor,
+                          endpoints.contains(where: {
+                              $0.isLocal && $0.descriptor.isActive && !$0.descriptor.isSmartMonitor && $0.descriptor.supportsDdcInput
+                          }) {
+                    hardwareSwitchKind = .ddc
+                } else if !anySmartMonitor,
+                          peerOnline,
+                          endpoints.contains(where: {
+                              !$0.isLocal && $0.descriptor.isActive && !$0.descriptor.isSmartMonitor && $0.descriptor.supportsDdcInput
+                          }) {
+                    hardwareSwitchKind = .peerDdc
+                } else {
+                    hardwareSwitchKind = .none
+                }
+                needsSmartPairing = (hardwareSwitchKind == .none && anySmartMonitor)
+            }
+
+            let remoteLight: Int32 = {
+                guard peerOnline else { return -1 }
+                let peerEp = endpoints.first(where: { !$0.isLocal && $0.descriptor.isActive && $0.descriptor.brightnessPercent != nil })
+                    ?? endpoints.first(where: { !$0.isLocal && $0.descriptor.brightnessPercent != nil })
+                if let pct = peerEp?.descriptor.brightnessPercent, (0...100).contains(pct) {
+                    return Int32(pct)
+                }
+                return -1
+            }()
+
+            return (
+                hz,
+                localDisplayKey,
+                off,
+                offline,
+                activeOnLocal,
+                hardwareSwitchKind,
+                needsSmartPairing,
+                remoteLight
+            )
         }
 
         // Helper: resolve ports + metadata for a merged group
@@ -722,18 +841,29 @@ enum PhysicalTopologyEngine {
             for var port in persistedPorts {
                 if let epKey = port.endpointKey {
                     seenEndpointKeys.insert(epKey)
-                    if endpointsByKey[epKey] != nil {
+                    if let ep = endpointsByKey[epKey] {
                         port.detected = true
+                        if !port.confirmed,
+                           !ep.descriptor.isBuiltin,
+                           isGenericPortLabel(port.label),
+                           let precise = precisePortSpec(forAnchoredVcp60: ep.descriptor.anchoredVcp60) {
+                            port.kind = precise.kind
+                            port.label = precise.label
+                        }
                     }
                 }
                 workingPorts.append(port)
             }
             for ep in liveEps where !seenEndpointKeys.contains(ep.endpointKey) {
-                let kind = ep.transport ?? "other"
+                let precise = ep.descriptor.isBuiltin
+                    ? nil
+                    : precisePortSpec(forAnchoredVcp60: ep.descriptor.anchoredVcp60)
+                let kind = precise?.kind ?? (ep.transport ?? "other")
+                let label = precise?.label ?? PhysicalPortEntry.defaultLabel(forKind: kind)
                 workingPorts.append(PhysicalPortEntry(
                     portId: "det:\(ep.endpointKey)",
                     kind: kind,
-                    label: PhysicalPortEntry.defaultLabel(forKind: kind),
+                    label: label,
                     hostId: ep.hostId,
                     endpointKey: ep.endpointKey,
                     confirmed: defaultConfirmed,
@@ -873,6 +1003,9 @@ enum PhysicalTopologyEngine {
                 off: panel.off,
                 offline: panel.offline,
                 activeOnLocal: panel.activeOnLocal,
+                hardwareSwitchKind: panel.hardwareSwitchKind,
+                needsSmartPairing: panel.needsSmartPairing,
+                remoteLight: panel.remoteLight,
                 suspectGroup: 0,
                 suspectHint: "",
                 ports: resolvedPorts
@@ -1031,15 +1164,27 @@ enum PhysicalTopologyEngine {
                     if port.endpointKey == ep.endpointKey {
                         hasDetected = true
                         port.detected = true
+                        if !port.confirmed,
+                           !ep.descriptor.isBuiltin,
+                           isGenericPortLabel(port.label),
+                           let precise = precisePortSpec(forAnchoredVcp60: ep.descriptor.anchoredVcp60) {
+                            port.kind = precise.kind
+                            port.label = precise.label
+                        }
                     }
                     workingPorts.append(port)
                 }
             }
             if !hasDetected {
-                let kind = ep.descriptor.isBuiltin ? "other" : (ep.transport ?? "other")
+                let precise = ep.descriptor.isBuiltin
+                    ? nil
+                    : precisePortSpec(forAnchoredVcp60: ep.descriptor.anchoredVcp60)
+                let kind = ep.descriptor.isBuiltin ? "other" : (precise?.kind ?? (ep.transport ?? "other"))
                 let defaultLabel: String
                 if ep.descriptor.isBuiltin {
                     defaultLabel = "内置"
+                } else if let precise {
+                    defaultLabel = precise.label
                 } else if kind == "dp" || kind == "hdmi" || kind == "usbc" {
                     defaultLabel = PhysicalPortEntry.defaultLabel(forKind: kind)
                 } else {
@@ -1113,6 +1258,9 @@ enum PhysicalTopologyEngine {
                 off: panel.off,
                 offline: panel.offline,
                 activeOnLocal: panel.activeOnLocal,
+                hardwareSwitchKind: panel.hardwareSwitchKind,
+                needsSmartPairing: panel.needsSmartPairing,
+                remoteLight: panel.remoteLight,
                 suspectGroup: suspect?.group ?? 0,
                 suspectHint: PhysicalPortEntry.truncate(suspect?.hint ?? "", maxCodePoints: 64),
                 ports: resolvedPorts
@@ -1898,27 +2046,173 @@ enum PhysicalTopologyEngine {
         }
     }
 
-    // MARK: - Anti-Headless Activation Decision & Atomic Rollback Helpers (Pure Core)
+    // MARK: - Signal Switch Guard, DDC Relay Gating, OS Soft-Disconnect & Brightness Routing Helpers (Pure Core)
 
-    /// 结合真实硬件切源结果与单屏防全黑保护判定最终 `activatePort` 结果：
-    /// - 若已成功下发真实硬件切源（Tier 1 BLE/ADB 或 Tier 2 DDC/Relay）：即使 OS 软断开被防全黑跳过，仍视为 `.applied` 不回滚；
-    /// - 若无硬件切源且本机发起的 OS 软断开命中防全黑保护：返回 `.protected`，触发回滚；
-    /// - 其余情况（含对端发起且无硬件切源仅靠 OS 软断开的降级场景）：返回 `.applied`。
+    /// 信号源切换永不因单屏防全黑保护返回 `.protected` 或构造回滚配置：
+    /// 当切源导致本机最后 1 块活跃物理屏需断开时，由底层静默跳过 0-屏 OS API，activePortId 与音频归属照常转移。
     static func evaluateActivationOutcome(
         hardwareSwitched: Bool,
         blockedByAntiHeadless: Bool,
         isLocalInitiated: Bool
     ) -> PhysicalTopologyActivateOutcome {
-        if hardwareSwitched {
-            return .applied
-        }
-        if blockedByAntiHeadless && isLocalInitiated {
-            return .protected
-        }
+        _ = hardwareSwitched
+        _ = blockedByAntiHeadless
+        _ = isLocalInitiated
         return .applied
     }
 
-    /// 若新 `activePortId` 已提交后命中防全黑保护，构造以递增 revision 回滚到 `previous` 内容的新配置，
+    /// 绝对红线：OS 软断开（`disable`）仅在确实具备并执行了硬件切源时才允许触发。
+    /// - `manualMarkOnly == true`（`value == 2` 纯手动校正归属）：严禁软断开；
+    /// - `hardwareSwitched == true`（本机已完成 Tier 1 / Tier 2 硬件切源）：允许软断开（仍遵守 0-屏静默跳过）；
+    /// - `!isLocalInitiated` 且该合并屏具备 Tier 1 / Tier 2 硬件切源能力（`hardwareSwitchKind != .none`）：允许软断开；
+    /// - 其余情况（`hardwareSwitched == false`）：100% 禁止软断开！
+    static func shouldAllowOsSoftDisconnect(
+        hardwareSwitched: Bool,
+        isLocalInitiated: Bool,
+        hardwareSwitchKind: HardwareSwitchKind,
+        manualMarkOnly: Bool = false
+    ) -> Bool {
+        if manualMarkOnly {
+            return false
+        }
+        if hardwareSwitched {
+            return true
+        }
+        return !isLocalInitiated && hardwareSwitchKind != .none
+    }
+
+    /// 发送 `0x12 DdcRelayRequest` 前的严格双向能力门控：
+    /// 必须对端在线、双方端点均非智能显示器（`!isSmartMonitor`）且对端明确声明 `supportsDdcInput == true`。
+    static func canSendDdcRelayRequest(
+        localIsSmartMonitor: Bool,
+        peerDisplay: PeerDisplayDescriptor?,
+        peerOnline: Bool
+    ) -> Bool {
+        guard peerOnline, !localIsSmartMonitor, let peerDisplay else {
+            return false
+        }
+        return !peerDisplay.isSmartMonitor && peerDisplay.supportsDdcInput
+    }
+
+    /// 屏幕电源按钮（`Op::Power(_, false)`）关闭保护判定：
+    /// - 多块活跃物理屏时始终允许关闭；
+    /// - 仅剩最后 1 块活跃物理屏时：单机离线（`!peerConnected`）保留防误触保护返回 `false`；互联在线且存在跨机屏/切源能力时不拦截。
+    static func canDisableSystemDisplayForPowerControl(
+        displayId: CGDirectDisplayID,
+        among displays: [SystemDisplayInfo],
+        peerConnected: Bool,
+        hasCrossHostDisplayOrSwitch: Bool = true
+    ) -> Bool {
+        if DisplayPowerPolicy.canDisable(displayId: displayId, among: displays) {
+            return true
+        }
+        guard displays.contains(where: { $0.id == displayId && $0.isActive }) else {
+            return false
+        }
+        return peerConnected && hasCrossHostDisplayOrSwitch
+    }
+
+    /// 亮度键 `.cursor` 模式纯路由决策（严格跟指针，绝不跨屏回退到其他在线显示器）。
+    enum CursorBrightnessRouteDecision: Equatable, Sendable {
+        case passThrough
+        case remoteKvmForward
+        case localSmart(UUID, displayId: CGDirectDisplayID)
+        case localExternal(displayId: CGDirectDisplayID)
+        case peerSmartRelay(groupId: String, peerDisplayKey: String, localDisplayId: CGDirectDisplayID, monitorName: String)
+    }
+
+    /// 根据当前 KVM 远程焦点状态、光标所在屏幕、本机控制器与物理拓扑归属，做出确定性亮度键路由决策。
+    /// - 跨机焦点（`isPooledRemoteFocus && peerConnected`）-> `.remoteKvmForward`（发 `0x16` 给对端）；
+    /// - 光标取不到或落在不可控屏 -> `.passThrough`（绝不回退到旁边另一块屏！）；
+    /// - 合并屏 `activeOnLocal == false` -> `.passThrough`（绝不误调归属对端的屏）；
+    /// - 合并屏 `activeOnLocal == true` 且本机无已配对在线智能屏控制器、但对端声明了该智能屏 -> `.peerSmartRelay`（发 `0x16(relayExecutionOnly: true)` 借道调背光，本机收 `0x17` 弹 HUD）。
+    static func routeCursorBrightnessKey(
+        isPooledRemoteFocus: Bool,
+        peerConnected: Bool,
+        cursorDisplayId: CGDirectDisplayID?,
+        displays: [SystemDisplayInfo],
+        localHostId: String,
+        smartBindings: [DisplayCursorResolver.MonitorBinding],
+        controllableExternalDisplayIds: Set<CGDirectDisplayID>,
+        shouldPassThroughBuiltinOrAppleNative: Bool,
+        resolvedTopology: ResolvedPhysicalTopology?,
+        peerTopology: PeerHostTopology?
+    ) -> CursorBrightnessRouteDecision {
+        if isPooledRemoteFocus && peerConnected {
+            return .remoteKvmForward
+        }
+        guard let displayId = cursorDisplayId else {
+            return .passThrough
+        }
+        if shouldPassThroughBuiltinOrAppleNative {
+            return .passThrough
+        }
+        let cursorDisplay = displays.first(where: { $0.id == displayId })
+
+        let matchedTopoMon: ResolvedPhysicalMonitor? = {
+            guard let cursorDisplay, let resolvedTopology else { return nil }
+            let key = cursorDisplay.stableSettingsKey
+            return resolvedTopology.monitors.first { mon in
+                if let localKey = mon.localDisplayKey,
+                   localKey.caseInsensitiveCompare(key) == .orderedSame {
+                    return true
+                }
+                let expectedEp = PhysicalTopologyConfig.endpointKey(hostId: localHostId, displayKey: key)
+                return mon.endpointKeys.contains { $0.caseInsensitiveCompare(expectedEp) == .orderedSame }
+            }
+        }()
+
+        if let mon = matchedTopoMon, mon.merged && !mon.activeOnLocal {
+            return .passThrough
+        }
+
+        switch DisplayCursorResolver.classifyScreen(
+            atDisplayId: displayId,
+            displays: displays,
+            monitors: smartBindings
+        ) {
+        case .builtin:
+            return .passThrough
+        case .smartMonitor(let id):
+            if smartBindings.contains(where: { $0.monitorId == id && $0.isOnline }) {
+                return .localSmart(id, displayId: displayId)
+            }
+        case .ordinaryExternal, .offlineOrUnboundSmartMonitor, .unknown:
+            break
+        }
+
+        // 若本机无已配对在线智能屏控制器，但该合并屏归属本机且对端已配对在线该智能屏 -> 借道对端 BLE/ADB 执行背光写入
+        if peerConnected,
+           let mon = matchedTopoMon,
+           mon.merged && mon.activeOnLocal,
+           let peerTopo = peerTopology {
+            let peerClaimedIds = Set((peerTopo.smartPortClaims ?? []).compactMap { Config.normalizeDeviceId($0.smartMonitorId) })
+            let peerEndpointKeys = mon.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+                .filter { $0.hostId != localHostId }
+            if let peerEp = peerEndpointKeys.first,
+               let peerDesc = peerTopo.displays.first(where: {
+                   $0.displayKey.caseInsensitiveCompare(peerEp.displayKey) == .orderedSame
+               }) {
+                let peerSmartId = Config.normalizeDeviceId(peerDesc.smartMonitorId)
+                let peerHasSmart = (peerSmartId != nil && (peerClaimedIds.contains(peerSmartId!) || mon.hardwareSwitchKind == .smart))
+                if peerHasSmart {
+                    return .peerSmartRelay(
+                        groupId: mon.groupId ?? mon.stableKey,
+                        peerDisplayKey: peerDesc.displayKey,
+                        localDisplayId: displayId,
+                        monitorName: mon.name
+                    )
+                }
+            }
+        }
+
+        if controllableExternalDisplayIds.contains(displayId) {
+            return .localExternal(displayId: displayId)
+        }
+        return .passThrough
+    }
+
+    /// 若新 `activePortId` 提交后 DDC 中继 `0x13` 返回失败或 3.0s 超时，构造以递增 revision 回滚到 `previous` 内容的新配置，
     /// 保证 LWW 严格胜出已发出的失败 revision 且 `lastReconciledTopologyRevision` 推进后不产生 `0x11` 乒乓循环。
     static func rollbackFailedActivation(
         previous: PhysicalTopologyConfig,

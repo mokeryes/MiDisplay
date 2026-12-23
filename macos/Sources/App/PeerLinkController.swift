@@ -48,6 +48,18 @@ final class PeerLinkController: ObservableObject {
 
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
+    /// 异步版 `DdcRelayRequest`（0x12）回调：允许在唤醒过渡期等待探测重试后再回传 `0x13`
+    var onIncomingDdcRelayRequestAsync: ((DdcRelayRequest, @escaping (DdcRelayAck) -> Void) -> Void)?
+    /// 收到对端 `DdcRelayAck`（0x13）时回调（用于释放挂起的异步软断开或失败回滚）
+    var onIncomingDdcRelayAck: ((DdcRelayAck) -> Void)?
+    /// 收到对端 `0x16 DisplayBrightnessStep` 时回调
+    var onIncomingDisplayBrightnessStep: ((PeerDisplayBrightnessStep) -> Void)?
+    /// 收到对端 `0x17 DisplayBrightnessHud` 时回调
+    var onIncomingDisplayBrightnessHud: ((PeerDisplayBrightnessHud) -> Void)?
+    /// 由 `AppState` 注入本机已配对且在线的智能显示器 ID 集合（用于准确判定 `hardwareSwitchKind`）
+    var pairedSmartMonitorIdsProvider: (() -> Set<String>)?
+    /// 由 `AppState` 注入本机已配对且在线的智能显示器绑定本地 displayKey 集合（覆盖仅 ADB 配对场景）
+    var pairedSmartLocalDisplayKeysProvider: (() -> Set<String>)?
     /// 由宿主注入：当前协同设置页是否处于前台可见状态（替代已退役的旧设置窗口标题检测）
     var isSynergyPageVisibleProvider: (() -> Bool)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
@@ -62,8 +74,8 @@ final class PeerLinkController: ObservableObject {
     var onIncomingCalibrationLayoutApplied: ((UnifiedWorkspaceLayout, Bool) -> Void)?
     /// 对端拓扑更新或连接状态变化时回调（供 `AppState` 立即复评被对端佐证暂缓的异机离线逃生阀）
     var onPeerTopologyOrLinkChanged: (() -> Void)?
-    /// 物理拓扑 `activePortId` 变更时回调（供 `AppState` 执行本机 OS 软重连 / 防全黑软断开闭环）
-    var onPhysicalTopologyActivePortChanged: ((PhysicalTopologyConfig, [PhysicalMergedGroup], String?, Bool) -> PhysicalTopologyActivateOutcome)?
+    /// 物理拓扑 `activePortId` 变更时回调（参数：nextConfig, prevConfig, changedGroups, targetStandaloneEndpointKey, isLocalInitiated, manualMarkOnly）
+    var onPhysicalTopologyActivePortChanged: ((PhysicalTopologyConfig, PhysicalTopologyConfig, [PhysicalMergedGroup], String?, Bool, Bool) -> PhysicalTopologyActivateOutcome)?
     /// 物理拓扑（本机/对端拓扑、合并组或活跃端口）变化后回调（供音频协调器动态归一、去活与 10s 路由承接）
     var onAudioPhysicalTopologyChanged: (() -> Void)?
     /// 控制链路诊断快照变化时回调（供 `SoftKvmController` 更新全自动三档回报率输入）
@@ -682,6 +694,7 @@ final class PeerLinkController: ObservableObject {
         externalControllers: [ExternalDisplayController],
         smartMonitorBindings: [PeerSmartMonitorBinding] = [],
         smartPortClaims: [PeerSmartPortClaim] = [],
+        builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:],
         fromOsDisplayChange: Bool = false
     ) {
         lastSystemDisplaysSnapshot = systemDisplays
@@ -730,7 +743,28 @@ final class PeerLinkController: ObservableObject {
             let pixelH = pixelSize.height
             let scale = boundsW > 0 ? max(1.0, (Double(pixelW) / boundsW * 100.0).rounded() / 100.0) : (cached?.scaleFactor ?? 1.0)
             let supportsDdc = ext.map { $0.backendKind == .ddc && $0.capabilities.supportsInputSwitch } ?? (cached?.supportsDdcInput ?? false)
-            let anchoredCode = ext?.anchoredLocalInputCode ?? (cached?.anchoredVcp60 ?? 0)
+            let persistedAnchoredCode: UInt16? = {
+                if let c = ext?.settings.lastAnchoredLocalInputCode, c != 0 { return c }
+                if let c = ext?.anchoredLocalInputCode, c != 0 { return c }
+                if display.isPhysicalExternal && !display.isSmartMonitor,
+                   let c = DdcSettingsStore.shared.settings(for: display).lastAnchoredLocalInputCode, c != 0 {
+                    return c
+                }
+                return nil
+            }()
+            let anchoredCode = persistedAnchoredCode ?? (cached?.anchoredVcp60 ?? 0)
+            let brightnessPercent: Int? = {
+                if display.isBuiltin {
+                    return display.isActive ? builtinBrightnessByDisplayId[display.id] : nil
+                }
+                if let binding, binding.isOnline, let pct = binding.brightnessPercent {
+                    return pct
+                }
+                if let ext, ext.hasProbedOnce && display.isActive {
+                    return min(100, max(0, Int(ext.brightness.rounded())))
+                }
+                return nil
+            }()
             let isVisiblyActive = display.isActive && !(binding?.isVisiblyOnOtherHost ?? false)
             let pnpId = !display.pnpHardwareId.isEmpty ? display.pnpHardwareId : (cached?.pnpId ?? "")
             let serial = display.serialNumber != 0 ? display.serialNumber : (cached?.serialNumber ?? 0)
@@ -770,7 +804,8 @@ final class PeerLinkController: ObservableObject {
                 manufactureWeek: mfgWeek,
                 manufactureYear: mfgYear,
                 transportFamily: transport,
-                refreshRateHz: refreshRateHz
+                refreshRateHz: refreshRateHz,
+                brightnessPercent: brightnessPercent
             )
             if display.isActive {
                 cachedLocalDisplayMetadata[display.stableSettingsKey] = descriptor
@@ -949,6 +984,13 @@ final class PeerLinkController: ObservableObject {
     }
 
     func resolvedPhysicalTopology(activeLocalPhysicalCount: Int) -> ResolvedPhysicalTopology {
+        var pairedSmartIds = pairedSmartMonitorIdsProvider?() ?? []
+        for binding in lastSmartMonitorBindingsSnapshot where binding.isOnline {
+            if let sid = binding.smartMonitorId {
+                pairedSmartIds.insert(sid)
+            }
+        }
+        let pairedLocalDisplayKeys = pairedSmartLocalDisplayKeysProvider?() ?? []
         let resolved = PhysicalTopologyEngine.resolve(
             localTopology: localTopology,
             peerTopology: peerTopology,
@@ -959,7 +1001,9 @@ final class PeerLinkController: ObservableObject {
             peerOs: peerTopology?.os ?? pairedPeer?.peerOs,
             peerOnline: isConnected,
             config: physicalTopology,
-            activeLocalPhysicalCount: activeLocalPhysicalCount
+            activeLocalPhysicalCount: activeLocalPhysicalCount,
+            pairedSmartMonitorIds: pairedSmartIds,
+            pairedSmartLocalDisplayKeys: pairedLocalDisplayKeys
         )
         if lastMergedPhysicalGroupId != nil {
             lastMergedPhysicalGroupId = PhysicalTopologyEngine.resolveUndoMergeGroupId(
@@ -1181,11 +1225,16 @@ final class PeerLinkController: ObservableObject {
     func activatePhysicalTopologyPort(
         monitorKey: String,
         portId: String,
-        activeLocalPhysicalCount: Int
+        activeLocalPhysicalCount: Int,
+        manualMarkOnly: Bool = false
     ) -> PhysicalTopologyActivateOutcome {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
         let prevConfig = physicalTopology
-        let prevReconciledRevision = lastReconciledTopologyRevision
+        if !manualMarkOnly,
+           let targetMonitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+           targetMonitor.hardwareSwitchKind == .none {
+            return .switchUnavailable(needsSmartPairing: targetMonitor.needsSmartPairing)
+        }
         guard let result = PhysicalTopologyEngine.activatePort(
             monitorKey: monitorKey,
             portId: portId,
@@ -1198,29 +1247,23 @@ final class PeerLinkController: ObservableObject {
         }
 
         let groups = result.materializedGroup.map { [$0] } ?? []
-        suppressAudioTopologyCallbackDuringActivation = true
-        physicalTopology = result.config
-        let outcome = onPhysicalTopologyActivePortChanged?(
-            result.config,
-            groups,
-            result.targetStandaloneEndpointKey,
-            true
-        ) ?? .applied
-        suppressAudioTopologyCallbackDuringActivation = false
-
-        if outcome == .protected {
-            physicalTopology = prevConfig
-            lastReconciledTopologyRevision = prevReconciledRevision
-            AppLogger.shared.warning(
-                "PeerLink 物理拓扑切源命中防全黑保护且无硬件切源，已原子回滚至原活跃端口 (monitor=\(monitorKey), port=\(portId), keptRev=\(prevConfig.revision))",
-                category: .peer
-            )
-            return .protected
-        }
-
+        // 先提交并广播 0x11 SharedLayoutSync 唤醒对端、更新统一布局与音频归属，再执行硬件切源与 0x12 DDC 中继
         lastReconciledTopologyRevision = result.config.revision
         commitPhysicalTopology(result.config, broadcastToPeer: true)
+        let outcome = onPhysicalTopologyActivePortChanged?(
+            result.config,
+            prevConfig,
+            groups,
+            result.targetStandaloneEndpointKey,
+            true,
+            manualMarkOnly
+        ) ?? .applied
         return outcome
+    }
+
+    func commitRollbackPhysicalTopology(_ rolledBack: PhysicalTopologyConfig) {
+        lastReconciledTopologyRevision = rolledBack.revision
+        commitPhysicalTopology(rolledBack, broadcastToPeer: true)
     }
 
     func noteManualLocalDisplayPowerChanged(displayKey: String, enabled: Bool) {
@@ -1316,22 +1359,22 @@ final class PeerLinkController: ObservableObject {
         return ok ? compensations : nil
     }
 
-    // MARK: - 双向 DDC 接力请求
+    // MARK: - 双向 DDC 接力请求与跨机亮度协同（0x12/0x13 & 0x16/0x17）
 
-    @discardableResult
-    func requestPeerDdcSwitch(
+    func sendPeerDdcRelayRequest(
         pnpId: String,
         serialNumber: UInt32,
         targetDisplayKey: String = "",
         targetInputCode: UInt16,
         displayLabel: String
-    ) -> Bool {
+    ) -> String? {
         guard isConnected else {
             showRelayNotice("对端未连接", isError: true)
-            return false
+            return nil
         }
+        let reqId = UUID().uuidString
         let req = DdcRelayRequest(
-            requestId: UUID().uuidString,
+            requestId: reqId,
             pnpId: pnpId,
             serialNumber: serialNumber,
             targetDisplayKey: targetDisplayKey,
@@ -1342,29 +1385,63 @@ final class PeerLinkController: ObservableObject {
         if sent {
             let peerName = pairedPeer?.peerHostName ?? "对端"
             AppLogger.shared.info(
-                "PeerLink 已向 \(peerName) 发送 DDC 切源接力: \(displayLabel) (\(pnpId)) -> 0x\(String(format: "%02X", targetInputCode))",
+                "PeerLink 已向 \(peerName) 发送 DDC 切源接力: \(displayLabel) (\(pnpId)) -> 0x\(String(format: "%02X", targetInputCode)) (reqId=\(reqId))",
                 category: .peer
             )
             showRelayNotice("已请求 \(peerName) 切换「\(displayLabel)」…", isError: false)
+            return reqId
         } else {
             showRelayNotice("发送切换指令失败", isError: true)
+            return nil
         }
-        return sent
     }
 
     @discardableResult
-    func pullBackMonitorToLocal(_ match: PeerMatchedDdcMonitor) -> Bool {
+    func requestPeerDdcSwitch(
+        pnpId: String,
+        serialNumber: UInt32,
+        targetDisplayKey: String = "",
+        targetInputCode: UInt16,
+        displayLabel: String
+    ) -> Bool {
+        sendPeerDdcRelayRequest(
+            pnpId: pnpId,
+            serialNumber: serialNumber,
+            targetDisplayKey: targetDisplayKey,
+            targetInputCode: targetInputCode,
+            displayLabel: displayLabel
+        ) != nil
+    }
+
+    func pullBackMonitorToLocalWithRequestId(_ match: PeerMatchedDdcMonitor) -> String? {
         guard let localCode = match.local.anchoredLocalVcp60, localCode != 0 else {
             showRelayNotice("未记录「\(match.local.displayName)」的本机输入口", isError: true)
-            return false
+            return nil
         }
-        return requestPeerDdcSwitch(
+        return sendPeerDdcRelayRequest(
             pnpId: match.local.pnpId,
             serialNumber: match.local.serialNumber,
             targetDisplayKey: match.peerDisplay.displayKey,
             targetInputCode: localCode,
             displayLabel: match.local.displayName
         )
+    }
+
+    @discardableResult
+    func pullBackMonitorToLocal(_ match: PeerMatchedDdcMonitor) -> Bool {
+        pullBackMonitorToLocalWithRequestId(match) != nil
+    }
+
+    @discardableResult
+    func sendDisplayBrightnessStep(_ step: PeerDisplayBrightnessStep) -> Bool {
+        guard isConnected else { return false }
+        return connection.sendControlJSON(msgType: .displayBrightnessStep, value: step)
+    }
+
+    @discardableResult
+    func sendDisplayBrightnessHud(_ hud: PeerDisplayBrightnessHud) -> Bool {
+        guard isConnected else { return false }
+        return connection.sendControlJSON(msgType: .displayBrightnessHud, value: hud)
     }
 
     // MARK: - 内部回调接线
@@ -1515,6 +1592,20 @@ final class PeerLinkController: ObservableObject {
             guard let decoded = try? CalibrationCursorSyncPayload.decode(payload) else { return }
             Task { @MainActor [weak self] in
                 self?.onIncomingCalibrationCursorSync?(decoded)
+            }
+        }
+
+        connection.registerControlHandler(for: .displayBrightnessStep) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(PeerDisplayBrightnessStep.self, from: payload) else { return }
+            Task { @MainActor [weak self] in
+                self?.onIncomingDisplayBrightnessStep?(decoded)
+            }
+        }
+
+        connection.registerControlHandler(for: .displayBrightnessHud) { [weak self] _, payload in
+            guard let decoded = try? JSONDecoder().decode(PeerDisplayBrightnessHud.self, from: payload) else { return }
+            Task { @MainActor [weak self] in
+                self?.onIncomingDisplayBrightnessHud?(decoded)
             }
         }
 
@@ -2536,6 +2627,7 @@ final class PeerLinkController: ObservableObject {
         var physicalTopologyAccepted = false
         var shouldEchoNewerLocalPhysicalTopology = false
         var pendingChangedActiveGroups: [PhysicalMergedGroup] = []
+        let prevPhysicalTopology = physicalTopology
         if let incomingTopo = remote.physicalTopology, !incomingTopo.isDefaultEmpty {
             if PhysicalTopologyConfig.shouldAccept(incoming: incomingTopo, over: physicalTopology) {
                 let prevTopo = physicalTopology
@@ -2633,8 +2725,10 @@ final class PeerLinkController: ObservableObject {
         if !pendingChangedActiveGroups.isEmpty {
             _ = onPhysicalTopologyActivePortChanged?(
                 physicalTopology,
+                prevPhysicalTopology,
                 pendingChangedActiveGroups,
                 nil,
+                false,
                 false
             )
         }
@@ -2644,6 +2738,14 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) {
+        if let asyncHandler = onIncomingDdcRelayRequestAsync {
+            asyncHandler(request) { [weak self] ack in
+                Task { @MainActor [weak self] in
+                    _ = self?.connection.sendControlJSON(msgType: .ddcRelayAck, value: ack)
+                }
+            }
+            return
+        }
         let ack: DdcRelayAck
         if let handler = onIncomingDdcRelayRequest {
             ack = handler(request)
@@ -2654,6 +2756,7 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleIncomingDdcRelayAck(_ ack: DdcRelayAck) {
+        onIncomingDdcRelayAck?(ack)
         if ack.ok {
             showRelayNotice("已完成信号源切换", isError: false)
         } else {
