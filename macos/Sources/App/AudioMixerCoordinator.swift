@@ -365,6 +365,10 @@ final class AudioMixerCoordinator: ObservableObject {
     // 50ms Trailing Coalesce throttling
     private var pendingThrottleWorkItems: [String: DispatchWorkItem] = [:]
     private var pendingThrottleMutations: [String: AudioTileMutationPacket] = [:]
+    private var pendingBluetoothMuteDebounce: [String: (token: UInt64, workItem: DispatchWorkItem)] = [:]
+    private var nextBtDebounceToken: UInt64 = 0
+    private var lastWasDirectHardwareBypass: Bool = true
+    private var lastManagedActiveOsHardwareGlobalIds: Set<String> = []
     private let localMicHwLogBox = SerialLocalMicHwLogBox()
     private var lastLocalMicHwAppliedState: (uid: String, hwMuted: Bool)?
     private var wasWantingLocalMicCapture: Bool = false
@@ -389,10 +393,14 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private var lastSentSubscriptionToPeer: AudioStreamSubscriptionPacket?
+    private var lastWantRemoteSystemAudio: Bool = false
     private var lastSentLocalCatalogSnapshot: LocalCatalogSyncSnapshot?
     private var lastLoggedRoutingSummary: String?
     private var lastLoggedDisplaySpeakerTopoDiagSummary: String?
     private var subscriptionLogDedup = AudioSubscriptionLogDeduplicator()
+    private var mediaProbeKeepaliveTimer: DispatchSourceTimer?
+    private var pendingZeroRxProbeRetryWorkItem: DispatchWorkItem?
+    private var lastZeroRxProbeRetryUptime: TimeInterval = 0
     private var telemetryHeartbeatTimer: DispatchSourceTimer?
     private var lastTelemetryHeartbeatSnapshot: AudioTelemetryHeartbeatSnapshot?
     private var diagTimer: Timer?
@@ -596,6 +604,12 @@ final class AudioMixerCoordinator: ObservableObject {
 
     deinit {
         calibrationPollTimer?.invalidate()
+        mediaProbeKeepaliveTimer?.setEventHandler {}
+        mediaProbeKeepaliveTimer?.cancel()
+        pendingZeroRxProbeRetryWorkItem?.cancel()
+        for entry in pendingBluetoothMuteDebounce.values {
+            entry.workItem.cancel()
+        }
         telemetryHeartbeatTimer?.setEventHandler {}
         telemetryHeartbeatTimer?.cancel()
         backoffRetryTimer?.setEventHandler {}
@@ -682,6 +696,13 @@ final class AudioMixerCoordinator: ObservableObject {
         calibrationStartedAt = nil
         calibratingOutputGlobalId = nil
         calibrationStatus = "idle"
+        cancelMediaProbeKeepaliveTimer()
+        cancelPendingZeroRxProbeRetry()
+        lastZeroRxProbeRetryUptime = 0
+        lastWantRemoteSystemAudio = false
+        cancelAllBluetoothMuteDebounces()
+        lastWasDirectHardwareBypass = true
+        lastManagedActiveOsHardwareGlobalIds.removeAll()
         cancelTelemetryHeartbeatTimer()
         lastTelemetryHeartbeatSnapshot = nil
         lastLoggedRoutingSummary = nil
@@ -1366,6 +1387,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
     func previewOutputVolume(globalId: String, volume: Int) {
         beginOutputDrag()
+        cancelBluetoothMuteDebounce(forGlobalId: globalId)
         var didResetBackoff = false
         if volume > 0 {
             didResetBackoff = resetOutputBackoffIfNeeded(forGlobalId: globalId)
@@ -2448,6 +2470,9 @@ final class AudioMixerCoordinator: ObservableObject {
             degradedOutputGlobalIds.remove(gid)
         }
         knownOnlineLocalOutputUids = currentOnlineOutputUids
+        for uid in Array(pendingBluetoothMuteDebounce.keys) where !currentOnlineOutputUids.contains(uid) {
+            cancelBluetoothMuteDebounce(forUid: uid)
+        }
 
         let currentOnlineMicUids = Set(builtMics.filter(\.isOnline).map(\.platformUid))
         let newlyOnlineMicUids = currentOnlineMicUids.subtracting(knownOnlineLocalMicUids)
@@ -2823,6 +2848,7 @@ final class AudioMixerCoordinator: ObservableObject {
         guard desc.hostId == localHostId else {
             return // Remote host applies its own hardware gain
         }
+        cancelBluetoothMuteDebounce(forUid: desc.platformUid)
 
         // 铁律：共享物理显示器转为非活跃端口时绝对禁止调用 BLE/ADB/DDC 或系统硬件静音/改音量
         let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
@@ -2857,10 +2883,17 @@ final class AudioMixerCoordinator: ObservableObject {
                 let uid = desc.platformUid
                 hardwareControlQueue.async {
                     if !effectiveHardwareMuted {
-                        _ = monitor.setHardwareVolume(deviceUid: uid, volumePercent: hwTarget)
-                        _ = monitor.setHardwareMute(deviceUid: uid, muted: false)
+                        _ = monitor.setHardwareVolumeAndMute(
+                            deviceUid: uid,
+                            volumePercent: hwTarget,
+                            muted: false
+                        )
                     } else if state.muted {
-                        _ = monitor.setHardwareMute(deviceUid: uid, muted: true)
+                        _ = monitor.setHardwareVolumeAndMute(
+                            deviceUid: uid,
+                            volumePercent: hwTarget,
+                            muted: true
+                        )
                     }
                 }
             }
@@ -3095,20 +3128,41 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // MARK: Bidirectional Hardware Sync (AirPods Stem / System Volume)
 
-    private func handleExternalHardwareVolumeChange(
-        deviceUid: String,
+    private func cancelBluetoothMuteDebounce(forUid deviceUid: String) {
+        if let entry = pendingBluetoothMuteDebounce.removeValue(forKey: deviceUid) {
+            entry.workItem.cancel()
+        }
+    }
+
+    private func cancelBluetoothMuteDebounce(forGlobalId globalId: String) {
+        if let desc = allEndpointsCatalog.first(where: { $0.globalId == globalId && !$0.isInput }) {
+            cancelBluetoothMuteDebounce(forUid: desc.platformUid)
+            return
+        }
+        let prefix = "\(localHostId)::"
+        if globalId.hasPrefix(prefix) {
+            cancelBluetoothMuteDebounce(forUid: String(globalId.dropFirst(prefix.count)))
+        }
+    }
+
+    private func cancelAllBluetoothMuteDebounces() {
+        for entry in pendingBluetoothMuteDebounce.values {
+            entry.workItem.cancel()
+        }
+        pendingBluetoothMuteDebounce.removeAll()
+    }
+
+    private func applyObservedExternalOutputHardwareState(
+        globalId: String,
         volumePercent: Int,
         isMuted: Bool
     ) {
-        let globalId = AudioEndpointDescriptor.makeGlobalId(hostId: localHostId, platformUid: deviceUid)
-        guard allEndpointsCatalog.contains(where: { $0.globalId == globalId && !$0.isInput }) else {
-            return
-        }
         let stamp = nextStamp()
         let existing = mixerState.outputDevices[globalId]
+        let clampedVol = max(0, min(100, volumePercent))
         let updated = VolumeMuteState(
-            volume: volumePercent,
-            preMuteVolume: volumePercent > 0 ? volumePercent : (existing?.preMuteVolume ?? AudioMixerStateReducer.outputDefaultVolume),
+            volume: clampedVol,
+            preMuteVolume: clampedVol > 0 ? clampedVol : (existing?.preMuteVolume ?? AudioMixerStateReducer.outputDefaultVolume),
             muted: isMuted,
             stamp: stamp
         )
@@ -3118,9 +3172,102 @@ final class AudioMixerCoordinator: ObservableObject {
         sendTileMutationImmediately(entityKind: "output", entityId: globalId, state: updated)
     }
 
+    private func handleExternalHardwareVolumeChange(
+        deviceUid: String,
+        volumePercent: Int,
+        isMuted: Bool
+    ) {
+        let globalId = AudioEndpointDescriptor.makeGlobalId(hostId: localHostId, platformUid: deviceUid)
+        guard allEndpointsCatalog.contains(where: { $0.globalId == globalId && !$0.isInput }) else {
+            return
+        }
+        let clampedVol = max(0, min(100, volumePercent))
+        let existing = mixerState.outputDevices[globalId]
+        let isBluetooth = localEndpointsRaw.first(where: { $0.deviceUid == deviceUid && $0.isOutput })?.transport == .bluetooth
+        let isBypassDefaultActive = isDirectHardwareBypass
+            && audioOutputMonitor.cachedDefaultOutputDeviceUid == deviceUid
+            && (existing?.muted == false)
+        let isActivelyPlaying = !effectiveRoutedHosts(for: globalId).isEmpty
+            && (isBypassDefaultActive || localOutputSinks[globalId] != nil || inFlightSinkStartsByGlobalId[globalId] != nil)
+
+        let decision = BluetoothHardwareMuteDebouncePolicy.evaluate(
+            existingVolume: existing?.volume,
+            existingMuted: existing?.muted,
+            observedVolume: clampedVol,
+            observedMuted: isMuted,
+            isBluetooth: isBluetooth,
+            isActivelyPlaying: isActivelyPlaying
+        )
+
+        switch decision {
+        case .ignoreNoChange:
+            if !isMuted {
+                cancelBluetoothMuteDebounce(forUid: deviceUid)
+            }
+            return
+
+        case .applyImmediately(let cancelPending):
+            if cancelPending {
+                cancelBluetoothMuteDebounce(forUid: deviceUid)
+            }
+            applyObservedExternalOutputHardwareState(
+                globalId: globalId,
+                volumePercent: clampedVol,
+                isMuted: isMuted
+            )
+
+        case .debounceBluetoothTransientMute(let delayMs):
+            cancelBluetoothMuteDebounce(forUid: deviceUid)
+            nextBtDebounceToken &+= 1
+            let token = nextBtDebounceToken
+            let monitor = audioOutputMonitor
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.pendingBluetoothMuteDebounce[deviceUid]?.token == token else {
+                    return
+                }
+                self.hardwareControlQueue.async { [weak self] in
+                    let rechecked = monitor.readCurrentHardwareOutputVolumeAndMute(deviceUid: deviceUid)
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.pendingBluetoothMuteDebounce[deviceUid]?.token == token else {
+                            return
+                        }
+                        self.pendingBluetoothMuteDebounce.removeValue(forKey: deviceUid)
+                        guard self.allEndpointsCatalog.contains(where: { $0.globalId == globalId && !$0.isInput && $0.isOnline }),
+                              let rechecked else {
+                            return
+                        }
+                        if rechecked.isMuted {
+                            self.applyObservedExternalOutputHardwareState(
+                                globalId: globalId,
+                                volumePercent: rechecked.volumePercent,
+                                isMuted: true
+                            )
+                        } else {
+                            AudioDiagnosticsLog.info(
+                                "suppressed transient bluetooth hardware mute glitch uid=\(deviceUid) recheckedVol=\(rechecked.volumePercent) recheckedMuted=false"
+                            )
+                            if self.mixerState.outputDevices[globalId]?.volume != rechecked.volumePercent {
+                                self.applyObservedExternalOutputHardwareState(
+                                    globalId: globalId,
+                                    volumePercent: rechecked.volumePercent,
+                                    isMuted: false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            pendingBluetoothMuteDebounce[deviceUid] = (token: token, workItem: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+        }
+    }
+
     // MARK: Anti-Embarrassment Headphone Disconnect Hard Guard (§4.4)
 
     private func handleLocalHeadphoneDisconnected(deviceUid: String, displayName: String) {
+        cancelBluetoothMuteDebounce(forUid: deviceUid)
         let globalId = AudioEndpointDescriptor.makeGlobalId(hostId: localHostId, platformUid: deviceUid)
 
         // 1. Immediately detach bound AUHAL sink off MainActor and stop asynchronously on its per-device HAL queue
@@ -3322,6 +3469,29 @@ final class AudioMixerCoordinator: ObservableObject {
             publishViewState()
         }
 
+        // 解静音兜底闭环：无论处于 ManagedMixerGraph 还是 DirectHardwareBypass，只要本机
+        // osEndpointHardware 输出属于健康活跃输出（已严格满足 !muted && !R(O).isEmpty && !degraded），
+        // 当管线模式切换或新进入活跃集合时统一执行一次原子解静音 + 音量同步，
+        // 根绝 UI 活跃但 CoreAudio HAL 锁死 Mute=1 的分裂态（含瞬态降级恢复直入 Bypass 路径）。
+        let currentActiveOsHardwareGlobalIds = Set(
+            healthyActiveLocalOutputs
+                .filter { $0.gainMode == .osEndpointHardware }
+                .map(\.globalId)
+        )
+        let pipelineModeChanged = (lastWasDirectHardwareBypass != bypass)
+        let newlyActiveOsHardwareIds = pipelineModeChanged
+            ? currentActiveOsHardwareGlobalIds
+            : currentActiveOsHardwareGlobalIds.subtracting(lastManagedActiveOsHardwareGlobalIds)
+        lastWasDirectHardwareBypass = bypass
+        lastManagedActiveOsHardwareGlobalIds = currentActiveOsHardwareGlobalIds
+        for gid in newlyActiveOsHardwareIds {
+            if let st = mixerState.outputDevices[gid],
+               !st.muted,
+               !effectiveRoutedHosts(for: gid).isEmpty {
+                applyOutputGainAndMute(globalId: gid, state: st)
+            }
+        }
+
         var sinksToStop: [CoreAudioDirectedOutputSink] = []
         var desiredSinksToStart: [DesiredSinkSpec] = []
         let wantProcessTap: Bool
@@ -3441,13 +3611,18 @@ final class AudioMixerCoordinator: ObservableObject {
 
         if let rt = rustRuntime {
             let isWifi = !(peerLink?.isWiredLink ?? true)
+            let peerMaxActiveHwLatencyUs: UInt32 = peerSubscriptionByHostId.reduce(UInt32(0)) { currentMax, entry in
+                guard onlineHostIds.contains(entry.key) else { return currentMax }
+                return max(currentMax, entry.value.maxActiveHwLatencyUs ?? 0)
+            }
             let syncEval = AudioSyncGroupPolicy.evaluate(
                 state: mixerState,
                 activeOutputs: activeAllOutputs,
                 onlineHostIds: onlineHostIds,
                 localHostId: hostId,
                 hasRemoteSubscription: hasRemoteSubscribersToLocalSystemAudio || wantRemoteSystemAudio,
-                isWifi: isWifi
+                isWifi: isWifi,
+                peerMaxActiveHwLatencyUs: peerMaxActiveHwLatencyUs
             )
             try? rt.setSyncGroup(
                 activeOutputCount: syncEval.maxOutputsPerSource,
@@ -3966,7 +4141,16 @@ final class AudioMixerCoordinator: ObservableObject {
                             sink.onLatencyChanged = { [weak self] _, measurement in
                                 try? rt.updateEndpointLatency(slot: boundSlot, hwLatencyUs: measurement.totalLatencyUs)
                                 Task { @MainActor [weak self] in
-                                    self?.probedHwLatencyUsByGlobalId[spec.globalId] = measurement.totalLatencyUs
+                                    guard let self else { return }
+                                    self.probedHwLatencyUsByGlobalId[spec.globalId] = measurement.totalLatencyUs
+                                    if self.peerLink?.isConnected == true
+                                        && (self.lastWantRemoteSystemAudio
+                                            || self.lastSentSubscriptionToPeer?.wantSystemAudio == true
+                                            || self.lastSentSubscriptionToPeer?.wantActiveMic == true) {
+                                        self.sendStreamSubscriptionIfNeeded(
+                                            wantRemoteSystemAudio: self.lastWantRemoteSystemAudio
+                                        )
+                                    }
                                 }
                             }
                         } else if spec.wantsLocalSlot {
@@ -4125,14 +4309,31 @@ final class AudioMixerCoordinator: ObservableObject {
         applyDigitalGainsToLocalSinks()
         syncPumpBoxSnapshot()
 
+        let activeDesc = allEndpointsCatalog.first(where: { $0.globalId == spec.globalId && !$0.isInput })
+        let activeState = mixerState.outputDevices[spec.globalId]
+        let hasActiveRoutes = !effectiveRoutedHosts(for: spec.globalId).isEmpty
+
         if wasDegraded {
             AudioDiagnosticsLog.info("transient degraded output auto-recovered globalId=\(spec.globalId) deviceID=\(spec.deviceId) uid=\(spec.deviceUid)")
-            if let st = mixerState.outputDevices[spec.globalId], !st.muted {
+            if let st = activeState, !st.muted, hasActiveRoutes {
                 applyOutputGainAndMute(globalId: spec.globalId, state: st)
             }
             publishViewState()
             reconcileAudioPipeline()
         } else {
+            if let desc = activeDesc,
+               desc.gainMode == .osEndpointHardware,
+               let st = activeState,
+               !st.muted,
+               hasActiveRoutes {
+                applyOutputGainAndMute(globalId: spec.globalId, state: st)
+            }
+            if peerLink?.isConnected == true
+                && (lastWantRemoteSystemAudio
+                    || lastSentSubscriptionToPeer?.wantSystemAudio == true
+                    || lastSentSubscriptionToPeer?.wantActiveMic == true) {
+                sendStreamSubscriptionIfNeeded(wantRemoteSystemAudio: lastWantRemoteSystemAudio)
+            }
             scheduleBackoffRetryTimerIfNeeded(for: lastTrackedBackoffKeys)
         }
     }
@@ -4822,12 +5023,71 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // MARK: Peer Control Protocol (0x40..0x46)
 
+    private func scheduleMediaProbeBurst(toHostId hostId: String, reason: String) {
+        guard peerLink?.isConnected == true, !hostId.isEmpty else { return }
+        if let ip = peerLink?.connectedPeerUdpTarget, !ip.isEmpty {
+            let port = peerUdpPortByHostId[hostId] ?? AudioUdpMediaEngine.defaultPort
+            udpEngine.updatePeerUdpEndpoint(hostId: hostId, ip: ip, port: port)
+        }
+        let sentNow = udpEngine.sendMediaProbe(toHostId: hostId)
+        if sentNow {
+            AudioDiagnosticsLog.info("udp media probe burst[0ms] peer=\(hostId) reason=\(reason)")
+        }
+        let targetGen = peerSessionGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
+            guard let self,
+                  self.peerSessionGeneration == targetGen,
+                  self.peerLink?.isConnected == true,
+                  self.peerLink?.connectedPeerHostId == hostId else {
+                return
+            }
+            _ = self.udpEngine.sendMediaProbe(toHostId: hostId)
+        }
+    }
+
+    private func cancelPendingZeroRxProbeRetry() {
+        pendingZeroRxProbeRetryWorkItem?.cancel()
+        pendingZeroRxProbeRetryWorkItem = nil
+    }
+
+    private func startMediaProbeKeepaliveTimerIfNeeded() {
+        guard mediaProbeKeepaliveTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .seconds(15), repeating: .seconds(15), leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.peerLink?.isConnected == true else { return }
+                _ = self.udpEngine.sendMediaProbesToAllSecurePeers()
+            }
+        }
+        mediaProbeKeepaliveTimer = timer
+        timer.resume()
+    }
+
+    private func cancelMediaProbeKeepaliveTimer() {
+        mediaProbeKeepaliveTimer?.setEventHandler {}
+        mediaProbeKeepaliveTimer?.cancel()
+        mediaProbeKeepaliveTimer = nil
+    }
+
     private func refreshPeerMediaKeys() {
+        let peerIp = peerLink?.connectedPeerUdpTarget
         for (id, short) in peerShortIdByHostId {
             guard let key = peerSessionKeyByHostId[id], let publicHex = peerMediaPublicHex[id] else { continue }
+            let port = peerUdpPortByHostId[id] ?? AudioUdpMediaEngine.defaultPort
+            if let ip = peerIp, !ip.isEmpty {
+                udpEngine.updatePeerUdpEndpoint(hostId: id, ip: ip, port: port)
+            }
             let session = AudioUdpPeerSession(hostId: id, hostShortId: short, sessionKey: key,
                                               isWiredLink: peerLink?.isWiredLink ?? true)
-            try? udpEngine.registerPeerSession(session, secureLocalKey: localSessionKey, peerPublicHex: publicHex, syncClock: mediaClockPeers.contains(id))
+            try? udpEngine.registerPeerSession(
+                session,
+                secureLocalKey: localSessionKey,
+                peerPublicHex: publicHex,
+                syncClock: mediaClockPeers.contains(id),
+                peerIp: peerIp,
+                peerPort: port
+            )
         }
         syncUdpSubscribersFromCachedSubscriptions()
     }
@@ -4883,6 +5143,11 @@ final class AudioMixerCoordinator: ObservableObject {
                 self.activeConnectedPeerHostId = self.peerLink?.connectedPeerHostId
                 self.sendLocalAudioHello(resolvedPort: resolvedPort, requestReply: false, reason: "peer_connected")
                 self.refreshPeerMediaKeys()
+                self.startMediaProbeKeepaliveTimerIfNeeded()
+                if let peerId = self.peerLink?.connectedPeerHostId,
+                   self.udpEngine.hasActiveSecureMedia(forHostId: peerId) {
+                    self.scheduleMediaProbeBurst(toHostId: peerId, reason: "peer_connected")
+                }
                 self.lastSentLocalCatalogSnapshot = nil
                 self.lastSentSubscriptionToPeer = nil
                 self.sendLocalCatalogSync(force: true)
@@ -4949,6 +5214,10 @@ final class AudioMixerCoordinator: ObservableObject {
         activeConnectedPeerHostId = nil
         diagTimer?.invalidate()
         diagTimer = nil
+        cancelMediaProbeKeepaliveTimer()
+        cancelPendingZeroRxProbeRetry()
+        lastZeroRxProbeRetryUptime = 0
+        lastWantRemoteSystemAudio = false
 
         detachRemoteAecRefRing()
         detachRemoteMicRing()
@@ -4991,8 +5260,14 @@ final class AudioMixerCoordinator: ObservableObject {
     private func handlePeerEndpointChanged() {
         guard peerLink?.isConnected == true else { return }
         let isWired = peerLink?.isWiredLink ?? true
+        let peerIp = peerLink?.connectedPeerUdpTarget
+        var updatedPeerHostIds: [String] = []
         for (hostId, shortId) in peerShortIdByHostId {
             guard let sessionKey = peerSessionKeyByHostId[hostId] else { continue }
+            let port = peerUdpPortByHostId[hostId] ?? AudioUdpMediaEngine.defaultPort
+            if let ip = peerIp, !ip.isEmpty {
+                udpEngine.updatePeerUdpEndpoint(hostId: hostId, ip: ip, port: port)
+            }
             let session = AudioUdpPeerSession(
                 hostId: hostId,
                 hostShortId: shortId,
@@ -5000,7 +5275,15 @@ final class AudioMixerCoordinator: ObservableObject {
                 isWiredLink: isWired
             )
             do {
-                try udpEngine.registerPeerSession(session, secureLocalKey: localSessionKey, peerPublicHex: peerMediaPublicHex[session.hostId], syncClock: mediaClockPeers.contains(session.hostId))
+                try udpEngine.registerPeerSession(
+                    session,
+                    secureLocalKey: localSessionKey,
+                    peerPublicHex: peerMediaPublicHex[session.hostId],
+                    syncClock: mediaClockPeers.contains(session.hostId),
+                    peerIp: peerIp,
+                    peerPort: port
+                )
+                updatedPeerHostIds.append(hostId)
             } catch {
                 AudioDiagnosticsLog.throttledWarn(key: "udp::reregisterPeer::\(hostId)") { suppressed in
                     let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
@@ -5009,6 +5292,9 @@ final class AudioMixerCoordinator: ObservableObject {
             }
         }
         syncUdpSubscribersFromCachedSubscriptions()
+        for hostId in updatedPeerHostIds where udpEngine.hasActiveSecureMedia(forHostId: hostId) {
+            scheduleMediaProbeBurst(toHostId: hostId, reason: "peer_endpoint_changed")
+        }
         reconcileAudioPipeline()
         AudioDiagnosticsLog.info(
             "peer audio endpoint refreshed target=\(peerLink?.connectedPeerUdpTarget ?? "nil") wired=\(isWired)"
@@ -5017,11 +5303,15 @@ final class AudioMixerCoordinator: ObservableObject {
 
     private func syncUdpSubscribersFromCachedSubscriptions() {
         guard let ip = peerLink?.connectedPeerUdpTarget, !ip.isEmpty else { return }
+        for (hostId, port) in peerUdpPortByHostId {
+            udpEngine.updatePeerUdpEndpoint(hostId: hostId, ip: ip, port: port)
+        }
         let localSupportsMda2 = (rustRuntime != nil && RustMediaSession.capability != nil)
         for (hostId, sub) in peerSubscriptionByHostId {
             let port = sub.targetUdpPort > 0
                 ? sub.targetUdpPort
                 : (peerUdpPortByHostId[hostId] ?? AudioUdpMediaEngine.defaultPort)
+            udpEngine.updatePeerUdpEndpoint(hostId: sub.subscriberHostId, ip: ip, port: port)
             let hasReceivedPeerHello = (peerSessionKeyByHostId[sub.subscriberHostId] != nil)
             let peerSupportsMda2 = (peerMediaPublicHex[sub.subscriberHostId] != nil)
             let hasSecureMedia = udpEngine.hasActiveSecureMedia(forHostId: sub.subscriberHostId)
@@ -5106,9 +5396,23 @@ final class AudioMixerCoordinator: ObservableObject {
                 sessionKey: keyData,
                 isWiredLink: peerLink?.isWiredLink ?? true
             )
+            let peerIp = peerLink?.connectedPeerUdpTarget
+            if let ip = peerIp, !ip.isEmpty {
+                udpEngine.updatePeerUdpEndpoint(hostId: hello.hostId, ip: ip, port: hello.udpMediaPort)
+            }
             do {
-                try udpEngine.registerPeerSession(session, secureLocalKey: localSessionKey, peerPublicHex: peerMediaPublicHex[session.hostId], syncClock: mediaClockPeers.contains(session.hostId))
+                try udpEngine.registerPeerSession(
+                    session,
+                    secureLocalKey: localSessionKey,
+                    peerPublicHex: peerMediaPublicHex[session.hostId],
+                    syncClock: mediaClockPeers.contains(session.hostId),
+                    peerIp: peerIp,
+                    peerPort: hello.udpMediaPort
+                )
                 AudioDiagnosticsLog.info("udpEngine registered peer session hostId=\(hello.hostId) shortId=\(hello.hostShortId) udpPort=\(hello.udpMediaPort)")
+                if udpEngine.hasActiveSecureMedia(forHostId: hello.hostId) {
+                    scheduleMediaProbeBurst(toHostId: hello.hostId, reason: "rx_0x40")
+                }
             } catch {
                 AudioDiagnosticsLog.warn("udpEngine registerPeerSession failed hostId=\(hello.hostId) err=\(AudioHalStatusFormatter.describeError(error))")
             }
@@ -5308,6 +5612,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
                 return
             }
+            let prevHwLatencyUs = peerSubscriptionByHostId[sub.subscriberHostId]?.maxActiveHwLatencyUs
             let prevRemoteWantsMic = peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
             peerSubscriptionByHostId[sub.subscriberHostId] = sub
             let nowRemoteWantsMic = peerSubscriptionByHostId.values.contains { $0.wantActiveMic }
@@ -5317,7 +5622,12 @@ final class AudioMixerCoordinator: ObservableObject {
                 wantSystemAudio: sub.wantSystemAudio,
                 wantActiveMic: sub.wantActiveMic
             ) {
-                AudioDiagnosticsLog.info(logLine)
+                let hwTag = sub.maxActiveHwLatencyUs.map { " hwLatencyUs=\($0)" } ?? ""
+                AudioDiagnosticsLog.info(logLine + hwTag)
+            } else if prevHwLatencyUs != sub.maxActiveHwLatencyUs {
+                AudioDiagnosticsLog.info(
+                    "ctrl rx 0x45 hwLatency changed peer=\(sub.subscriberHostId) hwLatencyUs=\(sub.maxActiveHwLatencyUs ?? 0)"
+                )
             }
             if prevRemoteWantsMic != nowRemoteWantsMic {
                 applyLocalActiveMicHardware(selectAsSystemDefault: false)
@@ -5382,11 +5692,59 @@ final class AudioMixerCoordinator: ObservableObject {
         _ = peerLink?.sendAudioControlJSON(type: .audioMixerStateSync, value: packet)
     }
 
+    private func computeLocalMaxActiveHwLatencyUs() -> UInt32? {
+        let hostId = localHostId
+        let resolvedTopology = currentResolvedPhysicalTopology()
+        let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
+            from: allEndpointsCatalog
+        )
+        let topologyIndex = resolvedTopology.map {
+            PhysicalTopologyAudioResolver.buildIndex(
+                resolved: $0,
+                onlineCatalogCanonicalEndpoints: onlineSpeakerEps
+            )
+        } ?? [:]
+
+        var maxRawLatencyUs: UInt32 = 0
+        var foundActiveOutput = false
+        for desc in allEndpointsCatalog {
+            guard !desc.isInput,
+                  desc.hostId == hostId,
+                  desc.isOnline,
+                  !desc.isSuspendedByDisconnect,
+                  !PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: topologyIndex),
+                  !degradedOutputGlobalIds.contains(desc.globalId),
+                  mixerState.outputDevices[desc.globalId]?.muted == false,
+                  !effectiveRoutedHosts(for: desc.globalId).isEmpty else {
+                continue
+            }
+            foundActiveOutput = true
+            let probed = probedHwLatencyUsByGlobalId[desc.globalId] ?? 0
+            let latencyUs: UInt32
+            if probed > 0 {
+                latencyUs = probed
+            } else {
+                let transport = localEndpointsRaw.first(where: { $0.deviceUid == desc.platformUid && $0.isOutput })?.transport
+                latencyUs = (transport == .bluetooth) ? 180_000 : 25_000
+            }
+            if latencyUs > maxRawLatencyUs {
+                maxRawLatencyUs = latencyUs
+            }
+        }
+        guard foundActiveOutput else { return nil }
+        let quantized = AudioSyncGroupPolicy.quantizeHwLatencyUs(maxRawLatencyUs)
+        return quantized > 0 ? quantized : nil
+    }
+
     private func sendStreamSubscriptionIfNeeded(
         wantRemoteSystemAudio: Bool
     ) {
+        lastWantRemoteSystemAudio = wantRemoteSystemAudio
         guard peerLink?.isConnected == true,
-              let peerId = peerLink?.connectedPeerHostId else { return }
+              let peerId = peerLink?.connectedPeerHostId else {
+            cancelPendingZeroRxProbeRetry()
+            return
+        }
 
         let activeMicOnRemote: Bool = {
             guard let micId = mixerState.activeMicGlobalId,
@@ -5401,22 +5759,68 @@ final class AudioMixerCoordinator: ObservableObject {
         )
         let wantRemoteMic = activeMicOnRemote && !micMuted && localReceivesMic && virtualMicStatus.isAvailable
 
+        let localMaxHwLatencyUs = computeLocalMaxActiveHwLatencyUs()
         let packet = AudioStreamSubscriptionPacket(
             subscriberHostId: localHostId,
             wantSystemAudio: wantRemoteSystemAudio,
             wantActiveMic: wantRemoteMic,
-            targetUdpPort: udpEngine.boundPort > 0 ? udpEngine.boundPort : AudioUdpMediaEngine.defaultPort
+            targetUdpPort: udpEngine.boundPort > 0 ? udpEngine.boundPort : AudioUdpMediaEngine.defaultPort,
+            maxActiveHwLatencyUs: localMaxHwLatencyUs
         )
+        let wantsAnyStream = packet.wantSystemAudio || packet.wantActiveMic
+        if !wantsAnyStream {
+            cancelPendingZeroRxProbeRetry()
+        }
         guard packet != lastSentSubscriptionToPeer else { return }
+        let prevSub = lastSentSubscriptionToPeer
+        let prevHwLatencyUs = prevSub?.maxActiveHwLatencyUs
+        let streamNewlyActivated = (prevSub == nil && wantsAnyStream)
+            || (prevSub?.wantSystemAudio != true && packet.wantSystemAudio)
+            || (prevSub?.wantActiveMic != true && packet.wantActiveMic)
         lastSentSubscriptionToPeer = packet
-        if peerLink?.sendAudioControlJSON(type: .audioStreamSubscription, value: packet) == true,
-           let logLine = subscriptionLogDedup.logMessageIfChanged(
-               direction: "tx",
-               peerId: peerId,
-               wantSystemAudio: packet.wantSystemAudio,
-               wantActiveMic: packet.wantActiveMic
-           ) {
-            AudioDiagnosticsLog.info(logLine)
+        if peerLink?.sendAudioControlJSON(type: .audioStreamSubscription, value: packet) == true {
+            if let logLine = subscriptionLogDedup.logMessageIfChanged(
+                direction: "tx",
+                peerId: peerId,
+                wantSystemAudio: packet.wantSystemAudio,
+                wantActiveMic: packet.wantActiveMic
+            ) {
+                let hwTag = packet.maxActiveHwLatencyUs.map { " hwLatencyUs=\($0)" } ?? ""
+                AudioDiagnosticsLog.info(logLine + hwTag)
+            } else if prevHwLatencyUs != packet.maxActiveHwLatencyUs {
+                AudioDiagnosticsLog.info(
+                    "ctrl tx 0x45 hwLatency changed peer=\(peerId) hwLatencyUs=\(packet.maxActiveHwLatencyUs ?? 0)"
+                )
+            }
+
+            if streamNewlyActivated {
+                scheduleMediaProbeBurst(toHostId: peerId, reason: "tx_0x45")
+                let baselineRx = udpEngine.metricsSnapshot().packetsReceived
+                cancelPendingZeroRxProbeRetry()
+                let targetGen = peerSessionGeneration
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingZeroRxProbeRetryWorkItem = nil
+                    guard self.peerSessionGeneration == targetGen,
+                          self.peerLink?.isConnected == true,
+                          self.peerLink?.connectedPeerHostId == peerId,
+                          let latestSub = self.lastSentSubscriptionToPeer,
+                          (latestSub.wantSystemAudio || latestSub.wantActiveMic) else {
+                        return
+                    }
+                    let currentRx = self.udpEngine.metricsSnapshot().packetsReceived
+                    guard currentRx == baselineRx else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard now - self.lastZeroRxProbeRetryUptime >= 1.5 else { return }
+                    self.lastZeroRxProbeRetryUptime = now
+                    let resent = self.udpEngine.sendMediaProbe(toHostId: peerId)
+                    AudioDiagnosticsLog.info(
+                        "udp 500ms zero-rx probe self-heal peer=\(peerId) baselineRx=\(baselineRx) sent=\(resent)"
+                    )
+                }
+                pendingZeroRxProbeRetryWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: work)
+            }
         }
     }
 

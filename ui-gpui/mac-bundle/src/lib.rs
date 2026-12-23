@@ -43,8 +43,8 @@ unsafe extern "C" {
     );
 }
 
-/// Strong symbol retention table anchoring all 97 externally visible C ABI
-/// symbols (86 `midisplay-ffi-c` + 7 `bundled-aec3` + 4 `midisplay-gpui-probe`)
+/// Strong symbol retention table anchoring all 98 externally visible C ABI
+/// symbols (87 `midisplay-ffi-c` + 7 `bundled-aec3` + 4 `midisplay-gpui-probe`)
 /// against ThinLTO / `ar` / `-dead_strip` pruning.
 #[used]
 static KEEP_MAC_FFI_SYMBOLS: &[SymbolAnchor] = &[
@@ -83,7 +83,7 @@ static KEEP_MAC_FFI_SYMBOLS: &[SymbolAnchor] = &[
     // --- midisplay-ffi-c: Clock probe & legacy MDA1 auth (2) ---
     SymbolAnchor(midisplay_core::md_clock_encode_mdc1_probe as *const ()),
     SymbolAnchor(midisplay_core::md_crypto_compute_mda1_tag64 as *const ()),
-    // --- midisplay-ffi-c: Phase 3.5 media crypto & clock channel (8) ---
+    // --- midisplay-ffi-c: Phase 3.5 media crypto & clock channel (9) ---
     SymbolAnchor(midisplay_core::md_media_next_sequence as *const ()),
     SymbolAnchor(midisplay_core::md_media_public_key as *const ()),
     SymbolAnchor(midisplay_core::md_media_create as *const ()),
@@ -92,6 +92,7 @@ static KEEP_MAC_FFI_SYMBOLS: &[SymbolAnchor] = &[
     SymbolAnchor(midisplay_core::md_media_clock_create as *const ()),
     SymbolAnchor(midisplay_core::md_media_clock_destroy as *const ()),
     SymbolAnchor(midisplay_core::md_media_receive as *const ()),
+    SymbolAnchor(midisplay_core::md_media_make_probe as *const ()),
     // --- midisplay-ffi-c: Clipboard, drag, DRR, path safety & file chunks (21) ---
     SymbolAnchor(midisplay_core::md_transfer_set_v3_enabled as *const ()),
     SymbolAnchor(midisplay_core::md_transfer_is_v3_enabled as *const ()),
@@ -167,8 +168,8 @@ mod tests {
     use super::KEEP_MAC_FFI_SYMBOLS;
 
     #[test]
-    fn anchors_all_97_mac_ffi_symbols_non_null() {
-        let expected = if cfg!(feature = "bundled-aec3") { 97 } else { 90 };
+    fn anchors_all_98_mac_ffi_symbols_non_null() {
+        let expected = if cfg!(feature = "bundled-aec3") { 98 } else { 91 };
         assert_eq!(
             KEEP_MAC_FFI_SYMBOLS.len(),
             expected,

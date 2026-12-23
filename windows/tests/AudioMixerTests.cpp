@@ -3,6 +3,7 @@
 #include "AudioMixerProtocol.h"
 #include "PeerProtocol.h"
 #include "RustAudioSyncBridge.h"
+#include "RustSynergyBridge.h"
 #include "TrayProtocol.h"
 
 #include <cmath>
@@ -3599,6 +3600,216 @@ namespace
             }
         }
     }
+
+    void TestAudioStreamSubscriptionMaxActiveHwLatencyCompat()
+    {
+        // 1. 旧端 JSON 不含 maxActiveHwLatencyUs：解析成功且默认为 0
+        {
+            std::string const legacyJson =
+                R"({"subscriberHostId":"mac-1","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530})";
+            auto parsed = AudioMixer::ParseAudioStreamSubscription(legacyJson);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(parsed->subscriberHostId, std::string("mac-1"));
+            EXPECT_EQ(parsed->wantSystemAudio, true);
+            EXPECT_EQ(parsed->wantActiveMic, false);
+            EXPECT_EQ(parsed->targetUdpPort, 49530u);
+            EXPECT_EQ(parsed->maxActiveHwLatencyUs, 0u);
+        }
+
+        // 2. maxActiveHwLatencyUs 为 null 时向后兼容默认为 0
+        {
+            std::string const nullJson =
+                R"({"subscriberHostId":"mac-1","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":null})";
+            auto parsed = AudioMixer::ParseAudioStreamSubscription(nullJson);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(parsed->maxActiveHwLatencyUs, 0u);
+        }
+
+        // 3. 序列化 maxActiveHwLatencyUs == 0 不崩溃且反序列化回 0
+        {
+            AudioMixer::AudioStreamSubscriptionPacket pkt{};
+            pkt.subscriberHostId = "win-1";
+            pkt.wantSystemAudio = true;
+            pkt.wantActiveMic = false;
+            pkt.targetUdpPort = 49530u;
+            pkt.maxActiveHwLatencyUs = 0u;
+            std::string const json = AudioMixer::SerializeAudioStreamSubscription(pkt);
+            EXPECT_TRUE(json.find("maxActiveHwLatencyUs") == std::string::npos);
+            auto parsed = AudioMixer::ParseAudioStreamSubscription(json);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(*parsed, pkt);
+        }
+
+        // 4. 序列化 maxActiveHwLatencyUs == 215000 精确往返
+        {
+            AudioMixer::AudioStreamSubscriptionPacket pkt{};
+            pkt.subscriberHostId = "win-bt";
+            pkt.wantSystemAudio = true;
+            pkt.wantActiveMic = true;
+            pkt.targetUdpPort = 49531u;
+            pkt.maxActiveHwLatencyUs = 215000u;
+            std::string const json = AudioMixer::SerializeAudioStreamSubscription(pkt);
+            auto parsed = AudioMixer::ParseAudioStreamSubscription(json);
+            EXPECT_TRUE(parsed.has_value());
+            EXPECT_EQ(*parsed, pkt);
+            EXPECT_EQ(parsed->maxActiveHwLatencyUs, 215000u);
+        }
+
+        // 5. 负值与极大值安全 clamp 不溢出不崩溃
+        {
+            std::string const negJson =
+                R"({"subscriberHostId":"mac-neg","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":-12345})";
+            auto parsedNeg = AudioMixer::ParseAudioStreamSubscription(negJson);
+            EXPECT_TRUE(parsedNeg.has_value());
+            EXPECT_EQ(parsedNeg->maxActiveHwLatencyUs, 0u);
+
+            std::string const hugeIntJson =
+                R"({"subscriberHostId":"mac-huge","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":999999999999})";
+            auto parsedHuge = AudioMixer::ParseAudioStreamSubscription(hugeIntJson);
+            EXPECT_TRUE(parsedHuge.has_value());
+            EXPECT_EQ(parsedHuge->maxActiveHwLatencyUs, 350000u);
+
+            std::string const hugeDoubleJson =
+                R"({"subscriberHostId":"mac-dbl","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530,"maxActiveHwLatencyUs":1e20})";
+            auto parsedDbl = AudioMixer::ParseAudioStreamSubscription(hugeDoubleJson);
+            EXPECT_TRUE(parsedDbl.has_value());
+            EXPECT_EQ(parsedDbl->maxActiveHwLatencyUs, 350000u);
+        }
+    }
+
+    void TestDynamicRemoteSyncGroupBudgetAndQuantize()
+    {
+        // Solo / 无远端均返回 0
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 1u, true, 215000u), 0u);
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 0u, false, 215000u), 0u);
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(false, 2u, true, 215000u), 0u);
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(false, 3u, false, 215000u), 0u);
+
+        // 默认基线（对端未上报或为 0）
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, true, 0u), 55000u);
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, false, 0u), 75000u);
+
+        // 有线 + Mac 扬声器（25ms + 35ms = 60ms）
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, true, 25000u), 60000u);
+        // 有线 + 低延迟设备（10ms + 35ms = 45ms < 55ms -> 维持 55ms 下限）
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, true, 10000u), 55000u);
+
+        // 有线/Wi-Fi + 蓝牙耳机（215ms）
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, true, 215000u), 250000u);
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, false, 215000u), 265000u);
+
+        // 极大值溢出保护（严禁 uint32 回绕）
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, true, UINT32_MAX), 350000u);
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(true, 2u, false, UINT32_MAX), 350000u);
+
+        // 5ms 向上量化 + 350ms 上限保护
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(0u), 0u);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(1u), 5000u);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(5000u), 5000u);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(19200u), 20000u);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(214800u), 215000u);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(500000u), 350000u);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(UINT32_MAX), 350000u);
+    }
+
+    void TestBuildSignedMediaProbeFrameRoundTripAndNonM2Open()
+    {
+        std::array<uint8_t, 32> pubKey{};
+        EXPECT_EQ(md_media_public_key(pubKey.data()), 0);
+        std::string const pubHex = PeerProtocol::BytesToHex(pubKey.data(), pubKey.size());
+        EXPECT_EQ(pubHex.size(), 64u);
+
+        std::array<uint8_t, 16> const saltA = {
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
+        };
+        std::array<uint8_t, 16> const saltB = {
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+            0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f
+        };
+
+        std::unique_ptr<MdMediaSession, decltype(&md_media_destroy)> sessA(
+            md_media_create(
+                saltA.data(),
+                saltB.data(),
+                reinterpret_cast<uint8_t const*>(pubHex.data()),
+                pubHex.size()),
+            md_media_destroy);
+        std::unique_ptr<MdMediaSession, decltype(&md_media_destroy)> sessB(
+            md_media_create(
+                saltB.data(),
+                saltA.data(),
+                reinterpret_cast<uint8_t const*>(pubHex.data()),
+                pubHex.size()),
+            md_media_destroy);
+        EXPECT_TRUE(sessA != nullptr);
+        EXPECT_TRUE(sessB != nullptr);
+
+        // 非法参数拒收检查
+        std::array<uint8_t, 100> badFrame{};
+        EXPECT_TRUE(!AudioMixer::AudioMixerEngine::BuildSignedMediaProbeFrame(
+            nullptr, "win-host-a", 0x11223344u, 1u, badFrame));
+        EXPECT_TRUE(!AudioMixer::AudioMixerEngine::BuildSignedMediaProbeFrame(
+            sessA.get(), "win-host-a", 0u, 1u, badFrame));
+        EXPECT_TRUE(!AudioMixer::AudioMixerEngine::BuildSignedMediaProbeFrame(
+            sessA.get(), "win-host-a", 0x11223344u, 4u, badFrame));
+
+        // 1. M2 往返：A 构建探针 -> B md_media_receive 返回 2 并产生 100B 回包 -> A 吸收回包返回 0
+        std::string const hostA = "win-host-a";
+        std::string const hostB = "3F2B8C1E-5A7D-4E90-9B3C-6D1F0A2E4B58";
+        std::string const canonA = MiDisplay::Synergy::CanonicalizeHostId(hostA);
+        std::string const canonB = MiDisplay::Synergy::CanonicalizeHostId(hostB);
+        std::unique_ptr<MdMediaClock, decltype(&md_media_clock_destroy)> clockA(
+            md_media_clock_create(reinterpret_cast<uint8_t const*>(canonA.data()), 0x11223344u, 1u),
+            md_media_clock_destroy);
+        std::unique_ptr<MdMediaClock, decltype(&md_media_clock_destroy)> clockB(
+            md_media_clock_create(reinterpret_cast<uint8_t const*>(canonB.data()), 0x55667788u, 0u),
+            md_media_clock_destroy);
+        EXPECT_TRUE(clockA != nullptr);
+        EXPECT_TRUE(clockB != nullptr);
+
+        std::array<uint8_t, 100> probe1{};
+        EXPECT_TRUE(AudioMixer::AudioMixerEngine::BuildSignedMediaProbeFrame(
+            sessA.get(), hostA, 0x11223344u, 1u, probe1));
+        EXPECT_EQ(probe1[0], static_cast<uint8_t>('M'));
+        EXPECT_EQ(probe1[1], static_cast<uint8_t>('D'));
+        EXPECT_EQ(probe1[2], static_cast<uint8_t>('A'));
+        EXPECT_EQ(probe1[3], static_cast<uint8_t>('2'));
+        EXPECT_EQ(probe1[5], 0xfeu);
+
+        std::array<uint8_t, 100> response{};
+        int32_t const rxStatusB = md_media_receive(
+            clockB.get(),
+            sessB.get(),
+            probe1.data(),
+            probe1.size(),
+            1000000LL,
+            response.data());
+        EXPECT_EQ(rxStatusB, 2);
+        EXPECT_EQ(response[0], static_cast<uint8_t>('M'));
+        EXPECT_EQ(response[1], static_cast<uint8_t>('D'));
+        EXPECT_EQ(response[2], static_cast<uint8_t>('A'));
+        EXPECT_EQ(response[3], static_cast<uint8_t>('2'));
+        EXPECT_EQ(response[5], 0xfeu);
+
+        std::array<uint8_t, 100> unusedResp{};
+        int32_t const rxStatusA = md_media_receive(
+            clockA.get(),
+            sessA.get(),
+            response.data(),
+            response.size(),
+            1002000LL,
+            unusedResp.data());
+        EXPECT_EQ(rxStatusA, 0);
+
+        // 2. 非 M2 路径：打开另一枚探针，md_media_packet 返回 0 且 pkt[5] == 0xfe
+        std::array<uint8_t, 100> probe2{};
+        EXPECT_TRUE(AudioMixer::AudioMixerEngine::BuildSignedMediaProbeFrame(
+            sessA.get(), hostB, 0x11223344u, 1u, probe2));
+        int32_t const openRc = md_media_packet(sessB.get(), probe2.data(), probe2.size(), 0u);
+        EXPECT_EQ(openRc, 0);
+        EXPECT_EQ(probe2[5], 0xfeu);
+    }
 } // namespace
 
 int main()
@@ -3650,6 +3861,9 @@ int main()
     RunTest("PhysicalTopologyAudioNormalizationAndNoSharedAmpMute", TestPhysicalTopologyAudioNormalizationAndNoSharedAmpMute);
     RunTest("MonitorAudioTransfer10sWindow", TestMonitorAudioTransfer10sWindow);
     RunTest("TwoPhaseDisplaySpeakerBindingAndEndToEndTopologyNaming", TestTwoPhaseDisplaySpeakerBindingAndEndToEndTopologyNaming);
+    RunTest("AudioStreamSubscriptionMaxActiveHwLatencyCompat", TestAudioStreamSubscriptionMaxActiveHwLatencyCompat);
+    RunTest("DynamicRemoteSyncGroupBudgetAndQuantize", TestDynamicRemoteSyncGroupBudgetAndQuantize);
+    RunTest("BuildSignedMediaProbeFrameRoundTripAndNonM2Open", TestBuildSignedMediaProbeFrameRoundTripAndNonM2Open);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the unified macOS umbrella staticlib (core-rs + ui-gpui -> build/rust-mac/libmidisplay_mac.a)
-# and enforce nm symbol verification across all 97 externally visible C ABI exports.
+# and enforce nm symbol verification across all 98 externally visible C ABI exports.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -126,7 +126,7 @@ fi
 mv -f "$TMP_LIB" "$OUT_LIB"
 trap - EXIT
 
-# Strong nm symbol verification: all 97 externally visible C ABI symbols must exist in every arch slice.
+# Strong nm symbol verification: all 98 externally visible C ABI symbols must exist in every arch slice.
 EXPECTED_SYMBOLS=(
   # midisplay-ffi-c: Lifecycle & snapshots (8)
   md_core_abi_version
@@ -163,7 +163,7 @@ EXPECTED_SYMBOLS=(
   # midisplay-ffi-c: Clock probe & legacy MDA1 auth (2)
   md_clock_encode_mdc1_probe
   md_crypto_compute_mda1_tag64
-  # midisplay-ffi-c: Phase 3.5 media crypto & clock channel (8)
+  # midisplay-ffi-c: Phase 3.5 media crypto & clock channel (9)
   md_media_next_sequence
   md_media_public_key
   md_media_create
@@ -172,6 +172,7 @@ EXPECTED_SYMBOLS=(
   md_media_clock_create
   md_media_clock_destroy
   md_media_receive
+  md_media_make_probe
   # midisplay-ffi-c: Clipboard, drag, DRR, path safety & file chunks (21)
   md_transfer_set_v3_enabled
   md_transfer_is_v3_enabled
@@ -235,8 +236,8 @@ EXPECTED_SYMBOLS=(
   md_name
 )
 
-if (( ${#EXPECTED_SYMBOLS[@]} != 97 )); then
-  echo "❌ 内部校验列表长度异常: ${#EXPECTED_SYMBOLS[@]} (预期 97)" >&2
+if (( ${#EXPECTED_SYMBOLS[@]} != 98 )); then
+  echo "❌ 内部校验列表长度异常: ${#EXPECTED_SYMBOLS[@]} (预期 98)" >&2
   exit 1
 fi
 

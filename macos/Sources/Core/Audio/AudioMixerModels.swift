@@ -1423,17 +1423,31 @@ public struct AudioSyncGroupEvaluation: Equatable, Sendable {
 }
 
 public enum AudioSyncGroupPolicy {
-    public static let wiredRemoteBudgetUs: UInt32 = 36_000
-    public static let wifiRemoteBudgetUs: UInt32 = 45_000
+    public static let wiredRemoteBudgetUs: UInt32 = 55_000
+    public static let wifiRemoteBudgetUs: UInt32 = 75_000
+    public static let wiredRemoteOverheadUs: UInt32 = 35_000
+    public static let wifiRemoteOverheadUs: UInt32 = 50_000
+    public static let maxSyncGroupDelayUs: UInt32 = 350_000
+    public static let hwLatencyQuantizeStepUs: UInt32 = 5_000
 
-    /// 按单音源主机 `S_m` 独立计算其有效路由目标数 `|G(S_m)|`，避免将无关主机的独立本地输出混算误触发 SyncGroup。
+    /// 将原始硬件输出延迟向上量化至 5ms 步进并 clamp 至 `maxSyncGroupDelayUs`（350ms），避免 0x45 控制面抖动。
+    public static func quantizeHwLatencyUs(_ rawUs: UInt32) -> UInt32 {
+        guard rawUs > 0 else { return 0 }
+        let step = UInt64(hwLatencyQuantizeStepUs)
+        let rounded = ((UInt64(rawUs) + step - 1) / step) * step
+        return UInt32(min(UInt64(maxSyncGroupDelayUs), rounded))
+    }
+
+    /// 按单音源主机 `S_m` 独立计算其有效路由目标数 `|G(S_m)|`，避免将无关主机的独立本地输出混算误触发 SyncGroup；
+    /// 并将对端上报的最大活跃硬件输出延迟纳入 `maxRemoteBudgetUs` 动态预算（clamp 350ms）。
     public static func evaluate(
         state: DistributedAudioMixerState,
         activeOutputs: [AudioEndpointDescriptor],
         onlineHostIds: Set<String>,
         localHostId: String,
         hasRemoteSubscription: Bool,
-        isWifi: Bool
+        isWifi: Bool,
+        peerMaxActiveHwLatencyUs: UInt32 = 0
     ) -> AudioSyncGroupEvaluation {
         var maxOutputsPerSource: UInt32 = 0
         var hasRemoteInAnyMultiOutputSource = false
@@ -1470,14 +1484,56 @@ public enum AudioSyncGroupPolicy {
         }
 
         let needsRemoteBudget = hasRemoteInAnyMultiOutputSource || hasCrossHostRoute || hasRemoteSubscription
-        let remoteBudgetUs: UInt32 = needsRemoteBudget
-            ? (isWifi ? wifiRemoteBudgetUs : wiredRemoteBudgetUs)
-            : 0
+        let remoteBudgetUs: UInt32
+        if needsRemoteBudget {
+            let base: UInt64 = UInt64(isWifi ? wifiRemoteBudgetUs : wiredRemoteBudgetUs)
+            let overhead: UInt64 = UInt64(isWifi ? wifiRemoteOverheadUs : wiredRemoteOverheadUs)
+            let dynamic: UInt64 = peerMaxActiveHwLatencyUs > 0
+                ? (UInt64(peerMaxActiveHwLatencyUs) + overhead)
+                : base
+            remoteBudgetUs = UInt32(min(UInt64(maxSyncGroupDelayUs), max(base, dynamic)))
+        } else {
+            remoteBudgetUs = 0
+        }
         return AudioSyncGroupEvaluation(
             maxOutputsPerSource: maxOutputsPerSource,
             hasRemoteInSyncGroup: needsRemoteBudget,
             maxRemoteBudgetUs: remoteBudgetUs
         )
+    }
+}
+
+// MARK: - Bluetooth Transient Hardware Mute Debounce Policy
+
+public enum BluetoothHardwareMuteDebouncePolicy {
+    public static let debounceDelayMs: Int = 100
+
+    public enum Decision: Equatable, Sendable {
+        case ignoreNoChange
+        case applyImmediately(cancelPendingDebounce: Bool)
+        case debounceBluetoothTransientMute(delayMs: Int)
+    }
+
+    /// 评估外部硬件音量/静音上报的去重与蓝牙活跃播放瞬态静音防抖策略：
+    /// - 与当前已落盘状态完全一致时静默去重（不触发管线重建与 0x43 广播）；
+    /// - 蓝牙耳机活跃播放期间突发 `muted=true && volume>0`（此前非静音）时延后 100ms 复核 HAL 真值，防止 A2DP/AVRCP 瞬态静音毛刺自锁；
+    /// - 其余情形（解静音、音量为 0、音量调节、非蓝牙设备或非活跃播放）立即落盘并取消在途防抖。
+    public static func evaluate(
+        existingVolume: Int?,
+        existingMuted: Bool?,
+        observedVolume: Int,
+        observedMuted: Bool,
+        isBluetooth: Bool,
+        isActivelyPlaying: Bool
+    ) -> Decision {
+        let clampedObserved = max(0, min(100, observedVolume))
+        if existingVolume == clampedObserved && existingMuted == observedMuted {
+            return .ignoreNoChange
+        }
+        if observedMuted && clampedObserved > 0 && isBluetooth && isActivelyPlaying && (existingMuted == false) {
+            return .debounceBluetoothTransientMute(delayMs: debounceDelayMs)
+        }
+        return .applyImmediately(cancelPendingDebounce: true)
     }
 }
 

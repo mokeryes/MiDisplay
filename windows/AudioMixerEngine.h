@@ -29,6 +29,8 @@
 #include <string_view>
 #include <vector>
 
+struct MdMediaSession;
+
 namespace AudioMixer
 {
 #ifndef MIDISPLAY_AUDIO_ENGINE_BACKEND_DEFINED
@@ -1260,6 +1262,9 @@ namespace AudioMixer
 
         // 收到未登记对端 shortId 的音频 UDP 包时触发（供 AppState 自愈补发 0x40 握手）
         std::function<void(uint32_t /*peerShortId*/)> onUnknownPeerUdpPacket;
+
+        // 本机活跃输出最大量化硬件延迟（5ms 向上量化）变化时触发（供 AppState 重发 0x45 同步给对端）
+        std::function<void(uint32_t /*quantizedMaxActiveHwLatencyUs*/)> onLocalActiveHwLatencyChanged;
     };
 
     struct LocalEndpointOsState
@@ -1324,6 +1329,23 @@ namespace AudioMixer
             std::string const& peerIp);
 
         void RemovePeerSession(std::string const& peerHostId);
+
+        // 构造并签名 100 字节 MDA2 0xfe kind=1 主动打洞/保活探针帧（跨平台可单测）
+        static bool BuildSignedMediaProbeFrame(
+            MdMediaSession const* session,
+            std::string const& localHostId,
+            uint32_t localHostShortId,
+            uint8_t osTier,
+            std::array<uint8_t, 100>& outFrame);
+
+        // 主动发送 MDA2 0xfe UDP 探针打洞、500ms 零收包自愈与 15s 保活心跳
+        bool SendMediaProbeToPeer(std::string const& peerHostId);
+        size_t SendMediaProbesToAllSecurePeers();
+        void TriggerMediaProbeOnSubscription(std::string const& peerHostId);
+        void ClearMediaProbeSubscriptionExpectation(std::string const& peerHostId = {});
+
+        // 无锁查询本机活跃 WASAPI 输出最大量化硬件延迟（5ms 向上量化，无活跃输出为 0）
+        uint32_t GetMaxActiveOutputHwLatencyUs() const noexcept;
 
         bool HasPeerSession(std::string const& peerHostId) const;
 

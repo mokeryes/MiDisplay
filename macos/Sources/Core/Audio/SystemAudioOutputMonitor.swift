@@ -347,16 +347,23 @@ public enum AudioEndpointClassifier {
 
 // MARK: - 250ms Self-Write Echo Suppression Guard (§3.3)
 
-/// 主动写硬件音量/静音后的 250ms 回声抑制令牌。
-/// 窗口内收到差值 <= 2% 的系统音量回调判定为自身回显忽略；窗口外或差值 > 2% 作为外部硬件操作（如 AirPods 耳机柄）上报。
+/// 主动写硬件音量/静音后的回声抑制令牌。
+/// 默认窗口 `250ms / 2%`；蓝牙设备自动放宽至 `650ms / 8%` 并支持解静音过渡期 `250ms` 旧音量容错，
+/// 消除蓝牙 A2DP/AVRCP 异步量化回弹引发的静音自锁与回声震荡。
 public final class SelfWriteEchoGuard: @unchecked Sendable {
     public static let defaultWindowMs: Int64 = 250
     public static let defaultTolerancePercent: Int = 2
+    public static let bluetoothWindowMs: Int64 = 650
+    public static let bluetoothTolerancePercent: Int = 8
+    public static let unmuteTransitionWindowMs: Int64 = 250
 
     private struct Token {
         let targetVolumePercent: Int?
         let targetMuted: Bool?
+        let tolerancePercent: Int
         let expireAtMs: Int64
+        let priorVolumePercent: Int?
+        let priorVolumeExpireAtMs: Int64
     }
 
     public let windowMs: Int64
@@ -381,18 +388,47 @@ public final class SelfWriteEchoGuard: @unchecked Sendable {
         deviceUid: String,
         targetVolumePercent: Int?,
         targetMuted: Bool? = nil,
+        windowMs: Int64? = nil,
+        tolerancePercent: Int? = nil,
+        priorVolumePercent: Int? = nil,
         nowMs: Int64? = nil
     ) {
         let now = nowMs ?? Self.currentMonotonicMs()
         let clampedVol = targetVolumePercent.map { max(0, min(100, $0)) }
+        let clampedPrior = priorVolumePercent.map { max(0, min(100, $0)) }
         lock.lock()
         let existing = tokensByDeviceUid[deviceUid]
-        let mergedVol = clampedVol ?? (existing.flatMap { now <= $0.expireAtMs ? $0.targetVolumePercent : nil })
-        let mergedMute = targetMuted ?? (existing.flatMap { now <= $0.expireAtMs ? $0.targetMuted : nil })
+        let unexpired = existing.flatMap { now <= $0.expireAtMs ? $0 : nil }
+        let muteReversed = (targetMuted != nil && unexpired?.targetMuted != nil && targetMuted != unexpired?.targetMuted)
+        let effWin = max(1, windowMs ?? self.windowMs)
+        let effTol = max(0, tolerancePercent ?? unexpired?.tolerancePercent ?? self.tolerancePercent)
+        let mergedVol = clampedVol ?? (muteReversed ? nil : unexpired?.targetVolumePercent)
+        let mergedMute = targetMuted ?? unexpired?.targetMuted
+        let expireAt = max(unexpired?.expireAtMs ?? Int64.min, now &+ effWin)
+
+        let resolvedPriorVol: Int?
+        let resolvedPriorExpireAt: Int64
+        if let clampedPrior {
+            resolvedPriorVol = clampedPrior
+            resolvedPriorExpireAt = now &+ Self.unmuteTransitionWindowMs
+        } else if !muteReversed,
+                  let unexpired,
+                  let oldPrior = unexpired.priorVolumePercent,
+                  now <= unexpired.priorVolumeExpireAtMs {
+            resolvedPriorVol = oldPrior
+            resolvedPriorExpireAt = unexpired.priorVolumeExpireAtMs
+        } else {
+            resolvedPriorVol = nil
+            resolvedPriorExpireAt = Int64.min
+        }
+
         tokensByDeviceUid[deviceUid] = Token(
             targetVolumePercent: mergedVol,
             targetMuted: mergedMute,
-            expireAtMs: now &+ windowMs
+            tolerancePercent: effTol,
+            expireAtMs: expireAt,
+            priorVolumePercent: resolvedPriorVol,
+            priorVolumeExpireAtMs: resolvedPriorExpireAt
         )
         lock.unlock()
     }
@@ -417,9 +453,17 @@ public final class SelfWriteEchoGuard: @unchecked Sendable {
             return false
         }
 
+        let clampedObserved = max(0, min(100, observedVolumePercent))
         if let expectedVol = token.targetVolumePercent {
-            let diff = abs(max(0, min(100, observedVolumePercent)) - expectedVol)
-            return diff <= tolerancePercent
+            if abs(clampedObserved - expectedVol) <= token.tolerancePercent {
+                return true
+            }
+            if let priorVol = token.priorVolumePercent,
+               now <= token.priorVolumeExpireAtMs,
+               abs(clampedObserved - priorVol) <= token.tolerancePercent {
+                return true
+            }
+            return false
         }
 
         return token.targetMuted != nil
@@ -1427,7 +1471,14 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         return standardCatalog
     }
 
-    /// 主动写入指定输出设备的硬件音量，并预先注册 250ms `SelfWriteEchoGuard` 回声抑制令牌。
+    private func echoGuardParams(for snapshot: LocalAudioEndpointSnapshot) -> (windowMs: Int64, tolerancePercent: Int) {
+        if snapshot.transport == .bluetooth {
+            return (SelfWriteEchoGuard.bluetoothWindowMs, SelfWriteEchoGuard.bluetoothTolerancePercent)
+        }
+        return (echoGuard.windowMs, echoGuard.tolerancePercent)
+    }
+
+    /// 主动写入指定输出设备的硬件音量，并预先注册适配设备类型的 `SelfWriteEchoGuard` 回声抑制令牌（蓝牙 650ms / 8%，有线 250ms / 2%）。
     @discardableResult
     public func setHardwareVolume(
         deviceUid: String,
@@ -1438,11 +1489,18 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isOutput else {
             return false
         }
-        echoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clamped, nowMs: nowMs)
+        let (winMs, tolPct) = echoGuardParams(for: endpoint)
+        echoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: clamped,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
         return catalogReader.writeHardwareVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
     }
 
-    /// 主动写入指定输出设备的硬件静音位，并预先注册 250ms `SelfWriteEchoGuard` 回声抑制令牌。
+    /// 主动写入指定输出设备的硬件静音位，并预先注册适配设备类型的 `SelfWriteEchoGuard` 回声抑制令牌（蓝牙 650ms / 8%，有线 250ms / 2%）。
     @discardableResult
     public func setHardwareMute(
         deviceUid: String,
@@ -1452,8 +1510,136 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isOutput else {
             return false
         }
-        echoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: nil, targetMuted: muted, nowMs: nowMs)
+        let (winMs, tolPct) = echoGuardParams(for: endpoint)
+        echoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: nil,
+            targetMuted: muted,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
         return catalogReader.writeHardwareMute(deviceId: endpoint.deviceId, muted: muted)
+    }
+
+    /// 原子化写入指定输出设备的硬件静音状态与音量：
+    /// - 解静音路径严格先写 `Mute=false` 再写 `Volume=target`，并在写入前后刷新含过渡期旧音量容错的回声令牌；
+    /// - 静音路径仅写 `Mute=true` 并刷新令牌；
+    /// - 蓝牙设备自动采用 650ms / 8% 宽容度，消除 A2DP/AVRCP 异步回弹造成的静音自锁与震荡风暴。
+    @discardableResult
+    public func setHardwareVolumeAndMute(
+        deviceUid: String,
+        volumePercent: Int,
+        muted: Bool,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        guard let snapshot = endpointSnapshot(forUid: deviceUid), snapshot.isOutput else {
+            return false
+        }
+        let clamped = max(0, min(100, volumePercent))
+        let (winMs, tolPct) = echoGuardParams(for: snapshot)
+        let priorVol: Int? = (!muted && snapshot.volumePercent != clamped) ? snapshot.volumePercent : nil
+
+        echoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: muted ? nil : clamped,
+            targetMuted: muted,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            priorVolumePercent: priorVol,
+            nowMs: nowMs
+        )
+
+        if !muted {
+            let muteOk = catalogReader.writeHardwareMute(deviceId: snapshot.deviceId, muted: false)
+            let volOk = catalogReader.writeHardwareVolume(deviceId: snapshot.deviceId, volumePercent: clamped)
+            echoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: clamped,
+                targetMuted: false,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                priorVolumePercent: priorVol,
+                nowMs: nowMs
+            )
+            if muteOk || volOk {
+                updateCachedOutputVolumeAndMute(
+                    deviceUid: deviceUid,
+                    volumePercent: volOk ? clamped : nil,
+                    isMuted: muteOk ? false : nil
+                )
+            }
+            return muteOk || volOk
+        } else {
+            let muteOk = catalogReader.writeHardwareMute(deviceId: snapshot.deviceId, muted: true)
+            echoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: nil,
+                targetMuted: true,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                nowMs: nowMs
+            )
+            if muteOk {
+                updateCachedOutputVolumeAndMute(
+                    deviceUid: deviceUid,
+                    volumePercent: nil,
+                    isMuted: true
+                )
+            }
+            return muteOk
+        }
+    }
+
+    /// 从底层 CoreAudio HAL 实时复核指定输出设备的当前音量与静音态（供后台控制队列 100ms 蓝牙瞬态防抖复查，不阻塞主线程）。
+    public func readCurrentHardwareOutputVolumeAndMute(
+        deviceUid: String
+    ) -> (volumePercent: Int, isMuted: Bool)? {
+        guard let snapshot = endpointSnapshot(forUid: deviceUid), snapshot.isOutput else {
+            return nil
+        }
+        let (vol, muted, _) = catalogReader.readEndpointVolumeAndMute(deviceId: snapshot.deviceId)
+        let clampedVol = max(0, min(100, vol))
+        updateCachedOutputVolumeAndMute(
+            deviceUid: deviceUid,
+            volumePercent: clampedVol,
+            isMuted: muted
+        )
+        return (volumePercent: clampedVol, isMuted: muted)
+    }
+
+    private func updateCachedOutputVolumeAndMute(
+        deviceUid: String,
+        volumePercent: Int?,
+        isMuted: Bool?
+    ) {
+        lock.lock()
+        if let idx = _allEndpoints.firstIndex(where: { $0.deviceUid == deviceUid }) {
+            let old = _allEndpoints[idx]
+            _allEndpoints[idx] = LocalAudioEndpointSnapshot(
+                deviceId: old.deviceId,
+                deviceUid: old.deviceUid,
+                name: old.name,
+                isInput: old.isInput,
+                isOutput: old.isOutput,
+                transport: old.transport,
+                dataSourceCode: old.dataSourceCode,
+                inputChannelCount: old.inputChannelCount,
+                outputChannelCount: old.outputChannelCount,
+                channelCount: old.channelCount,
+                nominalSampleRate: old.nominalSampleRate,
+                supportsHardwareVolume: old.supportsHardwareVolume,
+                volumePercent: volumePercent ?? old.volumePercent,
+                isMuted: isMuted ?? old.isMuted,
+                isVirtualLoopback: old.isVirtualLoopback,
+                isPrivateAggregate: old.isPrivateAggregate,
+                supportsHardwareInputVolume: old.supportsHardwareInputVolume,
+                supportsHardwareInputMute: old.supportsHardwareInputMute,
+                inputVolumePercent: old.inputVolumePercent,
+                isInputMuted: old.isInputMuted
+            )
+        }
+        lock.unlock()
     }
 
     /// 主动写入指定输入设备的硬件音量，并预先注册独立 `inputEchoGuard` 250ms 回声抑制令牌。
