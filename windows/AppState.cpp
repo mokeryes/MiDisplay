@@ -8848,6 +8848,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         m_hasSentAudioSubscription = false;
         m_lastSentWantSystemAudio = false;
         m_lastSentWantActiveMic = false;
+        m_lastSentMaxActiveHwLatencyUs = 0u;
         m_lastSentAudioCatalogSig.clear();
         SyncAudioMixerRoutingAndHardware();
         if (m_softKvm)
@@ -14871,6 +14872,17 @@ void AppState::StartAudioMixer()
             }
         });
     };
+    cbs.onLocalActiveHwLatencyChanged = [weakSelf, dispatch](uint32_t /*quantizedMaxActiveHwLatencyUs*/) {
+        dispatch([weakSelf]() {
+            if (auto self = weakSelf.lock())
+            {
+                if (self->m_peerLink && self->m_peerState.controlConnected)
+                {
+                    self->SendAudioStreamSubscriptionToPeer();
+                }
+            }
+        });
+    };
 
     m_audioEngine->SetLocalSessionKey(m_localAudioSessionKey);
     if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
@@ -16554,6 +16566,7 @@ void AppState::SendAudioSessionHandshakeToPeer()
     m_hasSentAudioSubscription = false;
     m_lastSentWantSystemAudio = false;
     m_lastSentWantActiveMic = false;
+    m_lastSentMaxActiveHwLatencyUs = 0u;
     m_lastSentAudioCatalogSig.clear();
 
     SendAudioCatalogSyncToPeer(/*force=*/true);
@@ -16717,30 +16730,50 @@ void AppState::SendAudioStreamSubscriptionToPeer()
         wantActiveMic = micOnPeer && !activeMicMuted && localReceivesMic && m_localAudioCatalog.hasVirtualMicSink;
     }
 
+    uint32_t const localMaxHwUs = m_audioEngine ? m_audioEngine->GetMaxActiveOutputHwLatencyUs() : 0u;
     if (m_hasSentAudioSubscription
         && wantSysAudio == m_lastSentWantSystemAudio
-        && wantActiveMic == m_lastSentWantActiveMic)
+        && wantActiveMic == m_lastSentWantActiveMic
+        && localMaxHwUs == m_lastSentMaxActiveHwLatencyUs)
     {
         return;
     }
+    bool const nowSubscribed = (wantSysAudio || wantActiveMic);
+    bool const streamNewlyActivated = (!m_hasSentAudioSubscription && nowSubscribed)
+        || (!m_lastSentWantSystemAudio && wantSysAudio)
+        || (!m_lastSentWantActiveMic && wantActiveMic);
     m_hasSentAudioSubscription = true;
     m_lastSentWantSystemAudio = wantSysAudio;
     m_lastSentWantActiveMic = wantActiveMic;
+    m_lastSentMaxActiveHwLatencyUs = localMaxHwUs;
 
     AudioMixer::AudioStreamSubscriptionPacket sub{};
     sub.subscriberHostId = localHostId;
     sub.wantSystemAudio = wantSysAudio;
     sub.wantActiveMic = wantActiveMic;
     sub.targetUdpPort = m_audioEngine ? m_audioEngine->GetBoundUdpPort() : PeerProtocol::kUdpAudioMediaPort;
+    sub.maxActiveHwLatencyUs = localMaxHwUs;
     m_peerLink->SendControlJson(
         PeerProtocol::PeerMessageType::AudioStreamSubscription,
         AudioMixer::SerializeAudioStreamSubscription(sub));
+    if (m_audioEngine)
+    {
+        if (streamNewlyActivated)
+        {
+            m_audioEngine->TriggerMediaProbeOnSubscription(peerHostId);
+        }
+        else if (!nowSubscribed)
+        {
+            m_audioEngine->ClearMediaProbeSubscriptionExpectation(peerHostId);
+        }
+    }
     {
         std::ostringstream oss;
         oss << "[Audio] ctrl tx 0x45 sub peer=" << m_peerState.peerHostId
             << " wantSys=" << (sub.wantSystemAudio ? 1 : 0)
             << " wantMic=" << (sub.wantActiveMic ? 1 : 0)
-            << " udpPort=" << sub.targetUdpPort;
+            << " udpPort=" << sub.targetUdpPort
+            << " maxHwUs=" << sub.maxActiveHwLatencyUs;
         MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
     }
 }
@@ -16937,14 +16970,16 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
             auto prevIt = m_remoteAudioSubscriptions.find(pkt->subscriberHostId);
             bool const subChanged = (prevIt == m_remoteAudioSubscriptions.end())
                 || (prevIt->second.wantSystemAudio != pkt->wantSystemAudio)
-                || (prevIt->second.wantActiveMic != pkt->wantActiveMic);
+                || (prevIt->second.wantActiveMic != pkt->wantActiveMic)
+                || (prevIt->second.maxActiveHwLatencyUs != pkt->maxActiveHwLatencyUs);
             if (subChanged)
             {
                 std::ostringstream oss;
                 oss << "[Audio] ctrl rx 0x45 sub peer=" << pkt->subscriberHostId
                     << " wantSys=" << (pkt->wantSystemAudio ? 1 : 0)
                     << " wantMic=" << (pkt->wantActiveMic ? 1 : 0)
-                    << " udpPort=" << pkt->targetUdpPort;
+                    << " udpPort=" << pkt->targetUdpPort
+                    << " maxHwUs=" << pkt->maxActiveHwLatencyUs;
                 MiDisplay::AppLogger::Shared().Info(oss.str(), MiDisplay::LogCategory::App);
             }
             m_remoteAudioSubscriptions[pkt->subscriberHostId] = *pkt;

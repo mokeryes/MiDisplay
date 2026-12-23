@@ -2131,12 +2131,47 @@ namespace AudioMixer
         return dedupWindow.Accept(packet.eventId);
     }
 
+    inline constexpr uint32_t kMaxSyncGroupRemoteBudgetUs = 350000u;
+    inline constexpr uint32_t kHwLatencyQuantizeStepUs = 5000u;
+
+    // 5ms 向上量化活跃硬件延迟并 clamp 至 350ms，避免 WASAPI 抖动触发 0x45 频繁重发
+    inline uint32_t QuantizeHwLatencyUs(uint32_t rawUs) noexcept
+    {
+        if (rawUs == 0u)
+        {
+            return 0u;
+        }
+        uint64_t const step = static_cast<uint64_t>(kHwLatencyQuantizeStepUs);
+        uint64_t const quantized = ((static_cast<uint64_t>(rawUs) + (step - 1ull)) / step) * step;
+        return static_cast<uint32_t>(std::min<uint64_t>(kMaxSyncGroupRemoteBudgetUs, quantized));
+    }
+
+    // 动态计算跨机 SyncGroup 远端延迟预算（Solo 返回 0；多输出时计入对端实测硬件延迟并 clamp 至 350ms）
+    inline uint32_t ComputeRemoteSyncGroupBudgetUs(
+        bool hasRemoteInSharedSyncGroup,
+        uint32_t maxOutputsPerSource,
+        bool isWired,
+        uint32_t peerMaxActiveHwLatencyUs) noexcept
+    {
+        if (maxOutputsPerSource < 2u || !hasRemoteInSharedSyncGroup)
+        {
+            return 0u;
+        }
+        uint64_t const base = isWired ? 55000ull : 75000ull;
+        uint64_t const margin = isWired ? 35000ull : 50000ull;
+        uint64_t const dyn = (peerMaxActiveHwLatencyUs > 0u)
+            ? (static_cast<uint64_t>(peerMaxActiveHwLatencyUs) + margin)
+            : base;
+        return static_cast<uint32_t>(std::min<uint64_t>(kMaxSyncGroupRemoteBudgetUs, std::max(base, dyn)));
+    }
+
     struct AudioStreamSubscriptionPacket
     {
         std::string subscriberHostId;
         bool wantSystemAudio{ false };
         bool wantActiveMic{ false };
         uint16_t targetUdpPort{ PeerProtocol::kUdpAudioMediaPort };
+        uint32_t maxActiveHwLatencyUs{ 0u };
 
         bool operator==(AudioStreamSubscriptionPacket const&) const = default;
     };
@@ -2587,6 +2622,10 @@ namespace AudioMixer
         obj["wantSystemAudio"] = Value(pkt.wantSystemAudio);
         obj["wantActiveMic"] = Value(pkt.wantActiveMic);
         obj["targetUdpPort"] = Value(static_cast<int>(pkt.targetUdpPort));
+        if (pkt.maxActiveHwLatencyUs > 0u)
+        {
+            obj["maxActiveHwLatencyUs"] = Value(static_cast<uint64_t>(pkt.maxActiveHwLatencyUs));
+        }
         return Stringify(Value(std::move(obj)));
     }
 
@@ -2600,6 +2639,26 @@ namespace AudioMixer
         if (auto const* f = root->Get("wantSystemAudio")) pkt.wantSystemAudio = f->AsBool(false);
         if (auto const* f = root->Get("wantActiveMic")) pkt.wantActiveMic = f->AsBool(false);
         if (auto const* f = root->Get("targetUdpPort")) pkt.targetUdpPort = static_cast<uint16_t>(std::clamp<int64_t>(f->AsInt64(PeerProtocol::kUdpAudioMediaPort), 1, 65535));
+        if (auto const* f = root->Get("maxActiveHwLatencyUs"); f && f->IsNumber())
+        {
+            int64_t raw = 0;
+            if (f->IsInt())
+            {
+                raw = f->AsInt64(0);
+            }
+            else
+            {
+                double const d = f->AsDouble(0.0);
+                if (std::isfinite(d) && d > 0.0)
+                {
+                    raw = (d >= static_cast<double>(kMaxSyncGroupRemoteBudgetUs))
+                        ? static_cast<int64_t>(kMaxSyncGroupRemoteBudgetUs)
+                        : static_cast<int64_t>(std::llround(d));
+                }
+            }
+            pkt.maxActiveHwLatencyUs = static_cast<uint32_t>(
+                std::clamp<int64_t>(raw, 0, static_cast<int64_t>(kMaxSyncGroupRemoteBudgetUs)));
+        }
         return pkt;
     }
 
