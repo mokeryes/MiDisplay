@@ -3232,6 +3232,373 @@ namespace
         EXPECT_TRUE(state.outputRoutes.find("win::wasapi-3") == state.outputRoutes.end());
         EXPECT_EQ(mgr.PendingCount(), 0u);
     }
+
+    // 46. M5 Bug A & B: 两阶段全局分层匹配（LSPCON/ContainerID 碰撞不误绑软断开屏、零抢占、陈旧绑定清理）+ 端到端规范编号稳定
+    void TestTwoPhaseDisplaySpeakerBindingAndEndToEndTopologyNaming()
+    {
+        // 场景 1a: Bug A 核心复现 — 1 活跃 HDMI (UID4354) + 1 软断开 DP (UID4352) + WASAPI 上报 dp (LSPCON/DP++)
+        {
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+            AudioMixer::AudioEndpointDescriptor ep{};
+            ep.globalId = "win::uid-lspcon";
+            ep.hostId = "win";
+            ep.platformUid = "uid-lspcon";
+            ep.displayName = "Mi Monitor (NVIDIA High Definition Audio)";
+            ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            outputs.push_back(ep);
+
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets;
+            AudioMixer::OnlineDisplaySpeakerTarget inactiveDp{};
+            inactiveDp.displayId = "mon-dp-off";
+            inactiveDp.friendlyName = "Mi Monitor";
+            inactiveDp.supportsDdc = false;
+            inactiveDp.hasPhysicalDisplay = true;
+            inactiveDp.transportFamily = "dp";
+            inactiveDp.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+            inactiveDp.isInactive = true;
+            targets.push_back(inactiveDp);
+
+            AudioMixer::OnlineDisplaySpeakerTarget activeHdmi{};
+            activeHdmi.displayId = "mon-hdmi-on";
+            activeHdmi.friendlyName = "Mi Monitor";
+            activeHdmi.supportsDdc = true;
+            activeHdmi.hasPhysicalDisplay = true;
+            activeHdmi.transportFamily = "hdmi";
+            activeHdmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+            activeHdmi.isInactive = false;
+            targets.push_back(activeHdmi);
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+            hints["uid-lspcon"] = AudioMixer::LocalSpeakerHardwareHint{ "", "dp", "Mi Monitor" };
+
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints);
+            EXPECT_EQ(bound, 1u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+            EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-hdmi-on"));
+            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+        }
+
+        // 场景 1b: Bug A — epContainerId 与软断开屏碰撞、活跃屏无 ContainerID，仍必须绑定活跃 UID4354
+        {
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+            AudioMixer::AudioEndpointDescriptor ep{};
+            ep.globalId = "win::uid-cid-collide";
+            ep.hostId = "win";
+            ep.platformUid = "uid-cid-collide";
+            ep.displayName = "NVIDIA High Definition Audio";
+            ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            outputs.push_back(ep);
+
+            AudioMixer::OnlineDisplaySpeakerTarget inactiveDp{};
+            inactiveDp.displayId = "mon-dp-off";
+            inactiveDp.friendlyName = "Mi Monitor";
+            inactiveDp.hasPhysicalDisplay = true;
+            inactiveDp.containerId = "{11111111-2222-3333-4444-555555555555}";
+            inactiveDp.transportFamily = "dp";
+            inactiveDp.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+            inactiveDp.isInactive = true;
+
+            AudioMixer::OnlineDisplaySpeakerTarget activeHdmi{};
+            activeHdmi.displayId = "mon-hdmi-on";
+            activeHdmi.friendlyName = "Mi Monitor";
+            activeHdmi.supportsDdc = true;
+            activeHdmi.hasPhysicalDisplay = true;
+            activeHdmi.containerId = "";
+            activeHdmi.transportFamily = "hdmi";
+            activeHdmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+            activeHdmi.isInactive = false;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+            hints["uid-cid-collide"] = AudioMixer::LocalSpeakerHardwareHint{
+                "11111111-2222-3333-4444-555555555555", "dp", "NVIDIA High Definition Audio"
+            };
+
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { inactiveDp, activeHdmi }, hints);
+            EXPECT_EQ(bound, 1u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+            EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-hdmi-on"));
+            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+        }
+
+        // 场景 2: 2 活跃屏 + 2 端点全局分层不抢占（第 1 端点无 ContainerID，第 2 端点精确 ContainerID 命中第 1 块屏）
+        {
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+            AudioMixer::AudioEndpointDescriptor epGeneric{};
+            epGeneric.globalId = "win::uid-generic";
+            epGeneric.hostId = "win";
+            epGeneric.platformUid = "uid-generic";
+            epGeneric.displayName = "Mi Monitor";
+            epGeneric.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            outputs.push_back(epGeneric);
+
+            AudioMixer::AudioEndpointDescriptor epExactCid{};
+            epExactCid.globalId = "win::uid-exact-cid";
+            epExactCid.hostId = "win";
+            epExactCid.platformUid = "uid-exact-cid";
+            epExactCid.displayName = "Mi Monitor";
+            epExactCid.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            outputs.push_back(epExactCid);
+
+            AudioMixer::OnlineDisplaySpeakerTarget t1{};
+            t1.displayId = "mon-1";
+            t1.friendlyName = "Mi Monitor";
+            t1.supportsBleOrAdb = true;
+            t1.hasPhysicalDisplay = true;
+            t1.containerId = "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
+            t1.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DISP_1)";
+            t1.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget t2{};
+            t2.displayId = "mon-2";
+            t2.friendlyName = "Mi Monitor";
+            t2.supportsDdc = true;
+            t2.hasPhysicalDisplay = true;
+            t2.containerId = "";
+            t2.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DISP_2)";
+            t2.isInactive = false;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+            hints["uid-generic"] = AudioMixer::LocalSpeakerHardwareHint{ "", "", "Mi Monitor" };
+            hints["uid-exact-cid"] = AudioMixer::LocalSpeakerHardwareHint{
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "", "Mi Monitor"
+            };
+
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { t1, t2 }, hints);
+            EXPECT_EQ(bound, 2u);
+            // Pass A 先让 outputs[1] 命中 t1，outputs[0] 再拿到 t2，绝不互相抢占
+            EXPECT_EQ(outputs[1].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#DISP_1)"));
+            EXPECT_EQ(outputs[1].linkedDisplayKey, std::optional<std::string>("mon-1"));
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#DISP_2)"));
+            EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-2"));
+        }
+
+        // 场景 3: 2 WASAPI 端点 + 1 活跃 + 1 软断开 -> 活跃端点绑活跃屏（可见），多余端点在 Phase 2 绑软断开屏（PureSoftwareDigital 且拓扑隐藏）
+        {
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+            AudioMixer::AudioEndpointDescriptor ep1{};
+            ep1.globalId = "win::uid-hdmi";
+            ep1.hostId = "win";
+            ep1.hostShortName = "mpc";
+            ep1.platformUid = "uid-hdmi";
+            ep1.displayName = "Mi Monitor";
+            ep1.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            ep1.isOnline = true;
+            outputs.push_back(ep1);
+
+            AudioMixer::AudioEndpointDescriptor ep2{};
+            ep2.globalId = "win::uid-dp";
+            ep2.hostId = "win";
+            ep2.hostShortName = "mpc";
+            ep2.platformUid = "uid-dp";
+            ep2.displayName = "Mi Monitor";
+            ep2.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            ep2.isOnline = true;
+            outputs.push_back(ep2);
+
+            AudioMixer::OnlineDisplaySpeakerTarget activeHdmi{};
+            activeHdmi.displayId = "mon-hdmi";
+            activeHdmi.friendlyName = "Mi Monitor";
+            activeHdmi.supportsDdc = true;
+            activeHdmi.hasPhysicalDisplay = true;
+            activeHdmi.transportFamily = "hdmi";
+            activeHdmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+            activeHdmi.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget softDp{};
+            softDp.displayId = "mon-dp";
+            softDp.friendlyName = "Mi Monitor";
+            softDp.supportsBleOrAdb = true;
+            softDp.hasPhysicalDisplay = true;
+            softDp.transportFamily = "dp";
+            softDp.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+            softDp.isInactive = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+            hints["uid-hdmi"] = AudioMixer::LocalSpeakerHardwareHint{ "", "hdmi", "Mi Monitor" };
+            hints["uid-dp"] = AudioMixer::LocalSpeakerHardwareHint{ "", "dp", "Mi Monitor" };
+
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { activeHdmi, softDp }, hints);
+            EXPECT_EQ(bound, 2u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+            EXPECT_EQ(outputs[1].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4352)"));
+            EXPECT_EQ(outputs[1].gainMode, AudioMixer::OutputGainControlMode::PureSoftwareDigital);
+
+            // 配合拓扑验证可见性：UID4354 活跃可见，UID4352 软断开隐藏
+            PhysicalTopology::ResolvedPhysicalTopology topo{};
+            PhysicalTopology::ResolvedPhysicalMonitor monOn{};
+            monOn.stableKey = "ep:win|UID4354";
+            monOn.name = "Mi Monitor (1)";
+            monOn.merged = false;
+            monOn.off = false;
+            monOn.endpointKeys = { R"(win|\\?\DISPLAY#XMI27B3#UID4354)" };
+            topo.monitors.push_back(monOn);
+
+            PhysicalTopology::ResolvedPhysicalMonitor monOff{};
+            monOff.stableKey = "ep:win|UID4352";
+            monOff.name = "Mi Monitor (2)";
+            monOff.merged = false;
+            monOff.off = true;
+            monOff.endpointKeys = { R"(win|\\?\DISPLAY#XMI27B3#UID4352)" };
+            topo.monitors.push_back(monOff);
+
+            auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(outputs, topo);
+            EXPECT_TRUE(proj.IsEndpointVisible("win::uid-hdmi"));
+            EXPECT_TRUE(!proj.IsEndpointVisible("win::uid-dp"));
+            EXPECT_TRUE(proj.IsEndpointInactive("win::uid-dp"));
+        }
+
+        // 场景 4: 陈旧 physicalDisplayKey / linkedDisplayKey 清理（残留指向软断开屏 -> 重绑定刷新为活跃屏）
+        {
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+            AudioMixer::AudioEndpointDescriptor ep{};
+            ep.globalId = "win::uid-stale";
+            ep.hostId = "win";
+            ep.platformUid = "uid-stale";
+            ep.displayName = "Mi Monitor";
+            ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            ep.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+            ep.linkedDisplayKey = "stale-off-mon";
+            outputs.push_back(ep);
+
+            AudioMixer::OnlineDisplaySpeakerTarget activeHdmi{};
+            activeHdmi.displayId = "mon-active";
+            activeHdmi.friendlyName = "Mi Monitor";
+            activeHdmi.supportsDdc = true;
+            activeHdmi.hasPhysicalDisplay = true;
+            activeHdmi.transportFamily = "hdmi";
+            activeHdmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+            activeHdmi.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget softDp{};
+            softDp.displayId = "stale-off-mon";
+            softDp.friendlyName = "Mi Monitor";
+            softDp.hasPhysicalDisplay = true;
+            softDp.transportFamily = "dp";
+            softDp.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+            softDp.isInactive = true;
+
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { softDp, activeHdmi });
+            EXPECT_EQ(bound, 1u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+            EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-active"));
+            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+        }
+
+        // 场景 5: 端到端 ResolvePhysicalTopology + ResolvePhysicalTopologyAudioVisibility（双 XMI27B3 切源零漂移）
+        {
+            auto makePeerDesc = [](std::string key, std::string name, std::string transport, bool isActive, bool portrait) {
+                PeerProtocol::PeerDisplayDescriptor d{};
+                d.displayKey = std::move(key);
+                d.name = std::move(name);
+                d.pnpId = "XMI27B3";
+                d.manufactureYear = 2024;
+                d.manufactureWeek = 12;
+                d.transportFamily = std::move(transport);
+                d.pixelWidth = portrait ? 2160 : 3840;
+                d.pixelHeight = portrait ? 3840 : 2160;
+                d.orientedWidthMm = portrait ? 336.0 : 597.0;
+                d.orientedHeightMm = portrait ? 597.0 : 336.0;
+                d.rotationDegrees = portrait ? 90 : 0;
+                d.isActive = isActive;
+                d.isBuiltin = false;
+                return d;
+            };
+
+            auto runTopologyProjection = [&](bool grp1MacActive, bool grp2WinActive) {
+                PeerProtocol::PeerHostTopology winTopo{};
+                winTopo.hostId = "win-mpc";
+                winTopo.hostName = "mpc";
+                winTopo.os = "windows";
+                winTopo.displays = {
+                    makePeerDesc(R"(\\?\DISPLAY#XMI27B3#UID4352)", "Mi Monitor", "dp", !grp1MacActive, false),
+                    makePeerDesc(R"(\\?\DISPLAY#XMI27B3#UID4354)", "Mi Monitor", "hdmi", grp2WinActive, true),
+                };
+
+                PeerProtocol::PeerHostTopology macTopo{};
+                macTopo.hostId = "mac-mbp";
+                macTopo.hostName = "Mac";
+                macTopo.os = "macos";
+                macTopo.displays = {
+                    makePeerDesc("CG-LAND", "Mi Monitor (2)", "dp", grp1MacActive, false),
+                    makePeerDesc("CG-PORT", "Mi Monitor (1)", "hdmi", !grp2WinActive, true),
+                };
+
+                PeerProtocol::PhysicalTopologyConfig cfg{};
+                cfg.revision = 1u;
+                PeerProtocol::PhysicalMergedGroup g1{};
+                g1.groupId = "grp-193027ed";
+                g1.endpointKeys = { R"(win-mpc|\\?\DISPLAY#XMI27B3#UID4352)", "mac-mbp|CG-LAND" };
+                PeerProtocol::PhysicalMergedGroup g2{};
+                g2.groupId = "grp-38886189";
+                g2.endpointKeys = { R"(win-mpc|\\?\DISPLAY#XMI27B3#UID4354)", "mac-mbp|CG-PORT" };
+                cfg.mergedGroups = { g1, g2 };
+
+                auto const resolved = PhysicalTopology::ResolvePhysicalTopology(
+                    winTopo, macTopo, "win-mpc", "mpc", "mac-mbp", "Mac", "macos", true, cfg, "windows");
+
+                auto makeSpeaker = [](std::string host, std::string shortName, std::string uid,
+                                      std::string dispName, std::string physKey) {
+                    AudioMixer::AudioEndpointDescriptor d{};
+                    d.globalId = AudioMixer::MakeDeviceGlobalId(host, uid);
+                    d.hostId = std::move(host);
+                    d.hostShortName = std::move(shortName);
+                    d.platformUid = std::move(uid);
+                    d.displayName = std::move(dispName);
+                    d.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+                    d.physicalDisplayKey = std::move(physKey);
+                    d.isOnline = true;
+                    return d;
+                };
+
+                std::vector<AudioMixer::AudioEndpointDescriptor> catalog = {
+                    makeSpeaker("win-mpc", "mpc", "win-u1", "Mi Monitor", R"(\\?\DISPLAY#XMI27B3#UID4352)"),
+                    makeSpeaker("mac-mbp", "Mac", "mac-u1", "Mi Monitor (2)", "CG-LAND"),
+                    makeSpeaker("win-mpc", "mpc", "win-u2", "Mi Monitor", R"(\\?\DISPLAY#XMI27B3#UID4354)"),
+                    makeSpeaker("mac-mbp", "Mac", "mac-u2", "Mi Monitor (1)", "CG-PORT"),
+                };
+
+                auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolved);
+                return std::make_tuple(resolved, catalog, proj);
+            };
+
+            // 初始态：grp-193027ed (横屏) Mac 活跃 -> Mi Monitor (1) · Mac；grp-38886189 (竖屏) Win 活跃 -> Mi Monitor (2) · mpc
+            {
+                auto [resolved, catalog, proj] = runTopologyProjection(/*grp1MacActive=*/true, /*grp2WinActive=*/true);
+                EXPECT_EQ(resolved.monitors.size(), 2u);
+                EXPECT_EQ(resolved.monitors[0].stableKey, std::string("grp:grp-193027ed"));
+                EXPECT_EQ(resolved.monitors[0].name, std::string("Mi Monitor (1)"));
+                EXPECT_EQ(resolved.monitors[1].stableKey, std::string("grp:grp-38886189"));
+                EXPECT_EQ(resolved.monitors[1].name, std::string("Mi Monitor (2)"));
+
+                EXPECT_TRUE(!proj.IsEndpointVisible("win-mpc::win-u1"));
+                EXPECT_TRUE(proj.IsEndpointVisible("mac-mbp::mac-u1"));
+                EXPECT_EQ(proj.ProjectedNameFor(catalog[1]), std::string("Mi Monitor (1)"));
+
+                EXPECT_TRUE(proj.IsEndpointVisible("win-mpc::win-u2"));
+                EXPECT_EQ(proj.ProjectedNameFor(catalog[2]), std::string("Mi Monitor (2)"));
+                EXPECT_TRUE(!proj.IsEndpointVisible("mac-mbp::mac-u2"));
+            }
+
+            // 切源翻转后：grp-193027ed 切到 Win 活跃、grp-38886189 切到 Mac 活跃 -> 编号保持 (1)/(2) 零漂移，归属立即反转
+            {
+                auto [resolved, catalog, proj] = runTopologyProjection(/*grp1MacActive=*/false, /*grp2WinActive=*/false);
+                EXPECT_EQ(resolved.monitors.size(), 2u);
+                EXPECT_EQ(resolved.monitors[0].stableKey, std::string("grp:grp-193027ed"));
+                EXPECT_EQ(resolved.monitors[0].name, std::string("Mi Monitor (1)"));
+                EXPECT_EQ(resolved.monitors[1].stableKey, std::string("grp:grp-38886189"));
+                EXPECT_EQ(resolved.monitors[1].name, std::string("Mi Monitor (2)"));
+
+                EXPECT_TRUE(proj.IsEndpointVisible("win-mpc::win-u1"));
+                EXPECT_EQ(proj.ProjectedNameFor(catalog[0]), std::string("Mi Monitor (1)"));
+                EXPECT_TRUE(!proj.IsEndpointVisible("mac-mbp::mac-u1"));
+
+                EXPECT_TRUE(!proj.IsEndpointVisible("win-mpc::win-u2"));
+                EXPECT_TRUE(proj.IsEndpointVisible("mac-mbp::mac-u2"));
+                EXPECT_EQ(proj.ProjectedNameFor(catalog[3]), std::string("Mi Monitor (2)"));
+            }
+        }
+    }
 } // namespace
 
 int main()
@@ -3282,6 +3649,7 @@ int main()
     RunTest("ContainerIdAndTransportFamilyDisplaySpeakerBinding", TestContainerIdAndTransportFamilyDisplaySpeakerBinding);
     RunTest("PhysicalTopologyAudioNormalizationAndNoSharedAmpMute", TestPhysicalTopologyAudioNormalizationAndNoSharedAmpMute);
     RunTest("MonitorAudioTransfer10sWindow", TestMonitorAudioTransfer10sWindow);
+    RunTest("TwoPhaseDisplaySpeakerBindingAndEndToEndTopologyNaming", TestTwoPhaseDisplaySpeakerBindingAndEndToEndTopologyNaming);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
