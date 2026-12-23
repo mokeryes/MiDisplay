@@ -1158,6 +1158,312 @@ public enum AudioMixerStateReducer {
         return mergeRemoteState(local: &local, remote: remote)
     }
 
+    /// 收集指定目标主机 `targetHostId` 当前生效路由的有效输出列表（同时包含 `muted == true` 与 `muted == false`）：
+    /// 1. 若传入 `resolvedTopology`，先经 `PhysicalTopologyAudioResolver.resolveOutputs` 剔除非活跃/已切走共享显示器扬声器并投影物理显示器名 `M.name`；
+    /// 2. 过滤 `!d.isInput && d.isOnline && !d.isSuspendedByDisconnect && onlineHostIds.contains(d.hostId)`；
+    /// 3. 按 `targetHostId` 非空（定向 `effectiveHosts.contains(target)`）或 `nil`/空（Legacy `!effectiveHosts.isEmpty`）筛选；
+    /// 4. 使用 `AudioEndpointStableOrdering.sortOutputs`（基准主机 `targetHostId ?? localHostId`）做确定性排序。
+    static func routedOutputs<S: Sequence>(
+        forTargetHostId targetHostId: String?,
+        state: DistributedAudioMixerState,
+        catalog: [AudioEndpointDescriptor],
+        onlineHostIds: S,
+        localHostId: String,
+        resolvedTopology: ResolvedPhysicalTopology? = nil
+    ) -> [AudioEndpointDescriptor] where S.Element == String {
+        let onlineSet = Set(onlineHostIds)
+        let normalizedTarget: String? = {
+            guard let raw = targetHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let baseOutputs = PhysicalTopologyAudioResolver.resolveOutputs(
+            catalog,
+            topology: resolvedTopology,
+            localHostId: localHostId
+        )
+        let filtered = baseOutputs.filter { desc in
+            guard !desc.isInput,
+                  desc.isOnline,
+                  !desc.isSuspendedByDisconnect,
+                  onlineSet.contains(desc.hostId) else {
+                return false
+            }
+            let effectiveHosts = resolveEffectiveRoutedHosts(
+                state: state,
+                outputGlobalId: desc.globalId,
+                onlineHostIds: onlineSet
+            )
+            if let target = normalizedTarget {
+                return effectiveHosts.contains(target)
+            }
+            return !effectiveHosts.isEmpty
+        }
+        let referenceHostId = normalizedTarget ?? localHostId
+        return AudioEndpointStableOrdering.sortOutputs(filtered, localHostId: referenceHostId)
+    }
+
+    /// 升级版全局音量步进（定向路由输出 + 全静音按「音量+」自动解静音 + 按主机隔离静音恢复快照）。
+    public static func applyGlobalVolumeStep(
+        state: inout DistributedAudioMixerState,
+        action: GlobalVolumeAction,
+        deltaPct: Int,
+        routedOutputIds: [String],
+        savedActiveSet: [String],
+        nowStamp: EntityVersionStamp,
+        targetHostId: String? = nil,
+        onlineHostIds: Set<String>? = nil
+    ) -> GlobalVolumeStepResult {
+        let normalizedTarget: String? = {
+            guard let raw = targetHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        var seen = Set<String>()
+        let uniqueRouted = routedOutputIds.filter { seen.insert($0).inserted }
+        let routedIds: [String]
+        if let onlineHostIds {
+            routedIds = uniqueRouted.filter { outId in
+                let hosts = resolveEffectiveRoutedHosts(
+                    state: state,
+                    outputGlobalId: outId,
+                    onlineHostIds: onlineHostIds
+                )
+                if let target = normalizedTarget {
+                    return hosts.contains(target)
+                }
+                return !hosts.isEmpty
+            }
+        } else {
+            routedIds = uniqueRouted
+        }
+
+        guard !routedIds.isEmpty else {
+            return GlobalVolumeStepResult(
+                updatedOutputIds: [],
+                lastActiveOutputSet: [],
+                averagePercent: 0,
+                allMuted: true
+            )
+        }
+
+        let routedSet = Set(routedIds)
+        let savedSet = savedActiveSet.filter { routedSet.contains($0) }
+        let unmutedIds = routedIds.filter { !(state.outputDevices[$0]?.muted ?? false) }
+        let step = max(1, abs(deltaPct))
+
+        switch action {
+        case .up:
+            if !unmutedIds.isEmpty {
+                var sum = 0
+                for id in unmutedIds {
+                    var current = state.outputDevices[id] ?? VolumeMuteState(
+                        volume: outputDefaultVolume,
+                        preMuteVolume: outputDefaultVolume,
+                        muted: false,
+                        stamp: .zero
+                    )
+                    let nextVol = min(100, max(0, current.volume) + step)
+                    current.volume = nextVol
+                    current.preMuteVolume = nextVol
+                    current.muted = false
+                    current.stamp = nowStamp
+                    state.outputDevices[id] = current
+                    sum += nextVol
+                }
+                let avg = (sum + unmutedIds.count / 2) / unmutedIds.count
+                return GlobalVolumeStepResult(
+                    updatedOutputIds: unmutedIds,
+                    lastActiveOutputSet: savedSet,
+                    averagePercent: avg,
+                    allMuted: false
+                )
+            } else {
+                // 全静音状态下按「音量+」自动解静音并平滑步进，确保 >= 1% 必有声且不突跳炸音
+                let restoreIds = !savedSet.isEmpty ? savedSet : routedIds
+                var sum = 0
+                for id in restoreIds {
+                    var current = state.outputDevices[id] ?? VolumeMuteState(
+                        volume: 0,
+                        preMuteVolume: outputDefaultVolume,
+                        muted: true,
+                        stamp: .zero
+                    )
+                    let baseVol = max(0, current.volume)
+                    let nextVol = min(100, max(1, baseVol + step))
+                    current.volume = nextVol
+                    current.preMuteVolume = nextVol
+                    current.muted = false
+                    current.stamp = nowStamp
+                    state.outputDevices[id] = current
+                    sum += nextVol
+                }
+                let avg = (sum + restoreIds.count / 2) / restoreIds.count
+                return GlobalVolumeStepResult(
+                    updatedOutputIds: restoreIds,
+                    lastActiveOutputSet: restoreIds,
+                    averagePercent: avg,
+                    allMuted: false
+                )
+            }
+
+        case .down:
+            guard !unmutedIds.isEmpty else {
+                return GlobalVolumeStepResult(
+                    updatedOutputIds: [],
+                    lastActiveOutputSet: savedSet,
+                    averagePercent: 0,
+                    allMuted: true
+                )
+            }
+            var sum = 0
+            var anyUnmuted = false
+            for id in unmutedIds {
+                var current = state.outputDevices[id] ?? VolumeMuteState(
+                    volume: outputDefaultVolume,
+                    preMuteVolume: outputDefaultVolume,
+                    muted: false,
+                    stamp: .zero
+                )
+                let nextVol = max(0, current.volume - step)
+                if nextVol == 0 {
+                    if current.volume > 0 {
+                        current.preMuteVolume = current.volume
+                    }
+                    current.volume = 0
+                    current.muted = true
+                } else {
+                    current.volume = nextVol
+                    current.preMuteVolume = nextVol
+                    current.muted = false
+                    anyUnmuted = true
+                }
+                current.stamp = nowStamp
+                state.outputDevices[id] = current
+                sum += nextVol
+            }
+            let nextSavedSet = anyUnmuted ? savedSet : unmutedIds
+            let avg = anyUnmuted ? (sum + unmutedIds.count / 2) / unmutedIds.count : 0
+            return GlobalVolumeStepResult(
+                updatedOutputIds: unmutedIds,
+                lastActiveOutputSet: nextSavedSet,
+                averagePercent: avg,
+                allMuted: !anyUnmuted
+            )
+
+        case .mute:
+            if !unmutedIds.isEmpty {
+                for id in unmutedIds {
+                    var current = state.outputDevices[id] ?? VolumeMuteState(
+                        volume: outputDefaultVolume,
+                        preMuteVolume: outputDefaultVolume,
+                        muted: false,
+                        stamp: .zero
+                    )
+                    if current.volume > 0 {
+                        current.preMuteVolume = current.volume
+                    } else if current.preMuteVolume <= 0 {
+                        current.preMuteVolume = outputDefaultVolume
+                    }
+                    current.muted = true
+                    current.stamp = nowStamp
+                    state.outputDevices[id] = current
+                }
+                return GlobalVolumeStepResult(
+                    updatedOutputIds: unmutedIds,
+                    lastActiveOutputSet: unmutedIds,
+                    averagePercent: 0,
+                    allMuted: true
+                )
+            } else {
+                let restoreIds = !savedSet.isEmpty ? savedSet : routedIds
+                var sum = 0
+                for id in restoreIds {
+                    var current = state.outputDevices[id] ?? VolumeMuteState(
+                        volume: outputDefaultVolume,
+                        preMuteVolume: outputDefaultVolume,
+                        muted: true,
+                        stamp: .zero
+                    )
+                    if current.volume <= 0 {
+                        let restored = current.preMuteVolume > 0 ? current.preMuteVolume : outputDefaultVolume
+                        current.volume = restored
+                        current.preMuteVolume = restored
+                    }
+                    current.muted = false
+                    current.stamp = nowStamp
+                    state.outputDevices[id] = current
+                    sum += current.volume
+                }
+                let avg = (sum + restoreIds.count / 2) / restoreIds.count
+                return GlobalVolumeStepResult(
+                    updatedOutputIds: restoreIds,
+                    lastActiveOutputSet: restoreIds,
+                    averagePercent: avg,
+                    allMuted: false
+                )
+            }
+        }
+    }
+
+    /// 完整拓扑 + 按主机隔离 `lastActiveOutputSetByHost` 的定向全局音量步进入口（含 Legacy `targetHostId == nil` 兼容）。
+    static func applyGlobalVolumeStep(
+        state: inout DistributedAudioMixerState,
+        action: GlobalVolumeAction,
+        deltaPct: Int,
+        targetHostId: String?,
+        catalog: [AudioEndpointDescriptor],
+        onlineHostIds: Set<String>,
+        localHostId: String,
+        resolvedTopology: ResolvedPhysicalTopology? = nil,
+        lastActiveOutputSetByHost: inout [String: [String]],
+        legacyLastActiveOutputSet: inout [String],
+        nowStamp: EntityVersionStamp
+    ) -> GlobalVolumeStepResult {
+        let normalizedTarget: String? = {
+            guard let raw = targetHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let routed = routedOutputs(
+            forTargetHostId: normalizedTarget,
+            state: state,
+            catalog: catalog,
+            onlineHostIds: onlineHostIds,
+            localHostId: localHostId,
+            resolvedTopology: resolvedTopology
+        )
+        let routedIds = routed.map(\.globalId)
+        let savedSet: [String]
+        if let target = normalizedTarget {
+            savedSet = lastActiveOutputSetByHost[target] ?? []
+        } else {
+            savedSet = legacyLastActiveOutputSet
+        }
+        let result = applyGlobalVolumeStep(
+            state: &state,
+            action: action,
+            deltaPct: deltaPct,
+            routedOutputIds: routedIds,
+            savedActiveSet: savedSet,
+            nowStamp: nowStamp,
+            targetHostId: normalizedTarget,
+            onlineHostIds: onlineHostIds
+        )
+        if let target = normalizedTarget {
+            lastActiveOutputSetByHost[target] = result.lastActiveOutputSet
+        } else {
+            legacyLastActiveOutputSet = result.lastActiveOutputSet
+        }
+        return result
+    }
+
     public static func applyGlobalVolumeStep(
         state: inout DistributedAudioMixerState,
         action: GlobalVolumeAction,
@@ -3105,5 +3411,421 @@ public struct AudioMicLevelUiThrottle: Equatable, Sendable {
         guard lastUiPermille != 0 else { return false }
         lastUiPermille = 0
         return true
+    }
+}
+
+// MARK: - Minimal Cascaded Volume HUD Formatter, Display Gate & 33ms Throttle (Pure Core)
+
+public struct AudioVolumeHudPresentation: Equatable, Sendable {
+    public let label: String
+    public let value: Int
+    public let muted: Bool
+
+    public init(label: String, value: Int, muted: Bool) {
+        self.label = label
+        self.value = max(0, min(100, value))
+        self.muted = muted
+    }
+}
+
+public enum AudioSliderHudControl: Equatable, Sendable {
+    case host(hostId: String)
+    case output(outputGlobalId: String)
+    case collapsedMaster
+}
+
+public enum AudioSliderHudTarget: Equatable, Sendable {
+    case routedHost(hostId: String, focusedOutputId: String?)
+    case directUnroutedOutput(outputGlobalId: String)
+}
+
+public enum AudioVolumeHudFormatter {
+    /// 派生极简电脑短名（零 Emoji）：
+    /// - Trim 首尾空白、剥离 Emoji、不区分大小写剥离尾部 `.local` / `.lan`；
+    /// - Apple 机型归一化：`macbook` -> `"MacBook"`、`mac studio` -> `"Mac Studio"`、`mac mini` -> `"Mac mini"`、`imac` -> `"iMac"`、`mac pro` -> `"Mac Pro"`；
+    /// - 超过 12 个 Unicode scalar 截断至前 12 个并去除末尾空白与连字符；
+    /// - 空串兜底 `isMac ? "Mac" : "Windows"`。
+    public static func deriveHudHostShortName(rawName: String, isMac: Bool) -> String {
+        let cleanedScalars = rawName.unicodeScalars.filter { scalar in
+            if scalar.properties.isEmojiPresentation
+                || scalar.value == 0xFE0F
+                || scalar.value == 0x200D
+                || (scalar.value >= 0x1F000 && scalar.value <= 0x1FAFF) {
+                return false
+            }
+            return true
+        }
+        var name = String(String.UnicodeScalarView(cleanedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        while true {
+            let lower = name.lowercased()
+            if lower.hasSuffix(".local") {
+                name = String(name.dropLast(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if lower.hasSuffix(".lan") {
+                name = String(name.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                break
+            }
+        }
+
+        let lower = name.lowercased()
+        if lower.contains("macbook") {
+            return "MacBook"
+        }
+        if lower.contains("mac studio") {
+            return "Mac Studio"
+        }
+        if lower.contains("mac mini") {
+            return "Mac mini"
+        }
+        if lower.contains("imac") {
+            return "iMac"
+        }
+        if lower.contains("mac pro") {
+            return "Mac Pro"
+        }
+
+        if name.unicodeScalars.count > 12 {
+            var truncated = String(String.UnicodeScalarView(name.unicodeScalars.prefix(12)))
+            while let last = truncated.unicodeScalars.last,
+                  CharacterSet.whitespacesAndNewlines.contains(last)
+                    || last == "-"
+                    || last == "\u{2013}"
+                    || last == "\u{2014}" {
+                truncated.unicodeScalars.removeLast()
+            }
+            name = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if name.isEmpty {
+            return isMac ? "Mac" : "Windows"
+        }
+        return name
+    }
+
+    public static func isOutputSilent(
+        state: DistributedAudioMixerState,
+        hostId: String,
+        outputGlobalId: String
+    ) -> Bool {
+        let hostMuted = state.hostSources[hostId]?.muted ?? false
+        let outState = state.outputDevices[outputGlobalId]
+        let outMuted = outState?.muted ?? false
+        let outVol = max(0, min(100, outState?.volume ?? AudioMixerStateReducer.outputDefaultVolume))
+        return hostMuted || outMuted || outVol <= 0
+    }
+
+    /// 单路级联最终混音百分比（位级整数恒等公式）：
+    /// `isSilent ? 0 : (hostVol * outVol + 50) / 100`。
+    public static func effectivePercent(
+        state: DistributedAudioMixerState,
+        hostId: String,
+        outputGlobalId: String
+    ) -> Int {
+        if isOutputSilent(state: state, hostId: hostId, outputGlobalId: outputGlobalId) {
+            return 0
+        }
+        let hostVol = max(1, min(100, state.hostSources[hostId]?.volume ?? 100))
+        let outVol = max(0, min(100, state.outputDevices[outputGlobalId]?.volume ?? AudioMixerStateReducer.outputDefaultVolume))
+        return (hostVol * outVol + 50) / 100
+    }
+
+    /// 格式化目标主机的极简最终混音 HUD（0 路 / 1 路 / N >= 2 路，GPUI `detail` 恒为 `nil`）。
+    public static func format(
+        targetHostId: String,
+        hostShortName: String,
+        routedOutputs: [AudioEndpointDescriptor],
+        state: DistributedAudioMixerState,
+        focusedOutputId: String? = nil
+    ) -> AudioVolumeHudPresentation {
+        let trimmedHost = hostShortName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayHost = trimmedHost.isEmpty ? "Mac" : trimmedHost
+
+        guard !routedOutputs.isEmpty else {
+            return AudioVolumeHudPresentation(
+                label: "\(displayHost) · 未连接输出",
+                value: 0,
+                muted: true
+            )
+        }
+
+        if routedOutputs.count == 1 {
+            let output = routedOutputs[0]
+            let silent = isOutputSilent(state: state, hostId: targetHostId, outputGlobalId: output.globalId)
+            let pct = silent ? 0 : effectivePercent(state: state, hostId: targetHostId, outputGlobalId: output.globalId)
+            return AudioVolumeHudPresentation(
+                label: "\(displayHost) · \(output.displayName)",
+                value: pct,
+                muted: silent
+            )
+        }
+
+        let liveOutputs = routedOutputs.filter {
+            !isOutputSilent(state: state, hostId: targetHostId, outputGlobalId: $0.globalId)
+        }
+        let primary: AudioEndpointDescriptor
+        if let focused = focusedOutputId,
+           !focused.isEmpty,
+           let matchedLive = liveOutputs.first(where: { $0.globalId == focused }) {
+            primary = matchedLive
+        } else if let firstLive = liveOutputs.first {
+            primary = firstLive
+        } else if let focused = focusedOutputId,
+                  !focused.isEmpty,
+                  let matchedAny = routedOutputs.first(where: { $0.globalId == focused }) {
+            primary = matchedAny
+        } else {
+            primary = routedOutputs[0]
+        }
+
+        let label = "\(displayHost) · \(primary.displayName) +\(routedOutputs.count - 1)"
+        guard !liveOutputs.isEmpty else {
+            return AudioVolumeHudPresentation(
+                label: label,
+                value: 0,
+                muted: true
+            )
+        }
+
+        let sumPct = liveOutputs.reduce(0) { acc, output in
+            acc + effectivePercent(state: state, hostId: targetHostId, outputGlobalId: output.globalId)
+        }
+        let avgPct = (sumPct + liveOutputs.count / 2) / liveOutputs.count
+        return AudioVolumeHudPresentation(
+            label: label,
+            value: max(0, min(100, avgPct)),
+            muted: false
+        )
+    }
+
+    /// 结合完整端点目录与物理拓扑投影的便捷格式化入口。
+    static func format<S: Sequence>(
+        targetHostId: String,
+        hostRawName: String,
+        isMac: Bool,
+        state: DistributedAudioMixerState,
+        catalog: [AudioEndpointDescriptor],
+        onlineHostIds: S,
+        localHostId: String,
+        resolvedTopology: ResolvedPhysicalTopology? = nil,
+        focusedOutputId: String? = nil
+    ) -> AudioVolumeHudPresentation where S.Element == String {
+        let shortHost = deriveHudHostShortName(rawName: hostRawName, isMac: isMac)
+        let routed = AudioMixerStateReducer.routedOutputs(
+            forTargetHostId: targetHostId,
+            state: state,
+            catalog: catalog,
+            onlineHostIds: onlineHostIds,
+            localHostId: localHostId,
+            resolvedTopology: resolvedTopology
+        )
+        return format(
+            targetHostId: targetHostId,
+            hostShortName: shortHost,
+            routedOutputs: routed,
+            state: state,
+            focusedOutputId: focusedOutputId
+        )
+    }
+
+    /// 未连线输出设备（`R.isEmpty`）滑块/静音直显：使用设备物理归属主机短名与自身音量/静音态，绝不误显 `"未连接输出"`。
+    public static func formatDirectUnroutedOutput(
+        output: AudioEndpointDescriptor,
+        state: DistributedAudioMixerState,
+        hostShortNameOverride: String? = nil
+    ) -> AudioVolumeHudPresentation {
+        let hostShort: String
+        if let override = hostShortNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            hostShort = override
+        } else {
+            let inferredMac = output.hostShortName.lowercased().contains("mac")
+            hostShort = deriveHudHostShortName(rawName: output.hostShortName, isMac: inferredMac)
+        }
+        let outState = state.outputDevices[output.globalId]
+        let outMuted = outState?.muted ?? false
+        let outVol = max(0, min(100, outState?.volume ?? AudioMixerStateReducer.outputDefaultVolume))
+        let isSilent = outMuted || outVol <= 0
+        return AudioVolumeHudPresentation(
+            label: "\(hostShort) · \(output.displayName)",
+            value: isSilent ? 0 : outVol,
+            muted: isSilent
+        )
+    }
+
+    /// 面板滑块/静音按钮触发 HUD 的目标主机选择纯函数。
+    public static func resolveSliderHudTarget<S: Sequence>(
+        control: AudioSliderHudControl,
+        state: DistributedAudioMixerState,
+        onlineHostIds: S,
+        localHostId: String
+    ) -> AudioSliderHudTarget where S.Element == String {
+        switch control {
+        case .host(let hostId):
+            return .routedHost(hostId: hostId, focusedOutputId: nil)
+        case .collapsedMaster:
+            return .routedHost(hostId: localHostId, focusedOutputId: nil)
+        case .output(let outputGlobalId):
+            let routedHosts = AudioMixerStateReducer.resolveEffectiveRoutedHosts(
+                state: state,
+                outputGlobalId: outputGlobalId,
+                onlineHostIds: onlineHostIds
+            )
+            if routedHosts.isEmpty {
+                return .directUnroutedOutput(outputGlobalId: outputGlobalId)
+            }
+            if routedHosts.count == 1 {
+                return .routedHost(hostId: routedHosts[0], focusedOutputId: outputGlobalId)
+            }
+            let chosen = routedHosts.contains(localHostId) ? localHostId : routedHosts[0]
+            return .routedHost(hostId: chosen, focusedOutputId: outputGlobalId)
+        }
+    }
+}
+
+public enum AudioVolumeHudDisplayGate {
+    /// 依据 Soft KVM 焦点与 Peer 链路状态解析物理音量键的目标主机：
+    /// 仅在 `isPooledRemoteFocus && peerConnected` 且 `connectedPeerHostId` 非空时指向对端主机，其余一律安全退化为 `localHostId`。
+    public static func resolveVolumeKeyTargetHostId(
+        isPooledRemoteFocus: Bool,
+        peerConnected: Bool,
+        connectedPeerHostId: String?,
+        localHostId: String,
+        fallbackLocalHostId: String = ""
+    ) -> String {
+        if isPooledRemoteFocus && peerConnected,
+           let peerId = connectedPeerHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !peerId.isEmpty {
+            return peerId
+        }
+        let local = localHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !local.isEmpty {
+            return local
+        }
+        return fallbackLocalHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 发起端落屏门控：仅当 `effectiveTargetHostId == localHostId` 时在本机光标所在显示器弹 HUD；
+    /// 光标在对端主机时本机绝不弹 HUD。
+    public static func shouldPresentHudOnSender(
+        targetHostId: String?,
+        localHostId: String
+    ) -> Bool {
+        let local = localHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !local.isEmpty else { return false }
+        let target = targetHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveTarget = target.isEmpty ? local : target
+        return effectiveTarget == local
+    }
+
+    /// 接收端落屏门控：当且仅当 `packetTargetHostId` 非空且等于 `localHostId` 时在本机光标所在显示器弹 HUD；
+    /// 收到旧版无 `targetHostId`（`nil`/空串）报文时遵循 Legacy 不弹跨屏 HUD。
+    public static func shouldPresentHudOnReceiver(
+        packetTargetHostId: String?,
+        localHostId: String
+    ) -> Bool {
+        let local = localHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !local.isEmpty else { return false }
+        guard let target = packetTargetHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !target.isEmpty else {
+            return false
+        }
+        return target == local
+    }
+}
+
+public struct AudioHudPresentPayload: Equatable, Sendable {
+    public let label: String
+    public let value: Int
+    public let muted: Bool
+    public let targetDisplayId: UInt32?
+
+    public init(
+        label: String,
+        value: Int,
+        muted: Bool,
+        targetDisplayId: UInt32? = nil
+    ) {
+        self.label = label
+        self.value = max(0, min(100, value))
+        self.muted = muted
+        self.targetDisplayId = targetDisplayId
+    }
+}
+
+/// 33ms 防抖/尾沿补刷与 0.8s 语义去重纯状态器（零 Dispatch/UI 依赖，可独立单测）。
+public struct AudioHudPresentThrottle: Equatable, Sendable {
+    public static let minIntervalSeconds: TimeInterval = 0.033
+    public static let dedupWindowSeconds: TimeInterval = 0.8
+
+    public enum Decision: Equatable, Sendable {
+        case presentNow(AudioHudPresentPayload)
+        case deferTrailing(afterSeconds: TimeInterval)
+        case skip
+    }
+
+    public private(set) var lastPresented: AudioHudPresentPayload?
+    public private(set) var lastPresentedUptime: TimeInterval = -1.0
+    public private(set) var pendingTrailing: AudioHudPresentPayload?
+
+    public init() {}
+
+    public mutating func evaluate(
+        _ payload: AudioHudPresentPayload,
+        nowUptime: TimeInterval,
+        force: Bool = false
+    ) -> Decision {
+        let hasLast = (lastPresented != nil && lastPresentedUptime >= 0.0)
+        let elapsed = hasLast ? (nowUptime - lastPresentedUptime) : TimeInterval.infinity
+
+        if !force,
+           let last = lastPresented,
+           last == payload,
+           elapsed >= 0.0,
+           elapsed < Self.dedupWindowSeconds {
+            pendingTrailing = nil
+            return .skip
+        }
+
+        let isEdge: Bool = {
+            if force || !hasLast { return true }
+            guard let last = lastPresented else { return true }
+            if last.muted != payload.muted { return true }
+            if payload.value == 0 || payload.value == 100 { return true }
+            if last.targetDisplayId != payload.targetDisplayId { return true }
+            return false
+        }()
+
+        if !isEdge, elapsed >= 0.0, elapsed < Self.minIntervalSeconds {
+            pendingTrailing = payload
+            let remaining = max(0.001, Self.minIntervalSeconds - elapsed)
+            return .deferTrailing(afterSeconds: remaining)
+        }
+
+        lastPresented = payload
+        lastPresentedUptime = nowUptime
+        pendingTrailing = nil
+        return .presentNow(payload)
+    }
+
+    public mutating func flushTrailing(nowUptime: TimeInterval) -> AudioHudPresentPayload? {
+        guard let pending = pendingTrailing else { return nil }
+        pendingTrailing = nil
+        if let last = lastPresented,
+           last == pending,
+           lastPresentedUptime >= 0.0,
+           (nowUptime - lastPresentedUptime) < Self.dedupWindowSeconds {
+            return nil
+        }
+        lastPresented = pending
+        lastPresentedUptime = nowUptime
+        return pending
+    }
+
+    public mutating func reset() {
+        lastPresented = nil
+        lastPresentedUptime = -1.0
+        pendingTrailing = nil
     }
 }

@@ -130,7 +130,8 @@ extension DisplaySession {
     case "audio.disconnect":
       guard let out, !out.routedHostIds.isEmpty else { return false }
       a.disconnectAllOutputRoutes(outputGlobalId: out.globalId)
-    case "audio.master": a.toggleCollapsedMasterMute()
+    case "audio.master":
+      a.toggleCollapsedMasterMute(showHud: true, hudDisplayId: state.displayIdUnderMouse())
     case "audio.focus":
       if let out {
         a.focusedOutputId = out.globalId
@@ -146,7 +147,7 @@ extension DisplaySession {
       if let out {
         a.focusedOutputId = out.globalId
         if c.op == "audio.enable" {
-          if h.muted { a.toggleHostMute(hostId: h.hostId) }
+          if h.muted { a.toggleHostMute(hostId: h.hostId, showHud: false) }
           a.setOutputHostRoute(outputGlobalId: out.globalId, hostId: h.hostId, connected: true)
         } else {
           a.toggleOutputHostRoute(outputGlobalId: out.globalId, hostId: h.hostId)
@@ -165,17 +166,18 @@ extension DisplaySession {
     case "audio.volume", "audio.mute":
       guard v <= 100 else { return false }
       let mute = c.op == "audio.mute"
+      let hudDisplayId = state.displayIdUnderMouse()
       if let h = host {
         if mute {
-          a.toggleHostMute(hostId: h.hostId)
+          a.toggleHostMute(hostId: h.hostId, showHud: true, hudDisplayId: hudDisplayId)
         } else {
-          a.commitHostVolume(hostId: h.hostId, volume: max(1, v))
+          a.commitHostVolume(hostId: h.hostId, volume: max(1, v), showHud: true, hudDisplayId: hudDisplayId)
         }
       } else if let out {
         if mute {
-          a.toggleOutputMute(globalId: out.globalId)
+          a.toggleOutputMute(globalId: out.globalId, showHud: true, hudDisplayId: hudDisplayId)
         } else {
-          a.commitOutputVolume(globalId: out.globalId, volume: v)
+          a.commitOutputVolume(globalId: out.globalId, volume: v, showHud: true, hudDisplayId: hudDisplayId)
         }
       } else if let mic {
         if mute {
