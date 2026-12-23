@@ -1679,6 +1679,18 @@ mod tests {
     }
 
     #[test]
+    fn display_monitor_name_preserves_canonical_numbered_names_without_double_suffix() {
+        let mut m1 = sample_monitor(1, vec![]);
+        m1.name = "Mi Monitor (1)".to_owned();
+        let mut m2 = sample_monitor(2, vec![]);
+        m2.name = "Mi Monitor (2)".to_owned();
+        let all = vec![m1.clone(), m2.clone()];
+
+        assert_eq!(display_monitor_name(&all, &m1), "Mi Monitor (1)");
+        assert_eq!(display_monitor_name(&all, &m2), "Mi Monitor (2)");
+    }
+
+    #[test]
     fn detected_ports_excludes_undetected_entries() {
         let mut p1 = sample_port(101, 1);
         p1.detected = true;

@@ -2072,6 +2072,7 @@ public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
     /// `true` = HDMI 下游链路，`false` = DisplayPort 下游链路，`nil` = 未知
     public let transportIsHdmi: Bool?
     public let isPhysicallyPresent: Bool
+    public let isActive: Bool
     public let online: Bool
 
     public init(
@@ -2084,6 +2085,7 @@ public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
         manufactureYear: Int? = nil,
         transportIsHdmi: Bool? = nil,
         isPhysicallyPresent: Bool = true,
+        isActive: Bool = true,
         online: Bool = true
     ) {
         self.displayKey = displayKey
@@ -2095,6 +2097,7 @@ public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
         self.manufactureYear = manufactureYear
         self.transportIsHdmi = transportIsHdmi
         self.isPhysicallyPresent = isPhysicallyPresent
+        self.isActive = isActive
         self.online = online
     }
 }
@@ -2154,19 +2157,50 @@ public enum DisplayAudioControllerMatcher {
         }
     }
 
+    private static func hasExplicitEdidDateConflict(
+        endpoint: LocalAudioEndpointSnapshot,
+        week: Int?,
+        year: Int?
+    ) -> Bool {
+        edidDateMatchesDeviceUid(week: week, year: year, deviceUid: endpoint.deviceUid) == false
+    }
+
+    private static func hasExactEdidDateMatch(
+        endpoint: LocalAudioEndpointSnapshot,
+        week: Int?,
+        year: Int?
+    ) -> Bool {
+        edidDateMatchesDeviceUid(week: week, year: year, deviceUid: endpoint.deviceUid) == true
+    }
+
     private static func hasExplicitHardwareConflict(
         endpoint: LocalAudioEndpointSnapshot,
         week: Int?,
         year: Int?,
         transportIsHdmi: Bool?
     ) -> Bool {
-        if edidDateMatchesDeviceUid(week: week, year: year, deviceUid: endpoint.deviceUid) == false {
+        if hasExplicitEdidDateConflict(endpoint: endpoint, week: week, year: year) {
             return true
         }
         if transportMatches(endpointTransport: endpoint.transport, linkedTransportIsHdmi: transportIsHdmi) == false {
             return true
         }
         return false
+    }
+
+    /// 检测某端点是否与指定物理参数存在冲突无关的精确 EDID 生产周/年匹配（用于保护软断开同型号屏精确归属）。
+    public static func hasConflictFreeExactEdidDateMatch(
+        endpoint: LocalAudioEndpointSnapshot,
+        week: Int?,
+        year: Int?,
+        transportIsHdmi: Bool?
+    ) -> Bool {
+        !hasExplicitHardwareConflict(
+            endpoint: endpoint,
+            week: week,
+            year: year,
+            transportIsHdmi: transportIsHdmi
+        ) && hasExactEdidDateMatch(endpoint: endpoint, week: week, year: year)
     }
 
     private static func hardwareSpecificityScore(
@@ -2204,7 +2238,8 @@ public enum DisplayAudioControllerMatcher {
     public static func matchSoftDisconnectedSmartDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         candidates allCandidates: [SmartDisplayAudioCandidate],
-        excluding usedIds: Set<UUID> = []
+        excluding usedIds: Set<UUID> = [],
+        hasOtherUnboundActiveExternalDisplays: Bool = false
     ) -> SmartDisplayAudioCandidate? {
         let softDisconnected = allCandidates.filter {
             !usedIds.contains($0.id) && $0.linkedDisplayId != nil && $0.isSoftDisconnected
@@ -2225,11 +2260,11 @@ public enum DisplayAudioControllerMatcher {
                     year: cand.linkedManufactureYear,
                     transportIsHdmi: cand.linkedTransportIsHdmi
                 ) else { return false }
-                let dateOk = edidDateMatchesDeviceUid(
+                let dateOk = hasExactEdidDateMatch(
+                    endpoint: endpoint,
                     week: cand.linkedManufactureWeek,
-                    year: cand.linkedManufactureYear,
-                    deviceUid: endpoint.deviceUid
-                ) == true
+                    year: cand.linkedManufactureYear
+                )
                 let transportOk = transportMatches(
                     endpointTransport: endpoint.transport,
                     linkedTransportIsHdmi: cand.linkedTransportIsHdmi
@@ -2257,7 +2292,9 @@ public enum DisplayAudioControllerMatcher {
             return best
         }
 
-        // 2. 若所有在线活跃智能屏均与该端点存在明确硬件冲突（或已全部被占用），且某软断连屏 EDID 命中且无冲突，也归属该软断连屏
+        // 2. 若所有在线活跃智能屏均与该端点存在明确硬件冲突（或已全部被占用），且不存在其他未绑定非智能活跃外接屏，
+        //    且某软断连屏 EDID 命中且无冲突，也归属该软断连屏
+        guard !hasOtherUnboundActiveExternalDisplays else { return nil }
         let activeUnbound = allCandidates.filter {
             !usedIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isSoftDisconnected
         }
@@ -2290,33 +2327,10 @@ public enum DisplayAudioControllerMatcher {
         return nil
     }
 
-    public static func matchSmartDisplay(
+    private static func matchSmartDisplayPool(
         for endpoint: LocalAudioEndpointSnapshot,
-        candidates allCandidates: [SmartDisplayAudioCandidate],
-        excluding usedIds: Set<UUID> = []
+        pool candidates: [SmartDisplayAudioCandidate]
     ) -> SmartDisplayAudioCandidate? {
-        // 若端点精确归属于某台已软断连的智能屏，绝不将其误配给另一台同型号在线屏
-        if matchSoftDisconnectedSmartDisplay(
-            for: endpoint,
-            candidates: allCandidates,
-            excluding: usedIds
-        ) != nil {
-            return nil
-        }
-
-        // Hard filter: strictly physically attached to this Mac, not soft-disconnected, not already bound,
-        // and no explicit EDID date or HDMI/DP transport conflict.
-        let candidates = allCandidates.filter {
-            !usedIds.contains($0.id)
-                && $0.linkedDisplayId != nil
-                && !$0.isSoftDisconnected
-                && !hasExplicitHardwareConflict(
-                    endpoint: endpoint,
-                    week: $0.linkedManufactureWeek,
-                    year: $0.linkedManufactureYear,
-                    transportIsHdmi: $0.linkedTransportIsHdmi
-                )
-        }
         guard !candidates.isEmpty else { return nil }
 
         // 1. EDID vendor/model (+ exact EDID date / HDMI-vs-DP transport disambiguation) or linked system display name
@@ -2370,29 +2384,91 @@ public enum DisplayAudioControllerMatcher {
         return nil
     }
 
+    public static func matchSmartDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        candidates allCandidates: [SmartDisplayAudioCandidate],
+        excluding usedIds: Set<UUID> = [],
+        allowTransportConflictFallback: Bool = false
+    ) -> SmartDisplayAudioCandidate? {
+        if !allowTransportConflictFallback {
+            // 若端点精确归属于某台已软断连的智能屏，绝不将其误配给另一台同型号在线屏
+            if matchSoftDisconnectedSmartDisplay(
+                for: endpoint,
+                candidates: allCandidates,
+                excluding: usedIds
+            ) != nil {
+                return nil
+            }
+        } else {
+            // 放宽传输冲突回退时，仍绝不抢占精确命中 EDID 生产日期的软断连智能屏
+            let hasSoftExactDateMatch = allCandidates.contains { cand in
+                !usedIds.contains(cand.id)
+                    && cand.linkedDisplayId != nil
+                    && cand.isSoftDisconnected
+                    && hasExactEdidDateMatch(
+                        endpoint: endpoint,
+                        week: cand.linkedManufactureWeek,
+                        year: cand.linkedManufactureYear
+                    )
+            }
+            if hasSoftExactDateMatch {
+                return nil
+            }
+        }
+
+        let activeSmart = allCandidates.filter {
+            !usedIds.contains($0.id)
+                && $0.linkedDisplayId != nil
+                && !$0.isSoftDisconnected
+        }
+        guard !activeSmart.isEmpty else { return nil }
+
+        // Strict conflict-free active smart display match first
+        let strictCandidates = activeSmart.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.linkedManufactureWeek,
+                year: $0.linkedManufactureYear,
+                transportIsHdmi: $0.linkedTransportIsHdmi
+            )
+        }
+        if let best = matchSmartDisplayPool(for: endpoint, pool: strictCandidates) {
+            return best
+        }
+
+        // Optional safe transport-conflict-relaxed fallback (e.g., USB-C/HDMI dock misreporting DP)
+        guard allowTransportConflictFallback else { return nil }
+        let relaxedCandidates = activeSmart.filter {
+            !hasExplicitEdidDateConflict(
+                endpoint: endpoint,
+                week: $0.linkedManufactureWeek,
+                year: $0.linkedManufactureYear
+            )
+        }
+        if let best = matchSmartDisplayPool(for: endpoint, pool: relaxedCandidates) {
+            return best
+        }
+
+        return nil
+    }
+
     public static func matchExternalDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         candidates allCandidates: [ExternalDisplayAudioCandidate],
-        excluding usedKeys: Set<String> = []
+        excluding usedKeys: Set<String> = [],
+        allowTransportConflictFallback: Bool = true
     ) -> ExternalDisplayAudioCandidate? {
-        let candidates = allCandidates.filter {
-            !usedKeys.contains($0.displayKey)
-                && $0.isPhysicallyPresent
-                && !hasExplicitHardwareConflict(
-                    endpoint: endpoint,
-                    week: $0.manufactureWeek,
-                    year: $0.manufactureYear,
-                    transportIsHdmi: $0.transportIsHdmi
-                )
+        let eligible = allCandidates.filter {
+            $0.isPhysicallyPresent && !usedKeys.contains($0.displayKey)
         }
-        guard !candidates.isEmpty else { return nil }
+        guard !eligible.isEmpty else { return nil }
 
-        let edidOrSysMatches = candidates
-            .filter { cand in
-                edidMatchesDeviceUid(vendorId: cand.vendorId, modelId: cand.modelId, deviceUid: endpoint.deviceUid)
-                    || namesMatch(endpoint.name, cand.systemDisplayName)
-            }
-            .sorted { a, b in
+        let activePool = eligible.filter(\.isActive)
+        let inactivePool = eligible.filter { !$0.isActive }
+        let isExternalDisplayEndpoint = (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio)
+
+        func sortExternal(_ pool: [ExternalDisplayAudioCandidate]) -> [ExternalDisplayAudioCandidate] {
+            pool.sorted { a, b in
                 let sa = hardwareSpecificityScore(
                     endpoint: endpoint,
                     vendorId: a.vendorId,
@@ -2411,53 +2487,124 @@ public enum DisplayAudioControllerMatcher {
                 )
                 if sa != sb { return sa > sb }
                 if a.online != b.online { return a.online }
-                return false
+                return a.displayKey < b.displayKey
             }
-        if let best = edidOrSysMatches.first {
+        }
+
+        func matchWithinPool(_ pool: [ExternalDisplayAudioCandidate]) -> ExternalDisplayAudioCandidate? {
+            guard !pool.isEmpty else { return nil }
+            let edidOrSysMatches = sortExternal(pool.filter { cand in
+                edidMatchesDeviceUid(vendorId: cand.vendorId, modelId: cand.modelId, deviceUid: endpoint.deviceUid)
+                    || namesMatch(endpoint.name, cand.systemDisplayName)
+            })
+            if let best = edidOrSysMatches.first {
+                return best
+            }
+            let nameMatches = pool.filter { namesMatch(endpoint.name, $0.displayName) }
+            if let best = nameMatches.first(where: \.online) ?? nameMatches.first {
+                return best
+            }
+            if pool.count == 1 && isExternalDisplayEndpoint {
+                return pool[0]
+            }
+            return nil
+        }
+
+        // Step 1: Conflict-free active external displays (highest priority)
+        let activeNoConflict = activePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        if let best = matchWithinPool(activeNoConflict) {
             return best
         }
 
-        let nameMatches = candidates.filter { namesMatch(endpoint.name, $0.displayName) }
-        if let best = nameMatches.first(where: \.online) ?? nameMatches.first {
+        // Step 2: Exact EDID manufacture date match on conflict-free soft-disconnected/inactive display
+        let inactiveExactDate = inactivePool.filter { cand in
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear,
+                transportIsHdmi: cand.transportIsHdmi
+            ) && hasExactEdidDateMatch(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear
+            )
+        }
+        if let best = sortExternal(inactiveExactDate).first {
             return best
         }
 
-        if candidates.count == 1 && (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio) {
-            return candidates[0]
+        // Step 3: Safe transport-conflict fallback for active pool (handles HDMI/DP adapter misreporting)
+        if allowTransportConflictFallback && !activePool.isEmpty {
+            let activeNoDateConflict = activePool.filter {
+                !hasExplicitEdidDateConflict(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if let best = matchWithinPool(activeNoDateConflict) {
+                return best
+            }
+            let hasInactiveExactDate = inactivePool.contains {
+                hasExactEdidDateMatch(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if activePool.count == 1 && !hasInactiveExactDate && isExternalDisplayEndpoint {
+                return activePool[0]
+            }
         }
 
-        return nil
+        // Step 4: Remaining conflict-free inactive displays fallback
+        let inactiveNoConflict = inactivePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        return matchWithinPool(inactiveNoConflict)
     }
 
     /// 匹配本机缓存的全部外接物理显示器（包含 `isActive == false / isOnline == false` 的未配对或非智能软断开屏）：
-    /// 按 EDID 厂商/型号 + 生产周/年（`WWYY`）+ HDMI/DP 链路族精确匹配出对应 `stableSettingsKey`。
+    /// 严格遵循「活跃外接物理屏优先 + 精确 EDID 日期保护软断开屏 + 活跃池传输冲突安全降级回退」。
     public static func matchSystemDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         candidates allCandidates: [SystemDisplayAudioCandidate],
-        excluding usedKeys: Set<String> = []
+        excluding usedKeys: Set<String> = [],
+        allowTransportConflictFallback: Bool = true
     ) -> SystemDisplayAudioCandidate? {
-        let candidates = allCandidates.filter { cand in
+        let eligible = allCandidates.filter { cand in
             cand.isPhysicalExternal
                 && !cand.stableSettingsKey.isEmpty
                 && !usedKeys.contains(cand.stableSettingsKey)
-                && !hasExplicitHardwareConflict(
-                    endpoint: endpoint,
-                    week: cand.manufactureWeek,
-                    year: cand.manufactureYear,
-                    transportIsHdmi: cand.transportIsHdmi
-                )
         }
-        guard !candidates.isEmpty else { return nil }
+        guard !eligible.isEmpty else { return nil }
 
-        let edidOrNameMatches = candidates
-            .filter { cand in
-                edidMatchesDeviceUid(
-                    vendorId: cand.vendorId,
-                    modelId: cand.modelId,
-                    deviceUid: endpoint.deviceUid
-                ) || namesMatch(endpoint.name, cand.name)
-            }
-            .sorted { a, b in
+        let activePool = eligible.filter(\.isActive)
+        let inactivePool = eligible.filter { !$0.isActive }
+        let isExternalDisplayEndpoint = (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio)
+
+        func matchesEdidOrName(_ cand: SystemDisplayAudioCandidate) -> Bool {
+            edidMatchesDeviceUid(
+                vendorId: cand.vendorId,
+                modelId: cand.modelId,
+                deviceUid: endpoint.deviceUid
+            ) || namesMatch(endpoint.name, cand.name)
+        }
+
+        func sortSystem(_ pool: [SystemDisplayAudioCandidate]) -> [SystemDisplayAudioCandidate] {
+            pool.sorted { a, b in
                 let sa = hardwareSpecificityScore(
                     endpoint: endpoint,
                     vendorId: a.vendorId,
@@ -2475,16 +2622,87 @@ public enum DisplayAudioControllerMatcher {
                     transportIsHdmi: b.transportIsHdmi
                 )
                 if sa != sb { return sa > sb }
-                if a.isActive != b.isActive { return a.isActive }
                 if a.isOnline != b.isOnline { return a.isOnline }
                 return a.stableSettingsKey < b.stableSettingsKey
             }
-        if let best = edidOrNameMatches.first {
+        }
+
+        // Step 1: Conflict-free active external displays (highest priority)
+        let activeNoConflict = activePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        if let best = sortSystem(activeNoConflict.filter(matchesEdidOrName)).first {
+            return best
+        }
+        if activeNoConflict.count == 1 && isExternalDisplayEndpoint {
+            return activeNoConflict[0]
+        }
+
+        // Step 2: Exact EDID manufacture date match on conflict-free soft-disconnected/inactive display
+        let inactiveExactDate = inactivePool.filter { cand in
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear,
+                transportIsHdmi: cand.transportIsHdmi
+            ) && hasExactEdidDateMatch(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear
+            )
+        }
+        if let best = sortSystem(inactiveExactDate).first {
             return best
         }
 
-        if candidates.count == 1 && (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio) {
-            return candidates[0]
+        // Step 3: Safe transport-conflict fallback for active pool (handles HDMI/DP adapter misreporting)
+        if allowTransportConflictFallback && !activePool.isEmpty {
+            // Step 3a: Relax HDMI/DP transport conflict only; still respect explicit EDID date conflict
+            let activeNoDateConflict = activePool.filter {
+                !hasExplicitEdidDateConflict(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if let best = sortSystem(activeNoDateConflict.filter(matchesEdidOrName)).first {
+                return best
+            }
+            if activeNoDateConflict.count == 1 && isExternalDisplayEndpoint {
+                return activeNoDateConflict[0]
+            }
+            // Step 3b: Unique unbound active external physical display fallback when no inactive exact date match exists
+            let hasInactiveExactDate = inactivePool.contains {
+                hasExactEdidDateMatch(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if activePool.count == 1 && !hasInactiveExactDate && isExternalDisplayEndpoint {
+                return activePool[0]
+            }
+        }
+
+        // Step 4: Remaining conflict-free inactive displays fallback
+        let inactiveNoConflict = inactivePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        if let best = sortSystem(inactiveNoConflict.filter(matchesEdidOrName)).first {
+            return best
+        }
+        if inactiveNoConflict.count == 1 && isExternalDisplayEndpoint {
+            return inactiveNoConflict[0]
         }
 
         return nil
@@ -2493,7 +2711,8 @@ public enum DisplayAudioControllerMatcher {
     static func matchSystemDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         systemDisplays: [SystemDisplayInfo],
-        excluding usedKeys: Set<String> = []
+        excluding usedKeys: Set<String> = [],
+        allowTransportConflictFallback: Bool = true
     ) -> SystemDisplayInfo? {
         let candidates: [SystemDisplayAudioCandidate] = systemDisplays.map { disp in
             SystemDisplayAudioCandidate(
@@ -2513,7 +2732,8 @@ public enum DisplayAudioControllerMatcher {
         guard let matched = matchSystemDisplay(
             for: endpoint,
             candidates: candidates,
-            excluding: usedKeys
+            excluding: usedKeys,
+            allowTransportConflictFallback: allowTransportConflictFallback
         ) else {
             return nil
         }
