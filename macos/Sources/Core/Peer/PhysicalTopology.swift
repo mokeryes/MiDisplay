@@ -186,11 +186,12 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
     var mergedGroups: [PhysicalMergedGroup]
     var standaloneOverrides: [PhysicalStandaloneOverride]
     var splitPairs: [String]
+    var manualAttributionOnly: Bool
 
     static let empty = PhysicalTopologyConfig()
 
     var isDefaultEmpty: Bool {
-        revision == 0 && mergedGroups.isEmpty && standaloneOverrides.isEmpty && splitPairs.isEmpty
+        revision == 0 && mergedGroups.isEmpty && standaloneOverrides.isEmpty && splitPairs.isEmpty && !manualAttributionOnly
     }
 
     enum CodingKeys: String, CodingKey {
@@ -200,6 +201,7 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         case mergedGroups
         case standaloneOverrides
         case splitPairs
+        case manualAttributionOnly
     }
 
     init(
@@ -208,7 +210,8 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         originHostId: String = "",
         mergedGroups: [PhysicalMergedGroup] = [],
         standaloneOverrides: [PhysicalStandaloneOverride] = [],
-        splitPairs: [String] = []
+        splitPairs: [String] = [],
+        manualAttributionOnly: Bool = false
     ) {
         self.revision = revision
         self.updatedAtMs = updatedAtMs
@@ -216,6 +219,7 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         self.mergedGroups = mergedGroups
         self.standaloneOverrides = standaloneOverrides
         self.splitPairs = Self.canonicalizeSplitPairs(splitPairs)
+        self.manualAttributionOnly = manualAttributionOnly
     }
 
     init(from decoder: Decoder) throws {
@@ -226,6 +230,20 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         self.mergedGroups = try c.decodeIfPresent([PhysicalMergedGroup].self, forKey: .mergedGroups) ?? []
         self.standaloneOverrides = try c.decodeIfPresent([PhysicalStandaloneOverride].self, forKey: .standaloneOverrides) ?? []
         self.splitPairs = Self.canonicalizeSplitPairs(try c.decodeIfPresent([String].self, forKey: .splitPairs) ?? [])
+        self.manualAttributionOnly = try c.decodeIfPresent(Bool.self, forKey: .manualAttributionOnly) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(revision, forKey: .revision)
+        try c.encode(updatedAtMs, forKey: .updatedAtMs)
+        try c.encode(originHostId, forKey: .originHostId)
+        try c.encode(mergedGroups, forKey: .mergedGroups)
+        try c.encode(standaloneOverrides, forKey: .standaloneOverrides)
+        try c.encode(Self.canonicalizeSplitPairs(splitPairs), forKey: .splitPairs)
+        if manualAttributionOnly {
+            try c.encode(true, forKey: .manualAttributionOnly)
+        }
     }
 
     // MARK: - Canonical Keys & LWW Rules (CONTRACT.md §2)
@@ -1588,7 +1606,8 @@ enum PhysicalTopologyEngine {
         in config: PhysicalTopologyConfig,
         resolved: ResolvedPhysicalTopology,
         localHostId: String,
-        nowMs: Int64
+        nowMs: Int64,
+        manualAttributionOnly: Bool = false
     ) -> (config: PhysicalTopologyConfig, materializedGroup: PhysicalMergedGroup?, targetStandaloneEndpointKey: String?)? {
         guard let mon = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
               let port = mon.ports.first(where: { $0.portId == portId }),
@@ -1618,7 +1637,12 @@ enum PhysicalTopologyEngine {
         }
 
         return (
-            config: bumpRevision(next, localHostId: localHostId, nowMs: nowMs),
+            config: bumpRevision(
+                next,
+                localHostId: localHostId,
+                nowMs: nowMs,
+                manualAttributionOnly: manualAttributionOnly
+            ),
             materializedGroup: resultingGroup,
             targetStandaloneEndpointKey: standaloneEp
         )
@@ -1932,12 +1956,14 @@ enum PhysicalTopologyEngine {
     private static func bumpRevision(
         _ config: PhysicalTopologyConfig,
         localHostId: String,
-        nowMs: Int64
+        nowMs: Int64,
+        manualAttributionOnly: Bool = false
     ) -> PhysicalTopologyConfig {
         var copy = config
         copy.revision = config.revision &+ 1
         copy.updatedAtMs = max(nowMs, config.updatedAtMs + 1)
         copy.originHostId = localHostId
+        copy.manualAttributionOnly = manualAttributionOnly
         return copy
     }
 
@@ -2061,11 +2087,11 @@ enum PhysicalTopologyEngine {
         return .applied
     }
 
-    /// 绝对红线：OS 软断开（`disable`）仅在确实具备并执行了硬件切源时才允许触发。
-    /// - `manualMarkOnly == true`（`value == 2` 纯手动校正归属）：严禁软断开；
-    /// - `hardwareSwitched == true`（本机已完成 Tier 1 / Tier 2 硬件切源）：允许软断开（仍遵守 0-屏静默跳过）；
-    /// - `!isLocalInitiated` 且该合并屏具备 Tier 1 / Tier 2 硬件切源能力（`hardwareSwitchKind != .none`）：允许软断开；
-    /// - 其余情况（`hardwareSwitched == false`）：100% 禁止软断开！
+    /// 绝对红线：OS 软断开（`disable`）仅在安全且满足硬件切源条件时才允许触发。
+    /// - `manualMarkOnly == true`（`value == 2` / `manualAttributionOnly == true` 纯手动归属校正）：永远返回 `false`；
+    /// - `isLocalInitiated == true`：仅当 `hardwareSwitched == true` 才返回 `true`（仍遵守 0-屏静默跳过）；
+    /// - `isLocalInitiated == false`（收到远端 `0x11` 调和）：仅当 `hardwareSwitchKind == .smart` 才返回 `true`！
+    ///   对于 `.ddc` / `.peerDdc` / `.none` 一律返回 `false`（普通 DDC 屏在 `0x11` 中绝不能抢先软断开，必须保持活跃以接收紧随其后的 `0x12 DdcRelayRequest`，待 I2C 写入完成并回发 `0x13(ok: true)` 后再软断开）。
     static func shouldAllowOsSoftDisconnect(
         hardwareSwitched: Bool,
         isLocalInitiated: Bool,
@@ -2075,10 +2101,10 @@ enum PhysicalTopologyEngine {
         if manualMarkOnly {
             return false
         }
-        if hardwareSwitched {
-            return true
+        if isLocalInitiated {
+            return hardwareSwitched
         }
-        return !isLocalInitiated && hardwareSwitchKind != .none
+        return hardwareSwitchKind == .smart
     }
 
     /// 发送 `0x12 DdcRelayRequest` 前的严格双向能力门控：
@@ -2228,7 +2254,8 @@ enum PhysicalTopologyEngine {
             originHostId: localHostId,
             mergedGroups: previous.mergedGroups,
             standaloneOverrides: previous.standaloneOverrides,
-            splitPairs: previous.splitPairs
+            splitPairs: previous.splitPairs,
+            manualAttributionOnly: false
         )
     }
 }

@@ -1241,7 +1241,8 @@ final class PeerLinkController: ObservableObject {
             in: prevConfig,
             resolved: resolved,
             localHostId: identityStore.hostId,
-            nowMs: canonicalNowMs()
+            nowMs: canonicalNowMs(),
+            manualAttributionOnly: manualMarkOnly
         ) else {
             return .denied
         }
@@ -2729,7 +2730,7 @@ final class PeerLinkController: ObservableObject {
                 pendingChangedActiveGroups,
                 nil,
                 false,
-                false
+                physicalTopology.manualAttributionOnly
             )
         }
         if physicalTopologyAccepted || !pendingChangedActiveGroups.isEmpty {
@@ -2740,8 +2741,14 @@ final class PeerLinkController: ObservableObject {
     private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) {
         if let asyncHandler = onIncomingDdcRelayRequestAsync {
             asyncHandler(request) { [weak self] ack in
-                Task { @MainActor [weak self] in
-                    _ = self?.connection.sendControlJSON(msgType: .ddcRelayAck, value: ack)
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        _ = self?.connection.sendControlJSON(msgType: .ddcRelayAck, value: ack)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        _ = self?.connection.sendControlJSON(msgType: .ddcRelayAck, value: ack)
+                    }
                 }
             }
             return

@@ -385,11 +385,11 @@ extension DisplaySession {
 
     case "layout.topo.light":
       guard c.value <= 100, let monKey = topoMonitorKeyById[c.key] else {
-        return "layoutDenied"
+        return "denied"
       }
       let resolved = p.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
       guard let mon = resolved.monitors.first(where: { $0.stableKey == monKey }) else {
-        return "layoutDenied"
+        return "denied"
       }
       return state.applyTopologySliderBrightness(monitor: mon, percent: Int(c.value)) ? "ok" : "denied"
 

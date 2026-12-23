@@ -727,6 +727,238 @@ func runDisplaySwitchAndHudTests() {
         )
     }
 
+    // 6. P0-2: PhysicalTopologyConfig.manualAttributionOnly Wire 编解码往返 & 生命周期自动重置
+    check("PhysicalTopologyConfig.manualAttributionOnly 编解码往返（false 省键 / true 显式输出 / 缺失与 null 解码为 false）") {
+        let cfgFalse = PhysicalTopologyConfig(
+            revision: 3,
+            updatedAtMs: 12_345,
+            originHostId: "MAC00001",
+            mergedGroups: [],
+            standaloneOverrides: [],
+            splitPairs: [],
+            manualAttributionOnly: false
+        )
+        let dataFalse = try JSONEncoder().encode(cfgFalse)
+        let strFalse = String(data: dataFalse, encoding: .utf8) ?? ""
+        try dshExpect(!strFalse.contains("manualAttributionOnly"), "manualAttributionOnly==false 时严禁输出 JSON 键以兼容旧版")
+        let decodedFalse = try JSONDecoder().decode(PhysicalTopologyConfig.self, from: dataFalse)
+        try dshExpectEqual(decodedFalse.manualAttributionOnly, false)
+        try dshExpectEqual(decodedFalse, cfgFalse)
+
+        let cfgTrue = PhysicalTopologyConfig(
+            revision: 4,
+            updatedAtMs: 12_346,
+            originHostId: "MAC00001",
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-manual",
+                    endpointKeys: ["MAC00001|D1", "WIN00001|D2"],
+                    activePortId: "det:WIN00001|D2",
+                    ports: []
+                )
+            ],
+            standaloneOverrides: [],
+            splitPairs: [],
+            manualAttributionOnly: true
+        )
+        let dataTrue = try JSONEncoder().encode(cfgTrue)
+        let jsonObjTrue = try JSONSerialization.jsonObject(with: dataTrue) as? [String: Any]
+        try dshExpectEqual(jsonObjTrue?["manualAttributionOnly"] as? Bool, true, "manualAttributionOnly==true 必须输出 \"manualAttributionOnly\": true")
+        let decodedTrue = try JSONDecoder().decode(PhysicalTopologyConfig.self, from: dataTrue)
+        try dshExpectEqual(decodedTrue.manualAttributionOnly, true)
+        try dshExpectEqual(decodedTrue, cfgTrue)
+
+        // 旧版 JSON 缺省键 & 显式 null 均解码为 false
+        let legacyJson = Data(#"{"revision":7,"updatedAtMs":9999,"originHostId":"WIN1","mergedGroups":[],"standaloneOverrides":[],"splitPairs":[]}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(PhysicalTopologyConfig.self, from: legacyJson)
+        try dshExpectEqual(decodedLegacy.manualAttributionOnly, false, "缺省 JSON 必须解码为 false")
+
+        let nullJson = Data(#"{"revision":8,"updatedAtMs":10000,"originHostId":"WIN1","mergedGroups":[],"standaloneOverrides":[],"splitPairs":[],"manualAttributionOnly":null}"#.utf8)
+        let decodedNull = try JSONDecoder().decode(PhysicalTopologyConfig.self, from: nullJson)
+        try dshExpectEqual(decodedNull.manualAttributionOnly, false, "manualAttributionOnly: null 必须解码为 false")
+
+        // 0x11 UnifiedWorkspaceLayout 嵌套往返
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 20_000,
+            updatedByHostId: "MAC00001",
+            displays: [],
+            physicalTopology: cfgTrue
+        )
+        let layoutData = try JSONEncoder().encode(layout)
+        let decodedLayout = try JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: layoutData)
+        try dshExpectEqual(decodedLayout.physicalTopology?.manualAttributionOnly, true)
+    }
+
+    // 7. P0-2: activatePort(..., manualAttributionOnly: true) 置 true，普通操作/切源/回滚自动重置 false
+    check("activatePort(manualAttributionOnly: true) 置 true，随后普通切源/改名/改线/增删口/拆分/回滚均自动重置为 false") {
+        let localHost = "MAC-M2"
+        let peerHost = "WIN-M2"
+        let macDesc = dshMakeDescriptor(key: "M-EXT", name: "Dell U2723QE", pnpId: "DEL4192", serialNumber: 555, isActive: true, supportsDdcInput: true, anchoredVcp60: 0x0F, transportFamily: "dp")
+        let winDesc = dshMakeDescriptor(key: "W-EXT", name: "Dell U2723QE", pnpId: "DEL4192", serialNumber: 555, isActive: true, supportsDdcInput: true, anchoredVcp60: 0x11, transportFamily: "hdmi")
+        let localTopo = PeerHostTopology(hostId: localHost, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDesc])
+        let peerTopo = PeerHostTopology(hostId: peerHost, hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDesc])
+
+        func resolve(_ cfg: PhysicalTopologyConfig) -> ResolvedPhysicalTopology {
+            PhysicalTopologyEngine.resolve(
+                localTopology: localTopo,
+                peerTopology: peerTopo,
+                localHostId: localHost,
+                localHostName: "Mac",
+                peerHostId: peerHost,
+                peerHostName: "Win",
+                peerOnline: true,
+                config: cfg,
+                activeLocalPhysicalCount: 1
+            )
+        }
+
+        let r0 = resolve(.empty)
+        let mon0 = try dshUnwrap(r0.monitors.first)
+        let winPort0 = try dshUnwrap(mon0.ports.first(where: { $0.hostId == peerHost }))
+        let macPort0 = try dshUnwrap(mon0.ports.first(where: { $0.hostId == localHost }))
+
+        // mode == 2: manualAttributionOnly == true
+        let actManual = try dshUnwrap(PhysicalTopologyEngine.activatePort(
+            monitorKey: mon0.stableKey,
+            portId: winPort0.portId,
+            in: .empty,
+            resolved: r0,
+            localHostId: localHost,
+            nowMs: 1000,
+            manualAttributionOnly: true
+        ))
+        try dshExpectEqual(actManual.config.manualAttributionOnly, true, "mode==2 必须置 manualAttributionOnly=true")
+        let cfgManual = actManual.config
+        let rManual = resolve(cfgManual)
+        let monManual = try dshUnwrap(rManual.monitors.first)
+
+        // mode == 1: 普通切源自动重置 false
+        let actNormal = try dshUnwrap(PhysicalTopologyEngine.activatePort(
+            monitorKey: monManual.stableKey,
+            portId: macPort0.portId,
+            in: cfgManual,
+            resolved: rManual,
+            localHostId: localHost,
+            nowMs: 1010,
+            manualAttributionOnly: false
+        ))
+        try dshExpectEqual(actNormal.config.manualAttributionOnly, false, "普通切源(mode==1)必须重置 manualAttributionOnly=false")
+
+        // setPortLabel 自动重置 false
+        let afterLabel = try dshUnwrap(PhysicalTopologyEngine.setPortLabel(
+            monitorKey: monManual.stableKey,
+            portId: winPort0.portId,
+            label: "HDMI 2",
+            in: cfgManual,
+            resolved: rManual,
+            localHostId: localHost,
+            nowMs: 1020
+        ))
+        try dshExpectEqual(afterLabel.manualAttributionOnly, false, "portLabel 必须重置 manualAttributionOnly=false")
+
+        // wirePort 自动重置 false
+        let afterWire = try dshUnwrap(PhysicalTopologyEngine.wirePort(
+            monitorKey: monManual.stableKey,
+            portId: winPort0.portId,
+            targetHostUiId: 0,
+            in: cfgManual,
+            resolved: rManual,
+            localHostId: localHost,
+            nowMs: 1030
+        ))
+        try dshExpectEqual(afterWire.manualAttributionOnly, false, "wirePort 必须重置 manualAttributionOnly=false")
+
+        // addManualPort 自动重置 false
+        let afterAdd = try dshUnwrap(PhysicalTopologyEngine.addManualPort(
+            monitorKey: monManual.stableKey,
+            kindCode: 3,
+            in: cfgManual,
+            resolved: rManual,
+            localHostId: localHost,
+            nowMs: 1040
+        ))
+        try dshExpectEqual(afterAdd.manualAttributionOnly, false, "portAdd 必须重置 manualAttributionOnly=false")
+
+        // splitGroup 自动重置 false
+        let afterSplit = try dshUnwrap(PhysicalTopologyEngine.splitGroup(
+            monitorKey: monManual.stableKey,
+            in: cfgManual,
+            resolved: rManual,
+            localHostId: localHost,
+            nowMs: 1050
+        ))
+        try dshExpectEqual(afterSplit.manualAttributionOnly, false, "splitGroup 必须重置 manualAttributionOnly=false")
+
+        // rollbackFailedActivation 自动重置 false
+        let afterRollback = PhysicalTopologyEngine.rollbackFailedActivation(
+            previous: cfgManual,
+            failed: actNormal.config,
+            localHostId: localHost,
+            nowMs: 1060
+        )
+        try dshExpectEqual(afterRollback.manualAttributionOnly, false, "rollbackFailedActivation 必须重置 manualAttributionOnly=false")
+    }
+
+    // 8. P0-1: shouldAllowOsSoftDisconnect 精确矩阵（!isLocalInitiated 下非 Smart DDC 严禁软断开）
+    check("shouldAllowOsSoftDisconnect 完整真值表：远端 0x11 对 .ddc/.peerDdc/.none 恒 false、仅 .smart 且非手动归属返回 true") {
+        // manualAttributionOnly == true: 任意组合永远 false
+        for kind in [HardwareSwitchKind.none, .smart, .ddc, .peerDdc] {
+            for localInit in [false, true] {
+                for hwSwitched in [false, true] {
+                    try dshExpectEqual(
+                        PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(
+                            hardwareSwitched: hwSwitched,
+                            isLocalInitiated: localInit,
+                            hardwareSwitchKind: kind,
+                            manualMarkOnly: true
+                        ),
+                        false,
+                        "manualMarkOnly==true 必须恒为 false (kind=\(kind), local=\(localInit), hw=\(hwSwitched))"
+                    )
+                }
+            }
+        }
+
+        // !isLocalInitiated (收到远端 0x11): 仅 .smart 返回 true，.ddc / .peerDdc / .none 恒 false（即使 hardwareSwitched==true）
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: false, isLocalInitiated: false, hardwareSwitchKind: .ddc, manualMarkOnly: false),
+            false,
+            "远端 0x11 下普通 DDC 屏严禁抢先 OS 软断开"
+        )
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: true, isLocalInitiated: false, hardwareSwitchKind: .ddc, manualMarkOnly: false),
+            false,
+            "远端 0x11 下普通 DDC 屏即便传入 hardwareSwitched=true 也不得在 0x11 抢跑软断开"
+        )
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: false, isLocalInitiated: false, hardwareSwitchKind: .peerDdc, manualMarkOnly: false),
+            false,
+            "远端 0x11 下 peerDdc 屏严禁抢先 OS 软断开"
+        )
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: false, isLocalInitiated: false, hardwareSwitchKind: .none, manualMarkOnly: false),
+            false,
+            "远端 0x11 下无硬件切源能力的屏严禁软断开"
+        )
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: false, isLocalInitiated: false, hardwareSwitchKind: .smart, manualMarkOnly: false),
+            true,
+            "远端 0x11 下已配对智能屏且 !manualAttributionOnly 允许 OS 软断开"
+        )
+
+        // isLocalInitiated == true: 仅 hardwareSwitched == true 时允许
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: true, isLocalInitiated: true, hardwareSwitchKind: .ddc, manualMarkOnly: false),
+            true,
+            "本机发起且 DDC 硬件切源已确认成功时允许 OS 软断开"
+        )
+        try dshExpectEqual(
+            PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(hardwareSwitched: false, isLocalInitiated: true, hardwareSwitchKind: .smart, manualMarkOnly: false),
+            false,
+            "本机发起但未完成硬件切源时严禁软断开"
+        )
+    }
+
     if failed > 0 {
         fputs("❌ DisplaySwitchAndHudTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

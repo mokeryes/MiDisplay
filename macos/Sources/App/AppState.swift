@@ -295,7 +295,20 @@ final class AppState: ObservableObject {
         let displayLabel: String
         let timeoutWorkItem: DispatchWorkItem
     }
+    private struct PendingLocalDdcSwitchContext {
+        let token: UUID
+        let revision: UInt64
+        let groupId: String
+        let displayIdsToDisable: [CGDirectDisplayID]
+        let localDisplayKeysForAnchor: [String]
+        let targetIsLocal: Bool
+        let requestedInputCode: UInt16
+        let isStandardInputVcp: Bool
+        let previousConfig: PhysicalTopologyConfig
+        let displayLabel: String
+    }
     private var pendingDdcRelayContexts: [String: PendingDdcRelayContext] = [:]
+    private var pendingLocalDdcSwitches: [UUID: PendingLocalDdcSwitchContext] = [:]
     private var peerBrightnessSyncWorkItem: DispatchWorkItem?
     private var remoteBuiltinBrightnessAccelerator = VolumeStepAccelerator()
     private var relaySmartBrightnessAccelerator = VolumeStepAccelerator()
@@ -1842,70 +1855,14 @@ final class AppState: ObservableObject {
         return markdown
     }
 
-    private func handleIncomingDdcRelayRequestAsync(
-        _ request: DdcRelayRequest,
-        completion: @escaping (DdcRelayAck) -> Void
-    ) {
-        let initialAck = handleIncomingDdcRelayRequest(request)
-        if initialAck.ok || (initialAck.error != "display_not_found" && initialAck.error != "ddc_write_unavailable") {
-            completion(initialAck)
-            return
-        }
-        // 若刚收到 0x11 唤醒该屏幕处于 350ms 过渡期，刷新一次系统屏并在短延迟后重试一次
-        refreshSystemDisplays()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else {
-                completion(initialAck)
-                return
-            }
-            self.refreshSystemDisplays()
-            let retryAck = self.handleIncomingDdcRelayRequest(request)
-            completion(retryAck)
-        }
+    private enum IncomingDdcRelayTargetResolution {
+        case matched(ExternalDisplayController)
+        case failed(DdcRelayAck)
     }
 
-    private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) -> DdcRelayAck {
+    private func resolveIncomingDdcRelayTarget(_ request: DdcRelayRequest) -> IncomingDdcRelayTargetResolution {
         guard request.vcpCode == DdcVcpCode.inputSource else {
-            return DdcRelayAck(requestId: request.requestId, ok: false, error: "unsupported_vcp")
-        }
-        // 严格门控：排除白名单智能显示器与无 DDC 切源能力的外接屏
-        let eligibleControllers = externalControllers.filter {
-            !$0.display.isSmartMonitor && $0.canExecuteRelayInputSwitch
-        }
-        if softKvm.kvmEngineBackend == .rustCoreV3, let bridge = softKvm.rustSynergyBridge {
-            let numericReqId = UInt64(bitPattern: Int64(request.requestId.hashValue))
-            let rustReq = RustDdcRelayRequest(
-                requestId: numericReqId,
-                pnpId: request.pnpId,
-                serialNumber: request.serialNumber,
-                targetDisplayKey: request.targetDisplayKey,
-                vcpCode: request.vcpCode,
-                targetValue: request.targetInputCode,
-                timeoutMs: 2_500
-            )
-            let localMons: [RustDdcMonitorDescriptor] = eligibleControllers.map { ext in
-                RustDdcMonitorDescriptor(
-                    hostId: peerLink.localHostId,
-                    displayKey: ext.displayKey,
-                    displayName: ext.displayName,
-                    pnpId: ext.display.pnpHardwareId,
-                    serialNumber: ext.display.serialNumber,
-                    isActive: ext.display.isActive,
-                    supportsDdcInput: ext.canExecuteRelayInputSwitch,
-                    isSmartMonitor: false,
-                    anchoredVcp60: ext.anchoredLocalInputCode ?? ext.settings.lastAnchoredLocalInputCode
-                )
-            }
-            if let ackData = bridge.ddcRelay(.handleIncoming(request: rustReq, localMonitors: localMons)),
-               let ack = try? JSONDecoder().decode(RustDdcRelayAck.self, from: ackData) {
-                return DdcRelayAck(
-                    requestId: request.requestId,
-                    ok: ack.ok,
-                    error: ack.ok ? nil : (ack.errorCode ?? ack.errorMessage ?? "ddc_write_unavailable"),
-                    matchedDisplayKey: ack.matchedDisplayKey,
-                    appliedInputCode: ack.appliedValue
-                )
-            }
+            return .failed(DdcRelayAck(requestId: request.requestId, ok: false, error: "unsupported_vcp"))
         }
         let localActive: [LocalDdcMonitorIdentity] = externalControllers.map { ext in
             LocalDdcMonitorIdentity(
@@ -1922,24 +1879,240 @@ final class AppState: ObservableObject {
             localActiveMonitors: localActive
         ),
         let controller = externalControllers.first(where: { $0.displayKey == matched.displayKey }) else {
-            return DdcRelayAck(requestId: request.requestId, ok: false, error: "display_not_found")
+            return .failed(DdcRelayAck(requestId: request.requestId, ok: false, error: "display_not_found"))
         }
-        guard !controller.display.isSmartMonitor && controller.canExecuteRelayInputSwitch else {
-            return DdcRelayAck(
+        guard !controller.display.isSmartMonitor else {
+            return .failed(DdcRelayAck(
                 requestId: request.requestId,
                 ok: false,
                 error: "ddc_unsupported",
                 matchedDisplayKey: controller.displayKey
+            ))
+        }
+        guard controller.canExecuteRelayInputSwitch else {
+            return .failed(DdcRelayAck(
+                requestId: request.requestId,
+                ok: false,
+                error: controller.isProbing ? "ddc_write_unavailable" : "ddc_unsupported",
+                matchedDisplayKey: controller.displayKey
+            ))
+        }
+        return .matched(controller)
+    }
+
+    private func handleIncomingDdcRelayRequestAsync(
+        _ request: DdcRelayRequest,
+        completion: @escaping (DdcRelayAck) -> Void
+    ) {
+        executeIncomingDdcRelay(request, allowRetry: true, completion: completion)
+    }
+
+    private func executeIncomingDdcRelay(
+        _ request: DdcRelayRequest,
+        allowRetry: Bool,
+        completion: @escaping (DdcRelayAck) -> Void
+    ) {
+        switch resolveIncomingDdcRelayTarget(request) {
+        case .failed(let failAck):
+            if allowRetry && (failAck.error == "display_not_found" || failAck.error == "ddc_write_unavailable") {
+                // 若刚收到 0x11 唤醒该屏幕处于 350ms 过渡期，刷新一次系统屏并在短延迟后重试一次
+                refreshSystemDisplays()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self else {
+                        completion(failAck)
+                        return
+                    }
+                    self.refreshSystemDisplays()
+                    self.executeIncomingDdcRelay(request, allowRetry: false, completion: completion)
+                }
+                return
+            }
+            completion(failAck)
+
+        case .matched(let controller):
+            let displayKey = controller.displayKey
+            let displayId = controller.displayId
+            let spec = DdcInputPortSpec(value: request.targetInputCode)
+            let enqueued = controller.executeRelayInputSwitch(to: spec) { [weak self] ok in
+                Task { @MainActor [weak self] in
+                    let ack = DdcRelayAck(
+                        requestId: request.requestId,
+                        ok: ok,
+                        error: ok ? nil : "ddc_write_failed",
+                        matchedDisplayKey: displayKey,
+                        appliedInputCode: ok ? request.targetInputCode : nil
+                    )
+                    completion(ack)
+                    if ok {
+                        self?.softDisconnectAfterIncomingDdcRelayIfAttributedToPeer(
+                            displayId: displayId,
+                            displayKey: displayKey
+                        )
+                    }
+                }
+            }
+            if !enqueued {
+                let failAck = DdcRelayAck(
+                    requestId: request.requestId,
+                    ok: false,
+                    error: "ddc_write_unavailable",
+                    matchedDisplayKey: displayKey
+                )
+                if allowRetry {
+                    refreshSystemDisplays()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        guard let self else {
+                            completion(failAck)
+                            return
+                        }
+                        self.refreshSystemDisplays()
+                        self.executeIncomingDdcRelay(request, allowRetry: false, completion: completion)
+                    }
+                    return
+                }
+                completion(failAck)
+            }
+        }
+    }
+
+    private func softDisconnectAfterIncomingDdcRelayIfAttributedToPeer(
+        displayId: CGDirectDisplayID,
+        displayKey: String
+    ) {
+        let currentTopology = peerLink.physicalTopology
+        guard !currentTopology.manualAttributionOnly else {
+            AppLogger.shared.info(
+                "PhysicalTopology 0x12 完成后处于 manualAttributionOnly，跳过本机 OS 软断开 (displayId=\(displayId))",
+                category: .displayPower
+            )
+            return
+        }
+        let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+        let resolved = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        let expectedLocalEp = PhysicalTopologyConfig.endpointKey(hostId: peerLink.localHostId, displayKey: displayKey)
+        guard let mon = resolved.monitors.first(where: { m in
+            if let lk = m.localDisplayKey, lk.caseInsensitiveCompare(displayKey) == .orderedSame {
+                return true
+            }
+            return m.endpointKeys.contains { $0.caseInsensitiveCompare(expectedLocalEp) == .orderedSame }
+        }), mon.merged else {
+            return
+        }
+
+        // 结合 resolved.activeOnLocal 与权威配置中的 activePortId 归属（防止对端刚唤醒但 0x10 尚未抵达的过渡窗误判 activeOnLocal == true）
+        let attributedToPeer: Bool = {
+            if let group = currentTopology.mergedGroups.first(where: { g in
+                g.groupId == mon.groupId
+                    || g.endpointKeys.contains { $0.caseInsensitiveCompare(expectedLocalEp) == .orderedSame }
+            }),
+               let activePortId = group.activePortId {
+                if let activeHostId = group.ports.first(where: { $0.portId == activePortId })?.hostId
+                    ?? mon.ports.first(where: { $0.portId == activePortId })?.hostId,
+                   !activeHostId.isEmpty {
+                    return activeHostId != peerLink.localHostId
+                }
+            }
+            return !mon.activeOnLocal
+        }()
+
+        guard attributedToPeer else {
+            AppLogger.shared.info(
+                "PhysicalTopology 0x12 完成后当前屏仍归属本机，跳过 OS 软断开 (displayId=\(displayId), mon=\(mon.name))",
+                category: .displayPower
+            )
+            return
+        }
+
+        guard DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays) else {
+            AppLogger.shared.info(
+                "PhysicalTopology 0x12 完成后关闭 displayId=\(displayId) 将使本机无活跃物理屏，底层静默跳过 0-屏 CGS 禁用",
+                category: .displayPower
+            )
+            return
+        }
+
+        peerLink.suppressOsLayoutPush(for: 3.0)
+        setSystemDisplayEnabled(displayId, enabled: false, syncTopologyActivePort: false)
+        refreshSystemDisplays()
+        AppLogger.shared.info(
+            "PhysicalTopology 0x12 I2C 写入并回发 0x13(ok: true) 后，已安全执行本机 OS 软断开 (displayId=\(displayId), mon=\(mon.name))",
+            category: .displayPower
+        )
+    }
+
+    private func handleIncomingDdcRelayRequest(_ request: DdcRelayRequest) -> DdcRelayAck {
+        switch resolveIncomingDdcRelayTarget(request) {
+        case .failed(let failAck):
+            return failAck
+        case .matched(let controller):
+            let ok = controller.executeRelayInputSwitch(to: request.targetInputCode)
+            return DdcRelayAck(
+                requestId: request.requestId,
+                ok: ok,
+                error: ok ? nil : "ddc_write_unavailable",
+                matchedDisplayKey: controller.displayKey,
+                appliedInputCode: ok ? request.targetInputCode : nil
             )
         }
-        let ok = controller.executeRelayInputSwitch(to: request.targetInputCode)
-        return DdcRelayAck(
-            requestId: request.requestId,
-            ok: ok,
-            error: ok ? nil : "ddc_write_unavailable",
-            matchedDisplayKey: controller.displayKey,
-            appliedInputCode: ok ? request.targetInputCode : nil
-        )
+    }
+
+    private func handleLocalDdcSwitchCompleted(token: UUID, ok: Bool) {
+        guard let ctx = pendingLocalDdcSwitches.removeValue(forKey: token) else {
+            return
+        }
+        guard peerLink.physicalTopology.revision == ctx.revision else {
+            AppLogger.shared.info(
+                "PhysicalTopology 丢弃过期本机 DDC 切源回调 (token=\(token.uuidString.prefix(8)), pendingRev=\(ctx.revision), currentRev=\(peerLink.physicalTopology.revision))",
+                category: .peer
+            )
+            return
+        }
+        if ok {
+            if ctx.targetIsLocal, ctx.isStandardInputVcp, ctx.requestedInputCode != 0 {
+                for localKey in ctx.localDisplayKeysForAnchor {
+                    if let disp = systemDisplays.first(where: {
+                        $0.stableSettingsKey.caseInsensitiveCompare(localKey) == .orderedSame
+                    }) {
+                        persistAnchoredVcp60IfNeeded(for: disp, inputCode: ctx.requestedInputCode)
+                    }
+                }
+            }
+            guard !peerLink.physicalTopology.manualAttributionOnly else {
+                return
+            }
+            var disabledAny = false
+            for displayId in ctx.displayIdsToDisable {
+                if disabledAny {
+                    refreshSystemDisplays()
+                }
+                guard DisplayPowerPolicy.canDisable(displayId: displayId, among: systemDisplays) else {
+                    AppLogger.shared.info(
+                        "PhysicalTopology 本机 DDC I2C 写入成功，但关闭 displayId=\(displayId) 将使本机无活跃物理屏，底层静默跳过 0-屏 CGS 禁用",
+                        category: .displayPower
+                    )
+                    continue
+                }
+                peerLink.suppressOsLayoutPush(for: 3.0)
+                setSystemDisplayEnabled(displayId, enabled: false, syncTopologyActivePort: false)
+                disabledAny = true
+            }
+            if disabledAny {
+                refreshSystemDisplays()
+            }
+        } else {
+            let rolledBack = PhysicalTopologyEngine.rollbackFailedActivation(
+                previous: ctx.previousConfig,
+                failed: peerLink.physicalTopology,
+                localHostId: peerLink.localHostId,
+                nowMs: peerLink.canonicalNowMs()
+            )
+            peerLink.commitRollbackPhysicalTopology(rolledBack)
+            AppLogger.shared.warning(
+                "PhysicalTopology 本机 DDC 切源 I2C 写入失败，已回滚 activePortId (group=\(ctx.groupId), rev \(ctx.revision)->\(rolledBack.revision))",
+                category: .peer
+            )
+            onNotifyUser?(2, "信号源切换失败", "\(ctx.displayLabel)：DDC/CI 硬件写入失败，请确认显示器已开启 DDC/CI", 1)
+        }
     }
 
     private func handleIncomingDdcRelayAck(_ ack: DdcRelayAck) {
@@ -2016,6 +2189,8 @@ final class AppState: ObservableObject {
             return "对端未找到对应活跃显示器"
         case "ddc_write_unavailable":
             return "对端 DDC 写入通道不可用"
+        case "ddc_write_failed":
+            return "对端 DDC 硬件写入失败"
         case "timeout":
             return "对端 DDC 切源响应超时"
         default:
@@ -2479,6 +2654,15 @@ final class AppState: ObservableObject {
     private enum HardwareSwitchDispatchResult {
         case notAttempted
         case switchedLocally
+        case pendingLocalDdcWrite(
+            token: UUID,
+            groupId: String,
+            localDisplayKeys: [String],
+            targetIsLocal: Bool,
+            requestedInputCode: UInt16,
+            isStandardInputVcp: Bool,
+            displayLabel: String
+        )
         case pendingPeerDdcRelay(
             requestId: String,
             groupId: String,
@@ -2497,10 +2681,19 @@ final class AppState: ObservableObject {
         isLocalInitiated: Bool,
         manualMarkOnly: Bool = false
     ) -> PhysicalTopologyActivateOutcome {
+        let effectiveManualMarkOnly = manualMarkOnly || config.manualAttributionOnly
         let activeLocalPhysicalCount = systemDisplays.filter { $0.isPhysical && $0.isActive }.count
         let resolvedTopo = peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
 
         var switchedGroupIds = Set<String>()
+        var pendingLocalDdcByGroupId: [String: (
+            token: UUID,
+            localDisplayKeys: [String],
+            targetIsLocal: Bool,
+            requestedInputCode: UInt16,
+            isStandardInputVcp: Bool,
+            displayLabel: String
+        )] = [:]
         var pendingRelaysByGroupId: [String: (
             requestId: String,
             localDisplayKeys: [String],
@@ -2510,12 +2703,14 @@ final class AppState: ObservableObject {
         )] = [:]
         var hardwareSwitchedAny = false
 
-        if !manualMarkOnly {
+        if !effectiveManualMarkOnly {
             for group in changedGroups {
                 switch attemptHardwareSwitchForMergedGroup(group, isLocalInitiated: isLocalInitiated) {
                 case .switchedLocally:
                     switchedGroupIds.insert(group.groupId)
                     hardwareSwitchedAny = true
+                case .pendingLocalDdcWrite(let token, let gid, let localKeys, let targetIsLocal, let code, let isStdVcp, let label):
+                    pendingLocalDdcByGroupId[gid] = (token, localKeys, targetIsLocal, code, isStdVcp, label)
                 case .pendingPeerDdcRelay(let reqId, let gid, let localKeys, let targetIsLocal, let code, let label):
                     pendingRelaysByGroupId[gid] = (reqId, localKeys, targetIsLocal, code, label)
                 case .notAttempted:
@@ -2530,6 +2725,8 @@ final class AppState: ObservableObject {
                 ) {
                 case .switchedLocally:
                     hardwareSwitchedAny = true
+                case .pendingLocalDdcWrite(let token, let gid, let localKeys, let targetIsLocal, let code, let isStdVcp, let label):
+                    pendingLocalDdcByGroupId[gid] = (token, localKeys, targetIsLocal, code, isStdVcp, label)
                 case .pendingPeerDdcRelay(let reqId, let gid, let localKeys, let targetIsLocal, let code, let label):
                     pendingRelaysByGroupId[gid] = (reqId, localKeys, targetIsLocal, code, label)
                 case .notAttempted:
@@ -2568,17 +2765,18 @@ final class AppState: ObservableObject {
                 performedAny = true
 
             case .disable(let displayId, let displayKey):
-                if manualMarkOnly {
+                if effectiveManualMarkOnly {
                     AppLogger.shared.info(
-                        "PhysicalTopology 纯手动归属校正 (value=2)，跳过 OS 软断开 displayId=\(displayId)",
+                        "PhysicalTopology 纯手动归属校正 (value=2 / manualAttributionOnly)，跳过 OS 软断开 displayId=\(displayId)",
                         category: .displayPower
                     )
                     continue
                 }
 
                 let group = groupByLowerLocalKey[displayKey.lowercased()]
-                if let gid = group?.groupId, pendingRelaysByGroupId[gid] != nil {
-                    // 等待对端 0x13 DdcRelayAck 确认后再决定是否执行本机软断开
+                if let gid = group?.groupId,
+                   pendingRelaysByGroupId[gid] != nil || pendingLocalDdcByGroupId[gid] != nil {
+                    // 等待对端 0x13 DdcRelayAck 或本机 DDC I2C 异步写入完成后再决定是否执行本机软断开
                     deferredDisableIdsByGroupId[gid, default: []].append(displayId)
                     continue
                 }
@@ -2602,15 +2800,15 @@ final class AppState: ObservableObject {
                     return .none
                 }()
 
-                // 绝对红线：hardwareSwitched == false 且无硬件切源通道时，严禁调用 OS 软断开！
+                // 绝对红线：hardwareSwitched == false 且无硬件切源通道，或远端 0x11 下的非 Smart DDC 屏，严禁调用 OS 软断开！
                 guard PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(
                     hardwareSwitched: groupHardwareSwitched,
                     isLocalInitiated: isLocalInitiated,
                     hardwareSwitchKind: switchKind,
-                    manualMarkOnly: manualMarkOnly
+                    manualMarkOnly: effectiveManualMarkOnly
                 ) else {
                     AppLogger.shared.info(
-                        "PhysicalTopology 拦截无硬件切源的 OS 软断开 (displayId=\(displayId), hardwareSwitched=\(groupHardwareSwitched), localInitiated=\(isLocalInitiated), switchKind=\(switchKind.rawValue))",
+                        "PhysicalTopology 拦截 OS 软断开 (displayId=\(displayId), hardwareSwitched=\(groupHardwareSwitched), localInitiated=\(isLocalInitiated), switchKind=\(switchKind.rawValue))",
                         category: .displayPower
                     )
                     continue
@@ -2632,6 +2830,24 @@ final class AppState: ObservableObject {
                 setSystemDisplayEnabled(displayId, enabled: false, syncTopologyActivePort: false)
                 performedAny = true
             }
+        }
+
+        // 登记异步本机 DDC I2C 写入完成门控上下文（I2C 成功后才补执行 OS 软断开，失败回滚 activePortId）
+        for (gid, localDdc) in pendingLocalDdcByGroupId {
+            let disableIds = deferredDisableIdsByGroupId[gid] ?? []
+            let ctx = PendingLocalDdcSwitchContext(
+                token: localDdc.token,
+                revision: config.revision,
+                groupId: gid,
+                displayIdsToDisable: disableIds,
+                localDisplayKeysForAnchor: localDdc.localDisplayKeys,
+                targetIsLocal: localDdc.targetIsLocal,
+                requestedInputCode: localDdc.requestedInputCode,
+                isStandardInputVcp: localDdc.isStandardInputVcp,
+                previousConfig: previousConfig,
+                displayLabel: localDdc.displayLabel
+            )
+            pendingLocalDdcSwitches[localDdc.token] = ctx
         }
 
         // 登记异步 0x13 DdcRelayAck 等待上下文与 3.0s 超时回滚任务
@@ -2780,7 +2996,17 @@ final class AppState: ObservableObject {
             return .notAttempted
         }
 
-        // Tier 2: DDC/CI VCP 0x60 本机直发或 Peer 中继切源
+        // 接收对端 0x11（!isLocalInitiated）时，绝不在 0x11 中抢先对非智能 DDC 屏执行本地 DDC 写或软断开，
+        // 必须保持活跃以接收紧随其后的 0x12 DdcRelayRequest，待 I2C 完成后再由 0x12 闭环处理软断开。
+        guard isLocalInitiated else {
+            AppLogger.shared.info(
+                "PhysicalTopology 对端发起 0x11，普通 DDC 屏不抢跑本地写与软断开，等待 0x12 接力 (display=\(localDisp?.name ?? localKeys.first ?? "unknown"))",
+                category: .peer
+            )
+            return .notAttempted
+        }
+
+        // Tier 2: DDC/CI VCP 0x60 本机直发（异步等待 I2C 完成后再软断开）或 Peer 中继切源
         let ext = findExternalDdcController(matchingDisplayKeys: localKeys)
         let spec = PhysicalTopologyHardwareSwitchMapper.resolveDdcInputSpec(
             portKind: targetPort.kind,
@@ -2792,22 +3018,32 @@ final class AppState: ObservableObject {
         )
 
         if let ext, ext.display.isActive, let spec {
-            if ext.switchInputSource(to: spec) {
-                if targetIsLocal, spec.isStandardInputVcp, spec.value != 0 {
-                    persistAnchoredVcp60IfNeeded(for: ext.display, inputCode: spec.value)
+            let token = UUID()
+            if ext.switchInputSource(to: spec, completion: { [weak self] ok in
+                Task { @MainActor [weak self] in
+                    self?.handleLocalDdcSwitchCompleted(token: token, ok: ok)
                 }
+            }) {
                 AppLogger.shared.info(
-                    "PhysicalTopology Tier 2 DDC 本机直发切源: [\(ext.displayName)] -> \(spec.displayCodeString) (port=\(targetPort.label), localInitiated=\(isLocalInitiated))",
+                    "PhysicalTopology Tier 2a DDC 本机直发切源已入队等待 I2C 完成: [\(ext.displayName)] -> \(spec.displayCodeString) (port=\(targetPort.label), token=\(token.uuidString.prefix(8)))",
                     category: .peer
                 )
-                return .switchedLocally
+                return .pendingLocalDdcWrite(
+                    token: token,
+                    groupId: group.groupId,
+                    localDisplayKeys: localKeys,
+                    targetIsLocal: targetIsLocal,
+                    requestedInputCode: spec.value,
+                    isStandardInputVcp: spec.isStandardInputVcp,
+                    displayLabel: ext.displayName
+                )
             }
-        } else if isLocalInitiated,
-                  PhysicalTopologyEngine.canSendDdcRelayRequest(
-                      localIsSmartMonitor: localDisp?.isSmartMonitor ?? false,
-                      peerDisplay: peerDesc,
-                      peerOnline: peerLink.isConnected
-                  ) {
+        }
+        if PhysicalTopologyEngine.canSendDdcRelayRequest(
+            localIsSmartMonitor: localDisp?.isSmartMonitor ?? false,
+            peerDisplay: peerDesc,
+            peerOnline: peerLink.isConnected
+        ) {
             if targetIsLocal,
                let peerMatch,
                let localAnchored = peerMatch.local.anchoredLocalVcp60,
@@ -2856,12 +3092,6 @@ final class AppState: ObservableObject {
             }
         }
 
-        if !isLocalInitiated {
-            AppLogger.shared.info(
-                "PhysicalTopology 对端发起切源，本机屏幕无可用硬件切源通道 (display=\(localDisp?.name ?? localKeys.first ?? "unknown"), isSmart=\(localDisp?.isSmartMonitor ?? false), ddc=\(ext != nil))",
-                category: .peer
-            )
-        }
         return .notAttempted
     }
 
