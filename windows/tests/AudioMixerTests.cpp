@@ -1906,20 +1906,27 @@ namespace
         local.outputRouteStamps["mac::hp"] = { 9, "win" };
 
         AudioMixer::StateReducer::MergeFullState(local, *legacyPkt);
-        // 未静音输出合成所有未静音主机（仅 "mac"）
+        // 未静音输出合成所有未静音主机（仅 "mac"），随后 hostSources 自动归一化为非静音
         EXPECT_EQ(local.outputRoutes["mac::spk"], (std::vector<std::string>{ "mac" }));
         EXPECT_EQ(local.outputRouteStamps["mac::spk"], (AudioMixer::EntityVersionStamp{ 5, "mac" }));
+        EXPECT_TRUE(!local.hostSources["win"].muted);
+        EXPECT_EQ(local.hostSources["win"].volume, 80);
+        EXPECT_TRUE(!local.hostSources["mac"].muted);
         // 本地更高版本路由受 LWW 保护不被旧版覆盖
         EXPECT_EQ(local.outputRoutes["mac::hp"], (std::vector<std::string>{ "win" }));
         EXPECT_EQ(local.outputRouteStamps["mac::hp"].lamportSeq, 9u);
 
-        // 所有主机均静音时，旧版未静音输出回退到 [writerHostId]
+        // 所有主机均静音时，旧版未静音输出回退到 [writerHostId]，随后全部主机归一化为非静音
         auto allMutedLegacy = *legacyPkt;
         allMutedLegacy.hostStates["mac"].muted = true;
         AudioMixer::DistributedAudioMixerState fresh{};
         AudioMixer::StateReducer::MergeFullState(fresh, allMutedLegacy);
         EXPECT_EQ(fresh.outputRoutes["mac::spk"], (std::vector<std::string>{ "mac" }));
         EXPECT_TRUE(fresh.outputRoutes["mac::hp"].empty());
+        EXPECT_TRUE(!fresh.hostSources["mac"].muted);
+        EXPECT_EQ(fresh.hostSources["mac"].volume, 100);
+        EXPECT_TRUE(!fresh.hostSources["win"].muted);
+        EXPECT_EQ(fresh.hostSources["win"].volume, 80);
 
         // 显式携带空 "outputRoutes":{} 的新版 0x42：hasExplicitOutputRoutes == true，绝不触发旧版合成
         std::string const v2EmptyRoutesJson =
@@ -3810,6 +3817,202 @@ namespace
         EXPECT_EQ(openRc, 0);
         EXPECT_EQ(probe2[5], 0xfeu);
     }
+
+    // 49. 主机音源永久无静音化与向后兼容归一化（NormalizeHostSourceState / SetHostVolume / ToggleHostMute / 0x43 / 0x42）
+    void TestHostNoMuteNormalizationAndCompat()
+    {
+        // 1. NormalizeHostSourceState 边界矩阵：0/75/true -> 75/false, 0/0/true -> 60/false, 45/80/true -> 45/false
+        {
+            AudioMixer::VolumeMuteState s1{ 0, 75, true, { 1, "win" } };
+            AudioMixer::NormalizeHostSourceState(s1);
+            EXPECT_EQ(s1.volume, 75);
+            EXPECT_EQ(s1.preMuteVolume, 75);
+            EXPECT_TRUE(!s1.muted);
+
+            AudioMixer::VolumeMuteState s2{ 0, 0, true, { 1, "win" } };
+            AudioMixer::NormalizeHostSourceState(s2);
+            EXPECT_EQ(s2.volume, AudioMixer::kDefaultHostRestoreVolume);
+            EXPECT_EQ(s2.preMuteVolume, AudioMixer::kDefaultHostRestoreVolume);
+            EXPECT_TRUE(!s2.muted);
+
+            AudioMixer::VolumeMuteState s3{ -5, 120, true, { 1, "win" } };
+            AudioMixer::NormalizeHostSourceState(s3);
+            EXPECT_EQ(s3.volume, 100);
+            EXPECT_EQ(s3.preMuteVolume, 100);
+            EXPECT_TRUE(!s3.muted);
+
+            AudioMixer::VolumeMuteState s4{ 45, 80, true, { 1, "win" } };
+            AudioMixer::NormalizeHostSourceState(s4);
+            EXPECT_EQ(s4.volume, 45);
+            EXPECT_EQ(s4.preMuteVolume, 45);
+            EXPECT_TRUE(!s4.muted);
+        }
+
+        // 2. ToggleHostMute 与 SetHostVolume(..., 0) 永不将主机置为静音且音量下限为 1
+        AudioMixer::DistributedAudioMixerState st{};
+        auto const& initToggle = AudioMixer::StateReducer::ToggleHostMute(st, "mpc", { 1, "win" });
+        EXPECT_TRUE(!initToggle.muted);
+        EXPECT_EQ(initToggle.volume, AudioMixer::kDefaultHostRestoreVolume);
+        EXPECT_EQ(initToggle.preMuteVolume, AudioMixer::kDefaultHostRestoreVolume);
+
+        auto const& afterZero = AudioMixer::StateReducer::SetHostVolume(st, "mpc", 0, { 2, "win" });
+        EXPECT_TRUE(!afterZero.muted);
+        EXPECT_EQ(afterZero.volume, 1);
+        EXPECT_EQ(afterZero.preMuteVolume, 1);
+
+        auto const& afterNeg = AudioMixer::StateReducer::SetHostVolume(st, "mpc", -10, { 3, "win" });
+        EXPECT_TRUE(!afterNeg.muted);
+        EXPECT_EQ(afterNeg.volume, 1);
+
+        auto const& afterHigh = AudioMixer::StateReducer::SetHostVolume(st, "mpc", 150, { 4, "win" });
+        EXPECT_TRUE(!afterHigh.muted);
+        EXPECT_EQ(afterHigh.volume, 100);
+
+        // 再次 ToggleHostMute 绝不静音
+        auto const& secondToggle = AudioMixer::StateReducer::ToggleHostMute(st, "mpc", { 5, "win" });
+        EXPECT_TRUE(!secondToggle.muted);
+        EXPECT_EQ(secondToggle.volume, 100);
+
+        // 3. ApplyTileMutation("host", muted=true, volume=0) 自动归一化
+        AudioMixer::AudioTileMutationPacket hostMut{};
+        hostMut.entityKind = "host";
+        hostMut.entityId = "mac";
+        hostMut.volume = 0;
+        hostMut.preMuteVolume = 75;
+        hostMut.muted = true;
+        hostMut.lamportSeq = 10;
+        hostMut.writerHostId = "mac";
+        EXPECT_TRUE(AudioMixer::StateReducer::ApplyTileMutation(st, hostMut));
+        EXPECT_TRUE(!st.hostSources["mac"].muted);
+        EXPECT_EQ(st.hostSources["mac"].volume, 75);
+        EXPECT_EQ(st.hostSources["mac"].preMuteVolume, 75);
+
+        // 异常本地 muted=true 遇旧版 stamp 乱序到达时也顺手归一化（且 LWW 仍拒绝覆写高 stamp）
+        st.hostSources["mac"] = { 0, 0, true, { 20, "mac" } };
+        AudioMixer::AudioTileMutationPacket staleHostMut = hostMut;
+        staleHostMut.lamportSeq = 15;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ApplyTileMutation(st, staleHostMut));
+        EXPECT_TRUE(!st.hostSources["mac"].muted);
+        EXPECT_EQ(st.hostSources["mac"].volume, AudioMixer::kDefaultHostRestoreVolume);
+        EXPECT_EQ(st.hostSources["mac"].stamp.lamportSeq, 20u);
+
+        // 4. MergeFullState 与 MergeRemoteState 对带 muted=true 的 hostStates 自动归一化
+        AudioMixer::AudioMixerStateSyncPacket syncPkt{};
+        syncPkt.stateEpoch = 30;
+        syncPkt.writerHostId = "mac";
+        syncPkt.hasExplicitOutputRoutes = true;
+        syncPkt.hostStates["mac"] = { 0, 82, true, { 30, "mac" } };
+        syncPkt.hostStates["mpc"] = { 0, 0, true, { 30, "mac" } };
+        AudioMixer::StateReducer::MergeFullState(st, syncPkt);
+        EXPECT_TRUE(!st.hostSources["mac"].muted);
+        EXPECT_EQ(st.hostSources["mac"].volume, 82);
+        EXPECT_TRUE(!st.hostSources["mpc"].muted);
+        EXPECT_EQ(st.hostSources["mpc"].volume, AudioMixer::kDefaultHostRestoreVolume);
+    }
+
+    // 50. 连接输出路由自动解除输出静音态 + 耳机断连防社死与物理静音键/麦克风静音零退化
+    void TestUnmuteOutputOnRouteConnectAndPreservedGuards()
+    {
+        AudioMixer::AudioEndpointDescriptor spk{};
+        spk.globalId = "win::spk";
+        spk.hostId = "win";
+        spk.isInput = false;
+        spk.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        spk.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor hp{};
+        hp.globalId = "win::airpods";
+        hp.hostId = "win";
+        hp.isInput = false;
+        hp.kind = AudioMixer::AudioEndpointKind::Headphones;
+        hp.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor mic{};
+        mic.globalId = "win::mic";
+        mic.hostId = "win";
+        mic.isInput = true;
+        mic.kind = AudioMixer::AudioEndpointKind::ExternalMic;
+        mic.isOnline = true;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> catalog = { spk, hp, mic };
+        std::vector<std::string> const onlineHosts = { "win", "mac" };
+
+        AudioMixer::DistributedAudioMixerState st{};
+        st.hostSources["win"] = { 100, 100, false, { 1, "win" } };
+        st.hostSources["mac"] = { 90, 90, false, { 1, "mac" } };
+        st.outputDevices[spk.globalId] = { 55, 55, false, { 1, "win" } };
+        st.outputDevices[hp.globalId] = { 42, 42, false, { 1, "win" } };
+        st.outputRoutes[spk.globalId] = { "win" };
+        st.outputRoutes[hp.globalId] = { "win" };
+        st.micStates[mic.globalId] = { 75, 75, false, { 1, "win" } };
+
+        // 1. 物理键盘静音键（ApplyGlobalVolumeStep "mute"）将活跃输出置为静音
+        int const mutedCount = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 2, "win" });
+        EXPECT_EQ(mutedCount, 2);
+        EXPECT_TRUE(st.outputDevices[spk.globalId].muted);
+        EXPECT_TRUE(st.outputDevices[hp.globalId].muted);
+
+        // 2. 新增连接路由时自动解除输出静音并恢复非零音量
+        auto const nextHosts = AudioMixer::StateReducer::ToggleOutputHostRoute(
+            st, spk.globalId, "mac", { 3, "win" });
+        EXPECT_EQ(nextHosts, (std::vector<std::string>{ "mac", "win" }));
+        auto unmutedSpk = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+            st, catalog, spk.globalId, { 4, "win" });
+        EXPECT_TRUE(unmutedSpk.has_value());
+        EXPECT_TRUE(!unmutedSpk->muted);
+        EXPECT_EQ(unmutedSpk->volume, 55);
+        EXPECT_TRUE(!st.outputDevices[spk.globalId].muted);
+        EXPECT_EQ(st.outputDevices[spk.globalId].volume, 55);
+
+        // 已处于非静音态的输出再次调用返回 std::nullopt
+        auto noopAgain = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+            st, catalog, spk.globalId, { 5, "win" });
+        EXPECT_TRUE(!noopAgain.has_value());
+
+        // 0/0/true 静音输出连接路由时恢复默认输出音量 40%
+        st.outputDevices[spk.globalId] = { 0, 0, true, { 6, "win" } };
+        auto restoredDefault = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+            st, catalog, spk.globalId, { 7, "win" });
+        EXPECT_TRUE(restoredDefault.has_value());
+        EXPECT_TRUE(!restoredDefault->muted);
+        EXPECT_EQ(restoredDefault->volume, AudioMixer::kDefaultOutputRestoreVolume);
+
+        // 3. 耳机断连（isSuspendedByDisconnect == true）绝不误解除静音
+        auto guard = AudioMixer::StateReducer::HandleOutputDisconnected(
+            st, catalog, hp.globalId, { 8, "win" }, onlineHosts);
+        EXPECT_TRUE(guard.wasPersonalHeadphone);
+        EXPECT_TRUE(catalog[1].isSuspendedByDisconnect);
+        EXPECT_TRUE(st.outputDevices[hp.globalId].muted);
+
+        auto blockedHp = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+            st, catalog, hp.globalId, { 9, "win" });
+        EXPECT_TRUE(!blockedHp.has_value());
+        EXPECT_TRUE(st.outputDevices[hp.globalId].muted);
+
+        auto blockedHpDirect = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+            st, hp.globalId, { 10, "win" }, /*isSuspendedByDisconnect=*/true);
+        EXPECT_TRUE(!blockedHpDirect.has_value());
+        EXPECT_TRUE(st.outputDevices[hp.globalId].muted);
+
+        // 4. 物理静音键往返（静音 -> 再按恢复）与麦克风静音完好无退化
+        int const muteAgain = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 11, "win" });
+        EXPECT_EQ(muteAgain, 1);
+        EXPECT_TRUE(st.outputDevices[spk.globalId].muted);
+
+        int const unmuteViaKey = AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+            st, catalog, onlineHosts, "mute", 0, { 12, "win" });
+        EXPECT_EQ(unmuteViaKey, 1);
+        EXPECT_TRUE(!st.outputDevices[spk.globalId].muted);
+        EXPECT_EQ(st.outputDevices[spk.globalId].volume, AudioMixer::kDefaultOutputRestoreVolume);
+
+        AudioMixer::StateReducer::ToggleMicMute(st, mic.globalId, { 13, "win" });
+        EXPECT_TRUE(st.micStates[mic.globalId].muted);
+        AudioMixer::StateReducer::ToggleMicMute(st, mic.globalId, { 14, "win" });
+        EXPECT_TRUE(!st.micStates[mic.globalId].muted);
+        EXPECT_EQ(st.micStates[mic.globalId].volume, 75);
+    }
 } // namespace
 
 int main()
@@ -3864,6 +4067,8 @@ int main()
     RunTest("AudioStreamSubscriptionMaxActiveHwLatencyCompat", TestAudioStreamSubscriptionMaxActiveHwLatencyCompat);
     RunTest("DynamicRemoteSyncGroupBudgetAndQuantize", TestDynamicRemoteSyncGroupBudgetAndQuantize);
     RunTest("BuildSignedMediaProbeFrameRoundTripAndNonM2Open", TestBuildSignedMediaProbeFrameRoundTripAndNonM2Open);
+    RunTest("HostNoMuteNormalizationAndCompat", TestHostNoMuteNormalizationAndCompat);
+    RunTest("UnmuteOutputOnRouteConnectAndPreservedGuards", TestUnmuteOutputOnRouteConnectAndPreservedGuards);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

@@ -1725,8 +1725,10 @@ TrayProtocol::Snapshot AppState::Snapshot() const
         slot.online = online;
         if (auto it = m_audioState.hostSources.find(hid); it != m_audioState.hostSources.end())
         {
-            slot.volume = std::clamp(it->second.volume, 0, 100);
-            slot.muted = it->second.muted;
+            auto normalized = it->second;
+            AudioMixer::NormalizeHostSourceState(normalized);
+            slot.volume = normalized.volume;
+            slot.muted = false;
         }
         else
         {
@@ -15144,6 +15146,11 @@ void AppState::EnsureAudioMixerDefaults()
     {
         m_audioState.hostSources[localHostId] = AudioMixer::VolumeMuteState{ 100, 100, false, NextAudioStamp() };
     }
+    for (auto& [hid, hSt] : m_audioState.hostSources)
+    {
+        (void)hid;
+        AudioMixer::NormalizeHostSourceState(hSt);
+    }
     if (m_audioState.micReceivers.find(localHostId) == m_audioState.micReceivers.end())
     {
         // 与 macOS 一致按需开启麦克风接收，杜绝空闲单机/bypass 场景下 24/7 空转物理麦与虚拟麦
@@ -16085,6 +16092,7 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     AudioMixer::AudioTileMutationPacket mut{};
     mut.lamportSeq = stamp.lamportSeq;
     mut.writerHostId = stamp.writerHostId;
+    std::optional<AudioMixer::AudioTileMutationPacket> extraTileMut;
     bool sendFullSync = false;
     bool sendTileMut = false;
 
@@ -16135,8 +16143,7 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     case TrayProtocol::AudioUiOp::ToggleHostMute:
         if (!targetId.empty())
         {
-            AudioMixer::StateReducer::ToggleHostMute(m_audioState, targetId, stamp);
-            auto const& st = m_audioState.hostSources[targetId];
+            auto const& st = AudioMixer::StateReducer::ToggleHostMute(m_audioState, targetId, stamp);
             mut.entityKind = "host";
             mut.entityId = targetId;
             mut.volume = st.volume;
@@ -16148,8 +16155,7 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     case TrayProtocol::AudioUiOp::SetHostVolume:
         if (!targetId.empty())
         {
-            auto& st = m_audioState.hostSources[targetId];
-            AudioMixer::StateReducer::SetVolume(st, payload.value, stamp);
+            auto const& st = AudioMixer::StateReducer::SetHostVolume(m_audioState, targetId, payload.value, stamp);
             mut.entityKind = "host";
             mut.entityId = targetId;
             mut.volume = st.volume;
@@ -16193,8 +16199,39 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
                 m_audioFocusedOutputId = focusedId;
                 Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
             }
+            auto const onlineHostIds = OnlineAudioHostIds();
+            auto const cleanHostVec = AudioMixer::NormalizeRoutedHostIds({ secondaryId });
+            std::string const cleanHostId = cleanHostVec.empty() ? std::string{} : cleanHostVec[0];
+            auto const prevEffective = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
+                m_audioState, targetId, onlineHostIds);
+            bool const wasConnected = !cleanHostId.empty()
+                && (std::find(prevEffective.begin(), prevEffective.end(), cleanHostId) != prevEffective.end());
+
             auto const nextHosts = AudioMixer::StateReducer::ToggleOutputHostRoute(
                 m_audioState, targetId, secondaryId, stamp);
+
+            auto const nextEffective = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
+                m_audioState, targetId, onlineHostIds);
+            bool const nowConnected = !cleanHostId.empty()
+                && (std::find(nextEffective.begin(), nextEffective.end(), cleanHostId) != nextEffective.end());
+            if (!wasConnected && nowConnected)
+            {
+                auto const catalog = BuildCombinedAudioCatalog();
+                if (auto unmutedOut = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+                        m_audioState, catalog, targetId, NextAudioStamp()))
+                {
+                    AudioMixer::AudioTileMutationPacket unmuteMut{};
+                    unmuteMut.entityKind = "output";
+                    unmuteMut.entityId = targetId;
+                    unmuteMut.volume = unmutedOut->volume;
+                    unmuteMut.preMuteVolume = unmutedOut->preMuteVolume;
+                    unmuteMut.muted = unmutedOut->muted;
+                    unmuteMut.lamportSeq = unmutedOut->stamp.lamportSeq;
+                    unmuteMut.writerHostId = unmutedOut->stamp.writerHostId;
+                    extraTileMut = std::move(unmuteMut);
+                }
+            }
+
             mut.entityKind = "outputRoute";
             mut.entityId = targetId;
             mut.volume = 0;
@@ -16214,8 +16251,36 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
                 m_audioFocusedOutputId = focusedId;
                 Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
             }
+            bool const connect = (payload.value != 0);
+            auto const onlineHostIds = OnlineAudioHostIds();
+            auto const cleanHostVec = AudioMixer::NormalizeRoutedHostIds({ secondaryId });
+            std::string const cleanHostId = cleanHostVec.empty() ? std::string{} : cleanHostVec[0];
+
             auto const nextHosts = AudioMixer::StateReducer::SetOutputHostRoute(
-                m_audioState, targetId, secondaryId, payload.value != 0, stamp);
+                m_audioState, targetId, secondaryId, connect, stamp);
+
+            auto const nextEffective = AudioMixer::StateReducer::ResolveEffectiveRoutedHosts(
+                m_audioState, targetId, onlineHostIds);
+            bool const nowConnected = !cleanHostId.empty()
+                && (std::find(nextEffective.begin(), nextEffective.end(), cleanHostId) != nextEffective.end());
+            if (connect && nowConnected)
+            {
+                auto const catalog = BuildCombinedAudioCatalog();
+                if (auto unmutedOut = AudioMixer::StateReducer::UnmuteOutputOnRouteConnectIfNeeded(
+                        m_audioState, catalog, targetId, NextAudioStamp()))
+                {
+                    AudioMixer::AudioTileMutationPacket unmuteMut{};
+                    unmuteMut.entityKind = "output";
+                    unmuteMut.entityId = targetId;
+                    unmuteMut.volume = unmutedOut->volume;
+                    unmuteMut.preMuteVolume = unmutedOut->preMuteVolume;
+                    unmuteMut.muted = unmutedOut->muted;
+                    unmuteMut.lamportSeq = unmutedOut->stamp.lamportSeq;
+                    unmuteMut.writerHostId = unmutedOut->stamp.writerHostId;
+                    extraTileMut = std::move(unmuteMut);
+                }
+            }
+
             mut.entityKind = "outputRoute";
             mut.entityId = targetId;
             mut.volume = 0;
@@ -16393,6 +16458,10 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     }
     else if (sendTileMut)
     {
+        if (extraTileMut.has_value())
+        {
+            SendAudioTileMutationToPeer(*extraTileMut);
+        }
         SendAudioTileMutationToPeer(mut);
     }
     Notify();
@@ -16415,42 +16484,27 @@ void AppState::SetAutoSpeakerAec(bool enabled)
 
 void AppState::ToggleAllAudioHosts()
 {
-    std::vector<std::string> onlineHostIds;
-    onlineHostIds.push_back(LocalAudioHostId());
-    if (m_peerState.controlConnected && !m_peerState.peerHostId.empty())
-    {
-        onlineHostIds.push_back(m_peerState.peerHostId);
-    }
-
-    bool allUnmuted = true;
-    for (auto const& hid : onlineHostIds)
-    {
-        auto it = m_audioState.hostSources.find(hid);
-        if (it != m_audioState.hostSources.end() && (it->second.muted || it->second.volume <= 0))
-        {
-            allUnmuted = false;
-            break;
-        }
-    }
-
-    bool const targetMute = allUnmuted;
+    auto const onlineHostIds = OnlineAudioHostIds();
     auto const stamp = NextAudioStamp();
+
     for (auto const& hid : onlineHostIds)
     {
-        auto& st = m_audioState.hostSources[hid];
-        if (targetMute)
+        if (hid.empty()) continue;
+        if (m_audioState.hostSources.find(hid) == m_audioState.hostSources.end())
         {
-            if (st.volume > 0) st.preMuteVolume = st.volume;
-            st.muted = true;
+            m_audioState.hostSources[hid] = AudioMixer::VolumeMuteState{
+                AudioMixer::kDefaultHostRestoreVolume,
+                AudioMixer::kDefaultHostRestoreVolume,
+                false,
+                stamp
+            };
         }
-        else
-        {
-            st.muted = false;
-            if (st.volume <= 0)
-            {
-                st.volume = (st.preMuteVolume > 0) ? st.preMuteVolume : AudioMixer::kDefaultHostRestoreVolume;
-            }
-        }
+    }
+
+    for (auto& [hid, st] : m_audioState.hostSources)
+    {
+        (void)hid;
+        AudioMixer::NormalizeHostSourceState(st);
         st.stamp = stamp;
     }
 

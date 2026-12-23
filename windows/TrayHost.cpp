@@ -1914,8 +1914,8 @@ namespace
                 hi.osLabel = BoundedAsciiString(hs.osLabel);
                 hi.isLocal = hs.isLocal;
                 hi.isWindows = (hi.osLabel != "macOS");
-                hi.volume = static_cast<uint32_t>(std::clamp(hs.volume, 0, 100));
-                hi.muted = hs.muted;
+                hi.volume = static_cast<uint32_t>(std::clamp(hs.volume, 1, 100));
+                hi.muted = false;
                 hi.receivesActiveMic = hs.receivesActiveMic;
                 audioIn.hosts.push_back(std::move(hi));
             }
@@ -1944,9 +1944,9 @@ namespace
                     {
                         oi.routedHostIds.push_back(slotHostIds[static_cast<size_t>(h)]);
                         auto const& hs = snapshot.audioHosts[h];
-                        uint32_t eff = (hs.muted || os.muted)
+                        uint32_t eff = os.muted
                             ? 0u
-                            : static_cast<uint32_t>((std::clamp(hs.volume, 0, 100) * std::clamp(os.volume, 0, 100) + 50) / 100);
+                            : static_cast<uint32_t>((std::clamp(hs.volume, 1, 100) * std::clamp(os.volume, 0, 100) + 50) / 100);
                         oi.effectiveVolumeByHostId.emplace_back(slotHostIds[static_cast<size_t>(h)], eff);
                     }
                 }
@@ -2731,7 +2731,8 @@ namespace
                         }
                         bool SetHostVolume(std::string const& hostId, uint32_t volume) override
                         {
-                            app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SetHostVolume, static_cast<int>(volume), hostId));
+                            int const clamped = static_cast<int>(std::clamp(volume, 1u, 100u));
+                            app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SetHostVolume, clamped, hostId));
                             return true;
                         }
                         bool ToggleHostMute(std::string const& hostId) override
