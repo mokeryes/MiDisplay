@@ -3048,6 +3048,75 @@ func runAudioMixerStateAndGainTests() {
             nil,
             "matchSoftDisconnectedSmartDisplay Step 2 must NOT hijack endpoint when other unbound active external displays exist"
         )
+
+        // 4. 双同接口（双 USB-C/DP）同型号智能屏（1 软断连 + 1 活跃，同批次或无日期 UID）：活跃智能屏严格优先，绝不退化丢失 BLE/ADB 绑定
+        let dualDpSoftId = UUID()
+        let dualDpActiveId = UUID()
+        let dualDpDatelessCandidates = [
+            SmartDisplayAudioCandidate(
+                id: dualDpSoftId,
+                displayName: "竖屏",
+                linkedDisplayId: 51,
+                linkedDisplayName: "Mi Monitor",
+                linkedVendorId: 0x61A9,
+                linkedModelId: 0x27B3,
+                linkedManufactureWeek: 19,
+                linkedManufactureYear: 2025,
+                linkedTransportIsHdmi: false,
+                isAutoSoftDisconnected: false,
+                isSoftDisconnected: true,
+                online: true,
+                hasKnownVolume: true
+            ),
+            SmartDisplayAudioCandidate(
+                id: dualDpActiveId,
+                displayName: "横屏",
+                linkedDisplayId: 52,
+                linkedDisplayName: "Mi Monitor",
+                linkedVendorId: 0x61A9,
+                linkedModelId: 0x27B3,
+                linkedManufactureWeek: 19,
+                linkedManufactureYear: 2025,
+                linkedTransportIsHdmi: false,
+                isAutoSoftDisconnected: false,
+                isSoftDisconnected: false,
+                online: true,
+                hasKnownVolume: true
+            ),
+        ]
+        // 无日期 UID（不含第 4 段 WWYY）与同批次 W19 UID 均应优先命中活跃智能屏
+        let datelessDpEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 302,
+            deviceUid: "61A9B327-DP-ENDPOINT",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSmartDisplay(
+                for: datelessDpEndpoint,
+                candidates: dualDpDatelessCandidates
+            )?.id,
+            dualDpActiveId,
+            "Dual DP same-model smart monitors with dateless UID must bind active smart monitor"
+        )
+        let sameBatchW19DpEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 303,
+            deviceUid: "61A9B327-0000-0000-1323-0104B53C2278",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSmartDisplay(
+                for: sameBatchW19DpEndpoint,
+                candidates: dualDpDatelessCandidates
+            )?.id,
+            dualDpActiveId,
+            "Dual DP same-batch (both W19) smart monitors must bind active smart monitor instead of yielding to soft-disconnected one"
+        )
     }
 
     check("M5: BleProvisioner.isPackageInstalled 解析 pm path 输出") {

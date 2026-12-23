@@ -2390,32 +2390,6 @@ public enum DisplayAudioControllerMatcher {
         excluding usedIds: Set<UUID> = [],
         allowTransportConflictFallback: Bool = false
     ) -> SmartDisplayAudioCandidate? {
-        if !allowTransportConflictFallback {
-            // 若端点精确归属于某台已软断连的智能屏，绝不将其误配给另一台同型号在线屏
-            if matchSoftDisconnectedSmartDisplay(
-                for: endpoint,
-                candidates: allCandidates,
-                excluding: usedIds
-            ) != nil {
-                return nil
-            }
-        } else {
-            // 放宽传输冲突回退时，仍绝不抢占精确命中 EDID 生产日期的软断连智能屏
-            let hasSoftExactDateMatch = allCandidates.contains { cand in
-                !usedIds.contains(cand.id)
-                    && cand.linkedDisplayId != nil
-                    && cand.isSoftDisconnected
-                    && hasExactEdidDateMatch(
-                        endpoint: endpoint,
-                        week: cand.linkedManufactureWeek,
-                        year: cand.linkedManufactureYear
-                    )
-            }
-            if hasSoftExactDateMatch {
-                return nil
-            }
-        }
-
         let activeSmart = allCandidates.filter {
             !usedIds.contains($0.id)
                 && $0.linkedDisplayId != nil
@@ -2433,11 +2407,48 @@ public enum DisplayAudioControllerMatcher {
             )
         }
         if let best = matchSmartDisplayPool(for: endpoint, pool: strictCandidates) {
+            let bestHasExactDate = hasExactEdidDateMatch(
+                endpoint: endpoint,
+                week: best.linkedManufactureWeek,
+                year: best.linkedManufactureYear
+            )
+            // 仅当存在无冲突且精确命中 EDID 生产日期的软断连智能屏、而活跃智能屏未命中生产日期时才让路返回 nil；
+            // 双同接口（如双 USB-C/DP）同批次或无日期 UID 时，无冲突活跃智能屏严格优先，避免退化丢失 BLE/ADB 控音。
+            let hasSoftConflictFreeExactDateMatch = allCandidates.contains { cand in
+                !usedIds.contains(cand.id)
+                    && cand.linkedDisplayId != nil
+                    && cand.isSoftDisconnected
+                    && hasConflictFreeExactEdidDateMatch(
+                        endpoint: endpoint,
+                        week: cand.linkedManufactureWeek,
+                        year: cand.linkedManufactureYear,
+                        transportIsHdmi: cand.linkedTransportIsHdmi
+                    )
+            }
+            if hasSoftConflictFreeExactDateMatch && !bestHasExactDate {
+                return nil
+            }
             return best
         }
 
         // Optional safe transport-conflict-relaxed fallback (e.g., USB-C/HDMI dock misreporting DP)
         guard allowTransportConflictFallback else { return nil }
+
+        // 放宽传输冲突回退时，仍绝不抢占精确命中 EDID 生产日期的软断连智能屏
+        let hasSoftExactDateMatch = allCandidates.contains { cand in
+            !usedIds.contains(cand.id)
+                && cand.linkedDisplayId != nil
+                && cand.isSoftDisconnected
+                && hasExactEdidDateMatch(
+                    endpoint: endpoint,
+                    week: cand.linkedManufactureWeek,
+                    year: cand.linkedManufactureYear
+                )
+        }
+        if hasSoftExactDateMatch {
+            return nil
+        }
+
         let relaxedCandidates = activeSmart.filter {
             !hasExplicitEdidDateConflict(
                 endpoint: endpoint,

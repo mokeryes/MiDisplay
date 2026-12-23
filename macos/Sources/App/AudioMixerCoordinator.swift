@@ -1925,6 +1925,21 @@ final class AudioMixerCoordinator: ObservableObject {
         let displaySpeakerIndices = pendingOutputs.indices.filter { pendingOutputs[$0].baseOut.kind == .displaySpeaker }
         var bindingsByOutputIndex: [Int: DisplaySpeakerBindingResult] = [:]
 
+        func markPhysicalDisplayKeyUsed(_ rawKey: String?) {
+            guard let rawKey, !rawKey.isEmpty else { return }
+            usedPhysicalDisplayKeys.insert(rawKey)
+            let keyLower = rawKey.lowercased()
+            for ext in externalControllers where ext.displayKey.lowercased() == keyLower {
+                usedExternalDisplayKeys.insert(ext.displayKey)
+            }
+            for ctrl in smartControllers {
+                let linkedKey = ctrl.resolveLinkedSmartDisplay?()?.stableSettingsKey ?? ctrl.profile.linkedDisplayUUID
+                if let linkedKey, !linkedKey.isEmpty, linkedKey.lowercased() == keyLower {
+                    usedSmartControllerIds.insert(ctrl.id)
+                }
+            }
+        }
+
         func bindToSmartController(
             _ smartMatch: MonitorController,
             ep: LocalAudioEndpointSnapshot,
@@ -1946,9 +1961,7 @@ final class AudioMixerCoordinator: ObservableObject {
             )
             let resolvedPhysicalDisplayKey = fallbackDisplay?.stableSettingsKey
                 ?? smartMatch.profile.linkedDisplayUUID
-            if let pk = resolvedPhysicalDisplayKey {
-                usedPhysicalDisplayKeys.insert(pk)
-            }
+            markPhysicalDisplayKeyUsed(resolvedPhysicalDisplayKey)
             var resolvedInterfaceLabel = Self.interfaceLabel(for: ep.transport)
             if resolvedInterfaceLabel == nil, let family = fallbackDisplay?.transportFamily {
                 resolvedInterfaceLabel = Self.interfaceLabel(for: family)
@@ -1973,7 +1986,7 @@ final class AudioMixerCoordinator: ObservableObject {
             baseOut: AudioEndpointDescriptor
         ) -> DisplaySpeakerBindingResult {
             usedExternalDisplayKeys.insert(extMatch.displayKey)
-            usedPhysicalDisplayKeys.insert(extMatch.displayKey)
+            markPhysicalDisplayKeyUsed(extMatch.displayKey)
             let resolvedGainMode: OutputGainControlMode = (extMatch.backendKind == .ddc && extMatch.capabilities.supportsVolume)
                 ? .ddcHardwareVcp62
                 : .pureSoftwareDigital
@@ -2002,7 +2015,7 @@ final class AudioMixerCoordinator: ObservableObject {
             ep: LocalAudioEndpointSnapshot,
             baseOut: AudioEndpointDescriptor
         ) -> DisplaySpeakerBindingResult {
-            usedPhysicalDisplayKeys.insert(matchedSysDisplay.stableSettingsKey)
+            markPhysicalDisplayKeyUsed(matchedSysDisplay.stableSettingsKey)
             var resolvedInterfaceLabel = Self.interfaceLabel(for: ep.transport)
             if resolvedInterfaceLabel == nil, let family = matchedSysDisplay.transportFamily {
                 resolvedInterfaceLabel = Self.interfaceLabel(for: family)
