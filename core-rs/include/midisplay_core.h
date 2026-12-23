@@ -1332,6 +1332,23 @@ int32_t md_media_receive(MdMediaClock *clock,
                          uint8_t *response);
 
 /**
+ * Builds and seals a 100-byte MDA2 0xfe kind=1 active probe/NAT-punch datagram.
+ * Thread-safe: borrows only `&MdMediaSession` and allocates from the dedicated
+ * 0xfe probe sequence domain without touching audio sequences or `MdMediaClock`.
+ * Returns 0 on success (100 bytes written to `out_frame_100`), negative on error:
+ * -1 invalid argument (null pointer, invalid 36-byte UUID, short_id == 0, os_tier > 3),
+ * -3 failed to seal probe, -99 panic.
+ * # Safety
+ * `session` must be live, `local_host_id` must point to 36 readable ASCII UUID bytes,
+ * and `out_frame_100` must point to 100 exclusively writable bytes.
+ */
+int32_t md_media_make_probe(const MdMediaSession *session,
+                            const uint8_t *local_host_id,
+                            uint32_t local_short_id,
+                            uint8_t os_tier,
+                            uint8_t *out_frame_100);
+
+/**
  * Transform a complete 0x28 frame. Returns 0 on any error. No raw fallback.
  * # Safety
  * Input and output must be valid non-overlapping buffers of the declared sizes.

@@ -80,6 +80,36 @@ fn read(p: &[u8], at: usize) -> i64 {
     i64::from_be_bytes(p[at..at + 8].try_into().unwrap())
 }
 
+fn write_probe_packet(me: &NodeClockDescriptor, out: &mut [u8; SIZE], kind: u8, times: [i64; 3]) {
+    out.fill(0);
+    out[..8].copy_from_slice(&[77, 68, 65, 50, 0x90, PROBE, kind, me.os_clock_tier]);
+    out[8..12].copy_from_slice(&me.short_id.get().to_be_bytes());
+    for (slot, t) in out[40..64].chunks_exact_mut(8).zip(times) {
+        slot.copy_from_slice(&t.to_be_bytes());
+    }
+    out[64..].copy_from_slice(me.host_id.as_str().as_bytes());
+}
+
+/// Builds a 100-byte plaintext MDA2 `0xfe` `kind=1` active probe/NAT-punch request.
+/// Stateless and lock-free; returns `false` without mutating `out` if `os_tier > 3`,
+/// `local_short_id == 0`, or `local_host_id` is not a valid 36-char canonical UUID.
+pub fn build_probe_request(
+    local_host_id: &str,
+    local_short_id: u32,
+    os_tier: u8,
+    t1_us: i64,
+    out: &mut [u8; SIZE],
+) -> bool {
+    if os_tier > 3 {
+        return false;
+    }
+    let Some(me) = descriptor(local_host_id, local_short_id, os_tier) else {
+        return false;
+    };
+    write_probe_packet(&me, out, 1, [t1_us, 0, 0]);
+    true
+}
+
 impl MediaClock {
     pub fn new(id: &str, short: u32, tier: u8) -> Option<Self> {
         let me = descriptor(id, short, tier)?;
@@ -93,13 +123,7 @@ impl MediaClock {
         self.election.current_leader_id().get()
     }
     fn packet(&self, out: &mut [u8; SIZE], kind: u8, times: [i64; 3]) {
-        out.fill(0);
-        out[..8].copy_from_slice(&[77, 68, 65, 50, 0x90, PROBE, kind, self.me.os_clock_tier]);
-        out[8..12].copy_from_slice(&self.me.short_id.get().to_be_bytes());
-        for (slot, t) in out[40..64].chunks_exact_mut(8).zip(times) {
-            slot.copy_from_slice(&t.to_be_bytes())
-        }
-        out[64..].copy_from_slice(self.me.host_id.as_str().as_bytes());
+        write_probe_packet(&self.me, out, kind, times);
     }
     /// Input has already passed AEAD and replay checks. Output bits: render, send probe.
     pub fn receive(
@@ -327,5 +351,57 @@ mod tests {
             sink.receive(&mut short_probe, t2 + 300, t2 + 300, &mut scratch),
             None
         );
+    }
+
+    #[test]
+    fn build_probe_request_matches_packet_validates_inputs_and_handles_untracked_reply() {
+        let mut local = node(1, 0);
+        let mut remote = node(2, 1);
+        let host_id = "00000001-0000-0000-0000-000000000000";
+        let t1_us = 12_345_678i64;
+
+        let mut built = [0xAAu8; SIZE];
+        assert!(build_probe_request(host_id, 1, 0, t1_us, &mut built));
+
+        let mut expected = [0xBBu8; SIZE];
+        local.packet(&mut expected, 1, [t1_us, 0, 0]);
+        assert_eq!(built, expected);
+
+        // Invalid parameters must return false without mutating the output buffer.
+        let sentinel = [0x5Au8; SIZE];
+        let mut out = sentinel;
+        assert!(!build_probe_request(host_id, 0, 0, t1_us, &mut out));
+        assert_eq!(out, sentinel);
+        assert!(!build_probe_request(host_id, 1, 4, t1_us, &mut out));
+        assert_eq!(out, sentinel);
+        assert!(!build_probe_request("not-a-valid-uuid", 1, 0, t1_us, &mut out));
+        assert_eq!(out, sentinel);
+        assert!(!build_probe_request(
+            "zzzzzzzz-0000-0000-0000-000000000000",
+            1,
+            0,
+            t1_us,
+            &mut out
+        ));
+        assert_eq!(out, sentinel);
+
+        // Peer responds to kind=1 active probe with Some(2) and a kind=2 reply.
+        let mut reply = [0u8; SIZE];
+        assert_eq!(
+            remote.receive(&mut built, t1_us + 100, t1_us + 110, &mut reply),
+            Some(2)
+        );
+        assert_eq!(reply[5], PROBE);
+        assert_eq!(reply[6], 2);
+
+        // Sending that reply back to local clock with no established path/pending returns Some(0)
+        // cleanly without creating or polluting a clock path.
+        let mut scratch = [0u8; SIZE];
+        assert!(local.paths.is_empty());
+        assert_eq!(
+            local.receive(&mut reply, t1_us + 210, t1_us + 210, &mut scratch),
+            Some(0)
+        );
+        assert!(local.paths.is_empty());
     }
 }
