@@ -830,18 +830,10 @@ impl Kit {
                         }),
                 );
             }
+            let master_sub = master_subtitle(a.master.volume, a.master.muted);
             let master = self
                 .item(66., true)
-                .child(self.line(&a.master.name, &format!("{}%", a.master.volume)))
-                .child(self.pill(
-                    if a.master.muted {
-                        "取消静音"
-                    } else {
-                        "静音"
-                    },
-                    Device(live::Op::Setting(0, "audio.master", 0)),
-                    "",
-                ));
+                .child(self.line(&a.master.name, &master_sub));
             let sync_card = a.sync.as_ref().map(|sync| {
                 let mode_label = match sync.mode.as_str() {
                     "bypass" => "直通",
@@ -1960,6 +1952,14 @@ impl Kit {
     }
 }
 
+fn master_subtitle(volume: u32, muted: bool) -> String {
+    if muted {
+        format!("已静音 · {volume}%")
+    } else {
+        format!("{volume}%")
+    }
+}
+
 fn output_subtitle(bits: u32, hint: &str) -> String {
     if bits == 0 {
         if hint.is_empty() {
@@ -1974,7 +1974,7 @@ fn output_subtitle(bits: u32, hint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::output_subtitle;
+    use super::{master_subtitle, output_subtitle};
 
     #[test]
     fn output_subtitle_preserves_hint_when_unused() {
@@ -1983,5 +1983,17 @@ mod tests {
         assert_eq!(output_subtitle(0, "耳机断连保护"), "未使用 · 耳机断连保护");
         assert_eq!(output_subtitle(1, "Win"), "Win");
         assert_eq!(output_subtitle(2, ""), "");
+    }
+
+    #[test]
+    fn master_subtitle_and_no_master_mute_button() {
+        assert_eq!(master_subtitle(65, false), "65%");
+        assert_eq!(master_subtitle(65, true), "已静音 · 65%");
+        assert_eq!(master_subtitle(0, true), "已静音 · 0%");
+        let src = include_str!("center.rs");
+        assert!(
+            !src.contains(concat!("audio.", "master")),
+            "center.rs must not dispatch a master mute button"
+        );
     }
 }

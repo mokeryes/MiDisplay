@@ -80,10 +80,7 @@ impl Mixer {
                 .map_or(t.volume, |p| p.value)
         };
         for (i, t) in self.hosts.iter().enumerate() {
-            m.host_gain[i] = t.as_ref().map_or(0, volume);
-            if t.as_ref().is_none_or(|v| v.muted) {
-                m.muted_tracks |= 1 << i
-            }
+            m.host_gain[i] = t.as_ref().map_or(0, |v| volume(v).clamp(1, 100));
         }
         for j in 0..2 {
             let list = self.list(j);
@@ -135,13 +132,37 @@ impl Mixer {
     fn event(&self, a: Action, old: &Model, m: &mut Model) -> Option<Op> {
         let list = self.list(m.mic);
         let volume = |i| {
+            let value = if i < 2 {
+                m.raw(i).clamp(1, 100)
+            } else {
+                m.raw(i).min(100)
+            };
             self.track(m, i)
-                .map(|t| Op::Setting(t.id, "audio.volume", m.raw(i)))
+                .map(|t| Op::Setting(t.id, "audio.volume", value))
         };
         match a {
             BeginGain(i, _) => {
                 m.drag_track = self.track(m, i).map(|t| t.id);
                 None
+            }
+            ReleaseGain(i, x) => {
+                m.drag_track = None;
+                let clicked = matches!(
+                    old.gain_drag,
+                    Some((di, start, _)) if di == i && (start - x).abs() < 3
+                );
+                if !clicked {
+                    return None;
+                }
+                if i < 2 && old.dial {
+                    self.event(Route(old.endpoint, i), old, m)
+                } else if i >= 2 && old.mic == 0 {
+                    self.event(Endpoint(i - 2), old, m)
+                } else if i >= 2 && old.mic == 1 {
+                    self.event(ToggleGain(i), old, m)
+                } else {
+                    None
+                }
             }
             EndGain => {
                 m.drag_track = None;
@@ -166,23 +187,30 @@ impl Mixer {
                 if m.mic == 0 && !target.active {
                     dispatch(Device(Op::Setting(target.id, "audio.focus", 0)));
                 }
-                Some(Op::Setting(
-                    target.id,
-                    if old.dial && old.cut(h) && old.mic == 0 {
-                        "audio.enable"
-                    } else {
-                        "audio.route"
-                    },
-                    host.id,
-                ))
+                Some(Op::Setting(target.id, "audio.route", host.id))
             }
-            ToggleGain(i) => Some(Op::Setting(self.track(m, i)?.id, "audio.mute", 0)),
+            ToggleGain(i) => (m.mic == 1 && i >= 2)
+                .then(|| self.track(m, i).map(|t| Op::Setting(t.id, "audio.mute", 0)))
+                .flatten(),
             AdjustGain(i, _) => volume(i),
             DragGain(_) => volume(m.gain_drag?.0),
             Gain(_) => volume(m.endpoint + 2),
             Module(1) => Some(Op::Setting(0, "audio.show", u32::from(m.enabled(1)))),
             _ => None,
         }
+    }
+}
+fn should_rollback_on_none(a: Action, old: &Model) -> bool {
+    match a {
+        Route(..) | ToggleGain(_) | AdjustGain(..) | Gain(_) | DragGain(_) => true,
+        ReleaseGain(i, x) => {
+            let clicked = matches!(
+                old.gain_drag,
+                Some((di, start, _)) if di == i && (start - x).abs() < 3
+            );
+            clicked && ((i < 2 && old.dial) || (i >= 2 && old.mic == 1))
+        }
+        _ => false,
     }
 }
 pub(crate) fn update(a: Action, old: &Model, m: &mut Model) -> Option<Op> {
@@ -193,12 +221,7 @@ pub(crate) fn update(a: Action, old: &Model, m: &mut Model) -> Option<Op> {
             return None;
         }
         let op = mix.event(a, old, m);
-        if op.is_none()
-            && matches!(
-                a,
-                Route(..) | ToggleGain(_) | AdjustGain(..) | Gain(_) | DragGain(_)
-            )
-        {
+        if op.is_none() && should_rollback_on_none(a, old) {
             mix.restore(m, s)
         }
         op
@@ -367,5 +390,222 @@ mod tests {
                 calibration: "ok:+12.4ms".into(),
             })
         );
+    }
+
+    fn set_live_mixer(mix: Mixer) {
+        super::LIVE.with(|l| {
+            let mut state = State::default();
+            state.snapshot.audio = Some(mix);
+            *l.borrow_mut() = Some(state);
+        });
+    }
+
+    fn clear_live() {
+        super::LIVE.with(|l| {
+            *l.borrow_mut() = None;
+        });
+    }
+
+    #[test]
+    fn restore_never_mutes_hosts_and_clamps_online_host_volume() {
+        let mut h0 = track(1);
+        h0.muted = true;
+        h0.volume = 0;
+        let mut out0 = track(10);
+        out0.muted = true;
+        out0.volume = 0;
+        let mix = Mixer {
+            hosts: [Some(h0), None],
+            outputs: vec![out0],
+            inputs: vec![track(20)],
+            dial: false,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+            sync: None,
+        };
+        let mut m = Model::default();
+        mix.restore(&mut m, &State::default());
+        assert_eq!(m.host_gain[0], 1);
+        assert_eq!(m.host_gain[1], 0);
+        assert!(!m.cut(0));
+        assert!(!m.cut(1));
+        assert!(m.cut(2));
+        assert_eq!(m.gains[0][0], 0);
+    }
+
+    #[test]
+    fn update_release_gain_fast_click_paths_and_ops() {
+        let mut mix = Mixer {
+            hosts: [Some(track(1)), Some(track(2))],
+            outputs: vec![track(10), track(11)],
+            inputs: vec![track(20), track(21)],
+            dial: false,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+            sync: None,
+        };
+        mix.outputs[0].active = true;
+        mix.inputs[0].active = true;
+        set_live_mixer(mix);
+
+        let mut m = Model::default();
+        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+
+        let step = |m: &mut Model, a: Action| -> Option<Op> {
+            let old = *m;
+            m.apply(a);
+            super::update(a, &old, m)
+        };
+
+        // 1. i < 2 && !dial: fast click on host header emits no Op and does not mute.
+        assert_eq!(step(&mut m, Action::BeginGain(0, 50)), None);
+        assert_eq!(step(&mut m, Action::ReleaseGain(0, 51)), None);
+        assert!(!m.cut(0));
+        assert!(m.drag_track.is_none());
+
+        // 2. i < 2 && dial: fast click on dial host toggles route and emits audio.route.
+        assert_eq!(step(&mut m, Action::Dial), Some(Op::Setting(0, "audio.dial", 1)));
+        assert_eq!(step(&mut m, Action::BeginGain(1, 50)), None);
+        assert_eq!(
+            step(&mut m, Action::ReleaseGain(1, 50)),
+            Some(Op::Setting(10, "audio.route", 2))
+        );
+        assert_eq!(m.routes[0][0], 2);
+
+        // 3. i >= 2 && mic == 0: fast click on output card focuses (audio.focus), never mutes.
+        assert_eq!(step(&mut m, Action::Dial), Some(Op::Setting(0, "audio.dial", 0)));
+        assert_eq!(step(&mut m, Action::BeginGain(3, 40)), None);
+        assert_eq!(
+            step(&mut m, Action::ReleaseGain(3, 41)),
+            Some(Op::Setting(11, "audio.focus", 0))
+        );
+        assert_eq!(m.endpoint, 1);
+        assert!(!m.cut(3));
+
+        // 4. i >= 2 && mic == 1: fast click on mic card toggles mute and emits audio.mute.
+        assert_eq!(step(&mut m, Action::Mic(1)), None);
+        assert_eq!(step(&mut m, Action::BeginGain(2, 40)), None);
+        assert_eq!(
+            step(&mut m, Action::ReleaseGain(2, 40)),
+            Some(Op::Setting(20, "audio.mute", 0))
+        );
+        assert!(m.cut(2));
+
+        // Direct ToggleGain on host or output is ignored (None).
+        assert_eq!(step(&mut m, Action::Mic(0)), None);
+        assert_eq!(step(&mut m, Action::ToggleGain(0)), None);
+        assert_eq!(step(&mut m, Action::ToggleGain(2)), None);
+
+        clear_live();
+    }
+
+    #[test]
+    fn drag_release_does_not_rollback_throttled_volume_and_clamps_host() {
+        let mut h0 = track(1);
+        h0.volume = 55;
+        let mix = Mixer {
+            hosts: [Some(h0), None],
+            outputs: vec![track(10)],
+            inputs: vec![],
+            dial: false,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+            sync: None,
+        };
+        set_live_mixer(mix);
+
+        let mut m = Model::default();
+        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(m.host_gain[0], 55);
+
+        let step = |m: &mut Model, a: Action| -> Option<Op> {
+            let old = *m;
+            m.apply(a);
+            super::update(a, &old, m)
+        };
+
+        // Drag host 0 from 55 -> 75 without updating snapshot (simulating 45ms throttle).
+        assert_eq!(step(&mut m, Action::BeginGain(0, 100)), None);
+        assert_eq!(
+            step(&mut m, Action::DragGain(120)),
+            Some(Op::Setting(1, "audio.volume", 75))
+        );
+        assert_eq!(m.host_gain[0], 75);
+        // ReleaseGain after drag must NOT roll back to snapshot's 55.
+        assert_eq!(step(&mut m, Action::ReleaseGain(0, 120)), None);
+        assert_eq!(m.host_gain[0], 75);
+        assert!(m.drag_track.is_none());
+
+        // Host click in !dial also must NOT roll back throttled volume.
+        assert_eq!(step(&mut m, Action::BeginGain(0, 100)), None);
+        assert_eq!(step(&mut m, Action::ReleaseGain(0, 100)), None);
+        assert_eq!(m.host_gain[0], 75);
+
+        // Host volume drag/adjust clamps to >= 1 in emitted Op.
+        assert_eq!(
+            step(&mut m, Action::AdjustGain(0, -100)),
+            Some(Op::Setting(1, "audio.volume", 1))
+        );
+        assert_eq!(m.host_gain[0], 1);
+
+        // Dial click on offline host (host 1 is None) returns None and rolls back route.
+        assert_eq!(step(&mut m, Action::Dial), Some(Op::Setting(0, "audio.dial", 1)));
+        assert_eq!(step(&mut m, Action::BeginGain(1, 50)), None);
+        assert_eq!(step(&mut m, Action::ReleaseGain(1, 50)), None);
+        assert_eq!(m.routes[0][0], 0);
+
+        clear_live();
+    }
+
+    #[test]
+    fn route_always_emits_audio_route_and_unmutes_on_connect() {
+        let mut out0 = track(10);
+        out0.muted = true;
+        out0.volume = 0;
+        out0.active = true;
+        let mix = Mixer {
+            hosts: [Some(track(1)), Some(track(2))],
+            outputs: vec![out0],
+            inputs: vec![],
+            dial: true,
+            visible: true,
+            aec: false,
+            processing: false,
+            keys: false,
+            tap: false,
+            bridge: String::new(),
+            master: track(0),
+            sync: None,
+        };
+        set_live_mixer(mix);
+
+        let mut m = Model::default();
+        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert!(m.cut(2));
+        assert_eq!(m.gains[0][0], 0);
+
+        let old = m;
+        m.apply(Action::Route(0, 0));
+        let op = super::update(Action::Route(0, 0), &old, &mut m);
+        assert_eq!(op, Some(Op::Setting(10, "audio.route", 1)));
+        assert!(!m.cut(2));
+        assert_eq!(m.gains[0][0], 40);
+
+        clear_live();
     }
 }
