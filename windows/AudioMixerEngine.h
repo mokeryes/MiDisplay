@@ -114,6 +114,12 @@ namespace AudioMixer
         {
             return 4;
         }
+        if (lower.find("cable-a input") != std::string::npos
+            || lower.find("cable-b input") != std::string::npos
+            || lower.find("midisplay virtual") != std::string::npos)
+        {
+            return 5;
+        }
         return 0;
     }
 
@@ -134,9 +140,16 @@ namespace AudioMixer
         {
             return 3;
         }
-        if (lower.find("line 1 (virtual audio cable)") != std::string::npos)
+        if (lower.find("line 1 (virtual audio cable)") != std::string::npos
+            || lower.find("virtual audio cable") != std::string::npos)
         {
             return 4;
+        }
+        if (lower.find("cable-a input") != std::string::npos
+            || lower.find("cable-b input") != std::string::npos
+            || lower.find("midisplay virtual") != std::string::npos)
+        {
+            return 5;
         }
         return 0;
     }
@@ -238,12 +251,16 @@ namespace AudioMixer
     public:
         static constexpr uint64_t kDefaultWindowMs = 250u;
         static constexpr int kDefaultTolerancePct = 2;
+        static constexpr uint64_t kBluetoothOrCaptureWindowMs = 800u;
+        static constexpr int kBluetoothOrCaptureTolerancePct = 10;
 
         struct Record
         {
             int targetVolume{ 0 };
             bool targetMuted{ false };
             uint64_t expireAtMs{ 0 };
+            int tolerancePct{ kDefaultTolerancePct };
+            bool transitionFromMuted{ false };
         };
 
         void RecordWrite(
@@ -251,13 +268,29 @@ namespace AudioMixer
             int targetVolume0To100,
             bool targetMuted,
             uint64_t nowMs,
-            uint64_t windowMs = kDefaultWindowMs)
+            uint64_t windowMs = kDefaultWindowMs,
+            int tolerancePct = kDefaultTolerancePct,
+            bool transitionFromMuted = false)
         {
             m_records[endpointUid] = Record{
                 std::clamp(targetVolume0To100, 0, 100),
                 targetMuted,
-                nowMs + windowMs
+                nowMs + windowMs,
+                (std::max)(0, tolerancePct),
+                transitionFromMuted
             };
+        }
+
+        // 单端点便捷重载（默认键 ""），支持传入宽容窗口与从静音恢复防异步回声标记
+        void RecordWrite(
+            uint64_t nowMs,
+            int volume,
+            bool muted,
+            uint64_t windowMs,
+            int tolerancePct,
+            bool transitionFromMuted = false)
+        {
+            RecordWrite(std::string{}, volume, muted, nowMs, windowMs, tolerancePct, transitionFromMuted);
         }
 
         bool ShouldSuppressCallback(
@@ -277,7 +310,17 @@ namespace AudioMixer
                 return false;
             }
             int const diff = std::abs(std::clamp(observedVolume0To100, 0, 100) - it->second.targetVolume);
-            return (diff <= kDefaultTolerancePct) && (observedMuted == it->second.targetMuted);
+            bool const muteMatches = (observedMuted == it->second.targetMuted)
+                || (it->second.transitionFromMuted && !it->second.targetMuted && observedMuted);
+            return (diff <= it->second.tolerancePct) && muteMatches;
+        }
+
+        bool ShouldSuppressCallback(
+            int observedVolume0To100,
+            bool observedMuted,
+            uint64_t nowMs)
+        {
+            return ShouldSuppressCallback(std::string{}, observedVolume0To100, observedMuted, nowMs);
         }
 
         void PruneExpired(uint64_t nowMs)
@@ -1370,6 +1413,9 @@ namespace AudioMixer
         uint16_t GetBoundUdpPort() const noexcept;
         bool IsAecCurrentlyActive() const noexcept;
         bool NeedsVirtualSinkHint() const noexcept;
+        uint16_t GetActiveMicLevelPermille() const noexcept;
+        bool IsLevel3VirtualBusUnavailableHint() const noexcept;
+        bool HasVirtualMicSink() const noexcept;
 
         // 附加诊断与状态查询
         bool IsRunning() const noexcept;

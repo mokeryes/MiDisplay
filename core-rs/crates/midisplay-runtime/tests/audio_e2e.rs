@@ -1544,3 +1544,576 @@ fn solo_local_margin_is_26ms_and_cold_start_or_unrouted_local_never_counts_false
     );
     assert_eq!(reg.atomics.underrun_callbacks.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn test_sync_group_remote_budget_not_truncated_by_muted_or_full_local_outputs() {
+    use midisplay_audio::sync_fsm::{MARGIN_WIRED_US, MAX_SYNC_GROUP_DELAY_US};
+
+    let t0 = 150_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt = make_rt(HOST_A, &clock);
+    let local_short = rt.local_host_short_id().get();
+
+    // Capture input + 3 local outputs (slot 2 muted; slots 1 & 3 unmuted).
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "cap".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(1, false, 48_000, 2, 10_000, "spk-1".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(2, false, 48_000, 2, 20_000, "spk-2-muted".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(3, false, 48_000, 2, 15_000, "spk-3".into())
+        .unwrap();
+    rt.set_route_gain(local_short, 2, 100, false, 100, true, false)
+        .unwrap();
+
+    // Case A: active_output_count=2 with 3 registered local outputs (1 muted, 2 unmuted) + 95 ms remote budget.
+    // Previously truncated remote budget completely; must preserve remote budget unconditionally.
+    rt.set_sync_group(2, 95_000, false).unwrap();
+    let expected_remote_min = 95_000 + LOCAL_CAPTURE_LATENCY_US + MARGIN_WIRED_US;
+    assert!(
+        rt.group_playout_delay_us() >= 95_000,
+        "D_group {} must be >= 95_000 us remote budget",
+        rt.group_playout_delay_us()
+    );
+    assert_eq!(rt.group_playout_delay_us(), expected_remote_min);
+    assert!(rt.snapshot().audio.sync_group_active);
+
+    // Case B: Unmute slot 2 so ALL 3 local outputs are unmuted and active_output_count=3 + 95 ms remote budget.
+    // Even when local outputs alone fill active_output_count, remote budget MUST NOT be truncated!
+    rt.set_route_gain(local_short, 2, 100, false, 100, false, false)
+        .unwrap();
+    rt.set_sync_group(3, 95_000, false).unwrap();
+    assert!(
+        rt.group_playout_delay_us() >= 95_000,
+        "D_group {} must not be truncated when 3 unmuted local outputs fill active_output_count",
+        rt.group_playout_delay_us()
+    );
+    assert_eq!(rt.group_playout_delay_us(), expected_remote_min);
+
+    // Verify local loopback anchor and outgoing MDA2 packet header share identical D_group >= 95_000.
+    let mut cap_ring = MockRing::new(2);
+    let mut local_ring = MockRing::new(2);
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.3, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: t0,
+            ..Default::default()
+        }
+    ));
+    let mut mda2 = [0u8; 4096];
+    let rep = rt
+        .pump_local_capture(0, Some(1), &mut cap_ring, Some(&mut local_ring), &mut mda2)
+        .unwrap();
+    assert_eq!(rep.packets, 1);
+    let hdr = Mda2FrameHeader::decode(&mda2[..rep.bytes_written]).unwrap();
+    assert_eq!(hdr.group_playout_delay_us, expected_remote_min);
+    assert_eq!(
+        local_ring.q.front().unwrap().1.group_playout_delay_us,
+        expected_remote_min
+    );
+
+    // Case C: Extreme remote budget clamps cleanly to MAX_SYNC_GROUP_DELAY_US (350 ms).
+    rt.set_sync_group(3, 400_000, false).unwrap();
+    assert_eq!(rt.group_playout_delay_us(), MAX_SYNC_GROUP_DELAY_US);
+}
+
+#[test]
+fn test_sync_group_delay_floor_monotonic_from_solo_and_dynamic_capture_hw() {
+    use midisplay_audio::sync_fsm::{MARGIN_WIFI_US, MARGIN_WIRED_US, MAX_SYNC_GROUP_DELAY_US};
+    use midisplay_runtime::audio_ctl::SOLO_LOCAL_MARGIN_US;
+
+    let t0 = 160_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt = make_rt(HOST_A, &clock);
+
+    let out_hw_us = 24_667u32;
+    // Slot 0: active stereo capture input (initial hw = 12 ms).
+    // Slot 1: local output speaker (hw = 24.667 ms).
+    // Slot 2: mono microphone input (hw = 90 ms) — must NOT inflate stereo capture_hw_us!
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 12_000, "stereo-cap".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(1, false, 48_000, 2, out_hw_us, "ext-spk".into())
+        .unwrap();
+    rt.register_local_audio_endpoint_ex(2, true, 48_000, 1, 90_000, "mono-mic".into())
+        .unwrap();
+
+    // 1. Solo mode baseline: pump 1 block and inspect local loopback target delay.
+    let mut cap_ring = MockRing::new(2);
+    let mut local_ring = MockRing::new(2);
+    let mut mda2 = [0u8; 4096];
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.35, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: t0,
+            ..Default::default()
+        }
+    ));
+    let solo_rep = rt
+        .pump_local_capture(0, Some(1), &mut cap_ring, Some(&mut local_ring), &mut mda2)
+        .unwrap();
+    assert_eq!(solo_rep.group_playout_delay_us, 0);
+    let solo_local_delay = local_ring.q.pop_front().unwrap().1.group_playout_delay_us;
+    assert_eq!(solo_local_delay, out_hw_us + SOLO_LOCAL_MARGIN_US);
+
+    // 2. Enter SyncGroup with a tiny remote budget (10 ms): D_group MUST stay monotonically
+    //    >= Solo safety floor (never drop to hw + 9 ms) and ignore the 90 ms mono mic!
+    rt.set_sync_group(2, 10_000, false).unwrap();
+    let d_sync_1 = rt.group_playout_delay_us();
+    assert!(
+        d_sync_1 >= solo_local_delay,
+        "SyncGroup D_group ({d_sync_1}) dropped below Solo safety floor ({solo_local_delay})"
+    );
+    assert_eq!(d_sync_1, out_hw_us + SOLO_LOCAL_MARGIN_US);
+
+    // Verify local loopback slot and remote MDA2 packet share the exact same D_group.
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.35, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: t0 + 5_000,
+            ..Default::default()
+        }
+    ));
+    let sync_rep = rt
+        .pump_local_capture(0, Some(1), &mut cap_ring, Some(&mut local_ring), &mut mda2)
+        .unwrap();
+    assert_eq!(sync_rep.group_playout_delay_us, d_sync_1);
+    let sync_hdr = Mda2FrameHeader::decode(&mda2[..sync_rep.bytes_written]).unwrap();
+    assert_eq!(sync_hdr.group_playout_delay_us, d_sync_1);
+    assert_eq!(
+        local_ring.q.pop_front().unwrap().1.group_playout_delay_us,
+        d_sync_1
+    );
+
+    // 3. Dynamically increase stereo capture endpoint hardware latency to 32 ms:
+    //    capture_hw (32 ms) + MARGIN_WIRED (4 ms) = 36 ms > SOLO_LOCAL_MARGIN (26 ms),
+    //    so D_group must dynamically rise to out_hw + 32 ms + 4 ms = 60.667 ms.
+    rt.update_audio_endpoint_latency(0, 32_000).unwrap();
+    let expected_dyn_wired = out_hw_us + 32_000 + MARGIN_WIRED_US;
+    assert_eq!(rt.group_playout_delay_us(), expected_dyn_wired);
+
+    // 4. Wi-Fi safety margin raises D_group further to out_hw + 32 ms + 6 ms.
+    rt.set_sync_group(2, 10_000, true).unwrap();
+    let expected_dyn_wifi = out_hw_us + 32_000 + MARGIN_WIFI_US;
+    assert_eq!(rt.group_playout_delay_us(), expected_dyn_wifi);
+
+    // 5. Extreme output hardware latency clamps cleanly at MAX_SYNC_GROUP_DELAY_US (350 ms).
+    rt.update_audio_endpoint_latency(1, 340_000).unwrap();
+    assert_eq!(rt.group_playout_delay_us(), MAX_SYNC_GROUP_DELAY_US);
+}
+
+#[test]
+fn test_media_clock_lan_wakeup_jitter_and_5s_holdover() {
+    use midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
+    use midisplay_runtime::media_clock::{
+        MediaClock, MediaClockDegradeEvent, MediaClockDegradeReason, SIZE, STALE_US,
+    };
+    use std::sync::Mutex;
+
+    assert_eq!(STALE_US, 5_000_000);
+
+    let mut sink = MediaClock::new(HOST_A, 1, 0).unwrap();
+    let mut src = MediaClock::new(HOST_B, 2, 1).unwrap();
+    let events: Arc<Mutex<Vec<MediaClockDegradeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    sink.set_degrade_hook(Some(Arc::new(move |ev| {
+        events_cb.lock().unwrap().push(ev);
+    })));
+
+    let t0 = 200_000_000i64;
+    let delta = 40_000_000i64; // peer monotonic clock +40 s ahead
+    let skew_ppm = 40.0f64;
+    let d_group_us = 60_000u32;
+
+    let peer_time = |local_t: i64| -> i64 {
+        let drift = ((local_t - t0) as f64 * skew_ppm / 1e6).round() as i64;
+        local_t + delta + drift
+    };
+    let make_audio_pkt = |peer_cap_ts: i64| -> [u8; 40] {
+        let mut p = [0u8; 40];
+        p[8..12].copy_from_slice(&2u32.to_be_bytes());
+        p[16..24].copy_from_slice(&peer_cap_ts.to_be_bytes());
+        p[24..28].copy_from_slice(&d_group_us.to_be_bytes());
+        p
+    };
+
+    let mut req = [0u8; SIZE];
+    let mut reply = [0u8; SIZE];
+    let mut scratch = [0u8; SIZE];
+
+    // 1. Converge baseline with wired LAN RTT = 400 us (fwd=200, dwell=10, back=200).
+    let mut t = t0;
+    for _ in 0..6 {
+        let mut data = make_audio_pkt(peer_time(t - 5_000));
+        assert_eq!(sink.receive(&mut data, t, t, &mut req), Some(3));
+        assert_eq!(
+            src.receive(&mut req, peer_time(t + 200), peer_time(t + 210), &mut reply),
+            Some(2)
+        );
+        assert_eq!(
+            sink.receive(&mut reply, t + 410, t + 410, &mut scratch),
+            Some(0)
+        );
+        t += 550_000;
+    }
+
+    // 2. Inject 1.5..3.2 ms OS scheduling wakeup jitter (RTT = 1_900..3_600 us <= 3_900 us):
+    //    must be accepted into Q without dropping SyncGroup or degrading.
+    let mut last_good_t = 0i64;
+    for jitter_us in [1_500i64, 2_100, 2_800, 3_200, 1_900, 3_100] {
+        t += 550_000;
+        let mut data = make_audio_pkt(peer_time(t - 5_000));
+        assert_eq!(sink.receive(&mut data, t, t, &mut req), Some(3));
+        assert_eq!(
+            u32::from_be_bytes(data[24..28].try_into().unwrap()),
+            d_group_us,
+            "jitter phase must preserve group_playout_delay_us"
+        );
+        let fwd = 200 + jitter_us / 2;
+        let back = 200 + (jitter_us - jitter_us / 2);
+        let dwell = 10;
+        assert_eq!(
+            src.receive(
+                &mut req,
+                peer_time(t + fwd),
+                peer_time(t + fwd + dwell),
+                &mut reply
+            ),
+            Some(2)
+        );
+        let rx_t = t + fwd + dwell + back;
+        assert_eq!(
+            sink.receive(&mut reply, rx_t, rx_t, &mut scratch),
+            Some(0)
+        );
+        last_good_t = rx_t;
+    }
+    assert_eq!(sink.clock_degrade_count(), 0);
+    assert_eq!(sink.discontinuity_count(), 0);
+
+    // 3. Inject 3.0 s probe silence (withhold all probe replies): holdover must extrapolate along
+    //    slope and keep group_playout_delay_us intact throughout the 3.0 s window.
+    for step_ms in [500i64, 1_000, 1_500, 2_000, 2_500, 3_000] {
+        let now = last_good_t + step_ms * 1_000;
+        let true_local_cap = now - 5_000;
+        let mut data = make_audio_pkt(peer_time(true_local_cap));
+        let rc = sink.receive(&mut data, now, now, &mut req);
+        assert!(matches!(rc, Some(1) | Some(3)));
+        assert_eq!(
+            u32::from_be_bytes(data[24..28].try_into().unwrap()),
+            d_group_us,
+            "3.0 s probe silence ({step_ms} ms) must NOT clear group_playout_delay_us"
+        );
+        let mapped = i64::from_be_bytes(data[16..24].try_into().unwrap());
+        assert!(
+            (mapped - true_local_cap).abs() <= 2_500,
+            "holdover mapped={mapped} drifted from true_local_cap={true_local_cap} at +{step_ms}ms"
+        );
+    }
+    assert_eq!(sink.clock_degrade_count(), 0);
+
+    // Re-sync with one clean reply, then inject a short Discontinuity (+40 ms offset glitch).
+    let t_fresh = last_good_t + 3_550_000;
+    let mut data_f = make_audio_pkt(peer_time(t_fresh - 5_000));
+    assert_eq!(sink.receive(&mut data_f, t_fresh, t_fresh, &mut req), Some(3));
+    assert_eq!(
+        src.receive(
+            &mut req,
+            peer_time(t_fresh + 200),
+            peer_time(t_fresh + 210),
+            &mut reply
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        sink.receive(&mut reply, t_fresh + 410, t_fresh + 410, &mut scratch),
+        Some(0)
+    );
+
+    let t_disc = t_fresh + 600_000;
+    let mut data_d = make_audio_pkt(peer_time(t_disc - 5_000));
+    assert_eq!(sink.receive(&mut data_d, t_disc, t_disc, &mut req), Some(3));
+    assert_eq!(
+        src.receive(
+            &mut req,
+            peer_time(t_disc + 200) + 40_000,
+            peer_time(t_disc + 210) + 40_000,
+            &mut reply
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        sink.receive(&mut reply, t_disc + 410, t_disc + 410, &mut scratch),
+        Some(0)
+    );
+    assert!(sink.discontinuity_count() >= 1);
+    assert_eq!(sink.clock_degrade_count(), 0);
+
+    // During short reconvergence window (<= 2.5 s), holdover keeps mapping valid & preserves D_group.
+    let t_hold = t_disc + 1_000_000;
+    let mut data_h = make_audio_pkt(peer_time(t_hold - 5_000));
+    assert_eq!(sink.receive(&mut data_h, t_hold, t_hold, &mut req), Some(3));
+    assert_eq!(
+        u32::from_be_bytes(data_h[24..28].try_into().unwrap()),
+        d_group_us,
+        "short discontinuity reconvergence must not prematurely zero group_playout_delay_us"
+    );
+    assert_eq!(sink.clock_degrade_count(), 0);
+
+    // Recover cleanly with 4 consistent probes spaced 150 ms apart.
+    let mut t_rec = t_hold;
+    let mut last_recovered_t = t_hold;
+    for i in 0..4 {
+        if i > 0 {
+            t_rec += 150_000;
+            let mut d = make_audio_pkt(peer_time(t_rec - 5_000));
+            assert_eq!(sink.receive(&mut d, t_rec, t_rec, &mut req), Some(3));
+            assert_eq!(
+                u32::from_be_bytes(d[24..28].try_into().unwrap()),
+                d_group_us
+            );
+        }
+        assert_eq!(
+            src.receive(
+                &mut req,
+                peer_time(t_rec + 200),
+                peer_time(t_rec + 210),
+                &mut reply
+            ),
+            Some(2)
+        );
+        let rx_t = t_rec + 410;
+        assert_eq!(
+            sink.receive(&mut reply, rx_t, rx_t, &mut scratch),
+            Some(0)
+        );
+        last_recovered_t = rx_t;
+    }
+    assert_eq!(sink.clock_degrade_count(), 0);
+
+    // 4. Genuine > 5.0 s silence must degrade cleanly, zero p[24..28], and record degrade metrics.
+    let t_4_9s = last_recovered_t + 4_900_000;
+    let mut data_4_9s = make_audio_pkt(peer_time(t_4_9s - 5_000));
+    assert!(sink
+        .receive(&mut data_4_9s, t_4_9s, t_4_9s, &mut req)
+        .is_some());
+    assert_eq!(
+        u32::from_be_bytes(data_4_9s[24..28].try_into().unwrap()),
+        d_group_us,
+        "at 4.9 s (< 5.0 s holdover) D_group must still be preserved"
+    );
+    assert_eq!(sink.clock_degrade_count(), 0);
+
+    let t_5_2s = last_recovered_t + 5_200_000;
+    let mut data_5_2s = make_audio_pkt(peer_time(t_5_2s - 5_000));
+    assert_eq!(
+        sink.receive(&mut data_5_2s, t_5_2s, t_5_2s, &mut req),
+        Some(3)
+    );
+    assert_eq!(
+        u32::from_be_bytes(data_5_2s[24..28].try_into().unwrap()),
+        0,
+        "beyond 5.0 s holdover group_playout_delay_us must be cleared to 0"
+    );
+    assert_ne!(
+        data_5_2s[30] & SYNC_FLAG_CLOCK_JUMP,
+        0,
+        "degrading to Solo must flag SYNC_FLAG_CLOCK_JUMP"
+    );
+    assert_eq!(sink.clock_degrade_count(), 1);
+    let logged = events.lock().unwrap();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].reason, MediaClockDegradeReason::HoldoverExpired);
+    assert_eq!(logged[0].cleared_group_delay_us, d_group_us);
+    assert_eq!(logged[0].total_degrade_count, 1);
+}
+
+#[test]
+fn test_local_capture_first_ts_reanchored_with_residual_512_frames() {
+    let t0 = 250_000_000i64;
+    let clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt = make_rt(HOST_A, &clock);
+
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 10_000, "cap-512".into())
+        .unwrap();
+
+    let mut cap_ring = MockRing::new(2);
+    let mut buf = vec![0u8; 8192];
+    let mut lens = [0u16; 16];
+
+    // Introduce an initial 100-frame partial chunk (100 mod 16 = 4, while gcd(512, 240) = 16)
+    // so every subsequent 512-frame callback leaves a non-zero residual `staged_frames` FOREVER.
+    // Apply +200 ppm crystal skew (over 1200 callbacks = ~12.8 s, accumulated skew = ~2.56 ms):
+    // without continuous re-anchoring, `first_ts_us` would drift by >2.5 ms away from real capture time.
+    let skew_ppm = 200.0f64;
+    let hw_ts_for_frame = |frame_idx: usize| -> i64 {
+        let nominal_us = (frame_idx as f64) * 1_000_000.0 / 48_000.0;
+        t0 + (nominal_us * (1.0 + skew_ppm * 1e-6)).round() as i64
+    };
+
+    let mut total_pushed_frames: usize = 0;
+    let mut total_emitted_frames: usize = 0;
+    let mut max_ts_err_us: i64 = 0;
+
+    // Initial 100-frame chunk forces permanently non-zero residual staged_frames across 512-frame blocks.
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.25, 100),
+        100,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: hw_ts_for_frame(total_pushed_frames),
+            ..Default::default()
+        }
+    ));
+    total_pushed_frames += 100;
+    clock.set(hw_ts_for_frame(total_pushed_frames));
+    let init_rep = rt
+        .pump_local_capture_packets(0, None, &mut cap_ring, None, &mut buf, &mut lens)
+        .unwrap();
+    assert_eq!(init_rep.packets, 0);
+    assert_eq!(init_rep.staged_frames, 100);
+
+    // Push 1200 consecutive 512-frame callbacks with +200 ppm crystal skew (~12.8 s).
+    for cb in 0..1_200usize {
+        let chunk_ts = hw_ts_for_frame(total_pushed_frames);
+        assert!(cap_ring.push_chunk(
+            &stereo_block(0.25, 512),
+            512,
+            TimestampedRingAnchor {
+                unified_capture_ts_us: chunk_ts,
+                ..Default::default()
+            }
+        ));
+        total_pushed_frames += 512;
+        clock.set(hw_ts_for_frame(total_pushed_frames));
+
+        let rep = rt
+            .pump_local_capture_packets(0, None, &mut cap_ring, None, &mut buf, &mut lens)
+            .unwrap();
+        assert!(
+            rep.staged_frames > 0,
+            "cb {cb}: residual staged_frames must stay non-zero"
+        );
+        let mut off = 0usize;
+        for &pkt_len in &lens[..rep.packets as usize] {
+            let pkt = &buf[off..off + usize::from(pkt_len)];
+            off += usize::from(pkt_len);
+            let hdr = Mda2FrameHeader::decode(pkt).unwrap();
+            assert_eq!(hdr.frame_samples, 240);
+            let expected_ts = hw_ts_for_frame(total_emitted_frames);
+            let err = (hdr.unified_capture_ts_us - expected_ts).abs();
+            max_ts_err_us = max_ts_err_us.max(err);
+            assert!(
+                err <= 5,
+                "cb {cb} frame {total_emitted_frames}: first_ts_us drifted ({} vs expected {}, err={err} us)",
+                hdr.unified_capture_ts_us,
+                expected_ts
+            );
+            total_emitted_frames += usize::from(hdr.frame_samples);
+        }
+        assert_eq!(off, rep.bytes_written);
+        assert_eq!(
+            total_emitted_frames + rep.staged_frames as usize,
+            total_pushed_frames,
+            "cb {cb}: no frames may be dropped by false 5ms discontinuity clears"
+        );
+    }
+
+    assert_eq!(
+        rt.pump_dropped_staged_frames(0),
+        0,
+        "continuous re-anchoring must produce 0 false discontinuity clears"
+    );
+    assert!(
+        max_ts_err_us <= 5,
+        "max timestamp drift across 12.8 s of 512-frame callbacks with +200 ppm skew was {max_ts_err_us} us"
+    );
+}
+
+#[test]
+fn test_positive_acoustic_calibration_offset_lifts_solo_and_sync_group_floor() {
+    let clock = Arc::new(VClock(AtomicI64::new(80_000_000)));
+    let rt = make_rt(HOST_A, &clock);
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 12_000, "mac::tap".into())
+        .unwrap();
+    let out = rt
+        .register_local_audio_endpoint_ex(1, false, 48_000, 2, 15_000, "mac::hdmi".into())
+        .unwrap();
+
+    // Baseline Solo without calibration offset.
+    rt.set_sync_group(1, 0, false).unwrap();
+    let mut cap_ring = MockRing::new(2);
+    let mut local_sink = MockRing::new(2);
+    let mut buf = [0u8; 4096];
+    let mut lens = [0u16; 8];
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.25, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: 80_000_000,
+            ..Default::default()
+        },
+    ));
+    rt.pump_local_capture_packets(
+        0,
+        Some(1),
+        &mut cap_ring,
+        Some(&mut local_sink),
+        &mut buf,
+        &mut lens,
+    )
+    .unwrap();
+    let solo_delay_no_cal = local_sink
+        .q
+        .back()
+        .expect("solo frame pushed")
+        .1
+        .group_playout_delay_us;
+
+    // Apply +60 ms acoustic calibration offset (e.g. external HDMI/DP monitor DSP delay).
+    rt.set_endpoint_user_offset_us(1, 60_000).unwrap();
+    assert_eq!(out.atomics.user_offset_us.load(Ordering::Relaxed), 60_000);
+
+    // 1. Solo mode d_local must lift by +60_000 us so LocalSyncDelayLine never sees negative hold.
+    local_sink.q.clear();
+    clock.set(80_005_000);
+    assert!(cap_ring.push_chunk(
+        &stereo_block(0.25, 240),
+        240,
+        TimestampedRingAnchor {
+            unified_capture_ts_us: 80_005_000,
+            ..Default::default()
+        },
+    ));
+    rt.pump_local_capture_packets(
+        0,
+        Some(1),
+        &mut cap_ring,
+        Some(&mut local_sink),
+        &mut buf,
+        &mut lens,
+    )
+    .unwrap();
+    let solo_delay_with_cal = local_sink
+        .q
+        .back()
+        .expect("solo calibrated frame pushed")
+        .1
+        .group_playout_delay_us;
+    assert_eq!(
+        solo_delay_with_cal,
+        solo_delay_no_cal + 60_000,
+        "Solo d_local must account for positive calibrated_offset_us (+60 ms)"
+    );
+
+    // 2. SyncGroup floor must also lift >= solo_delay_with_cal (eff_hw_us = 15 ms + 60 ms = 75 ms).
+    rt.register_local_audio_endpoint_ex(2, false, 48_000, 2, 10_000, "mac::spk".into())
+        .unwrap();
+    rt.set_sync_group(2, 0, false).unwrap();
+    let sync_delay = rt.group_playout_delay_us();
+    assert!(
+        sync_delay >= solo_delay_with_cal,
+        "SyncGroup floor ({sync_delay} us) must cover calibrated local Solo floor ({solo_delay_with_cal} us)"
+    );
+}

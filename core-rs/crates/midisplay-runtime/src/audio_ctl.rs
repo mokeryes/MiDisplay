@@ -339,6 +339,36 @@ fn lock_err() -> RuntimeError {
     RuntimeError::Io("runtime mutex poisoned".into())
 }
 
+#[inline]
+fn frames_to_unified_us(frames: usize) -> i64 {
+    (((frames as i128) * 1_000_000 + i128::from(SAMPLE_RATE_HZ / 2)) / i128::from(SAMPLE_RATE_HZ))
+        as i64
+}
+
+fn active_stereo_capture_hw_us(inner: &RuntimeInner) -> u32 {
+    inner
+        .endpoints
+        .values()
+        .filter(|e| e.active && e.is_input && e.info.channels == 2)
+        .map(|e| e.info.hw_latency_us)
+        .max()
+        .unwrap_or(0)
+        .max(LOCAL_CAPTURE_LATENCY_US)
+}
+
+#[inline]
+fn local_pipeline_margin_us(capture_hw_us: u32, algo_delay_us: u32, is_wifi: bool) -> u32 {
+    let safety_margin = if is_wifi {
+        MARGIN_WIFI_US
+    } else {
+        MARGIN_WIRED_US
+    };
+    capture_hw_us
+        .saturating_add(algo_delay_us)
+        .saturating_add(safety_margin)
+        .max(SOLO_LOCAL_MARGIN_US.saturating_add(algo_delay_us))
+}
+
 impl CoreRuntime {
     // ------------------------------------------------------------------ clock facade (M2)
 
@@ -716,6 +746,15 @@ impl CoreRuntime {
         )
     }
 
+    /// Cumulative staged capture frames dropped due to discontinuity or backlog cap on `source_slot`.
+    pub fn pump_dropped_staged_frames(&self, source_slot: u32) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.audio.pumps.get(&source_slot).map(|p| p.dropped_staged_frames))
+            .unwrap_or(0)
+    }
+
     /// Re-reads RT telemetry (worst sync error) into the snapshot; publishes only on a material
     /// change (flag flip or `>= 500 µs` movement). Returns the current snapshot generation.
     pub fn refresh_audio_telemetry(&self) -> Result<u64, RuntimeError> {
@@ -756,25 +795,33 @@ impl CoreRuntime {
     /// Recomputes `D_group` / FSM mode and stores them into every active output endpoint's atomics.
     pub(crate) fn update_group_delay_locked(&self, inner: &mut RuntimeInner, now_us: i64) {
         let cfg = inner.audio.sync_cfg;
-        let capture_latency_us =
-            LOCAL_CAPTURE_LATENCY_US.saturating_add(inner.audio.active_tx_algo_delay_us());
+        let algo_delay_us = inner.audio.active_tx_algo_delay_us();
+        let capture_hw_us = active_stereo_capture_hw_us(inner);
+        let capture_latency_us = capture_hw_us.saturating_add(algo_delay_us);
         let mut budgets: Vec<SyncEndpointBudget> = Vec::with_capacity(RT_SOURCE_SLOTS + 8);
         let mut first_local = true;
         let mut max_phase_err: u32 = 0;
         let mut max_active_local_hw_us: u32 = 0;
+        let mut has_active_local_out = false;
+        let has_remote_budget = cfg.max_remote_budget_us > 0;
+        let in_multi_group = cfg.active_output_count >= 2 || has_remote_budget;
         for ep in inner.endpoints.values().filter(|e| e.active && !e.is_input) {
-            let muted = ep.atomics.muted.load(Ordering::Relaxed) != 0;
+            let muted = ep.info.muted || ep.atomics.muted.load(Ordering::Relaxed) != 0;
             let hw_us = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
-            if !muted {
-                max_active_local_hw_us = max_active_local_hw_us.max(hw_us);
-            }
+            let cal_us = ep.atomics.user_offset_us.load(Ordering::Relaxed);
+            let eff_hw_us = (i64::from(hw_us) + i64::from(cal_us)).max(0) as u32;
             max_phase_err = max_phase_err.max(
                 ep.atomics
                     .sync_error_us
                     .load(Ordering::Relaxed)
                     .unsigned_abs(),
             );
-            if budgets.len() as u32 >= cfg.active_output_count {
+            if muted {
+                continue;
+            }
+            has_active_local_out = true;
+            max_active_local_hw_us = max_active_local_hw_us.max(eff_hw_us);
+            if !in_multi_group && (budgets.len() as u32) >= cfg.active_output_count {
                 continue;
             }
             budgets.push(SyncEndpointBudget {
@@ -782,32 +829,57 @@ impl CoreRuntime {
                 is_local: true,
                 is_default_local_output: first_local,
                 is_wifi: false,
-                muted,
+                muted: false,
                 online: true,
                 capture_latency_us,
                 net_p99_us: 0,
                 jitter_us: 0,
                 hw_latency_us: hw_us,
-                calibrated_offset_us: ep.atomics.user_offset_us.load(Ordering::Relaxed),
+                calibrated_offset_us: cal_us,
             });
             first_local = false;
         }
         let mut remote_count = 0u32;
-        while (budgets.len() as u32) < cfg.active_output_count && remote_count < 32 {
-            budgets.push(SyncEndpointBudget {
-                endpoint_slot: 0x100 + remote_count,
-                is_local: false,
-                is_default_local_output: false,
-                is_wifi: cfg.is_wifi,
-                muted: false,
-                online: true,
-                capture_latency_us,
-                net_p99_us: cfg.max_remote_budget_us,
-                jitter_us: 0,
-                hw_latency_us: 0,
-                calibrated_offset_us: 0,
-            });
-            remote_count += 1;
+        if has_remote_budget {
+            // Never allow local output count to truncate `cfg.max_remote_budget_us`: always push
+            // at least one remote budget entry whenever a remote budget is configured.
+            let target_remotes = cfg
+                .active_output_count
+                .saturating_sub(budgets.len() as u32)
+                .clamp(1, 32);
+            for i in 0..target_remotes {
+                budgets.push(SyncEndpointBudget {
+                    endpoint_slot: 0x100 + i,
+                    is_local: false,
+                    is_default_local_output: false,
+                    is_wifi: cfg.is_wifi,
+                    muted: false,
+                    online: true,
+                    capture_latency_us,
+                    net_p99_us: cfg.max_remote_budget_us,
+                    jitter_us: 0,
+                    hw_latency_us: 0,
+                    calibrated_offset_us: 0,
+                });
+                remote_count += 1;
+            }
+        } else {
+            while (budgets.len() as u32) < cfg.active_output_count && remote_count < 32 {
+                budgets.push(SyncEndpointBudget {
+                    endpoint_slot: 0x100 + remote_count,
+                    is_local: false,
+                    is_default_local_output: false,
+                    is_wifi: cfg.is_wifi,
+                    muted: false,
+                    online: true,
+                    capture_latency_us,
+                    net_p99_us: 0,
+                    jitter_us: 0,
+                    hw_latency_us: 0,
+                    calibrated_offset_us: 0,
+                });
+                remote_count += 1;
+            }
         }
         let clock_sync = (self.clock_reader.snapshot().flags & ClockSnapshot::SYNCHRONIZED) != 0;
         let mut out = inner.audio.fsm.update(
@@ -817,15 +889,10 @@ impl CoreRuntime {
             max_phase_err,
             now_us,
         );
-        if out.group_delay_us > 0 && max_active_local_hw_us > 0 {
-            let safety_margin = if cfg.is_wifi {
-                MARGIN_WIFI_US
-            } else {
-                MARGIN_WIRED_US
-            };
+        if out.group_delay_us > 0 && has_active_local_out {
+            let local_margin = local_pipeline_margin_us(capture_hw_us, algo_delay_us, cfg.is_wifi);
             let floor_us = max_active_local_hw_us
-                .saturating_add(capture_latency_us)
-                .saturating_add(safety_margin)
+                .saturating_add(local_margin)
                 .min(MAX_SYNC_GROUP_DELAY_US);
             out.group_delay_us = inner.audio.fsm.enforce_group_delay_floor_us(floor_us);
         }
@@ -998,7 +1065,9 @@ impl CoreRuntime {
             match guard.endpoints.get(slot) {
                 Some(ep) if ep.active && !ep.is_input => {
                     let hw = ep.atomics.hw_latency_us.load(Ordering::Relaxed);
-                    max_local_hw_us = Some(max_local_hw_us.map_or(hw, |cur| cur.max(hw)));
+                    let cal = ep.atomics.user_offset_us.load(Ordering::Relaxed);
+                    let eff_hw = (i64::from(hw) + i64::from(cal)).max(0) as u32;
+                    max_local_hw_us = Some(max_local_hw_us.map_or(eff_hw, |cur| cur.max(eff_hw)));
                 }
                 _ => {
                     return Err(RuntimeError::InvalidArg(
@@ -1037,19 +1106,19 @@ impl CoreRuntime {
             sync_flags |= SYNC_FLAG_SYNC_VALID;
         }
         let clk_low8 = (clk.epoch_id & 0xFF) as u8;
-        // Solo: floor the local acoustic target to `max_hw + SOLO_LOCAL_MARGIN_US` (26 ms,
-        // covering macOS ProcessTap 5-10.67 ms aggregate callback + 5 ms pump + 512-frame quantum).
-        // SyncGroup: guarantee `d_local >= max_hw + capture + wired_margin` (capped at 350 ms).
+        // Solo: floor the local acoustic target to `max_hw + max(capture_hw + algo + margin,
+        // SOLO_LOCAL_MARGIN_US + algo)` (capped at 350 ms).
+        // SyncGroup: `update_group_delay_locked` already enforced `D_local_floor` on `d_group`, so
+        // the local loopback slot and outgoing remote MDA2 packets share the exact same `d_group`.
+        let capture_hw_us = active_stereo_capture_hw_us(&guard);
+        let algo_delay_us = guard.audio.active_tx_algo_delay_us();
+        let local_margin_us =
+            local_pipeline_margin_us(capture_hw_us, algo_delay_us, guard.audio.sync_cfg.is_wifi);
         let d_local = match max_local_hw_us {
-            Some(max_hw) if d_group == 0 => max_hw.saturating_add(SOLO_LOCAL_MARGIN_US),
-            Some(max_hw) => d_group
-                .max(
-                    max_hw
-                        .saturating_add(LOCAL_CAPTURE_LATENCY_US)
-                        .saturating_add(MARGIN_WIRED_US),
-                )
+            Some(max_hw) if d_group == 0 => max_hw
+                .saturating_add(local_margin_us)
                 .min(MAX_SYNC_GROUP_DELAY_US),
-            None => d_group,
+            _ => d_group,
         };
 
         let local_short = self.local_short_id.get();
@@ -1072,7 +1141,6 @@ impl CoreRuntime {
             group_playout_delay_us: d_group,
             ..PumpReport::default()
         };
-        let us_per = |frames: usize| (frames as i64) * 1_000_000 / i64::from(SAMPLE_RATE_HZ);
 
         for _ in 0..PUMP_MAX_CHUNKS {
             let Some(meta) = src.pop_chunk(&mut st.tmp, PUMP_CHUNK_FRAMES) else {
@@ -1083,12 +1151,13 @@ impl CoreRuntime {
                 continue;
             }
             report.frames_consumed += meta.frames;
+            let has_anchor = meta.anchor.is_some();
             let ts = match meta.anchor {
                 Some(a) => a.unified_capture_ts_us,
                 None if st.have_next => st.next_ts_us,
                 None => unified_now,
             };
-            if meta.anchor.is_some() && st.staged_frames > 0 && (ts - st.next_ts_us).abs() > 5_000 {
+            if has_anchor && st.staged_frames > 0 && (ts - st.next_ts_us).abs() > 5_000 {
                 // Capture discontinuity (xrun / device switch): drop the partial packet.
                 st.dropped_staged_frames += st.staged_frames as u64;
                 st.staging.clear();
@@ -1096,10 +1165,15 @@ impl CoreRuntime {
             }
             if st.staged_frames == 0 {
                 st.first_ts_us = ts;
+            } else if has_anchor {
+                // Continuously re-anchor residual staged frames against the fresh hardware capture
+                // timestamp so non-240-multiple callbacks (e.g. CoreAudio 512 frames) and crystal
+                // skew never accumulate drift or trigger periodic false discontinuities.
+                st.first_ts_us = ts.saturating_sub(frames_to_unified_us(st.staged_frames));
             }
             st.staging.extend_from_slice(&st.tmp[..frames * ch]);
             st.staged_frames += frames;
-            st.next_ts_us = ts.saturating_add(us_per(frames));
+            st.next_ts_us = ts.saturating_add(frames_to_unified_us(frames));
             st.have_next = true;
 
             // Local synchronous render fan-out (stereo) to all targeted local output sinks.
@@ -1136,7 +1210,7 @@ impl CoreRuntime {
             let drop_frames = st.staged_frames - max_staged;
             st.staging.drain(..drop_frames * ch);
             st.staged_frames -= drop_frames;
-            st.first_ts_us = st.first_ts_us.saturating_add(us_per(drop_frames));
+            st.first_ts_us = st.first_ts_us.saturating_add(frames_to_unified_us(drop_frames));
             st.dropped_staged_frames += drop_frames as u64;
         }
 
@@ -1229,7 +1303,9 @@ impl CoreRuntime {
 
                 st.staging.drain(..frame_samples * ch);
                 st.staged_frames -= frame_samples;
-                st.first_ts_us = st.first_ts_us.saturating_add(us_per(frame_samples));
+                st.first_ts_us = st
+                    .first_ts_us
+                    .saturating_add(frames_to_unified_us(frame_samples));
                 st.seq = tx.next_seq();
             }
         } else {
@@ -1274,7 +1350,9 @@ impl CoreRuntime {
                 }
                 st.staging.drain(..frame_samples * ch);
                 st.staged_frames -= frame_samples;
-                st.first_ts_us = st.first_ts_us.saturating_add(us_per(frame_samples));
+                st.first_ts_us = st
+                    .first_ts_us
+                    .saturating_add(frames_to_unified_us(frame_samples));
                 st.seq = st.seq.wrapping_add(1);
                 report.packets += 1;
             }

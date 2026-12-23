@@ -66,6 +66,21 @@ pub const HOSTS: [&str; 2] = ["Windows", "Mac"];
 pub const DEV: [&str; 2] = ["设计主机", "办公笔记本"];
 pub const MODULES: [&str; 4] = ["画面与控光", "音频路由", "屏幕开关", "显示拓扑"];
 pub const STATUS: [&str; 5] = ["在线", "传输中", "已暂停", "跨屏控制", "已锁定"];
+pub const GAIN_DRAG_DEADZONE_PX: i32 = 5;
+
+fn write_utf8_buf<const N: usize>(buf: &mut [u8; N], text: &str) {
+    buf.fill(0);
+    let mut end = text.len().min(N);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf[..end].copy_from_slice(&text.as_bytes()[..end]);
+}
+
+fn read_utf8_buf<const N: usize>(buf: &[u8; N]) -> String {
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(N);
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TopoMenu {
     Monitor(u32, i32, i32),
@@ -107,7 +122,10 @@ pub struct Model {
     pub muted_tracks: u64,
     pub audio_count: [usize; 2],
     pub drag_track: Option<u32>,
-    pub gain_drag: Option<(usize, i32, u32)>,
+    pub gain_drag: Option<(usize, i32, u32, bool)>,
+    pub mic_level: crate::live::audio::UnitLevel,
+    pub mic_hint: [u8; 192],
+    pub sync_hint: [u8; 192],
     pub routes: [[u32; 30]; 2],
     pub gains: [[u32; 30]; 2],
     pub generation: u64,
@@ -239,6 +257,9 @@ impl Default for Model {
             active_track: [None; 2],
             muted_tracks: 0,
             gain_drag: None,
+            mic_level: crate::live::audio::UnitLevel(0.0),
+            mic_hint: [0; 192],
+            sync_hint: [0; 192],
             audio_count: [5, 3],
             drag_track: None,
             routes: [audio([2, 1, 0, 0, 0]), audio([2, 0, 0, 0, 0])],
@@ -370,6 +391,18 @@ impl Model {
     }
     pub fn max_audio_first(&self, count: usize) -> usize {
         count.saturating_sub(self.audio_page_size())
+    }
+    pub fn mic_hint(&self) -> String {
+        read_utf8_buf(&self.mic_hint)
+    }
+    pub fn set_mic_hint(&mut self, text: &str) {
+        write_utf8_buf(&mut self.mic_hint, text);
+    }
+    pub fn sync_hint(&self) -> String {
+        read_utf8_buf(&self.sync_hint)
+    }
+    pub fn set_sync_hint(&mut self, text: &str) {
+        write_utf8_buf(&mut self.sync_hint, text);
     }
     pub fn raw(&self, i: usize) -> u32 {
         if i < 2 {
@@ -646,13 +679,16 @@ impl Model {
                 self.modal = 0
             }
             BeginGain(i, x) if i < 2 + self.audio_count[self.mic] => {
-                self.gain_drag = Some((i, x, self.raw(i)))
+                self.gain_drag = Some((i, x, self.raw(i), false))
             }
             ToggleGain(i) if self.mic == 1 && i >= 2 && i < 2 + self.audio_count[1] => {
                 self.muted_tracks ^= 1 << self.track(i)
             }
             DragGain(x) => {
-                if let Some((i, start, v)) = self.gain_drag {
+                if let Some((i, start, v, dragging)) = self.gain_drag
+                    && (dragging || (x - start).abs() >= GAIN_DRAG_DEADZONE_PX)
+                {
+                    self.gain_drag = Some((i, start, v, true));
                     let min = if i < 2 { 1 } else { 0 };
                     self.gain(i, (v as i32 + x - start).clamp(min, 100) as u32)
                 }
@@ -660,7 +696,8 @@ impl Model {
             ReleaseGain(i, x) => {
                 let clicked = matches!(
                     self.gain_drag,
-                    Some((di, start, _)) if di == i && (start - x).abs() < 3
+                    Some((di, start, _, dragging))
+                        if di == i && !dragging && (x - start).abs() < GAIN_DRAG_DEADZONE_PX
                 );
                 self.gain_drag = None;
                 if clicked {
@@ -703,16 +740,14 @@ impl Model {
                 self.dial = !self.dial;
                 self.first = self.first.min(self.max_audio_first(self.audio_count[self.mic]));
             }
-            Endpoint(i) if i < self.audio_count[self.mic] => {
-                if self.mic == 1 && self.endpoint != i {
-                    self.routes[1] = [0; 30]
-                }
-                self.endpoint = i
-            }
+            Endpoint(i) if i < self.audio_count[self.mic] => self.endpoint = i,
             Route(i, h) if i < self.audio_count[self.mic] && h < 2 => {
-                if self.mic == 1 && self.endpoint != i {
-                    self.routes[1] = [0; 30];
-                    self.endpoint = i
+                if self.mic == 1 {
+                    for j in 0..30 {
+                        if j != i {
+                            self.routes[1][j] = 0;
+                        }
+                    }
                 }
                 self.endpoint = i;
                 let turning_on = self.routes[self.mic][i] & (1 << h) == 0;

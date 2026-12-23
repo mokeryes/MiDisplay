@@ -142,7 +142,7 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(state.micStates[micA]?.volume, 70)
         try amsExpectEqual(state.micStates[micA]?.muted, false)
 
-        // Switch to micB whose volume was 0 => auto bounce-back to 70% and unmuted
+        // Switch to micB whose preset was muted=true, volume=0 => preserves preset muted=true without forced unmute!
         let res2 = AudioMixerStateReducer.selectActiveMic(
             state: &state,
             globalId: micB,
@@ -151,10 +151,23 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(res2.applied, true)
         try amsExpectEqual(res2.previousMicGlobalId, micA)
         try amsExpectEqual(res2.micRevealed, true)
-        try amsExpectEqual(res2.restoredDefaultVolume, true)
+        try amsExpectEqual(res2.restoredDefaultVolume, false)
         try amsExpectEqual(state.activeMicGlobalId, micB)
-        try amsExpectEqual(state.micStates[micB]?.volume, 70)
-        try amsExpectEqual(state.micStates[micB]?.muted, false)
+        try amsExpectEqual(state.micStates[micB]?.volume, 0)
+        try amsExpectEqual(state.micStates[micB]?.muted, true)
+
+        // Unmuted mic with volume=0 still bounces back to default 70%
+        let micC = "win::ZeroUnmutedMic"
+        state.micStates[micC] = VolumeMuteState(volume: 0, preMuteVolume: 0, muted: false, stamp: .init(lamportSeq: 3, writerHostId: "win"))
+        let res3 = AudioMixerStateReducer.selectActiveMic(
+            state: &state,
+            globalId: micC,
+            nowStamp: .init(lamportSeq: 4, writerHostId: "mac")
+        )
+        try amsExpectEqual(res3.applied, true)
+        try amsExpectEqual(res3.restoredDefaultVolume, true)
+        try amsExpectEqual(state.micStates[micC]?.volume, 70)
+        try amsExpectEqual(state.micStates[micC]?.muted, false)
 
         // Safe default recovery volumes when unmuting from volume=0, preMuteVolume=0
         state.micStates["m0"] = VolumeMuteState(volume: 0, preMuteVolume: 0, muted: true)
@@ -3698,6 +3711,186 @@ func runAudioMixerStateAndGainTests() {
         )
         try amsExpectEqual(blocked, nil)
         try amsExpectEqual(state.outputDevices[hpId]?.muted, true, "disconnected headphone suspended guard must remain muted")
+    }
+
+    check("M5-AudioMicSync: 冷启动无激活麦、非激活麦首次静音必得 true、activateMicRoute 排他转移不继承旧主机且保留预设静音、全灭清空") {
+        // 1. 冷启动默认无激活麦且无接收主机
+        var state = DistributedAudioMixerState()
+        try amsExpectEqual(state.activeMicGlobalId, nil)
+        try amsExpectEqual(state.micReceivers, [:])
+
+        let micMac = "mac::BuiltInMic"
+        let micWin = "win::UsbMic"
+
+        // 2. 首次点击未登记非激活麦静音必得 muted == true（修复原 muted: true 导致首次翻转成 false 的 Bug），且绝不改 activeMicGlobalId
+        let mutedFirst = AudioMixerStateReducer.toggleMicPresetMute(
+            state: &state,
+            micGlobalId: micWin,
+            nowStamp: .init(lamportSeq: 1, writerHostId: "mac")
+        )
+        try amsExpectEqual(mutedFirst.muted, true)
+        try amsExpectEqual(mutedFirst.volume, 70)
+        try amsExpectEqual(mutedFirst.preMuteVolume, 70)
+        try amsExpectEqual(state.activeMicGlobalId, nil)
+        try amsExpectEqual(state.micReceivers, [:])
+
+        // 3. 修改非激活麦预设音量绝不改 activeMicGlobalId 或 micReceivers
+        let presetVol = AudioMixerStateReducer.setMicPresetVolume(
+            state: &state,
+            micGlobalId: micMac,
+            volume: 85,
+            nowStamp: .init(lamportSeq: 2, writerHostId: "mac")
+        )
+        try amsExpectEqual(presetVol.volume, 85)
+        try amsExpectEqual(presetVol.muted, false)
+        try amsExpectEqual(state.activeMicGlobalId, nil)
+        try amsExpectEqual(state.micReceivers, [:])
+
+        // 4. 对预设静音的 micWin 点 + 激活：保留 muted == true 不反弹，仅点亮目标主机
+        let actWin = AudioMixerStateReducer.activateMicRoute(
+            state: &state,
+            micGlobalId: micWin,
+            hostId: "mac",
+            nowStamp: .init(lamportSeq: 3, writerHostId: "mac")
+        )
+        try amsExpectEqual(actWin.activeMicGlobalId, micWin)
+        try amsExpectEqual(actWin.switchedMic, true)
+        try amsExpectEqual(state.micReceivers, ["mac": true])
+        try amsExpectEqual(state.micStates[micWin]?.muted, true, "activating pre-muted mic must preserve muted=true")
+
+        // 5. 同时给 micWin 点亮第二台主机 win，再切到新麦 micMac 点 + -> 清空旧主机不继承！
+        _ = AudioMixerStateReducer.activateMicRoute(
+            state: &state,
+            micGlobalId: micWin,
+            hostId: "win",
+            nowStamp: .init(lamportSeq: 4, writerHostId: "mac")
+        )
+        try amsExpectEqual(state.micReceivers["mac"], true)
+        try amsExpectEqual(state.micReceivers["win"], true)
+
+        let switchToMac = AudioMixerStateReducer.activateMicRoute(
+            state: &state,
+            micGlobalId: micMac,
+            hostId: "win",
+            nowStamp: .init(lamportSeq: 5, writerHostId: "mac")
+        )
+        try amsExpectEqual(switchToMac.activeMicGlobalId, micMac)
+        try amsExpectEqual(switchToMac.switchedMic, true)
+        try amsExpectEqual(state.micReceivers, ["win": true], "switching to new mic must clear old hosts and never inherit mac")
+        try amsExpectEqual(state.micReceiverStamps["mac"], EntityVersionStamp(lamportSeq: 5, writerHostId: "mac"))
+        try amsExpectEqual(state.micStates[micMac]?.volume, 85)
+
+        // 6. 再次点击唯一亮着的 win -> 全灭后清空 activeMicGlobalId 与 micReceivers
+        let turnOffAll = AudioMixerStateReducer.activateMicRoute(
+            state: &state,
+            micGlobalId: micMac,
+            hostId: "win",
+            nowStamp: .init(lamportSeq: 6, writerHostId: "mac")
+        )
+        try amsExpectEqual(turnOffAll.activeMicGlobalId, nil)
+        try amsExpectEqual(turnOffAll.clearedActiveMic, true)
+        try amsExpectEqual(state.activeMicGlobalId, nil)
+        try amsExpectEqual(state.micReceivers, [:])
+
+        // 7. 未静音但 volume == 0 的麦在 activateMicRoute 时恢复 preMuteVolume > 0 ? preMuteVolume : 70
+        state.micStates["mac::ZeroMic"] = VolumeMuteState(volume: 0, preMuteVolume: 55, muted: false)
+        _ = AudioMixerStateReducer.activateMicRoute(
+            state: &state,
+            micGlobalId: "mac::ZeroMic",
+            hostId: "mac",
+            nowStamp: .init(lamportSeq: 7, writerHostId: "mac")
+        )
+        try amsExpectEqual(state.micStates["mac::ZeroMic"]?.volume, 55)
+        try amsExpectEqual(state.micStates["mac::ZeroMic"]?.muted, false)
+
+        // 8. 0x43 (entityKind == "mic") 远端同步仅更新 micStates[targetId]，绝不改变 activeMicGlobalId
+        let remoteMicMut = AudioTileMutationPacket(
+            entityKind: "mic",
+            entityId: micWin,
+            volume: 62,
+            preMuteVolume: 62,
+            muted: false,
+            lamportSeq: 10,
+            writerHostId: "win"
+        )
+        let appliedRemote = AudioMixerStateReducer.applyRemoteMutation(state: &state, mutation: remoteMicMut)
+        try amsExpectEqual(appliedRemote, true)
+        try amsExpectEqual(state.activeMicGlobalId, "mac::ZeroMic", "0x43 mic mutation must never steal activeMicGlobalId")
+        try amsExpectEqual(state.micStates[micWin]?.volume, 62)
+        try amsExpectEqual(state.micStates[micWin]?.muted, false)
+    }
+
+    check("M5-AudioMicSync: 实时 micLevel 攻击/回落包络、0x46 扩展编解码与零空闲节流判定") {
+        // 1. 噪声门限 r < 0.002 -> 0；RMS 0.1 (-20dBFS) -> (-20 + 48) / 45 = 0.6222
+        try amsExpectEqual(MicLevelEnvelope.targetGain(fromRms: 0.0019), 0.0)
+        let gRef = MicLevelEnvelope.targetGain(fromRms: 0.1)
+        try amsExpect(abs(gRef - Float(28.0 / 45.0)) < 1e-4, "expected targetGain ~0.6222, got \(gRef)")
+
+        // 2. 攻击时间常数 ~0.2835（比回落 ~0.0540 更快上升）
+        var env = MicLevelEnvelope()
+        let after1Atk = env.update(rms: 0.5)
+        let expectedAtk = Float(1.0 - exp(-10.0 / 30.0)) * MicLevelEnvelope.targetGain(fromRms: 0.5)
+        try amsExpect(abs(after1Atk - expectedAtk) < 1e-4, "attack step mismatch: \(after1Atk) vs \(expectedAtk)")
+        for _ in 0..<25 {
+            _ = env.update(rms: 0.5)
+        }
+        let peakLvl = env.level
+        try amsExpect(peakLvl > 0.8, "envelope should converge near target, got \(peakLvl)")
+        let after1Rel = env.update(rms: 0.0)
+        let expectedRel = peakLvl * (1.0 - Float(1.0 - exp(-10.0 / 180.0)))
+        try amsExpect(abs(after1Rel - expectedRel) < 1e-4, "release step mismatch: \(after1Rel) vs \(expectedRel)")
+        try amsExpect(after1Rel < peakLvl && after1Rel > peakLvl * 0.9, "release should decay smoothly")
+        env.reset()
+        try amsExpectEqual(env.level, 0.0)
+        try amsExpectEqual(env.permille, 0)
+
+        // 3. 0x46 AudioDiagnosticStatsWithMicLevelPacket 双向兼容编解码
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let base = AudioDiagnosticStatsPacket(
+            hostId: "mac-uuid",
+            jitterMs: 1.5,
+            packetLossPermille: 2,
+            asrcRatioPpm: 12.0,
+            ringLevelMs: 10.0,
+            aecDelayMs: 42,
+            aecErleDb: 18.5
+        )
+        let ext = AudioDiagnosticStatsWithMicLevelPacket(base: base, activeMicLevelPermille: 642)
+        let extJson = try encoder.encode(ext)
+        let decodedExt = try decoder.decode(AudioDiagnosticStatsWithMicLevelPacket.self, from: extJson)
+        try amsExpectEqual(decodedExt, ext)
+        try amsExpectEqual(decodedExt.activeMicLevelPermille, 642)
+        // 旧版接收端用原 AudioDiagnosticStatsPacket 解码扩展包依然 100% 成功
+        let decodedBase = try decoder.decode(AudioDiagnosticStatsPacket.self, from: extJson)
+        try amsExpectEqual(decodedBase, base)
+        // 扩展端解码不含 activeMicLevelPermille 的旧版 JSON 得到 nil
+        let legacyJson = try encoder.encode(base)
+        let decodedFromLegacy = try decoder.decode(AudioDiagnosticStatsWithMicLevelPacket.self, from: legacyJson)
+        try amsExpectEqual(decodedFromLegacy.activeMicLevelPermille, nil)
+        try amsExpectEqual(decodedFromLegacy.hostId, "mac-uuid")
+
+        // 4. 0x46 发送门控：<= 15Hz (65ms), delta >= 15‰, 静音/停采补发 1 帧 0 后空闲 0 Hz
+        var txGate = AudioMicLevelTxGate()
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: false, currentPermille: 0, nowUptime: 10.0), nil, "idle must send 0 Hz")
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: true, currentPermille: 10, nowUptime: 10.0), nil, "delta < 15 must be suppressed")
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: true, currentPermille: 120, nowUptime: 10.0), 120)
+        // 30ms 后即使变化 > 15 也应受 65ms 最小间隔节流
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: true, currentPermille: 450, nowUptime: 10.030), nil, "must respect 65ms min interval")
+        // 70ms 后允许放行
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: true, currentPermille: 450, nowUptime: 10.070), 450)
+        // 静音/停采后补发恰好 1 帧 0，之后彻底停发（空闲 0 Hz）
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: false, currentPermille: 450, nowUptime: 10.080), 0)
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: false, currentPermille: 0, nowUptime: 10.200), nil)
+        try amsExpectEqual(txGate.evaluate(isCapturingAndUnmuted: false, currentPermille: 0, nowUptime: 11.000), nil)
+
+        // 5. GPUI 25Hz 节流判定器（abs >= 8‰ 或归零边沿）
+        var uiThrottle = AudioMicLevelUiThrottle()
+        try amsExpectEqual(uiThrottle.shouldNotify(currentPermille: 5), false)
+        try amsExpectEqual(uiThrottle.shouldNotify(currentPermille: 8), true)
+        try amsExpectEqual(uiThrottle.shouldNotify(currentPermille: 14), false)
+        try amsExpectEqual(uiThrottle.shouldNotify(currentPermille: 0), true, "zero-crossing edge must notify")
+        try amsExpectEqual(uiThrottle.shouldNotify(currentPermille: 0), false, "repeated zero must not notify")
     }
 
     if failed > 0 {

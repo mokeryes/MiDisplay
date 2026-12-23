@@ -1,6 +1,7 @@
 #include "AudioDspPipeline.h"
 #include "AudioMixerEngine.h"
 #include "AudioMixerProtocol.h"
+#include "Config.h"
 #include "PeerProtocol.h"
 #include "RustAudioSyncBridge.h"
 #include "RustSynergyBridge.h"
@@ -423,14 +424,24 @@ namespace
         EXPECT_EQ(dragSample.nextVolume, 77);
         EXPECT_TRUE(!dragSample.muted);
 
-        // 单选互斥换麦：0% 自动恢复 70%
+        // 单选互斥换麦：保留用户预设静音态；未初始化麦默认 70%/非静音；未静音但音量为 0 自动恢复 70%
         AudioMixer::DistributedAudioMixerState st{};
         st.micStates["mac::mic1"] = { 0, 0, true, { 1, "mac" } };
         bool const revealed = AudioMixer::StateReducer::SelectActiveMic(st, "mac::mic1", { 2, "mac" });
         EXPECT_TRUE(revealed);
         EXPECT_EQ(*st.activeMicGlobalId, "mac::mic1");
-        EXPECT_EQ(st.micStates["mac::mic1"].volume, 70);
-        EXPECT_TRUE(!st.micStates["mac::mic1"].muted);
+        EXPECT_TRUE(st.micStates["mac::mic1"].muted);
+
+        AudioMixer::StateReducer::SelectActiveMic(st, "mac::micFresh", { 3, "mac" });
+        EXPECT_EQ(*st.activeMicGlobalId, "mac::micFresh");
+        EXPECT_EQ(st.micStates["mac::micFresh"].volume, 70);
+        EXPECT_EQ(st.micStates["mac::micFresh"].preMuteVolume, 70);
+        EXPECT_TRUE(!st.micStates["mac::micFresh"].muted);
+
+        st.micStates["mac::micZeroUnmuted"] = { 0, 55, false, { 3, "mac" } };
+        AudioMixer::StateReducer::SelectActiveMic(st, "mac::micZeroUnmuted", { 4, "mac" });
+        EXPECT_EQ(st.micStates["mac::micZeroUnmuted"].volume, 55);
+        EXPECT_TRUE(!st.micStates["mac::micZeroUnmuted"].muted);
 
         // Per-Entity LWW 合并（并发互不覆盖 + 字典序破平局）
         AudioMixer::DistributedAudioMixerState macSt{};
@@ -1598,20 +1609,27 @@ namespace
         EXPECT_EQ(asrc.UnderrunCount(), 3u);
     }
 
-    // 25. RC-4：麦克风 OS 硬件静音策略（4 组真值）与防双重衰减软件增益
+    // 25. RC-4 / M5-1.2：严禁对物理麦克风写 OS 级硬件静音（恒返 false）+ 粗量化校验 + 防双重衰减软件增益
     void TestMicHardwareMutePolicyAndAntiDoubleAttenuation()
     {
-        // 全局闭麦（micMuted=true）下无论本机/远端是否收音，OS 物理麦一律静音
-        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, true, true));
-        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, true, false));
-        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, false, true));
-        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(true, false, false));
-
-        // 未闭麦（micMuted=false）：仅当本机与远端均不收音时静音；!local && remote 必须保持非静音以维持跨机采集
+        // M5-1.2：8 组真值全部恒返 false，物理麦克风闭麦一律走纯软件零帧门控
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(true, true, true));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(true, true, false));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(true, false, true));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(true, false, false));
         EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, true, true));
         EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, true, false));
         EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, false, true));
-        EXPECT_TRUE(AudioMixer::ComputeMicHardwareMutePolicy(false, false, false));
+        EXPECT_TRUE(!AudioMixer::ComputeMicHardwareMutePolicy(false, false, false));
+
+        // 粗量化蓝牙 HFP 步进校验（> 3.5 dB、<= 0、非法区间或查询失败均禁用硬件音量）
+        EXPECT_TRUE(AudioMixer::IsMicHardwareVolumeRangeUsable(true, -30.0f, 0.0f, 1.0f));
+        EXPECT_TRUE(AudioMixer::IsMicHardwareVolumeRangeUsable(true, -40.0f, 10.0f, 3.5f));
+        EXPECT_TRUE(!AudioMixer::IsMicHardwareVolumeRangeUsable(true, -45.0f, 0.0f, 3.6f));
+        EXPECT_TRUE(!AudioMixer::IsMicHardwareVolumeRangeUsable(true, -45.0f, 0.0f, 6.0f));
+        EXPECT_TRUE(!AudioMixer::IsMicHardwareVolumeRangeUsable(true, 0.0f, 0.0f, 1.0f));
+        EXPECT_TRUE(!AudioMixer::IsMicHardwareVolumeRangeUsable(true, -30.0f, 0.0f, 0.0f));
+        EXPECT_TRUE(!AudioMixer::IsMicHardwareVolumeRangeUsable(false, -30.0f, 0.0f, 1.0f));
 
         // 防双重衰减：硬件输入音量生效时软件采集增益保持 1.0f（静音为 0.0f），硬件不可用时回退软件增益
         EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, false, true), 1.0f, 1e-6);
@@ -1620,12 +1638,12 @@ namespace
         EXPECT_NEAR(AudioMixer::ComputeMicSoftwareCaptureGain(40, true, false), 0.0f, 1e-6);
     }
 
-    // 26. W1：ResolveMicReceiveEnabled 统一默认值 + MergeRemoteState 无 stamp 首次同步兜底与严格 LWW
+    // 26. W1 / M5-1.4：ResolveMicReceiveEnabled 缺失键默认 false + MergeRemoteState 无 stamp 首次同步兜底与严格 LWW
     void TestMicReceiveDefaultAndMergeFallbackLww()
     {
         std::map<std::string, bool> emptyMap;
-        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(emptyMap, "win-host"));
-        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(emptyMap, "mac-host"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(emptyMap, "win-host"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(emptyMap, "mac-host"));
 
         std::map<std::string, bool> explicitMap{
             { "win-host", false },
@@ -1633,7 +1651,7 @@ namespace
         };
         EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(explicitMap, "win-host"));
         EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(explicitMap, "mac-host"));
-        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(explicitMap, "other-host"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(explicitMap, "other-host"));
 
         // 1) 远端携带 micReceivers 但缺失 micReceiverStamps：本地尚未包含该 hostId 时兜底接纳远端值
         AudioMixer::DistributedAudioMixerState local{};
@@ -2248,11 +2266,19 @@ namespace
         EXPECT_TRUE(engine.SetEndpointUserAcousticOffsetMs("spk-01", -300.0)); // 自动夹紧至 [-250, 250]
         EXPECT_TRUE(!engine.SetEndpointUserAcousticOffsetMs("", 5.0));
 
-        // 标定启动与轮询（启动前 -1，启动后 0 进行中）
+        // 标定启动与轮询（启动前 -1，启动后 0 进行中，并立即退出 bypass）
         double delayMs = 0.0;
         float snrDb = 0.0f;
         EXPECT_EQ(engine.PollAcousticChirpCalibration(delayMs, snrDb), -1);
+        EXPECT_EQ(engine.GetActiveMicLevelPermille(), 0u);
+        EXPECT_TRUE(!engine.IsLevel3VirtualBusUnavailableHint());
+        EXPECT_TRUE(!engine.HasVirtualMicSink());
         EXPECT_TRUE(engine.StartAcousticChirpCalibration(hostUuid + "::spk-01"));
+        EXPECT_TRUE(!engine.IsDirectHardwareBypass());
+        // Chirp 标定期间调用 ApplyDesiredRouting 仍保持退出 bypass，确保目标输出渲染线程持续运行
+        AudioMixer::DistributedAudioMixerState emptyState{};
+        engine.ApplyDesiredRouting(emptyState, {}, {}, true, true);
+        EXPECT_TRUE(!engine.IsDirectHardwareBypass());
         EXPECT_EQ(engine.PollAcousticChirpCalibration(delayMs, snrDb), 0);
 
         // Legacy 模式下拒绝启动 Rust Chirp 标定
@@ -4013,6 +4039,412 @@ namespace
         EXPECT_TRUE(!st.micStates[mic.globalId].muted);
         EXPECT_EQ(st.micStates[mic.globalId].volume, 75);
     }
+
+    // 51. M5-1.3/1.4/1.6/1.7：单麦排他 ActivateMicRoute、独立预设音量/静音、全关清空与 0x46 可选 activeMicLevelPermille
+    void TestMicSingleSourceRouteActivationAnd0x46Level()
+    {
+        AudioMixer::MixerState st{};
+        AudioMixer::LamportStamp s1{ 1, "win" };
+        AudioMixer::LamportStamp s2{ 2, "win" };
+        AudioMixer::LamportStamp s3{ 3, "win" };
+        AudioMixer::LamportStamp s4{ 4, "win" };
+        AudioMixer::LamportStamp s5{ 5, "win" };
+        AudioMixer::LamportStamp s6{ 6, "win" };
+        AudioMixer::LamportStamp s7{ 7, "win" };
+
+        // 1. 独立预设音量/静音绝不修改 activeMicGlobalId 或 micReceivers
+        auto& preset2 = AudioMixer::StateReducer::SetMicPresetVolume(st, "win::mic2", 85, s1);
+        EXPECT_EQ(preset2.volume, 85);
+        EXPECT_TRUE(!preset2.muted);
+        EXPECT_TRUE(!st.activeMicGlobalId.has_value());
+        EXPECT_TRUE(st.micReceivers.empty());
+
+        auto& preset2Muted = AudioMixer::StateReducer::ToggleMicPresetMute(st, "win::mic2", s2);
+        EXPECT_TRUE(preset2Muted.muted);
+        EXPECT_EQ(preset2Muted.preMuteVolume, 85);
+        EXPECT_TRUE(!st.activeMicGlobalId.has_value());
+
+        // 2. 激活 mic1 给 mac（未初始化默认 70%/非静音）
+        EXPECT_TRUE(AudioMixer::StateReducer::ActivateMicRoute(st, "win::mic1", "mac", s3));
+        EXPECT_TRUE(st.activeMicGlobalId.has_value());
+        EXPECT_EQ(*st.activeMicGlobalId, "win::mic1");
+        EXPECT_EQ(st.micReceivers.size(), 1u);
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(st.micReceivers, "mac"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(st.micReceivers, "win"));
+        EXPECT_EQ(st.micStates["win::mic1"].volume, 70);
+        EXPECT_TRUE(!st.micStates["win::mic1"].muted);
+
+        // 3. 在同一 activeMic 下追加开启 win，双主机同时接收
+        EXPECT_TRUE(AudioMixer::StateReducer::ActivateMicRoute(st, "win::mic1", "win", s4));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(st.micReceivers, "mac"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(st.micReceivers, "win"));
+
+        // 4. 切换到不同麦 mic2 给 win：清空其他主机 micReceivers，仅置 win=true，且原样保留 mic2 的预设静音！
+        EXPECT_TRUE(AudioMixer::StateReducer::ActivateMicRoute(st, "win::mic2", "win", s5));
+        EXPECT_EQ(*st.activeMicGlobalId, "win::mic2");
+        EXPECT_EQ(st.micReceivers.size(), 1u);
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(st.micReceivers, "win"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(st.micReceivers, "mac"));
+        EXPECT_TRUE(st.micStates["win::mic2"].muted);
+        EXPECT_EQ(st.micStates["win::mic2"].volume, 85);
+
+        // 5. 切回未静音但音量为 0 的 mic3：自动恢复 preMuteVolume > 0 ? preMuteVolume : 70
+        st.micStates["win::mic3"] = { 0, 62, false, s4 };
+        EXPECT_TRUE(AudioMixer::StateReducer::ActivateMicRoute(st, "win::mic3", "mac", s6));
+        EXPECT_EQ(*st.activeMicGlobalId, "win::mic3");
+        EXPECT_EQ(st.micStates["win::mic3"].volume, 62);
+        EXPECT_TRUE(!st.micStates["win::mic3"].muted);
+
+        // 6. 关闭最后一台接收主机 mac：立即清空 activeMicGlobalId 与 micReceivers
+        EXPECT_TRUE(!AudioMixer::StateReducer::ActivateMicRoute(st, "win::mic3", "mac", s7));
+        EXPECT_TRUE(!st.activeMicGlobalId.has_value());
+        EXPECT_TRUE(st.micReceivers.empty());
+
+        // 7. 0x46 AudioDiagnosticStatsPacket 可选 activeMicLevelPermille 向后兼容编解码
+        AudioMixer::AudioDiagnosticStatsPacket legacyDiag{};
+        legacyDiag.hostId = "win-host";
+        legacyDiag.jitterMs = 2.0;
+        std::string const legacyJson = AudioMixer::SerializeAudioDiagnosticStats(legacyDiag);
+        EXPECT_TRUE(legacyJson.find("activeMicLevelPermille") == std::string::npos);
+        auto parsedLegacy = AudioMixer::ParseAudioDiagnosticStats(legacyJson);
+        EXPECT_TRUE(parsedLegacy.has_value());
+        EXPECT_TRUE(!parsedLegacy->activeMicLevelPermille.has_value());
+
+        AudioMixer::AudioDiagnosticStatsPacket levelDiag = legacyDiag;
+        levelDiag.activeMicLevelPermille = 642u;
+        std::string const levelJson = AudioMixer::SerializeAudioDiagnosticStats(levelDiag);
+        EXPECT_TRUE(levelJson.find("\"activeMicLevelPermille\":642") != std::string::npos);
+        auto parsedLevel = AudioMixer::ParseAudioDiagnosticStats(levelJson);
+        EXPECT_TRUE(parsedLevel.has_value());
+        EXPECT_TRUE(parsedLevel->activeMicLevelPermille.has_value());
+        EXPECT_EQ(*parsedLevel->activeMicLevelPermille, 642u);
+
+        // 越界值钳位到 1000
+        auto clampedLevel = AudioMixer::ParseAudioDiagnosticStats(
+            R"({"hostId":"mac-host","jitterMs":1.0,"activeMicLevelPermille":2500})");
+        EXPECT_TRUE(clampedLevel.has_value());
+        EXPECT_TRUE(clampedLevel->activeMicLevelPermille.has_value());
+        EXPECT_EQ(*clampedLevel->activeMicLevelPermille, 1000u);
+    }
+
+    // 52. M5-1.2：SelfWriteEchoGuard 从静音恢复（transitionFromMuted=true）800ms / ±10% 吞掉中间态 bMuted=TRUE 回声
+    void TestSelfWriteEchoGuardTransitionAndBluetoothWindow()
+    {
+        AudioMixer::SelfWriteEchoGuard guard;
+
+        // 默认 (250ms, ±2%) 保持 100% 兼容
+        guard.RecordWrite("wired-spk", 50, false, 1000u);
+        EXPECT_TRUE(guard.ShouldSuppressCallback("wired-spk", 52, false, 1200u));
+        EXPECT_TRUE(!guard.ShouldSuppressCallback("wired-spk", 53, false, 1200u));
+        EXPECT_TRUE(!guard.ShouldSuppressCallback("wired-spk", 50, true, 1200u));
+        EXPECT_TRUE(!guard.ShouldSuppressCallback("wired-spk", 50, false, 1251u));
+
+        // 蓝牙/采集端点从静音恢复：800ms / ±10% 宽容窗口内吞掉中间态 bMuted=TRUE 与粗量化回声
+        guard.RecordWrite("bt-hfp-mic", 70, false, 2000u, 800u, 10, /*transitionFromMuted=*/true);
+        EXPECT_TRUE(guard.ShouldSuppressCallback("bt-hfp-mic", 70, true, 2100u));
+        EXPECT_TRUE(guard.ShouldSuppressCallback("bt-hfp-mic", 63, true, 2500u));
+        EXPECT_TRUE(guard.ShouldSuppressCallback("bt-hfp-mic", 79, false, 2800u));
+        // 超过 ±10% 外部大跳变仍放行
+        EXPECT_TRUE(!guard.ShouldSuppressCallback("bt-hfp-mic", 85, false, 2300u));
+        EXPECT_TRUE(!guard.ShouldSuppressCallback("bt-hfp-mic", 85, true, 2300u));
+        // 超过 800ms 窗口后放行
+        EXPECT_TRUE(!guard.ShouldSuppressCallback("bt-hfp-mic", 70, true, 2801u));
+
+        // 6 参数单端点重载同样生效
+        AudioMixer::SelfWriteEchoGuard singleGuard;
+        singleGuard.RecordWrite(5000u, 60, false, 800u, 10, true);
+        EXPECT_TRUE(singleGuard.ShouldSuppressCallback(54, true, 5400u));
+        EXPECT_TRUE(singleGuard.ShouldSuppressCallback(68, false, 5800u));
+        EXPECT_TRUE(!singleGuard.ShouldSuppressCallback(60, true, 5801u));
+    }
+
+    // 53. M5-1.5：BluetoothHeadsetGroupTable 编组、3000ms 保护窗断连抑制、HFP 透明故障转移与停麦切回 A2DP
+    void TestBluetoothHeadsetGroupTableHfpFailoverAndRecovery()
+    {
+        // 1. 名称规范化剥离 Hands-Free AG Audio / Hands-Free / Stereo
+        EXPECT_EQ(AudioMixer::NormalizeBluetoothHeadsetBaseName("Headphones (AirPods Pro Stereo)"), "airpods pro");
+        EXPECT_EQ(AudioMixer::NormalizeBluetoothHeadsetBaseName("Headset (AirPods Pro Hands-Free AG Audio)"), "airpods pro");
+        EXPECT_EQ(AudioMixer::NormalizeBluetoothHeadsetBaseName("Headset Microphone (AirPods Pro Hands-Free)"), "airpods pro");
+        EXPECT_EQ(AudioMixer::NormalizeBluetoothHeadsetBaseName("Sony WH-1000XM5 (Hands-Free AG Audio)"), "sony wh-1000xm5");
+        EXPECT_EQ(AudioMixer::NormalizeBluetoothHeadsetBaseName("Sony WH-1000XM5 Stereo"), "sony wh-1000xm5");
+
+        AudioMixer::BluetoothHeadsetGroupTable table;
+
+        // 2. 同 ContainerID 主键编组 + 无 ContainerID 规范化蓝牙名兜底 + 非蓝牙板载设备不误编组
+        std::vector<AudioMixer::BluetoothHeadsetEndpointInfo> initialEps = {
+            { "uid-ap-a2dp", "Headphones (AirPods Pro Stereo)", "{11111111-2222-3333-4444-555555555555}", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "uid-ap-hfp-out", "Headset (AirPods Pro Hands-Free AG Audio)", "{11111111-2222-3333-4444-555555555555}", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "uid-ap-hfp-in", "Headset (AirPods Pro Hands-Free AG Audio)", "{11111111-2222-3333-4444-555555555555}", true, true, AudioMixer::AudioEndpointKind::HeadsetMic },
+            { "uid-sony-a2dp", "Sony WH-1000XM5 Stereo", "", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "uid-sony-hfp-out", "Sony WH-1000XM5 Hands-Free AG Audio", "", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "uid-sony-hfp-in", "Sony WH-1000XM5 Hands-Free", "", true, true, AudioMixer::AudioEndpointKind::HeadsetMic },
+            { "uid-realtek-spk", "Speakers (Realtek High Definition Audio)", "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}", false, true, AudioMixer::AudioEndpointKind::BuiltInSpeaker },
+            { "uid-realtek-mic", "Microphone Array (Realtek High Definition Audio)", "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}", true, true, AudioMixer::AudioEndpointKind::BuiltInMic },
+        };
+        table.UpdateCatalog(initialEps, 1000u);
+
+        EXPECT_EQ(table.GroupCount(), 2u);
+        EXPECT_TRUE(table.AreInSameGroup("uid-ap-a2dp", "uid-ap-hfp-in"));
+        EXPECT_TRUE(table.AreInSameGroup("uid-ap-a2dp", "uid-ap-hfp-out"));
+        EXPECT_TRUE(table.AreInSameGroup("uid-sony-a2dp", "uid-sony-hfp-in"));
+        EXPECT_TRUE(!table.AreInSameGroup("uid-ap-a2dp", "uid-sony-a2dp"));
+        EXPECT_TRUE(!table.AreInSameGroup("uid-realtek-spk", "uid-realtek-mic"));
+        EXPECT_TRUE(!table.ShouldSuppressDisconnectOrDegraded("uid-ap-a2dp", 1000u));
+
+        // 3. 开麦激活：激活态抑制同组 A2DP 断连/降级，A2DP 暂不可用时透明故障转移到 hfpRenderUid
+        table.NotifyMicCaptureStarted("uid-ap-hfp-in", 2000u);
+        EXPECT_TRUE(table.ShouldSuppressDisconnectOrDegraded("uid-ap-a2dp", 2050u));
+        EXPECT_TRUE(table.ShouldSuppressDisconnectOrDegraded("uid-ap-a2dp", 8000u)); // 持续采集期间一直受保护
+
+        // 模拟 Windows 切换 HFP 导致 A2DP 离开 DEVICE_STATE_ACTIVE
+        table.MarkA2dpTemporarilyUnavailable("uid-ap-a2dp", 2100u);
+        auto failover = table.ResolveEffectiveRenderTarget("uid-ap-a2dp", false, 2100u);
+        EXPECT_EQ(failover.logicalUid, "uid-ap-a2dp");
+        EXPECT_EQ(failover.effectiveWasapiUid, "uid-ap-hfp-out");
+        EXPECT_TRUE(failover.isHfpFallback);
+        EXPECT_TRUE(!failover.switchedBackToA2dp);
+
+        // 4. 关麦停止采集：3000ms 保护窗继续生效，按 400ms -> 800ms -> 1500ms 退避重检 A2DP，恢复后自动无缝切回 A2DP
+        table.NotifyMicCaptureStopped("uid-ap-hfp-in", 10000u);
+        EXPECT_TRUE(table.ShouldSuppressDisconnectOrDegraded("uid-ap-a2dp", 12999u));
+        EXPECT_TRUE(table.ShouldSuppressDisconnectOrDegraded("uid-ap-a2dp", 13000u));
+        EXPECT_TRUE(!table.ShouldSuppressDisconnectOrDegraded("uid-ap-a2dp", 13001u));
+
+        auto delay1 = table.NextA2dpRecheckDelayMs(10000u);
+        EXPECT_TRUE(delay1.has_value());
+        EXPECT_EQ(*delay1, 400u);
+        auto due1 = table.CollectDueA2dpRecheckUids(10400u);
+        EXPECT_EQ(due1, (std::vector<std::string>{ "uid-ap-a2dp" }));
+        auto delay2 = table.NextA2dpRecheckDelayMs(10400u);
+        EXPECT_TRUE(delay2.has_value());
+        EXPECT_EQ(*delay2, 400u);
+        auto due2 = table.CollectDueA2dpRecheckUids(10800u);
+        EXPECT_EQ(due2, (std::vector<std::string>{ "uid-ap-a2dp" }));
+        auto delay3 = table.NextA2dpRecheckDelayMs(10800u);
+        EXPECT_TRUE(delay3.has_value());
+        EXPECT_EQ(*delay3, 800u);
+        auto due3 = table.CollectDueA2dpRecheckUids(11600u);
+        EXPECT_EQ(due3, (std::vector<std::string>{ "uid-ap-a2dp" }));
+        auto delay4 = table.NextA2dpRecheckDelayMs(11600u);
+        EXPECT_TRUE(delay4.has_value());
+        EXPECT_EQ(*delay4, 1500u);
+
+        // A2DP 恢复 DEVICE_STATE_ACTIVE -> 无缝切回 A2DP
+        table.MarkA2dpOnline("uid-ap-a2dp", 11800u);
+        auto recovered = table.ResolveEffectiveRenderTarget("uid-ap-a2dp", true, 11800u);
+        EXPECT_EQ(recovered.logicalUid, "uid-ap-a2dp");
+        EXPECT_EQ(recovered.effectiveWasapiUid, "uid-ap-a2dp");
+        EXPECT_TRUE(!recovered.isHfpFallback);
+        EXPECT_TRUE(recovered.switchedBackToA2dp);
+        EXPECT_TRUE(!table.NextA2dpRecheckDelayMs(11800u).has_value());
+    }
+
+    // 54. M5-2.1：Level-3 虚拟声卡职责隔离（双卡/单卡/无卡防串音）、策略 1024 组合不变量与 Config WAL/偏移持久化
+    void TestLevel3VirtualBusRoleIsolationPolicyAndWal()
+    {
+        AudioMixer::VirtualRenderEndpointCandidate vbCable{
+            "uid-vbcable", "CABLE Input (VB-Audio Virtual Cable)", "{11111111-1111-1111-1111-111111111111}", "vbcable", 1, 1
+        };
+        AudioMixer::VirtualRenderEndpointCandidate vbCableDupPin{
+            "uid-vbcable-pin2", "CABLE Input Alt (VB-Audio Virtual Cable)", "{11111111-1111-1111-1111-111111111111}", "vbcable", 2, 2
+        };
+        AudioMixer::VirtualRenderEndpointCandidate steamVirtual{
+            "uid-steam", "Steam Streaming Speakers", "{22222222-2222-2222-2222-222222222222}", "steam", 0, 2
+        };
+
+        // 1. 双独立虚拟声卡：虚拟麦与 Level-3 汇流分配互不冲突，即使 needVirtualMicRender=true 也零提示
+        auto dual = AudioMixer::AllocateVirtualAudioRoles({ vbCable, vbCableDupPin, steamVirtual }, true, true);
+        EXPECT_EQ(dual.distinctVirtualDeviceCount, 2u);
+        EXPECT_EQ(dual.virtualMicRenderUid, "uid-vbcable");
+        EXPECT_EQ(dual.level3BusRenderUid, "uid-steam");
+        EXPECT_TRUE(!dual.level3UnavailableHint);
+
+        // 2. 单虚拟声卡（含同 containerId 去重）：
+        //    !needVirtualMicRender -> 允许分配给 Level-3
+        auto singleNoMic = AudioMixer::AllocateVirtualAudioRoles({ vbCable, vbCableDupPin }, false, true);
+        EXPECT_EQ(singleNoMic.distinctVirtualDeviceCount, 1u);
+        EXPECT_EQ(singleNoMic.virtualMicRenderUid, "uid-vbcable");
+        EXPECT_EQ(singleNoMic.level3BusRenderUid, "uid-vbcable");
+        EXPECT_TRUE(!singleNoMic.level3UnavailableHint);
+
+        //    needVirtualMicRender == true -> 虚拟麦优先，禁止同卡设为 Level-3 防串音回环，并置 level3UnavailableHint=true
+        auto singleWithMic = AudioMixer::AllocateVirtualAudioRoles({ vbCable, vbCableDupPin }, true, true);
+        EXPECT_EQ(singleWithMic.distinctVirtualDeviceCount, 1u);
+        EXPECT_EQ(singleWithMic.virtualMicRenderUid, "uid-vbcable");
+        EXPECT_TRUE(singleWithMic.level3BusRenderUid.empty());
+        EXPECT_TRUE(singleWithMic.level3UnavailableHint);
+
+        // 3. 无虚拟声卡：安全直出并置 level3UnavailableHint=true
+        auto none = AudioMixer::AllocateVirtualAudioRoles({}, false, true);
+        EXPECT_EQ(none.distinctVirtualDeviceCount, 0u);
+        EXPECT_TRUE(none.virtualMicRenderUid.empty());
+        EXPECT_TRUE(none.level3BusRenderUid.empty());
+        EXPECT_TRUE(none.level3UnavailableHint);
+
+        // 4. ResolveWindowsDefaultOutputPolicyWithRustTakeover Level-3 接管与 1024 组合硬不变量
+        auto const lv3Active = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+            /*bypass=*/false, /*defLocal=*/true, /*defRemote=*/false,
+            /*otherNeedLb=*/true, /*remoteSubSys=*/false, /*localMuted=*/false,
+            /*wantAec=*/false, /*defIsSpk=*/true, /*rustTakeover=*/true,
+            /*hasVirtualSilentSink=*/true);
+        EXPECT_TRUE(lv3Active.defaultSlotUsesLocalLoopback);
+        EXPECT_TRUE(lv3Active.needDefaultRenderSlot);
+        EXPECT_TRUE(lv3Active.needLoopback);
+        EXPECT_TRUE(!lv3Active.shouldSilenceDefault);
+        EXPECT_TRUE(!lv3Active.shouldSuppressNonSelfDefaultSessions);
+
+        for (int mask = 0; mask < (1 << 10); ++mask)
+        {
+            auto const d = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+                (mask & (1 << 0)) != 0,
+                (mask & (1 << 1)) != 0,
+                (mask & (1 << 2)) != 0,
+                (mask & (1 << 3)) != 0,
+                (mask & (1 << 4)) != 0,
+                (mask & (1 << 5)) != 0,
+                (mask & (1 << 6)) != 0,
+                (mask & (1 << 7)) != 0,
+                (mask & (1 << 8)) != 0,
+                (mask & (1 << 9)) != 0);
+            EXPECT_TRUE(!(d.needLoopback && d.shouldSuppressNonSelfDefaultSessions));
+        }
+
+        // 5. Config.h Level-3 WAL 与声学校准偏移持久化（非 Win32 内存桩往返验证）
+        EXPECT_TRUE(Config::ClearAudioDefaultRenderRecoveryUid());
+        EXPECT_TRUE(!Config::GetAudioDefaultRenderRecoveryUid().has_value());
+        EXPECT_TRUE(Config::SetAudioDefaultRenderRecoveryUid(L"{0.0.0.00000000}.{phys-default-guid}"));
+        auto recoveredUid = Config::GetAudioDefaultRenderRecoveryUid();
+        EXPECT_TRUE(recoveredUid.has_value());
+        EXPECT_EQ(*recoveredUid, std::wstring(L"{0.0.0.00000000}.{phys-default-guid}"));
+        EXPECT_TRUE(Config::ClearAudioDefaultRenderRecoveryUid());
+        EXPECT_TRUE(!Config::GetAudioDefaultRenderRecoveryUid().has_value());
+
+        EXPECT_TRUE(Config::SetAudioEndpointAcousticOffsetMs("win::bt-a2dp", 38.5));
+        EXPECT_TRUE(Config::SetAudioEndpointAcousticOffsetMs("win::hdmi", -400.0)); // 钳位 -250.0
+        auto offBt = Config::GetAudioEndpointAcousticOffsetMs("win::bt-a2dp");
+        auto offHdmi = Config::GetAudioEndpointAcousticOffsetMs("win::hdmi");
+        EXPECT_TRUE(offBt.has_value());
+        EXPECT_NEAR(*offBt, 38.5, 1e-6);
+        EXPECT_TRUE(offHdmi.has_value());
+        EXPECT_NEAR(*offHdmi, -250.0, 1e-6);
+        EXPECT_TRUE(Config::ClearAudioEndpointAcousticOffset("win::bt-a2dp"));
+        EXPECT_TRUE(Config::ClearAudioEndpointAcousticOffset("win::hdmi"));
+        EXPECT_TRUE(!Config::GetAudioEndpointAcousticOffsetMs("win::bt-a2dp").has_value());
+    }
+
+    // 55. M5-1.7 & 2.3：实时收音电平无锁包络算法 + 稳态 postBufferHwLatencyUs（含 enginePeriodUs 与防锯齿污染）
+    void TestMicLevelEnvelopeAndStablePostBufferLatency()
+    {
+        // 1. 噪声门限 r < 0.002 -> g = 0
+        std::array<float, 480> subGate{};
+        subGate.fill(0.0015f);
+        EXPECT_NEAR(AudioMixer::MicLevelEnvelopeFollower::ComputeTargetGain(subGate.data(), subGate.size()), 0.0, 1e-9);
+
+        AudioMixer::MicLevelEnvelopeFollower env;
+        EXPECT_EQ(env.ProcessFrame(subGate.data(), subGate.size()), 0u);
+
+        // 2. 对数映射精度与非对称平滑常数 alpha_atk ≈ 0.2835 / alpha_rel ≈ 0.0540
+        EXPECT_NEAR(AudioMixer::MicLevelEnvelopeFollower::AttackAlpha(), 1.0 - std::exp(-10.0 / 30.0), 1e-9);
+        EXPECT_NEAR(AudioMixer::MicLevelEnvelopeFollower::ReleaseAlpha(), 1.0 - std::exp(-10.0 / 180.0), 1e-9);
+        EXPECT_TRUE(AudioMixer::MicLevelEnvelopeFollower::AttackAlpha() > 0.28
+            && AudioMixer::MicLevelEnvelopeFollower::AttackAlpha() < 0.29);
+        EXPECT_TRUE(AudioMixer::MicLevelEnvelopeFollower::ReleaseAlpha() > 0.053
+            && AudioMixer::MicLevelEnvelopeFollower::ReleaseAlpha() < 0.055);
+
+        std::array<float, 480> loud{};
+        loud.fill(0.708f); // ~ -3 dBFS -> target = 1.0
+        EXPECT_NEAR(AudioMixer::MicLevelEnvelopeFollower::ComputeTargetGain(loud.data(), loud.size()), 1.0, 1e-3);
+
+        uint16_t const atk1 = env.ProcessFrame(loud.data(), loud.size());
+        EXPECT_TRUE(atk1 >= 280u && atk1 <= 287u); // ~283
+        for (int i = 0; i < 30; ++i)
+        {
+            (void)env.ProcessFrame(loud.data(), loud.size());
+        }
+        uint16_t const steadyLoud = env.ProcessFrame(loud.data(), loud.size());
+        EXPECT_TRUE(steadyLoud >= 995u && steadyLoud <= 1000u);
+
+        // 释放明显慢于上升：1 帧静音后仅衰减 ~5.4%
+        std::array<float, 480> silent{};
+        uint16_t const rel1 = env.ProcessFrame(silent.data(), silent.size());
+        EXPECT_TRUE(rel1 >= 935u && rel1 <= 955u);
+        env.Reset();
+        EXPECT_EQ(env.ProcessFrame(silent.data(), silent.size()), 0u);
+
+        // 3. 稳态 postBufferHwLatencyUs 计算（含 enginePeriodUs、蓝牙 A2DP 120ms / HFP 45ms 下限、不受锯齿 padding 污染）
+        uint32_t const wiredLat = AudioMixer::ComputeStablePostBufferHwLatencyUs(5000u, 10000u, 20000u, false, false);
+        EXPECT_EQ(wiredLat, 15000u); // streamLatencyUs + enginePeriodUs
+
+        uint32_t const fallbackPeriodLat = AudioMixer::ComputeStablePostBufferHwLatencyUs(0u, 10000u, 20000u, false, false);
+        EXPECT_EQ(fallbackPeriodLat, 20000u); // enginePeriodUs + enginePeriodUs
+
+        uint32_t const btA2dpLat = AudioMixer::ComputeStablePostBufferHwLatencyUs(5000u, 10000u, 20000u, true, false);
+        EXPECT_EQ(btA2dpLat, AudioMixer::kBluetoothA2dpMinPostBufferLatencyUs);
+        EXPECT_EQ(btA2dpLat, 120000u);
+
+        uint32_t const btHfpLat = AudioMixer::ComputeStablePostBufferHwLatencyUs(5000u, 10000u, 20000u, false, true);
+        EXPECT_EQ(btHfpLat, AudioMixer::kBluetoothHfpMinPostBufferLatencyUs);
+        EXPECT_EQ(btHfpLat, 45000u);
+
+        // RT 帧间 padding 锯齿变化仅影响 dacOutputMonoUs，稳态 postBufferHwLatencyUs 恒定无震荡
+        int64_t const dacPad0 = AudioMixer::ComputeDacOutputMonoUs(1000000LL, 0u, 48000u, wiredLat);
+        int64_t const dacPad480 = AudioMixer::ComputeDacOutputMonoUs(1000000LL, 480u, 48000u, wiredLat);
+        EXPECT_EQ(dacPad0, 1015000LL);
+        EXPECT_EQ(dacPad480, 1025000LL);
+        EXPECT_EQ(AudioMixer::QuantizeHwLatencyUs(wiredLat), 15000u);
+    }
+
+    void TestWave3AuditFixesMicTombstoneAndWiredStereoGuard()
+    {
+        // P0-1: MergeRemoteState 必须消费 remote.micReceiverStamps 中缺失于 remote.micReceivers 的墓碑 false，
+        //       确保跨机切麦或关麦后 Windows 侧 + 路由彻底清零不残留。
+        AudioMixer::DistributedAudioMixerState winState{};
+        AudioMixer::StateReducer::ActivateMicRoute(winState, "win::mic1", "win", { 1, "win" });
+        AudioMixer::StateReducer::ActivateMicRoute(winState, "win::mic1", "mac", { 2, "win" });
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "win"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "mac"));
+
+        // 模拟 Mac 端点击另一只麦 mac::mic2 的 Mac +（清空其他主机 micReceivers 并写入 win 墓碑戳）
+        AudioMixer::DistributedAudioMixerState macState = winState;
+        AudioMixer::StateReducer::ActivateMicRoute(macState, "mac::mic2", "mac", { 3, "mac" });
+        EXPECT_TRUE(macState.micReceivers.find("win") == macState.micReceivers.end());
+        EXPECT_TRUE(macState.micReceiverStamps.find("win") != macState.micReceiverStamps.end());
+
+        // Windows 合并 Mac 0x42 状态：win 必须从 true 被墓碑清零为 false！
+        AudioMixer::StateReducer::MergeRemoteState(winState, macState);
+        EXPECT_EQ(winState.activeMicGlobalId.value_or(""), "mac::mic2");
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "win"));
+        EXPECT_TRUE(AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "mac"));
+
+        // 随后 Mac 端关闭最后一个 Mac +（清空 activeMicGlobalId 与全部 micReceivers）
+        AudioMixer::StateReducer::ActivateMicRoute(macState, "mac::mic2", "mac", { 4, "mac" });
+        EXPECT_TRUE(!macState.activeMicGlobalId.has_value());
+        AudioMixer::StateReducer::MergeRemoteState(winState, macState);
+        EXPECT_TRUE(!winState.activeMicGlobalId.has_value());
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "win"));
+        EXPECT_TRUE(!AudioMixer::ResolveMicReceiveEnabled(winState.micReceivers, "mac"));
+
+        // P1-1: 有线/USB/HDMI 含 "Stereo" 端点不得误判为蓝牙 A2DP；无 ContainerID 的未知品牌
+        //       "Foo Stereo" 与同机 "Foo Hands-Free AG Audio" 仍须通过底名关联编组。
+        EXPECT_TRUE(!AudioMixer::IsBluetoothAudioEndpointName("Speakers (Realtek High Definition Audio Stereo)"));
+        EXPECT_TRUE(!AudioMixer::IsBluetoothAudioEndpointName("Stereo Mix (Realtek(R) Audio)"));
+        EXPECT_TRUE(!AudioMixer::IsBluetoothAudioEndpointName("Redmi G Pro 27U (NVIDIA High Definition Audio Stereo)"));
+        EXPECT_TRUE(AudioMixer::IsBluetoothAudioEndpointName("Headphones (AirPods Pro Stereo)"));
+
+        AudioMixer::BluetoothHeadsetGroupTable table{};
+        std::vector<AudioMixer::BluetoothHeadsetEndpointInfo> catalog = {
+            { "wired-spk", "Speakers (Realtek Stereo)", "{11111111-1111-1111-1111-111111111111}", false, true, AudioMixer::AudioEndpointKind::BuiltInSpeaker },
+            { "bt-a2dp", "Headphones (UnknownBrand Stereo)", "", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "bt-hfp-out", "Headset Earphone (UnknownBrand Hands-Free AG Audio)", "", false, true, AudioMixer::AudioEndpointKind::Headphones },
+            { "bt-hfp-in", "Headset Microphone (UnknownBrand Hands-Free AG Audio)", "", true, true, AudioMixer::AudioEndpointKind::ExternalMic }
+        };
+        table.UpdateCatalog(catalog, 1000u);
+        EXPECT_EQ(table.GroupCount(), 1u);
+        EXPECT_TRUE(!table.IsA2dpRenderUid("wired-spk"));
+        EXPECT_TRUE(table.IsA2dpRenderUid("bt-a2dp"));
+        EXPECT_TRUE(table.AreInSameGroup("bt-a2dp", "bt-hfp-in"));
+        EXPECT_TRUE(table.AreInSameGroup("bt-a2dp", "bt-hfp-out"));
+    }
 } // namespace
 
 int main()
@@ -4069,6 +4501,12 @@ int main()
     RunTest("BuildSignedMediaProbeFrameRoundTripAndNonM2Open", TestBuildSignedMediaProbeFrameRoundTripAndNonM2Open);
     RunTest("HostNoMuteNormalizationAndCompat", TestHostNoMuteNormalizationAndCompat);
     RunTest("UnmuteOutputOnRouteConnectAndPreservedGuards", TestUnmuteOutputOnRouteConnectAndPreservedGuards);
+    RunTest("MicSingleSourceRouteActivationAnd0x46Level", TestMicSingleSourceRouteActivationAnd0x46Level);
+    RunTest("SelfWriteEchoGuardTransitionAndBluetoothWindow", TestSelfWriteEchoGuardTransitionAndBluetoothWindow);
+    RunTest("BluetoothHeadsetGroupTableHfpFailoverAndRecovery", TestBluetoothHeadsetGroupTableHfpFailoverAndRecovery);
+    RunTest("Level3VirtualBusRoleIsolationPolicyAndWal", TestLevel3VirtualBusRoleIsolationPolicyAndWal);
+    RunTest("MicLevelEnvelopeAndStablePostBufferLatency", TestMicLevelEnvelopeAndStablePostBufferLatency);
+    RunTest("Wave3AuditFixesMicTombstoneAndWiredStereoGuard", TestWave3AuditFixesMicTombstoneAndWiredStereoGuard);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

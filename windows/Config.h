@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -188,6 +189,51 @@ namespace Config
         inline constexpr wchar_t kAutoSpeakerAecVal[] = L"AutoSpeakerAec";
         inline constexpr wchar_t kAudioMuteRecoveryVal[] = L"AudioMuteRecovery";
         inline constexpr wchar_t kAudioSessionMuteRecoveryVal[] = L"AudioSessionMuteRecovery";
+        inline constexpr wchar_t kAudioDefaultRenderRecoveryUidVal[] = L"AudioDefaultRenderRecoveryUid";
+        inline constexpr wchar_t kAudioEndpointAcousticOffsetsVal[] = L"AudioEndpointAcousticOffsets";
+
+#ifndef _WIN32
+        inline std::mutex& MockAudioStoreMutex() noexcept
+        {
+            static std::mutex mtx;
+            return mtx;
+        }
+
+        inline std::unordered_map<std::wstring, std::wstring>& MockAudioWideStore()
+        {
+            static std::unordered_map<std::wstring, std::wstring> store;
+            return store;
+        }
+
+        inline std::optional<std::wstring> ReadMockWide(wchar_t const* valueName)
+        {
+            if (valueName == nullptr) return std::nullopt;
+            std::lock_guard<std::mutex> lock(MockAudioStoreMutex());
+            auto const& store = MockAudioWideStore();
+            auto it = store.find(valueName);
+            if (it == store.end() || it->second.empty())
+            {
+                return std::nullopt;
+            }
+            return it->second;
+        }
+
+        inline bool WriteMockWide(wchar_t const* valueName, std::wstring const& text)
+        {
+            if (valueName == nullptr) return false;
+            std::lock_guard<std::mutex> lock(MockAudioStoreMutex());
+            auto& store = MockAudioWideStore();
+            if (text.empty())
+            {
+                store.erase(valueName);
+            }
+            else
+            {
+                store[valueName] = text;
+            }
+            return true;
+        }
+#endif
 
         inline std::optional<uint32_t> ReadDword(wchar_t const* valueName) noexcept
         {
@@ -915,6 +961,228 @@ namespace Config
     inline bool ClearAudioSessionMuteRecovery()
     {
         return DetailP1::WriteWide(DetailP1::kAudioSessionMuteRecoveryVal, L"");
+    }
+
+    // Level-3 虚拟汇流默认播放设备接管崩溃恢复 WAL（保存原用户物理默认渲染端点 UID）
+    inline std::wstring EncodeAudioDefaultRenderRecoveryUid(std::wstring const& endpointId)
+    {
+        std::wstring clean = DetailP1::SanitizeField(endpointId);
+        while (!clean.empty() && clean.front() == L' ') clean.erase(clean.begin());
+        while (!clean.empty() && clean.back() == L' ') clean.pop_back();
+        return clean;
+    }
+
+    inline std::optional<std::wstring> ParseAudioDefaultRenderRecoveryUid(std::wstring_view raw)
+    {
+        size_t start = 0u;
+        size_t end = raw.size();
+        while (start < end && (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'\r' || raw[start] == L'\n'))
+        {
+            ++start;
+        }
+        while (end > start && (raw[end - 1u] == L' ' || raw[end - 1u] == L'\t' || raw[end - 1u] == L'\r' || raw[end - 1u] == L'\n'))
+        {
+            --end;
+        }
+        if (start >= end)
+        {
+            return std::nullopt;
+        }
+        for (size_t i = start; i < end; ++i)
+        {
+            if (raw[i] == L'\r' || raw[i] == L'\n' || raw[i] == L'\t')
+            {
+                return std::nullopt;
+            }
+        }
+        return std::wstring(raw.substr(start, end - start));
+    }
+
+    inline std::optional<std::wstring> GetAudioDefaultRenderRecoveryUid()
+    {
+#ifdef _WIN32
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioDefaultRenderRecoveryUidVal);
+#else
+        auto raw = DetailP1::ReadMockWide(DetailP1::kAudioDefaultRenderRecoveryUidVal);
+#endif
+        if (!raw.has_value())
+        {
+            return std::nullopt;
+        }
+        return ParseAudioDefaultRenderRecoveryUid(*raw);
+    }
+
+    inline bool SetAudioDefaultRenderRecoveryUid(std::wstring const& endpointId)
+    {
+        std::wstring const encoded = EncodeAudioDefaultRenderRecoveryUid(endpointId);
+        if (encoded.empty())
+        {
+            return false;
+        }
+#ifdef _WIN32
+        return DetailP1::WriteWide(DetailP1::kAudioDefaultRenderRecoveryUidVal, encoded);
+#else
+        return DetailP1::WriteMockWide(DetailP1::kAudioDefaultRenderRecoveryUidVal, encoded);
+#endif
+    }
+
+    inline bool ClearAudioDefaultRenderRecoveryUid()
+    {
+#ifdef _WIN32
+        return DetailP1::WriteWide(DetailP1::kAudioDefaultRenderRecoveryUidVal, L"");
+#else
+        return DetailP1::WriteMockWide(DetailP1::kAudioDefaultRenderRecoveryUidVal, L"");
+#endif
+    }
+
+    inline std::optional<std::string> GetAudioDefaultRenderRecoveryUidUtf8()
+    {
+        auto raw = GetAudioDefaultRenderRecoveryUid();
+        if (!raw.has_value())
+        {
+            return std::nullopt;
+        }
+        std::string utf8 = DetailP1::WideToUtf8Inline(*raw);
+        return utf8.empty() ? std::nullopt : std::optional<std::string>(std::move(utf8));
+    }
+
+    inline bool SetAudioDefaultRenderRecoveryUidUtf8(std::string const& endpointId)
+    {
+        return SetAudioDefaultRenderRecoveryUid(DetailP1::Utf8ToWideInline(endpointId));
+    }
+
+    // 每输出端声学校准偏移持久化表（AudioEndpointAcousticOffsets，换行分隔 "<endpointId>\t<offsetMs>"，范围 [-250, 250] ms）
+    inline constexpr size_t kMaxAudioEndpointAcousticOffsetEntries = 64u;
+    inline constexpr double kMaxAudioEndpointAcousticOffsetMs = 250.0;
+
+    inline std::wstring EncodeAudioEndpointAcousticOffsets(
+        std::unordered_map<std::string, double> const& offsets)
+    {
+        std::vector<std::pair<std::wstring, double>> items;
+        items.reserve(std::min<size_t>(offsets.size(), kMaxAudioEndpointAcousticOffsetEntries));
+        for (auto const& [rawKey, rawMs] : offsets)
+        {
+            if (!std::isfinite(rawMs))
+            {
+                continue;
+            }
+            std::wstring key = DetailP1::SanitizeField(DetailP1::Utf8ToWideInline(rawKey));
+            while (!key.empty() && key.front() == L' ') key.erase(key.begin());
+            while (!key.empty() && key.back() == L' ') key.pop_back();
+            if (key.empty())
+            {
+                continue;
+            }
+            double const clamped = std::clamp(rawMs, -kMaxAudioEndpointAcousticOffsetMs, kMaxAudioEndpointAcousticOffsetMs);
+            items.emplace_back(std::move(key), clamped);
+        }
+        std::sort(items.begin(), items.end(), [](auto const& a, auto const& b) {
+            return a.first < b.first;
+        });
+        if (items.size() > kMaxAudioEndpointAcousticOffsetEntries)
+        {
+            items.resize(kMaxAudioEndpointAcousticOffsetEntries);
+        }
+        std::wostringstream oss;
+        for (size_t i = 0u; i < items.size(); ++i)
+        {
+            if (i > 0u) oss << L'\n';
+            oss << items[i].first << L'\t' << items[i].second;
+        }
+        return oss.str();
+    }
+
+    inline std::unordered_map<std::string, double> ParseAudioEndpointAcousticOffsets(std::wstring_view raw)
+    {
+        std::unordered_map<std::string, double> out;
+        size_t pos = 0u;
+        while (pos < raw.size() && out.size() < kMaxAudioEndpointAcousticOffsetEntries)
+        {
+            size_t const nl = raw.find(L'\n', pos);
+            std::wstring_view line = (nl == std::wstring_view::npos)
+                ? raw.substr(pos)
+                : raw.substr(pos, nl - pos);
+            pos = (nl == std::wstring_view::npos) ? raw.size() : (nl + 1u);
+            if (line.empty()) continue;
+
+            size_t const tab = line.find(L'\t');
+            if (tab == std::wstring_view::npos || tab == 0u || tab + 1u >= line.size()) continue;
+            if (line.find(L'\t', tab + 1u) != std::wstring_view::npos) continue;
+
+            std::wstring keyW(line.substr(0u, tab));
+            while (!keyW.empty() && keyW.front() == L' ') keyW.erase(keyW.begin());
+            while (!keyW.empty() && keyW.back() == L' ') keyW.pop_back();
+            if (keyW.empty()) continue;
+
+            std::wstring valW(line.substr(tab + 1u));
+            try
+            {
+                double const ms = std::stod(valW);
+                if (std::isfinite(ms)
+                    && ms >= -kMaxAudioEndpointAcousticOffsetMs
+                    && ms <= kMaxAudioEndpointAcousticOffsetMs)
+                {
+                    std::string keyUtf8 = DetailP1::WideToUtf8Inline(keyW);
+                    if (!keyUtf8.empty())
+                    {
+                        out[std::move(keyUtf8)] = ms;
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+        return out;
+    }
+
+    inline std::unordered_map<std::string, double> LoadAudioEndpointAcousticOffsets()
+    {
+#ifdef _WIN32
+        auto raw = DetailP1::ReadWide(DetailP1::kAudioEndpointAcousticOffsetsVal);
+#else
+        auto raw = DetailP1::ReadMockWide(DetailP1::kAudioEndpointAcousticOffsetsVal);
+#endif
+        if (!raw.has_value())
+        {
+            return {};
+        }
+        return ParseAudioEndpointAcousticOffsets(*raw);
+    }
+
+    inline bool SaveAudioEndpointAcousticOffsets(
+        std::unordered_map<std::string, double> const& offsets)
+    {
+        std::wstring const encoded = EncodeAudioEndpointAcousticOffsets(offsets);
+#ifdef _WIN32
+        return DetailP1::WriteWide(DetailP1::kAudioEndpointAcousticOffsetsVal, encoded);
+#else
+        return DetailP1::WriteMockWide(DetailP1::kAudioEndpointAcousticOffsetsVal, encoded);
+#endif
+    }
+
+    inline std::optional<double> GetAudioEndpointAcousticOffsetMs(std::string const& endpointId)
+    {
+        if (endpointId.empty()) return std::nullopt;
+        auto const map = LoadAudioEndpointAcousticOffsets();
+        auto it = map.find(endpointId);
+        return (it != map.end()) ? std::optional<double>(it->second) : std::nullopt;
+    }
+
+    inline bool SetAudioEndpointAcousticOffsetMs(std::string const& endpointId, double offsetMs)
+    {
+        if (endpointId.empty() || !std::isfinite(offsetMs)) return false;
+        auto map = LoadAudioEndpointAcousticOffsets();
+        map[endpointId] = std::clamp(offsetMs, -kMaxAudioEndpointAcousticOffsetMs, kMaxAudioEndpointAcousticOffsetMs);
+        return SaveAudioEndpointAcousticOffsets(map);
+    }
+
+    inline bool ClearAudioEndpointAcousticOffset(std::string const& endpointId)
+    {
+        if (endpointId.empty()) return false;
+        auto map = LoadAudioEndpointAcousticOffsets();
+        if (map.erase(endpointId) == 0u) return true;
+        return SaveAudioEndpointAcousticOffsets(map);
     }
 
     // 端口主机归属用户覆盖表（HKCU\Software\Wuhan\MiDisplay\PortHostOverridesJson）

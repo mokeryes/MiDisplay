@@ -51,6 +51,7 @@ struct AudioSyncTelemetryDto
     int64_t clockOffsetUs{ 0 };
     int32_t syncErrorUs{ 0 };
     std::string calibration;  // "idle" | "running" | "ok:+12.4ms" | "failed"
+    std::string hint{};
 };
 
 struct AudioStateDto
@@ -67,6 +68,8 @@ struct AudioStateDto
     std::string bridge;
     AudioTrackDto master;
     std::optional<AudioSyncTelemetryDto> sync;
+    uint32_t micLevelPermille{ 0u };
+    std::string micHint{};
 };
 
 // Pure C++20 host audio snapshot inputs (zero <windows.h> dependency).
@@ -104,6 +107,8 @@ struct AudioMicInput
     std::string displayName;
     bool online{ false };
     std::string hostShortName;
+    uint32_t volume{ 70u };
+    bool muted{ false };
 };
 
 struct AudioSyncInput
@@ -116,6 +121,7 @@ struct AudioSyncInput
     int64_t clockOffsetUs{ 0 };
     int32_t syncErrorUs{ 0 };
     std::string calibration;  // "idle" | "running" | "ok:+12.4ms" | "failed"
+    std::string hint{};
 };
 
 struct AudioHostSnapshot
@@ -137,6 +143,9 @@ struct AudioHostSnapshot
     std::vector<AudioOutputInput> outputs;
     std::vector<AudioMicInput> inputs;
     std::optional<AudioSyncInput> sync;
+    std::string focusedMicGlobalId{};
+    uint32_t micLevelPermille{ 0u };
+    std::string micHint{};
 };
 
 // Pure C++20 audio command sink decoupling AudioController from Win32 AudioMixerEngine / RustAudioSyncBridge.
@@ -153,6 +162,11 @@ struct IAudioBackend
     virtual bool DisconnectAllOutputRoutes(std::string const& outputGlobalId) = 0;
     virtual bool ToggleMasterMute() = 0;
     virtual bool FocusOutput(std::string const& outputGlobalId) = 0;
+    virtual bool FocusMic(std::string const& micGlobalId)
+    {
+        (void)micGlobalId;
+        return true;
+    }
     virtual bool SelectActiveMic(std::string const& micGlobalId) = 0;
     virtual bool ToggleOutputHostRoute(std::string const& outputGlobalId, std::string const& hostId) = 0;
     virtual bool EnableOutputHostRoute(
@@ -424,6 +438,8 @@ inline bool SerializeAudioSection(
 
     w.Key("master");
     detail::WriteAudioTrack(w, state.master, state.master.id);
+    w.KeyFixedPermille("micLevel", state.micLevelPermille);
+    w.KeyString("micHint", state.micHint);
 
     if (state.sync.has_value())
     {
@@ -438,6 +454,7 @@ inline bool SerializeAudioSection(
         w.KeyInt("clockOffsetUs", s.clockOffsetUs);
         w.KeyInt("syncErrorUs", s.syncErrorUs);
         w.KeyString("calibration", s.calibration);
+        w.KeyString("hint", s.hint);
         w.EndObject();
     }
 
@@ -609,6 +626,8 @@ public:
         }
 
         std::unordered_set<std::string> usedMicIds;
+        std::optional<size_t> focusedMicIdx;
+        std::optional<size_t> activeRoutingMicIdx;
         for (const auto& m : in.inputs)
         {
             if (dto.inputs.size() >= kMaxAudioTracksPerList)
@@ -625,21 +644,51 @@ public:
                 continue;
             }
 
-            bool const active = (!in.activeMicGlobalId.empty() && m.globalId == in.activeMicGlobalId);
+            size_t const idx = dto.inputs.size();
+            bool const isActiveRouting = (!in.activeMicGlobalId.empty() && m.globalId == in.activeMicGlobalId);
+            if (!in.focusedMicGlobalId.empty() && m.globalId == in.focusedMicGlobalId)
+            {
+                focusedMicIdx = idx;
+            }
+            if (isActiveRouting)
+            {
+                activeRoutingMicIdx = idx;
+            }
+
             AudioTrackDto track{};
             track.id = trackId;
             track.stableKey = "m/" + m.globalId;
             track.name = audio_detail::TruncateUtf8CodePoints(m.displayName, kMaxAudioTrackNameCodePoints);
             track.icon = "mic";
-            track.volume = active ? (std::min)(in.micVolume, 100u) : 0u;
-            track.muted = active && in.micMuted;
-            track.bits = active ? micReceiversBits : 0u;
-            track.active = active;
+            track.volume = (std::min)(m.volume, 100u);
+            track.muted = m.muted;
+            track.bits = isActiveRouting ? micReceiversBits : 0u;
+            track.active = false;
             track.hint = m.hostShortName;
 
             dto.inputs.push_back(std::move(track));
             micById_.emplace(trackId, m.globalId);
         }
+
+        if (!dto.inputs.empty())
+        {
+            size_t const resolvedFocusIdx = focusedMicIdx.has_value()
+                ? *focusedMicIdx
+                : (activeRoutingMicIdx.has_value() ? *activeRoutingMicIdx : 0u);
+            dto.inputs[resolvedFocusIdx].active = true;
+        }
+
+        bool hasActiveUnmutedMic = false;
+        for (const auto& t : dto.inputs)
+        {
+            if (t.bits > 0u && !t.muted)
+            {
+                hasActiveUnmutedMic = true;
+                break;
+            }
+        }
+        dto.micLevelPermille = hasActiveUnmutedMic ? (std::min)(in.micLevelPermille, 1000u) : 0u;
+        dto.micHint = in.micHint;
 
         if (in.sync.has_value())
         {
@@ -653,6 +702,7 @@ public:
                 s.clockOffsetUs,
                 s.syncErrorUs,
                 s.calibration,
+                s.hint,
             };
         }
 
@@ -727,15 +777,7 @@ public:
             }
             if (auto micIt = micById_.find(cmd.key); micIt != micById_.end())
             {
-                if (activeMicGlobalId_ != micIt->second)
-                {
-                    if (!backend.SelectActiveMic(micIt->second))
-                    {
-                        return "denied";
-                    }
-                    activeMicGlobalId_ = micIt->second;
-                }
-                return "ok";
+                return backend.FocusMic(micIt->second) ? "ok" : "denied";
             }
             return "denied";
         }
@@ -785,23 +827,11 @@ public:
             }
             if (auto micIt = micById_.find(cmd.key); micIt != micById_.end())
             {
-                const std::string previousMic = activeMicGlobalId_;
-                if (previousMic != micIt->second)
+                if (!backend.ToggleMicReceiver(micIt->second, host.hostId))
                 {
-                    if (!backend.SelectActiveMic(micIt->second))
-                    {
-                        return "denied";
-                    }
-                    activeMicGlobalId_ = micIt->second;
+                    return "denied";
                 }
-                if (previousMic == micIt->second || !host.receivesActiveMic)
-                {
-                    if (!backend.ToggleMicReceiver(micIt->second, host.hostId))
-                    {
-                        return "denied";
-                    }
-                    host.receivesActiveMic = !host.receivesActiveMic;
-                }
+                host.receivesActiveMic = !host.receivesActiveMic;
                 return "ok";
             }
             return "denied";
@@ -837,18 +867,6 @@ public:
             }
             if (auto micIt = micById_.find(cmd.key); micIt != micById_.end())
             {
-                if (activeMicGlobalId_ != micIt->second)
-                {
-                    if (!backend.SelectActiveMic(micIt->second))
-                    {
-                        return "denied";
-                    }
-                    activeMicGlobalId_ = micIt->second;
-                    if (isMute)
-                    {
-                        return "ok";
-                    }
-                }
                 if (isMute)
                 {
                     return backend.ToggleActiveMicMute(micIt->second) ? "ok" : "denied";

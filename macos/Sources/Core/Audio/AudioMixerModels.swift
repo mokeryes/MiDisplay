@@ -359,6 +359,14 @@ public struct SelectActiveMicResult: Equatable, Sendable {
     public let applied: Bool
 }
 
+public struct ActivateMicRouteResult: Equatable, Sendable {
+    public let activeMicGlobalId: String?
+    public let previousMicGlobalId: String?
+    public let hostEnabled: Bool
+    public let switchedMic: Bool
+    public let clearedActiveMic: Bool
+}
+
 public enum GlobalVolumeAction: String, Codable, Equatable, Sendable {
     case up
     case down
@@ -447,14 +455,12 @@ public enum AudioMixerStateReducer {
 
         var restoredDefault = false
         if var existing = state.micStates[globalId] {
-            if existing.volume == 0 {
-                existing.volume = micDefaultVolume
-                if existing.preMuteVolume == 0 {
-                    existing.preMuteVolume = micDefaultVolume
-                }
+            if !existing.muted && existing.volume == 0 {
+                let restored = existing.preMuteVolume > 0 ? existing.preMuteVolume : micDefaultVolume
+                existing.volume = restored
+                existing.preMuteVolume = restored
                 restoredDefault = true
             }
-            existing.muted = false
             if nowStamp > existing.stamp {
                 existing.stamp = nowStamp
             }
@@ -475,6 +481,162 @@ public enum AudioMixerStateReducer {
             micRevealed: true,
             restoredDefaultVolume: restoredDefault,
             applied: true
+        )
+    }
+
+    /// 单激活麦排他路由转移与开关：
+    /// - 切换到新麦（或由 `nil` 首次激活）时，清空其他主机的 `micReceivers` 仅保留 `[hostId: true]`
+    ///   （同时推进被清空旧主机的 `micReceiverStamps` 确保 LWW 跨端收敛），原样保留该麦预设的 `muted` / `volume`；
+    ///   若该麦未静音且 `volume == 0`，恢复为 `preMuteVolume > 0 ? preMuteVolume : 70`。
+    /// - 对当前已激活麦则翻转 `micReceivers[hostId]`；若全部主机均已关闭，清空 `activeMicGlobalId = nil` 与 `micReceivers = [:]`。
+    @discardableResult
+    public static func activateMicRoute(
+        state: inout DistributedAudioMixerState,
+        micGlobalId: String,
+        hostId: String,
+        nowStamp: EntityVersionStamp
+    ) -> ActivateMicRouteResult {
+        let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = state.activeMicGlobalId
+        guard !micGlobalId.isEmpty, !trimmedHost.isEmpty else {
+            return ActivateMicRouteResult(
+                activeMicGlobalId: previous,
+                previousMicGlobalId: previous,
+                hostEnabled: false,
+                switchedMic: false,
+                clearedActiveMic: false
+            )
+        }
+
+        if previous != micGlobalId {
+            var priorHosts = Set(state.micReceivers.keys)
+            priorHosts.formUnion(state.micReceiverStamps.keys)
+
+            state.activeMicGlobalId = micGlobalId
+            state.activeMicSelectionStamp = nowStamp
+            state.micReceivers = [trimmedHost: true]
+            for priorHost in priorHosts where priorHost != trimmedHost {
+                state.micReceiverStamps[priorHost] = nowStamp
+            }
+            state.micReceiverStamps[trimmedHost] = nowStamp
+
+            if var existing = state.micStates[micGlobalId] {
+                if !existing.muted && existing.volume == 0 {
+                    let restored = existing.preMuteVolume > 0 ? existing.preMuteVolume : micDefaultVolume
+                    existing.volume = restored
+                    existing.preMuteVolume = restored
+                    if nowStamp > existing.stamp {
+                        existing.stamp = nowStamp
+                    }
+                    state.micStates[micGlobalId] = existing
+                }
+            } else {
+                state.micStates[micGlobalId] = VolumeMuteState(
+                    volume: micDefaultVolume,
+                    preMuteVolume: micDefaultVolume,
+                    muted: false,
+                    stamp: nowStamp
+                )
+            }
+
+            return ActivateMicRouteResult(
+                activeMicGlobalId: micGlobalId,
+                previousMicGlobalId: previous,
+                hostEnabled: true,
+                switchedMic: true,
+                clearedActiveMic: false
+            )
+        }
+
+        // Same active mic: flip target host receiver bit
+        let currentlyEnabled = resolveMicReceiveEnabled(
+            micReceivers: state.micReceivers,
+            hostId: trimmedHost
+        )
+        let nextEnabled = !currentlyEnabled
+        state.micReceiverStamps[trimmedHost] = nowStamp
+
+        if nextEnabled {
+            state.micReceivers[trimmedHost] = true
+            if var existing = state.micStates[micGlobalId] {
+                if !existing.muted && existing.volume == 0 {
+                    let restored = existing.preMuteVolume > 0 ? existing.preMuteVolume : micDefaultVolume
+                    existing.volume = restored
+                    existing.preMuteVolume = restored
+                    if nowStamp > existing.stamp {
+                        existing.stamp = nowStamp
+                    }
+                    state.micStates[micGlobalId] = existing
+                }
+            } else {
+                state.micStates[micGlobalId] = VolumeMuteState(
+                    volume: micDefaultVolume,
+                    preMuteVolume: micDefaultVolume,
+                    muted: false,
+                    stamp: nowStamp
+                )
+            }
+            return ActivateMicRouteResult(
+                activeMicGlobalId: micGlobalId,
+                previousMicGlobalId: previous,
+                hostEnabled: true,
+                switchedMic: false,
+                clearedActiveMic: false
+            )
+        } else {
+            state.micReceivers[trimmedHost] = false
+            let anyRemaining = state.micReceivers.values.contains(true)
+            if !anyRemaining {
+                state.activeMicGlobalId = nil
+                state.activeMicSelectionStamp = nowStamp
+                state.micReceivers = [:]
+                return ActivateMicRouteResult(
+                    activeMicGlobalId: nil,
+                    previousMicGlobalId: previous,
+                    hostEnabled: false,
+                    switchedMic: false,
+                    clearedActiveMic: true
+                )
+            }
+            return ActivateMicRouteResult(
+                activeMicGlobalId: micGlobalId,
+                previousMicGlobalId: previous,
+                hostEnabled: false,
+                switchedMic: false,
+                clearedActiveMic: false
+            )
+        }
+    }
+
+    /// 独立按 `micGlobalId` 修改任意麦克风预设音量，绝不修改 `activeMicGlobalId` 或 `micReceivers`。
+    @discardableResult
+    public static func setMicPresetVolume(
+        state: inout DistributedAudioMixerState,
+        micGlobalId: String,
+        volume: Int,
+        nowStamp: EntityVersionStamp
+    ) -> VolumeMuteState {
+        setVolume(
+            state: &state,
+            category: .mic,
+            entityId: micGlobalId,
+            volume: volume,
+            nowStamp: nowStamp
+        )
+    }
+
+    /// 独立按 `micGlobalId` 切换任意麦克风预设静音状态，绝不修改 `activeMicGlobalId` 或 `micReceivers`。
+    @discardableResult
+    public static func toggleMicPresetMute(
+        state: inout DistributedAudioMixerState,
+        micGlobalId: String,
+        nowStamp: EntityVersionStamp
+    ) -> VolumeMuteState {
+        toggleMute(
+            state: &state,
+            category: .mic,
+            entityId: micGlobalId,
+            nowStamp: nowStamp
         )
     }
 
@@ -501,7 +663,7 @@ public enum AudioMixerStateReducer {
 
         let fallback = category.defaultRecoveryVolume
         var current = readVolumeState(from: state, category: category, entityId: entityId)
-            ?? VolumeMuteState(volume: fallback, preMuteVolume: fallback, muted: true, stamp: .zero)
+            ?? VolumeMuteState(volume: fallback, preMuteVolume: fallback, muted: false, stamp: .zero)
 
         if current.muted {
             if current.volume == 0 {
@@ -1459,8 +1621,12 @@ public enum AudioBypassPolicy {
         defaultOutputEffectiveRoutedHosts: [String]? = nil,
         shouldActivateAec3: Bool = false,
         defaultOutputGainMode: OutputGainControlMode? = nil,
-        defaultOutputVolume: Int = 100
+        defaultOutputVolume: Int = 100,
+        isCalibrating: Bool = false
     ) -> Bool {
+        guard !isCalibrating else {
+            return false
+        }
         guard !shouldActivateAec3 else {
             return false
         }
@@ -2687,5 +2853,257 @@ struct PhysicalTopologyAudioTransferTracker: Equatable, Sendable {
             return nil
         }
         return transfer
+    }
+}
+
+// MARK: - 0x46 Diagnostic Stats Extended with Realtime Mic Level (Backward-Compatible Wire Contract)
+
+/// 向后兼容的 `0x46 AudioDiagnosticStats` 扩展载荷：
+/// 在保留原 7 个诊断字段的前提下附加可选 `activeMicLevelPermille: UInt16?`（`0...1000`），
+/// 既可由旧版对端按 `AudioDiagnosticStatsPacket` 无损解码，也可解码旧版无该字段的 `0x46` 或对端仅携带电平的轻量帧。
+public struct AudioDiagnosticStatsWithMicLevelPacket: Codable, Equatable, Sendable {
+    public let hostId: String
+    public let jitterMs: Double
+    public let packetLossPermille: Int
+    public let asrcRatioPpm: Double
+    public let ringLevelMs: Double
+    public let aecDelayMs: Int
+    public let aecErleDb: Double
+    public let activeMicLevelPermille: UInt16?
+
+    private enum CodingKeys: String, CodingKey {
+        case hostId
+        case jitterMs
+        case packetLossPermille
+        case asrcRatioPpm
+        case ringLevelMs
+        case aecDelayMs
+        case aecErleDb
+        case activeMicLevelPermille
+    }
+
+    public init(
+        hostId: String,
+        jitterMs: Double = 0.0,
+        packetLossPermille: Int = 0,
+        asrcRatioPpm: Double = 0.0,
+        ringLevelMs: Double = 0.0,
+        aecDelayMs: Int = 0,
+        aecErleDb: Double = 0.0,
+        activeMicLevelPermille: UInt16? = nil
+    ) {
+        self.hostId = hostId
+        self.jitterMs = jitterMs
+        self.packetLossPermille = packetLossPermille
+        self.asrcRatioPpm = asrcRatioPpm
+        self.ringLevelMs = ringLevelMs
+        self.aecDelayMs = aecDelayMs
+        self.aecErleDb = aecErleDb
+        self.activeMicLevelPermille = activeMicLevelPermille.map { min(1000, $0) }
+    }
+
+    public init(
+        base: AudioDiagnosticStatsPacket,
+        activeMicLevelPermille: UInt16? = nil
+    ) {
+        self.init(
+            hostId: base.hostId,
+            jitterMs: base.jitterMs,
+            packetLossPermille: base.packetLossPermille,
+            asrcRatioPpm: base.asrcRatioPpm,
+            ringLevelMs: base.ringLevelMs,
+            aecDelayMs: base.aecDelayMs,
+            aecErleDb: base.aecErleDb,
+            activeMicLevelPermille: activeMicLevelPermille
+        )
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? ""
+        self.jitterMs = try c.decodeIfPresent(Double.self, forKey: .jitterMs) ?? 0.0
+        self.packetLossPermille = try c.decodeIfPresent(Int.self, forKey: .packetLossPermille) ?? 0
+        self.asrcRatioPpm = try c.decodeIfPresent(Double.self, forKey: .asrcRatioPpm) ?? 0.0
+        self.ringLevelMs = try c.decodeIfPresent(Double.self, forKey: .ringLevelMs) ?? 0.0
+        self.aecDelayMs = try c.decodeIfPresent(Int.self, forKey: .aecDelayMs) ?? 0
+        self.aecErleDb = try c.decodeIfPresent(Double.self, forKey: .aecErleDb) ?? 0.0
+
+        if !c.contains(.activeMicLevelPermille)
+            || ((try? c.decodeNil(forKey: .activeMicLevelPermille)) == true) {
+            self.activeMicLevelPermille = nil
+        } else if let u16 = try? c.decode(UInt16.self, forKey: .activeMicLevelPermille) {
+            self.activeMicLevelPermille = min(1000, u16)
+        } else if let i64 = try? c.decode(Int64.self, forKey: .activeMicLevelPermille) {
+            self.activeMicLevelPermille = UInt16(max(0, min(1000, i64)))
+        } else if let dbl = try? c.decode(Double.self, forKey: .activeMicLevelPermille), dbl.isFinite {
+            self.activeMicLevelPermille = UInt16(max(0, min(1000, Int(dbl.rounded()))))
+        } else {
+            self.activeMicLevelPermille = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostId, forKey: .hostId)
+        try c.encode(jitterMs, forKey: .jitterMs)
+        try c.encode(packetLossPermille, forKey: .packetLossPermille)
+        try c.encode(asrcRatioPpm, forKey: .asrcRatioPpm)
+        try c.encode(ringLevelMs, forKey: .ringLevelMs)
+        try c.encode(aecDelayMs, forKey: .aecDelayMs)
+        try c.encode(aecErleDb, forKey: .aecErleDb)
+        try c.encodeIfPresent(activeMicLevelPermille, forKey: .activeMicLevelPermille)
+    }
+}
+
+// MARK: - Realtime Microphone Level Envelope, 0x46 Rate-Limited TX Gate & 25Hz UI Throttle
+
+/// 无锁麦克风实时收音电平包络计算器（纯值类型，供 10ms 采集/解码回调与单测共用）：
+/// - 每 10ms 单声道帧 RMS `r`：`r < 0.002 => g = 0`，否则 `g = clamp((20*log10(r) + 48.0)/45.0, 0, 1)`；
+/// - 上升时间常数 30ms（`alphaAtk = 1 - exp(-10/30) ≈ 0.2835`）；
+/// - 回落时间常数 180ms（`alphaRel = 1 - exp(-10/180) ≈ 0.0540`）。
+public struct MicLevelEnvelope: Equatable, Sendable {
+    public static let noiseGateRms: Float = 0.002
+    public static let attackAlpha: Float = Float(1.0 - exp(-10.0 / 30.0))
+    public static let releaseAlpha: Float = Float(1.0 - exp(-10.0 / 180.0))
+
+    public private(set) var level: Float
+
+    public var permille: UInt16 {
+        UInt16(max(0, min(1000, Int((level * 1000.0).rounded()))))
+    }
+
+    public init(initialLevel: Float = 0.0) {
+        self.level = max(0.0, min(1.0, initialLevel.isFinite ? initialLevel : 0.0))
+    }
+
+    public static func targetGain(fromRms rms: Float) -> Float {
+        guard rms.isFinite, rms >= noiseGateRms else { return 0.0 }
+        let db = 20.0 * log10(Double(rms))
+        let normalized = (db + 48.0) / 45.0
+        return Float(max(0.0, min(1.0, normalized)))
+    }
+
+    public static func computeRms(monoSamples: UnsafePointer<Float>, frameCount: Int) -> Float {
+        guard frameCount > 0 else { return 0.0 }
+        var sumSq: Double = 0.0
+        for i in 0..<frameCount {
+            let s = Double(monoSamples[i])
+            sumSq += s * s
+        }
+        return Float(sqrt(sumSq / Double(frameCount)))
+    }
+
+    @discardableResult
+    public mutating func update(monoSamples: UnsafePointer<Float>, frameCount: Int) -> Float {
+        let rms = Self.computeRms(monoSamples: monoSamples, frameCount: frameCount)
+        return update(rms: rms)
+    }
+
+    @discardableResult
+    public mutating func update(monoSamples: [Float]) -> Float {
+        guard !monoSamples.isEmpty else {
+            return update(rms: 0.0)
+        }
+        return monoSamples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return update(rms: 0.0) }
+            return update(monoSamples: base, frameCount: buf.count)
+        }
+    }
+
+    @discardableResult
+    public mutating func update(rms: Float) -> Float {
+        let g = Self.targetGain(fromRms: rms)
+        let alpha = (g > level) ? Self.attackAlpha : Self.releaseAlpha
+        var next = level + alpha * (g - level)
+        if g == 0.0 && next < 1e-4 {
+            next = 0.0
+        }
+        level = max(0.0, min(1.0, next))
+        return level
+    }
+
+    public mutating func reset() {
+        level = 0.0
+    }
+}
+
+/// 跨设备 `0x46` `activeMicLevelPermille` 发送节流门控：
+/// - 仅当本机物理麦正在采集、未静音且 `abs(cur - last) >= 15` 时以 `<= 15Hz`（最小间隔 `65ms`）放行；
+/// - 静音或停采时补发 1 帧 `0` 后彻底停发（空闲 `0 Hz`）。
+public struct AudioMicLevelTxGate: Equatable, Sendable {
+    public static let minIntervalSeconds: TimeInterval = 0.065
+    public static let minDeltaPermille: Int = 15
+
+    public private(set) var lastSentPermille: UInt16 = 0
+    public private(set) var lastSentUptime: TimeInterval = 0.0
+    public private(set) var hasSentActiveNonZero: Bool = false
+
+    public init() {}
+
+    public mutating func evaluate(
+        isCapturingAndUnmuted: Bool,
+        currentPermille: UInt16,
+        nowUptime: TimeInterval
+    ) -> UInt16? {
+        let clamped = min(1000, currentPermille)
+        if !isCapturingAndUnmuted {
+            guard hasSentActiveNonZero || lastSentPermille != 0 else {
+                return nil
+            }
+            lastSentPermille = 0
+            lastSentUptime = nowUptime
+            hasSentActiveNonZero = false
+            return 0
+        }
+
+        let delta = abs(Int(clamped) - Int(lastSentPermille))
+        let isZeroEdge = (clamped == 0 && lastSentPermille != 0)
+        guard delta >= Self.minDeltaPermille || isZeroEdge else {
+            return nil
+        }
+        if lastSentUptime > 0.0 && (nowUptime - lastSentUptime) < Self.minIntervalSeconds {
+            return nil
+        }
+        lastSentPermille = clamped
+        lastSentUptime = nowUptime
+        if clamped > 0 {
+            hasSentActiveNonZero = true
+        }
+        return clamped
+    }
+
+    public mutating func reset() {
+        lastSentPermille = 0
+        lastSentUptime = 0.0
+        hasSentActiveNonZero = false
+    }
+}
+
+/// GPUI 25Hz 轻量电平投影节流判定器：
+/// 仅当 `abs(curPermille - lastUiPermille) >= 8` 或归零边沿（`curPermille == 0 && lastUiPermille != 0`）时通知 UI 刷新。
+public struct AudioMicLevelUiThrottle: Equatable, Sendable {
+    public static let minDeltaPermille: Int = 8
+
+    public private(set) var lastUiPermille: UInt16 = 0
+
+    public init() {}
+
+    public mutating func shouldNotify(currentPermille: UInt16) -> Bool {
+        let clamped = min(1000, currentPermille)
+        if clamped == 0 && lastUiPermille != 0 {
+            lastUiPermille = 0
+            return true
+        }
+        if abs(Int(clamped) - Int(lastUiPermille)) >= Self.minDeltaPermille {
+            lastUiPermille = clamped
+            return true
+        }
+        return false
+    }
+
+    public mutating func reset() -> Bool {
+        guard lastUiPermille != 0 else { return false }
+        lastUiPermille = 0
+        return true
     }
 }

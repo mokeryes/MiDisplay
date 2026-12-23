@@ -120,13 +120,13 @@ namespace AudioMixer
             || kind == AudioEndpointKind::DisplaySpeaker;
     }
 
-    // 统一收音接收开关默认值：缺失键一律返回 true，避免多处默认值分裂导致虚拟麦未启动
+    // 统一收音接收开关默认值：缺失键一律返回 false（显式点击麦 + 才开启收音，防止空载误开麦/拉起 HFP）
     inline bool ResolveMicReceiveEnabled(
         std::map<std::string, bool> const& micReceivers,
         std::string const& hostId)
     {
         auto const it = micReceivers.find(hostId);
-        return (it != micReceivers.end()) ? it->second : true;
+        return (it != micReceivers.end()) ? it->second : false;
     }
 
     // 固定物理归属分组排序：发声设备种类固定优先级（完全不依赖 muted/volume/isActive）
@@ -337,6 +337,8 @@ namespace AudioMixer
         bool operator>=(EntityVersionStamp const& rhs) const noexcept { return !(*this < rhs); }
     };
 
+    using LamportStamp = EntityVersionStamp;
+
     struct VolumeMuteState
     {
         int volume{ 50 };
@@ -373,6 +375,8 @@ namespace AudioMixer
 
         bool operator==(DistributedAudioMixerState const&) const = default;
     };
+
+    using MixerState = DistributedAudioMixerState;
 
     // 规范化单台输出设备接入的主机 ID 列表：去首尾空白、过滤空串、去重、ASCII 升序
     inline std::vector<std::string> NormalizeRoutedHostIds(std::vector<std::string> const& rawHostIds)
@@ -764,13 +768,13 @@ namespace AudioMixer
         return d;
     }
 
-    // 在无 Level-3 虚拟声卡隔离时，对 ComputeWindowsDefaultOutputPolicy 结果叠加 Rust 同步组策略修正：
-    // 1) 硬不变量：只要 needLoopback == true（PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE），
-    //    严禁将 shouldSuppressNonSelfDefaultSessions 设为 true（否则静音非本进程会话会直接切断 Loopback 采集源！）；
-    // 2) 当默认输出同时播放本机音频且无 Level-3 虚拟声卡隔离时，保持 defaultSlotUsesLocalLoopback = false
-    //    与 shouldSuppressNonSelfDefaultSessions = false（本机应用直接发声到默认扬声器，Loopback 干净采集供多屏/远端/AEC，
-    //    无自断静音、无双倍回声）；
-    // 3) needDefaultRenderSlot 仅在默认输出需混入远端音源时开启，杜绝空建默认槽位重复播本机音。
+    // 对 ComputeWindowsDefaultOutputPolicy 结果叠加 Rust 同步组与 Level-3 虚拟汇流接管策略：
+    // 1) 硬不变量：只要 needLoopback == true，严禁将 shouldSuppressNonSelfDefaultSessions 设为 true；
+    // 2) 当 hasVirtualSilentSink == true（Level-3 虚拟汇流接管已就绪）且 rustLocalSyncTakeover == true 且默认输出路由本机时：
+    //    系统默认播放已切往虚拟汇流设备并对其做 Render Loopback 采集，原物理默认扬声器走
+    //    defaultSlotUsesLocalLoopback = true, needDefaultRenderSlot = true, shouldSilenceDefault = false，
+    //    与其它物理输出一并经 LocalSyncDelayLine 对齐统一 D_group；
+    // 3) 无 Level-3 虚拟汇流设备时保持 defaultSlotUsesLocalLoopback = false 安全直出，绝不空建默认槽位重复播本机音。
     inline WindowsDefaultOutputRoutingDecision ResolveWindowsDefaultOutputPolicyWithRustTakeover(
         bool bypass,
         bool defaultOutputRoutedLocal,
@@ -780,7 +784,8 @@ namespace AudioMixer
         bool localHostMuted,
         bool wantAec,
         bool defaultIsLoudspeaker,
-        bool rustLocalSyncTakeover) noexcept
+        bool rustLocalSyncTakeover,
+        bool hasVirtualSilentSink = false) noexcept
     {
         auto d = ComputeWindowsDefaultOutputPolicy(
             bypass,
@@ -794,11 +799,24 @@ namespace AudioMixer
 
         if (rustLocalSyncTakeover)
         {
-            d.defaultSlotUsesLocalLoopback = false;
-            d.needDefaultRenderSlot = !bypass && defaultOutputHasActiveRemote;
-            d.shouldSilenceDefault = false;
-            d.armLoopbackProbe = false;
-            d.shouldSuppressNonSelfDefaultSessions = false;
+            if (hasVirtualSilentSink && !bypass && defaultOutputRoutedLocal && !localHostMuted)
+            {
+                d.defaultSlotUsesLocalLoopback = true;
+                d.needDefaultRenderSlot = true;
+                d.needLocalAecRefFromDefault = false;
+                d.needLoopback = true;
+                d.shouldSilenceDefault = false;
+                d.armLoopbackProbe = false;
+                d.shouldSuppressNonSelfDefaultSessions = false;
+            }
+            else
+            {
+                d.defaultSlotUsesLocalLoopback = false;
+                d.needDefaultRenderSlot = !bypass && defaultOutputHasActiveRemote;
+                d.shouldSilenceDefault = false;
+                d.armLoopbackProbe = false;
+                d.shouldSuppressNonSelfDefaultSessions = false;
+            }
         }
 
         if (d.needLoopback)
@@ -806,6 +824,227 @@ namespace AudioMixer
             d.shouldSuppressNonSelfDefaultSessions = false;
         }
         return d;
+    }
+
+    // =========================================================================
+    // 3.6 虚拟声卡职责隔离（虚拟麦桥接 vs Level-3 虚拟汇流防串音回环，跨平台可单测）
+    // =========================================================================
+
+    struct VirtualRenderEndpointCandidate
+    {
+        std::string platformUid;
+        std::string friendlyName;
+        std::string containerId;      // 原始或规范化 ContainerID GUID（主键去重）
+        std::string driverInstanceId; // 可选驱动实例 ID（无 ContainerID 时的兜底去重键）
+        int virtualMicPriority{ 0 };  // >0 表示可作为虚拟麦桥接（越小越优先），0 表示不可用
+        int level3BusPriority{ 0 };   // >0 表示可作为 Level-3 虚拟汇流（越小越优先），0 表示不可用
+
+        bool operator==(VirtualRenderEndpointCandidate const&) const = default;
+    };
+
+    struct VirtualAudioRoleAllocation
+    {
+        std::string virtualMicRenderUid;
+        std::string virtualMicName;
+        std::string level3BusRenderUid;
+        std::string level3BusName;
+        size_t distinctVirtualDeviceCount{ 0u };
+        bool level3UnavailableHint{ false };
+
+        bool operator==(VirtualAudioRoleAllocation const&) const = default;
+    };
+
+    // 前向声明：规范化 UTF-8 ContainerID GUID（定义于下方 §3.7）
+    inline std::string NormalizeContainerIdUtf8(std::string_view raw);
+
+    inline VirtualAudioRoleAllocation AllocateVirtualAudioRoles(
+        std::vector<VirtualRenderEndpointCandidate> const& candidates,
+        bool needVirtualMicRender,
+        bool wantLevel3Bus = true)
+    {
+        VirtualAudioRoleAllocation out{};
+        if (candidates.empty())
+        {
+            out.level3UnavailableHint = wantLevel3Bus;
+            return out;
+        }
+
+        auto toLowerAscii = [](std::string_view input) {
+            std::string res;
+            res.reserve(input.size());
+            for (unsigned char ch : input)
+            {
+                res.push_back((ch >= 'A' && ch <= 'Z')
+                    ? static_cast<char>(ch - 'A' + 'a')
+                    : static_cast<char>(ch));
+            }
+            return res;
+        };
+
+        auto makeDedupKey = [&](VirtualRenderEndpointCandidate const& c) -> std::string {
+            std::string const normCid = NormalizeContainerIdUtf8(c.containerId);
+            if (!normCid.empty())
+            {
+                return "cid:" + normCid;
+            }
+            std::string const normDrv = toLowerAscii(c.driverInstanceId);
+            if (!normDrv.empty())
+            {
+                return "drv:" + normDrv;
+            }
+            return "uid:" + c.platformUid;
+        };
+
+        // 按驱动实例 / containerId 去重，每张独立虚拟声卡保留各自在虚拟麦与 Level-3 汇流上最优端点
+        struct CardEntry
+        {
+            std::string dedupKey;
+            VirtualRenderEndpointCandidate bestMic{};
+            bool hasMic{ false };
+            VirtualRenderEndpointCandidate bestBus{};
+            bool hasBus{ false };
+        };
+
+        std::map<std::string, CardEntry> cardsByKey;
+        for (auto const& c : candidates)
+        {
+            if (c.platformUid.empty()) continue;
+            if (c.virtualMicPriority <= 0 && c.level3BusPriority <= 0) continue;
+
+            std::string const key = makeDedupKey(c);
+            auto& card = cardsByKey[key];
+            if (card.dedupKey.empty())
+            {
+                card.dedupKey = key;
+            }
+            if (c.virtualMicPriority > 0)
+            {
+                if (!card.hasMic
+                    || c.virtualMicPriority < card.bestMic.virtualMicPriority
+                    || (c.virtualMicPriority == card.bestMic.virtualMicPriority
+                        && c.platformUid < card.bestMic.platformUid))
+                {
+                    card.bestMic = c;
+                    card.hasMic = true;
+                }
+            }
+            if (c.level3BusPriority > 0)
+            {
+                if (!card.hasBus
+                    || c.level3BusPriority < card.bestBus.level3BusPriority
+                    || (c.level3BusPriority == card.bestBus.level3BusPriority
+                        && c.platformUid < card.bestBus.platformUid))
+                {
+                    card.bestBus = c;
+                    card.hasBus = true;
+                }
+            }
+        }
+
+        std::vector<CardEntry const*> cards;
+        cards.reserve(cardsByKey.size());
+        for (auto const& [k, card] : cardsByKey)
+        {
+            (void)k;
+            cards.push_back(&card);
+        }
+        out.distinctVirtualDeviceCount = cards.size();
+        if (cards.empty())
+        {
+            out.level3UnavailableHint = wantLevel3Bus;
+            return out;
+        }
+
+        // 优先尝试为虚拟麦与 Level-3 汇流寻找两张互不冲突的独立虚拟声卡
+        CardEntry const* bestPairMic = nullptr;
+        CardEntry const* bestPairBus = nullptr;
+        for (auto const* micCard : cards)
+        {
+            if (!micCard->hasMic) continue;
+            for (auto const* busCard : cards)
+            {
+                if (!busCard->hasBus || busCard->dedupKey == micCard->dedupKey) continue;
+                if (bestPairMic == nullptr
+                    || micCard->bestMic.virtualMicPriority < bestPairMic->bestMic.virtualMicPriority
+                    || (micCard->bestMic.virtualMicPriority == bestPairMic->bestMic.virtualMicPriority
+                        && busCard->bestBus.level3BusPriority < bestPairBus->bestBus.level3BusPriority)
+                    || (micCard->bestMic.virtualMicPriority == bestPairMic->bestMic.virtualMicPriority
+                        && busCard->bestBus.level3BusPriority == bestPairBus->bestBus.level3BusPriority
+                        && micCard->bestMic.platformUid < bestPairMic->bestMic.platformUid))
+                {
+                    bestPairMic = micCard;
+                    bestPairBus = busCard;
+                }
+            }
+        }
+
+        if (bestPairMic != nullptr && bestPairBus != nullptr)
+        {
+            out.virtualMicRenderUid = bestPairMic->bestMic.platformUid;
+            out.virtualMicName = bestPairMic->bestMic.friendlyName;
+            out.level3BusRenderUid = bestPairBus->bestBus.platformUid;
+            out.level3BusName = bestPairBus->bestBus.friendlyName;
+            out.level3UnavailableHint = false;
+            return out;
+        }
+
+        // 无法构成互不冲突的双卡对（例如仅安装 1 张虚拟声卡，或仅存在只支持单一角色的卡）
+        CardEntry const* bestSingleMic = nullptr;
+        CardEntry const* bestSingleBus = nullptr;
+        for (auto const* card : cards)
+        {
+            if (card->hasMic)
+            {
+                if (bestSingleMic == nullptr
+                    || card->bestMic.virtualMicPriority < bestSingleMic->bestMic.virtualMicPriority
+                    || (card->bestMic.virtualMicPriority == bestSingleMic->bestMic.virtualMicPriority
+                        && card->bestMic.platformUid < bestSingleMic->bestMic.platformUid))
+                {
+                    bestSingleMic = card;
+                }
+            }
+            if (card->hasBus)
+            {
+                if (bestSingleBus == nullptr
+                    || card->bestBus.level3BusPriority < bestSingleBus->bestBus.level3BusPriority
+                    || (card->bestBus.level3BusPriority == bestSingleBus->bestBus.level3BusPriority
+                        && card->bestBus.platformUid < bestSingleBus->bestBus.platformUid))
+                {
+                    bestSingleBus = card;
+                }
+            }
+        }
+
+        if (bestSingleMic != nullptr)
+        {
+            out.virtualMicRenderUid = bestSingleMic->bestMic.platformUid;
+            out.virtualMicName = bestSingleMic->bestMic.friendlyName;
+        }
+
+        if (bestSingleBus != nullptr)
+        {
+            bool const collidesWithMic = (bestSingleMic != nullptr)
+                && (bestSingleBus->dedupKey == bestSingleMic->dedupKey);
+            if (!collidesWithMic || !needVirtualMicRender)
+            {
+                out.level3BusRenderUid = bestSingleBus->bestBus.platformUid;
+                out.level3BusName = bestSingleBus->bestBus.friendlyName;
+                out.level3UnavailableHint = false;
+            }
+            else
+            {
+                // 单虚拟声卡且虚拟麦正在使用：虚拟麦优先，严禁同卡充当系统默认总线（防串音自激回环）
+                out.level3BusRenderUid.clear();
+                out.level3BusName.clear();
+                out.level3UnavailableHint = wantLevel3Bus;
+            }
+        }
+        else
+        {
+            out.level3UnavailableHint = wantLevel3Bus;
+        }
+
+        return out;
     }
 
     // 计算 Windows 系统默认渲染端点的 OS 硬件音量目标值（防 localHostVol² 二次衰减）：
@@ -1013,13 +1252,32 @@ namespace AudioMixer
         return matchesExeBasename(L"midisplay.exe") || matchesExeBasename(L"monitorswitch.exe");
     }
 
-    // RC-4: 物理麦克风 OS 硬件静音策略与防双重衰减软件增益（纯 C++20 可单测）
+    // RC-4 / M5-1.2: 彻底废除对物理麦克风写 OS 级硬件静音（统一返回 false，闭麦仅走纯软件零帧门控）
     inline constexpr bool ComputeMicHardwareMutePolicy(
-        bool micMuted,
-        bool localReceivesMic,
-        bool remoteWantsActiveMic) noexcept
+        bool /*micMuted*/,
+        bool /*localReceivesMic*/,
+        bool /*remoteWantsActiveMic*/) noexcept
     {
-        return micMuted || (!localReceivesMic && !remoteWantsActiveMic);
+        return false;
+    }
+
+    inline constexpr float kMaxSupportedMicHwVolumeStepDb = 3.5f;
+
+    // 校验物理麦克风 IAudioEndpointVolume::GetVolumeRange 步进粒度：
+    // 失败、非法区间或步进粗于 3.5 dB（如 BT HFP 16 级 AT+VGM）一律禁用硬件写音量，全走纯软件浮点增益
+    inline bool IsMicHardwareVolumeRangeUsable(
+        bool getRangeOk,
+        float minDb,
+        float maxDb,
+        float stepDb) noexcept
+    {
+        return getRangeOk
+            && std::isfinite(minDb)
+            && std::isfinite(maxDb)
+            && std::isfinite(stepDb)
+            && (maxDb > minDb)
+            && (stepDb > 0.0f)
+            && (stepDb <= kMaxSupportedMicHwVolumeStepDb);
     }
 
     inline constexpr float ComputeMicSoftwareCaptureGain(
@@ -1037,6 +1295,765 @@ namespace AudioMixer
         }
         int const clamped = (micVolume0To100 < 0) ? 0 : ((micVolume0To100 > 100) ? 100 : micVolume0To100);
         return static_cast<float>(clamped) / 100.0f;
+    }
+
+    // =========================================================================
+    // 3.6.5 蓝牙耳机 A2DP/HFP 编组、开麦断连抑制与透明故障转移状态机（M5-1.5，跨平台可单测）
+    // =========================================================================
+
+    inline bool ContainsAsciiCaseInsensitive(std::string_view haystack, std::string_view needle) noexcept
+    {
+        if (needle.empty())
+        {
+            return true;
+        }
+        if (haystack.size() < needle.size())
+        {
+            return false;
+        }
+        auto const toLowerAscii = [](unsigned char ch) noexcept -> unsigned char {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch - 'A' + 'a') : ch;
+        };
+        size_t const maxStart = haystack.size() - needle.size();
+        for (size_t i = 0u; i <= maxStart; ++i)
+        {
+            bool matched = true;
+            for (size_t j = 0u; j < needle.size(); ++j)
+            {
+                if (toLowerAscii(static_cast<unsigned char>(haystack[i + j]))
+                    != toLowerAscii(static_cast<unsigned char>(needle[j])))
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool IsBluetoothHandsFreeName(std::string_view friendlyName) noexcept
+    {
+        static constexpr std::array<std::string_view, 7> kHfpKeywords = {
+            "hands-free ag audio",
+            "hands-free",
+            "ag audio",
+            "bthhfenum",
+            "hfp",
+            "headset earphone",
+            "headset microphone"
+        };
+        for (std::string_view kw : kHfpKeywords)
+        {
+            if (ContainsAsciiCaseInsensitive(friendlyName, kw))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool IsBluetoothAudioEndpointName(std::string_view friendlyName) noexcept
+    {
+        if (IsBluetoothHandsFreeName(friendlyName))
+        {
+            return true;
+        }
+        // 注意：严禁将裸 "stereo" 列为蓝牙关键词，避免有线/USB/HDMI/Stereo Mix 被误判为蓝牙 A2DP 并强加 120ms 延迟下限；
+        // 未知品牌 "Foo Stereo" 可在 BluetoothHeadsetGroupTable Pass 1 中通过同机 "Foo Hands-Free AG Audio" 的底名关联编组。
+        static constexpr std::array<std::string_view, 13> kBtKeywords = {
+            "bluetooth",
+            "airpods",
+            "bth ",
+            "le audio",
+            "a2dp",
+            "wh-",
+            "wf-",
+            "earbuds",
+            "buds",
+            "beats",
+            "bose qc",
+            "freebuds",
+            "galaxy buds"
+        };
+        for (std::string_view kw : kBtKeywords)
+        {
+            if (ContainsAsciiCaseInsensitive(friendlyName, kw))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 剥离 Windows 端点前缀（Headphones/Headset/...）及 "Hands-Free AG Audio" / "Hands-Free" / "Stereo" 等后缀，
+    // 产出规范化蓝牙设备底名作为无 ContainerID 时的编组兜底键
+    inline std::string NormalizeBluetoothHeadsetBaseName(std::string_view friendlyName)
+    {
+        std::string s;
+        s.reserve(friendlyName.size());
+        for (unsigned char ch : friendlyName)
+        {
+            s.push_back((ch >= 'A' && ch <= 'Z')
+                ? static_cast<char>(ch - 'A' + 'a')
+                : static_cast<char>(ch));
+        }
+
+        auto trimWhitespace = [](std::string& str) {
+            auto isWs = [](unsigned char ch) noexcept {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+            };
+            size_t b = 0u;
+            size_t e = str.size();
+            while (b < e && isWs(static_cast<unsigned char>(str[b]))) ++b;
+            while (e > b && isWs(static_cast<unsigned char>(str[e - 1u]))) --e;
+            str = str.substr(b, e - b);
+        };
+
+        auto trimEdges = [](std::string& str) {
+            auto isEdge = [](unsigned char ch) noexcept {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+                    || ch == '-' || ch == '_' || ch == '(' || ch == ')';
+            };
+            size_t b = 0u;
+            size_t e = str.size();
+            while (b < e && isEdge(static_cast<unsigned char>(str[b]))) ++b;
+            while (e > b && isEdge(static_cast<unsigned char>(str[e - 1u]))) --e;
+            str = str.substr(b, e - b);
+        };
+
+        trimWhitespace(s);
+
+        // 剥离常见 Windows 端点包装前缀，如 "headphones (airpods pro stereo)" -> "airpods pro stereo"
+        static constexpr std::array<std::string_view, 12> kOuterPrefixes = {
+            "headset microphone",
+            "headset earphone",
+            "headphones",
+            "headset",
+            "microphone",
+            "speakers",
+            "\xe5\xa4\xb4\xe6\x88\xb4\xe5\xbc\x8f\xe8\x80\xb3\xe6\x9c\xba\xe9\xba\xa6\xe5\x85\x8b\xe9\xa3\x8e", // 头戴式耳机麦克风
+            "\xe5\xa4\xb4\xe6\x88\xb4\xe5\xbc\x8f\xe8\x80\xb3\xe6\x9c\xba",                                     // 头戴式耳机
+            "\xe8\x80\xb3\xe6\x9c\xba",                                                                         // 耳机
+            "\xe8\x80\xb3\xe9\xba\xa6",                                                                         // 耳麦
+            "\xe9\xba\xa6\xe5\x85\x8b\xe9\xa3\x8e",                                                             // 麦克风
+            "\xe6\x89\xac\xe5\xa3\xb0\xe5\x99\xa8"                                                              // 扬声器
+        };
+        size_t const openParen = s.find('(');
+        if (openParen != std::string::npos && !s.empty() && s.back() == ')')
+        {
+            std::string prefix = s.substr(0u, openParen);
+            trimWhitespace(prefix);
+            for (std::string_view known : kOuterPrefixes)
+            {
+                if (prefix == known)
+                {
+                    s = s.substr(openParen + 1u, s.size() - openParen - 2u);
+                    break;
+                }
+            }
+        }
+
+        // 剥离蓝牙 Profile 标签（从长到短依次剔除）
+        static constexpr std::array<std::string_view, 8> kProfileTags = {
+            "hands-free ag audio",
+            "hands-free audio",
+            "hands-free",
+            "ag audio",
+            "le audio",
+            "stereo",
+            "a2dp",
+            "hfp"
+        };
+        for (std::string_view tag : kProfileTags)
+        {
+            size_t pos = 0u;
+            while ((pos = s.find(tag, pos)) != std::string::npos)
+            {
+                bool const leftBoundary = (pos == 0u)
+                    || s[pos - 1u] == ' ' || s[pos - 1u] == '-' || s[pos - 1u] == '_'
+                    || s[pos - 1u] == '(' || s[pos - 1u] == ')';
+                size_t const endPos = pos + tag.size();
+                bool const rightBoundary = (endPos == s.size())
+                    || s[endPos] == ' ' || s[endPos] == '-' || s[endPos] == '_'
+                    || s[endPos] == '(' || s[endPos] == ')';
+                if (leftBoundary && rightBoundary)
+                {
+                    s.erase(pos, tag.size());
+                }
+                else
+                {
+                    pos += tag.size();
+                }
+            }
+        }
+
+        // 清理残留空括号与多余空白
+        for (;;)
+        {
+            size_t const emptyParen = s.find("()");
+            if (emptyParen == std::string::npos) break;
+            s.erase(emptyParen, 2u);
+        }
+        trimEdges(s);
+
+        std::string collapsed;
+        collapsed.reserve(s.size());
+        bool prevSpace = false;
+        for (char ch : s)
+        {
+            if (ch == ' ' || ch == '\t')
+            {
+                if (!prevSpace)
+                {
+                    collapsed.push_back(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                collapsed.push_back(ch);
+                prevSpace = false;
+            }
+        }
+        trimEdges(collapsed);
+        return collapsed;
+    }
+
+    struct BluetoothHeadsetEndpointInfo
+    {
+        std::string platformUid;
+        std::string friendlyName;
+        std::string containerId;
+        bool isInput{ false };
+        bool isOnline{ true };
+        AudioEndpointKind kind{ AudioEndpointKind::Headphones };
+    };
+
+    struct BluetoothHeadsetGroup
+    {
+        std::string groupKey;
+        std::string containerId;
+        std::string normalizedName;
+        std::string a2dpRenderUid;
+        std::string hfpRenderUid;
+        std::string hfpCaptureUid;
+        bool a2dpRenderOnline{ false };
+        bool hfpRenderOnline{ false };
+        bool hfpCaptureOnline{ false };
+        bool hfpCaptureActive{ false };
+        uint64_t guardWindowUntilMs{ 0u };
+        bool usingHfpRenderFallback{ false };
+        uint64_t nextA2dpRecheckAtMs{ 0u };
+        uint32_t a2dpRecheckAttempt{ 0u };
+        uint64_t lastSeenMs{ 0u };
+    };
+
+    struct BluetoothHeadsetRenderTarget
+    {
+        std::string logicalUid;
+        std::string effectiveWasapiUid;
+        bool isHfpFallback{ false };
+        bool switchedBackToA2dp{ false };
+
+        bool operator==(BluetoothHeadsetRenderTarget const&) const = default;
+    };
+
+    class BluetoothHeadsetGroupTable
+    {
+    public:
+        static constexpr uint64_t kHfpGuardWindowMs = 3000u;
+        static constexpr uint64_t kA2dpRecheckMinMs = 400u;
+        static constexpr uint64_t kA2dpRecheckMaxMs = 1500u;
+        static constexpr uint64_t kStaleGroupPruneMs = 60000u;
+
+        void Clear()
+        {
+            m_groups.clear();
+        }
+
+        size_t GroupCount() const noexcept
+        {
+            return m_groups.size();
+        }
+
+        std::vector<BluetoothHeadsetGroup> const& Groups() const noexcept
+        {
+            return m_groups;
+        }
+
+        void UpdateCatalog(std::vector<BluetoothHeadsetEndpointInfo> const& endpoints, uint64_t nowMs)
+        {
+            // 先标记既有组的在线位为 false（保留 UID 与运行态，防止 A2DP 瞬断时丢失同组映射）
+            for (auto& g : m_groups)
+            {
+                g.a2dpRenderOnline = false;
+                g.hfpRenderOnline = false;
+                g.hfpCaptureOnline = false;
+            }
+
+            // Pass 1：识别包含任意蓝牙/HFP 特征端点的 ContainerID 及规范化蓝牙底名
+            // （使无 ContainerID 的未知品牌 "Foo Stereo" 可通过同机 "Foo Hands-Free AG Audio" 关联编组，
+            //  同时彻底避免独立有线/USB/HDMI "Stereo" 设备被误判为蓝牙）
+            std::unordered_set<std::string> btContainerIds;
+            std::unordered_set<std::string> btNormalizedNames;
+            for (auto const& ep : endpoints)
+            {
+                if (ep.platformUid.empty() || !ep.isOnline) continue;
+                if (!IsBluetoothAudioEndpointName(ep.friendlyName)) continue;
+                std::string const cid = NormalizeContainerIdUtf8(ep.containerId);
+                if (!cid.empty())
+                {
+                    btContainerIds.insert(cid);
+                }
+                std::string const norm = NormalizeBluetoothHeadsetBaseName(ep.friendlyName);
+                if (!norm.empty())
+                {
+                    btNormalizedNames.insert(norm);
+                }
+            }
+
+            // Pass 2：编组归属（ContainerID 为主键，规范化蓝牙设备名为兜底）
+            for (auto const& ep : endpoints)
+            {
+                if (ep.platformUid.empty() || !ep.isOnline) continue;
+                std::string const cid = NormalizeContainerIdUtf8(ep.containerId);
+                std::string const normName = NormalizeBluetoothHeadsetBaseName(ep.friendlyName);
+                bool const isBtByCid = !cid.empty() && btContainerIds.contains(cid);
+                bool const isBtByName = IsBluetoothAudioEndpointName(ep.friendlyName);
+                bool const isBtByPeerNormName = !normName.empty() && btNormalizedNames.contains(normName);
+                if (!isBtByCid && !isBtByName && !isBtByPeerNormName)
+                {
+                    continue;
+                }
+
+                BluetoothHeadsetGroup* grp = FindGroupByUidMutable(ep.platformUid);
+                if (!grp && !cid.empty())
+                {
+                    for (auto& g : m_groups)
+                    {
+                        if (!g.containerId.empty() && g.containerId == cid)
+                        {
+                            grp = &g;
+                            break;
+                        }
+                    }
+                }
+                if (!grp && !normName.empty())
+                {
+                    for (auto& g : m_groups)
+                    {
+                        if (!g.normalizedName.empty() && g.normalizedName == normName)
+                        {
+                            // 若双方均有非空且不等的 ContainerID，则不属于同一副耳机
+                            if (!cid.empty() && !g.containerId.empty() && cid != g.containerId)
+                            {
+                                continue;
+                            }
+                            grp = &g;
+                            break;
+                        }
+                    }
+                }
+                if (!grp)
+                {
+                    BluetoothHeadsetGroup created{};
+                    created.groupKey = !cid.empty() ? ("cid:" + cid) : ("btname:" + normName);
+                    created.containerId = cid;
+                    created.normalizedName = normName;
+                    m_groups.push_back(std::move(created));
+                    grp = &m_groups.back();
+                }
+
+                if (grp->containerId.empty() && !cid.empty())
+                {
+                    grp->containerId = cid;
+                    grp->groupKey = "cid:" + cid;
+                }
+                if (grp->normalizedName.empty() && !normName.empty())
+                {
+                    grp->normalizedName = normName;
+                }
+                grp->lastSeenMs = nowMs;
+
+                if (ep.isInput)
+                {
+                    grp->hfpCaptureUid = ep.platformUid;
+                    grp->hfpCaptureOnline = true;
+                }
+                else if (IsBluetoothHandsFreeName(ep.friendlyName))
+                {
+                    grp->hfpRenderUid = ep.platformUid;
+                    grp->hfpRenderOnline = true;
+                }
+                else
+                {
+                    grp->a2dpRenderUid = ep.platformUid;
+                    grp->a2dpRenderOnline = true;
+                }
+            }
+
+            // 清理全部端点离线且已过保护窗的陈旧组
+            m_groups.erase(
+                std::remove_if(m_groups.begin(), m_groups.end(), [nowMs](BluetoothHeadsetGroup const& g) {
+                    bool const anyOnline = g.a2dpRenderOnline || g.hfpRenderOnline || g.hfpCaptureOnline;
+                    if (anyOnline || g.hfpCaptureActive || nowMs <= g.guardWindowUntilMs)
+                    {
+                        return false;
+                    }
+                    return nowMs > g.lastSeenMs && (nowMs - g.lastSeenMs) >= kStaleGroupPruneMs;
+                }),
+                m_groups.end());
+        }
+
+        void NotifyMicCaptureStarted(std::string const& captureUid, uint64_t nowMs)
+        {
+            if (captureUid.empty()) return;
+            for (auto& g : m_groups)
+            {
+                if (g.hfpCaptureUid == captureUid)
+                {
+                    g.hfpCaptureActive = true;
+                    g.guardWindowUntilMs = (std::max)(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
+                    g.nextA2dpRecheckAtMs = 0u;
+                    g.a2dpRecheckAttempt = 0u;
+                    break;
+                }
+            }
+        }
+
+        void NotifyMicCaptureStopped(std::string const& captureUid, uint64_t nowMs)
+        {
+            for (auto& g : m_groups)
+            {
+                if (captureUid.empty() || g.hfpCaptureUid == captureUid)
+                {
+                    if (g.hfpCaptureActive)
+                    {
+                        g.hfpCaptureActive = false;
+                        g.guardWindowUntilMs = (std::max)(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
+                    }
+                    if (g.usingHfpRenderFallback)
+                    {
+                        g.a2dpRecheckAttempt = 0u;
+                        g.nextA2dpRecheckAtMs = nowMs + kA2dpRecheckMinMs;
+                    }
+                }
+            }
+        }
+
+        void MarkA2dpTemporarilyUnavailable(std::string const& a2dpRenderUid, uint64_t nowMs)
+        {
+            if (a2dpRenderUid.empty()) return;
+            for (auto& g : m_groups)
+            {
+                if (g.a2dpRenderUid == a2dpRenderUid)
+                {
+                    g.a2dpRenderOnline = false;
+                    if (g.hfpCaptureActive || nowMs <= g.guardWindowUntilMs)
+                    {
+                        g.guardWindowUntilMs = (std::max)(g.guardWindowUntilMs, nowMs + kHfpGuardWindowMs);
+                    }
+                    break;
+                }
+            }
+        }
+
+        void MarkA2dpOnline(std::string const& a2dpRenderUid, uint64_t nowMs)
+        {
+            if (a2dpRenderUid.empty()) return;
+            for (auto& g : m_groups)
+            {
+                if (g.a2dpRenderUid == a2dpRenderUid)
+                {
+                    g.a2dpRenderOnline = true;
+                    g.lastSeenMs = nowMs;
+                    break;
+                }
+            }
+        }
+
+        bool AreInSameGroup(std::string const& uidA, std::string const& uidB) const noexcept
+        {
+            if (uidA.empty() || uidB.empty()) return false;
+            BluetoothHeadsetGroup const* ga = FindGroupByUid(uidA);
+            if (!ga) return false;
+            return ga == FindGroupByUid(uidB);
+        }
+
+        BluetoothHeadsetGroup const* FindGroupByUid(std::string const& uid) const noexcept
+        {
+            if (uid.empty()) return nullptr;
+            for (auto const& g : m_groups)
+            {
+                if (g.a2dpRenderUid == uid || g.hfpRenderUid == uid || g.hfpCaptureUid == uid)
+                {
+                    return &g;
+                }
+            }
+            return nullptr;
+        }
+
+        // 激活态及启停 3000ms 保护窗内抑制同组断连/降级回调（阻断误杀防外放静音）
+        bool ShouldSuppressDisconnectOrDegraded(std::string const& renderUid, uint64_t nowMs) const noexcept
+        {
+            BluetoothHeadsetGroup const* g = FindGroupByUid(renderUid);
+            if (!g) return false;
+            if (g->a2dpRenderUid != renderUid && g->hfpRenderUid != renderUid)
+            {
+                return false;
+            }
+            return g->hfpCaptureActive || (nowMs <= g->guardWindowUntilMs);
+        }
+
+        // 判定蓝牙耳机某渲染端点是否属于 A2DP 或 HFP（供延迟估计与路由使用）
+        bool IsA2dpRenderUid(std::string const& uid) const noexcept
+        {
+            BluetoothHeadsetGroup const* g = FindGroupByUid(uid);
+            return g != nullptr && !uid.empty() && g->a2dpRenderUid == uid;
+        }
+
+        bool IsHfpRenderUid(std::string const& uid) const noexcept
+        {
+            BluetoothHeadsetGroup const* g = FindGroupByUid(uid);
+            return g != nullptr && !uid.empty() && g->hfpRenderUid == uid;
+        }
+
+        // 解析底层 WASAPI 实际目标端点：
+        // - 保持上层 logicalUid（A2DP globalId）路由不变；
+        // - 当 hfpCapture 激活或在 3000ms 保护窗内且 A2DP 暂不可用而同组 HFP Render 在线时透明切往 hfpRenderUid；
+        // - 当停麦且 A2DP 恢复 ACTIVE 后自动无缝切回 a2dpRenderUid。
+        BluetoothHeadsetRenderTarget ResolveEffectiveRenderTarget(
+            std::string const& logicalRenderUid,
+            bool logicalEndpointActiveNow,
+            uint64_t nowMs)
+        {
+            BluetoothHeadsetRenderTarget res{ logicalRenderUid, logicalRenderUid, false, false };
+            BluetoothHeadsetGroup* g = FindGroupByUidMutable(logicalRenderUid);
+            if (!g || g->a2dpRenderUid != logicalRenderUid)
+            {
+                return res;
+            }
+
+            bool const a2dpReady = logicalEndpointActiveNow && g->a2dpRenderOnline;
+            bool const inHfpWindow = g->hfpCaptureActive || (nowMs <= g->guardWindowUntilMs);
+
+            if (g->usingHfpRenderFallback)
+            {
+                if (!g->hfpCaptureActive && a2dpReady)
+                {
+                    g->usingHfpRenderFallback = false;
+                    g->nextA2dpRecheckAtMs = 0u;
+                    g->a2dpRecheckAttempt = 0u;
+                    res.effectiveWasapiUid = g->a2dpRenderUid;
+                    res.isHfpFallback = false;
+                    res.switchedBackToA2dp = true;
+                    return res;
+                }
+                if (!g->hfpRenderUid.empty() && g->hfpRenderOnline)
+                {
+                    res.effectiveWasapiUid = g->hfpRenderUid;
+                    res.isHfpFallback = true;
+                    if (!g->hfpCaptureActive && g->nextA2dpRecheckAtMs == 0u)
+                    {
+                        g->nextA2dpRecheckAtMs = nowMs + kA2dpRecheckMinMs;
+                    }
+                    return res;
+                }
+                // HFP 渲染也离线，退回原 UID
+                g->usingHfpRenderFallback = false;
+                return res;
+            }
+
+            if (inHfpWindow && !a2dpReady && !g->hfpRenderUid.empty() && g->hfpRenderOnline)
+            {
+                g->usingHfpRenderFallback = true;
+                if (!g->hfpCaptureActive)
+                {
+                    g->a2dpRecheckAttempt = 0u;
+                    g->nextA2dpRecheckAtMs = nowMs + kA2dpRecheckMinMs;
+                }
+                res.effectiveWasapiUid = g->hfpRenderUid;
+                res.isHfpFallback = true;
+                return res;
+            }
+
+            return res;
+        }
+
+        // 停麦后处于 HFP 降级态时，返回距离下次探测 A2DP 恢复的退避毫秒数（400ms..1500ms）
+        std::optional<uint64_t> NextA2dpRecheckDelayMs(uint64_t nowMs) const noexcept
+        {
+            std::optional<uint64_t> best;
+            for (auto const& g : m_groups)
+            {
+                if (!g.usingHfpRenderFallback || g.hfpCaptureActive || g.a2dpRenderUid.empty())
+                {
+                    continue;
+                }
+                uint64_t const rem = (g.nextA2dpRecheckAtMs > nowMs)
+                    ? (g.nextA2dpRecheckAtMs - nowMs)
+                    : 0u;
+                if (!best.has_value() || rem < *best)
+                {
+                    best = rem;
+                }
+            }
+            return best;
+        }
+
+        // 返回当前到期需要探测 DEVICE_STATE_ACTIVE 的 A2DP 端点列表，并推进退避（400ms -> 800ms -> 1500ms）
+        std::vector<std::string> CollectDueA2dpRecheckUids(uint64_t nowMs)
+        {
+            std::vector<std::string> due;
+            for (auto& g : m_groups)
+            {
+                if (!g.usingHfpRenderFallback || g.hfpCaptureActive || g.a2dpRenderUid.empty())
+                {
+                    continue;
+                }
+                if (g.nextA2dpRecheckAtMs == 0u || nowMs >= g.nextA2dpRecheckAtMs)
+                {
+                    due.push_back(g.a2dpRenderUid);
+                    uint64_t const nextInterval = (g.a2dpRecheckAttempt == 0u)
+                        ? kA2dpRecheckMinMs
+                        : ((g.a2dpRecheckAttempt == 1u) ? 800u : kA2dpRecheckMaxMs);
+                    ++g.a2dpRecheckAttempt;
+                    g.nextA2dpRecheckAtMs = nowMs + std::clamp(nextInterval, kA2dpRecheckMinMs, kA2dpRecheckMaxMs);
+                }
+            }
+            return due;
+        }
+
+    private:
+        BluetoothHeadsetGroup* FindGroupByUidMutable(std::string const& uid) noexcept
+        {
+            if (uid.empty()) return nullptr;
+            for (auto& g : m_groups)
+            {
+                if (g.a2dpRenderUid == uid || g.hfpRenderUid == uid || g.hfpCaptureUid == uid)
+                {
+                    return &g;
+                }
+            }
+            return nullptr;
+        }
+
+        std::vector<BluetoothHeadsetGroup> m_groups;
+    };
+
+    // =========================================================================
+    // 3.6.6 实时收音电平无锁包络算法（M5-1.7，与 macOS 100% 数学一致）
+    // =========================================================================
+
+    class MicLevelEnvelopeFollower
+    {
+    public:
+        static constexpr double kNoiseGateRms = 0.002;
+        static constexpr double kDbOffset = 48.0;
+        static constexpr double kDbSpan = 45.0; // [-48 dBFS, -3 dBFS] -> [0, 1]
+        static constexpr double kFrameMs = 10.0;
+        static constexpr double kAttackTauMs = 30.0;
+        static constexpr double kReleaseTauMs = 180.0;
+
+        static double AttackAlpha() noexcept
+        {
+            return 1.0 - std::exp(-kFrameMs / kAttackTauMs); // ~0.283469
+        }
+
+        static double ReleaseAlpha() noexcept
+        {
+            return 1.0 - std::exp(-kFrameMs / kReleaseTauMs); // ~0.054041
+        }
+
+        static double ComputeTargetGain(float const* monoSamples, size_t count) noexcept
+        {
+            if (monoSamples == nullptr || count == 0u)
+            {
+                return 0.0;
+            }
+            double sumSq = 0.0;
+            for (size_t i = 0u; i < count; ++i)
+            {
+                double const s = static_cast<double>(monoSamples[i]);
+                sumSq += s * s;
+            }
+            double const rms = std::sqrt(sumSq / static_cast<double>(count));
+            if (!std::isfinite(rms) || rms < kNoiseGateRms)
+            {
+                return 0.0;
+            }
+            double const db = 20.0 * std::log10(rms);
+            return std::clamp((db + kDbOffset) / kDbSpan, 0.0, 1.0);
+        }
+
+        uint16_t ProcessFrame(float const* monoSamples, size_t count) noexcept
+        {
+            double const target = ComputeTargetGain(monoSamples, count);
+            double const alpha = (target > m_smoothed) ? AttackAlpha() : ReleaseAlpha();
+            m_smoothed += alpha * (target - m_smoothed);
+            if (!std::isfinite(m_smoothed) || m_smoothed < 1e-4)
+            {
+                m_smoothed = 0.0;
+            }
+            else if (m_smoothed > 1.0)
+            {
+                m_smoothed = 1.0;
+            }
+            return static_cast<uint16_t>(
+                std::clamp<long long>(std::llround(m_smoothed * 1000.0), 0LL, 1000LL));
+        }
+
+        void Reset() noexcept { m_smoothed = 0.0; }
+        double SmoothedLevel() const noexcept { return m_smoothed; }
+
+    private:
+        double m_smoothed{ 0.0 };
+    };
+
+    // =========================================================================
+    // 3.6.7 稳态 postBufferHwLatencyUs 与精确 DAC 输出时间计算（M5-2.3 防锯齿震荡）
+    // =========================================================================
+
+    inline constexpr uint32_t kBluetoothA2dpMinPostBufferLatencyUs = 120000u; // 120 ms 蓝牙 A2DP 保守传输基线下限
+    inline constexpr uint32_t kBluetoothHfpMinPostBufferLatencyUs = 45000u;   // 45 ms 蓝牙 HFP 保守传输基线下限
+
+    inline uint32_t ComputeStablePostBufferHwLatencyUs(
+        uint32_t streamLatencyUs,
+        uint32_t enginePeriodUs,
+        uint32_t bufferDurationUs,
+        bool isBluetoothA2dpOutput = false,
+        bool isBluetoothHfpOutput = false) noexcept
+    {
+        uint32_t const effectivePeriodUs = (enginePeriodUs > 0u)
+            ? enginePeriodUs
+            : ((bufferDurationUs > 0u) ? (bufferDurationUs / 2u) : 10000u);
+        uint32_t const baseLatencyUs = (streamLatencyUs > 0u) ? streamLatencyUs : effectivePeriodUs;
+        uint32_t postBufferUs = baseLatencyUs + effectivePeriodUs;
+        if (isBluetoothA2dpOutput)
+        {
+            postBufferUs = (std::max)(postBufferUs, kBluetoothA2dpMinPostBufferLatencyUs);
+        }
+        else if (isBluetoothHfpOutput)
+        {
+            postBufferUs = (std::max)(postBufferUs, kBluetoothHfpMinPostBufferLatencyUs);
+        }
+        return postBufferUs;
+    }
+
+    inline int64_t ComputeDacOutputMonoUs(
+        int64_t nowQpcUs,
+        uint32_t paddingFrames,
+        uint32_t sampleRateHz,
+        uint32_t postBufferHwLatencyUs) noexcept
+    {
+        uint32_t const safeRate = (sampleRateHz > 0u) ? sampleRateHz : kDefaultSampleRateHz;
+        uint64_t const paddingUs = (static_cast<uint64_t>(paddingFrames) * 1000000ULL)
+            / static_cast<uint64_t>(safeRate);
+        return nowQpcUs + static_cast<int64_t>(paddingUs) + static_cast<int64_t>(postBufferHwLatencyUs);
     }
 
     // 规范化 UTF-8 ContainerID GUID（去空白与大括号、统一小写、过滤全零 GUID）
@@ -2196,6 +3213,7 @@ namespace AudioMixer
         double ringLevelMs{ 0.0 };
         int aecDelayMs{ 0 };
         double aecErleDb{ 0.0 };
+        std::optional<uint16_t> activeMicLevelPermille;
 
         bool operator==(AudioDiagnosticStatsPacket const&) const = default;
     };
@@ -2685,6 +3703,11 @@ namespace AudioMixer
         obj["ringLevelMs"] = Value(pkt.ringLevelMs);
         obj["aecDelayMs"] = Value(pkt.aecDelayMs);
         obj["aecErleDb"] = Value(pkt.aecErleDb);
+        if (pkt.activeMicLevelPermille.has_value())
+        {
+            uint16_t const clampedLvl = std::clamp<uint16_t>(*pkt.activeMicLevelPermille, 0u, 1000u);
+            obj["activeMicLevelPermille"] = Value(static_cast<int>(clampedLvl));
+        }
         return Stringify(Value(std::move(obj)));
     }
 
@@ -2701,6 +3724,11 @@ namespace AudioMixer
         if (auto const* f = root->Get("ringLevelMs")) pkt.ringLevelMs = f->AsDouble(0.0);
         if (auto const* f = root->Get("aecDelayMs")) pkt.aecDelayMs = static_cast<int>(f->AsInt64(0));
         if (auto const* f = root->Get("aecErleDb")) pkt.aecErleDb = f->AsDouble(0.0);
+        if (auto const* f = root->Get("activeMicLevelPermille"); f && f->IsNumber())
+        {
+            int64_t const raw = f->IsInt() ? f->AsInt64(0) : static_cast<int64_t>(std::llround(f->AsDouble(0.0)));
+            pkt.activeMicLevelPermille = static_cast<uint16_t>(std::clamp<int64_t>(raw, 0, 1000));
+        }
         return pkt;
     }
 
@@ -2718,7 +3746,7 @@ namespace AudioMixer
     class StateReducer
     {
     public:
-        // 单选互斥换麦：选中新麦、原音量为 0 时自动恢复 70% 并取消闭麦，返回 micRevealed = true
+        // 单选互斥换麦：保留用户预设 volume/muted（不覆写预设静音），未初始化麦默认 70%/非静音
         static bool SelectActiveMic(
             DistributedAudioMixerState& state,
             std::string const& micGlobalId,
@@ -2727,19 +3755,171 @@ namespace AudioMixer
             state.activeMicGlobalId = micGlobalId;
             state.activeMicSelectionStamp = stamp;
 
-            auto& ms = state.micStates[micGlobalId];
-            if (ms.volume <= 0)
+            auto it = state.micStates.find(micGlobalId);
+            if (it == state.micStates.end())
             {
-                ms.volume = kDefaultMicRestoreVolume;
-                ms.preMuteVolume = kDefaultMicRestoreVolume;
+                state.micStates.emplace(
+                    micGlobalId,
+                    VolumeMuteState{ kDefaultMicRestoreVolume, kDefaultMicRestoreVolume, false, stamp });
             }
-            else if (ms.preMuteVolume <= 0)
+            else
             {
-                ms.preMuteVolume = ms.volume;
+                auto& ms = it->second;
+                if (!ms.muted && ms.volume <= 0)
+                {
+                    int const restored = (ms.preMuteVolume > 0) ? ms.preMuteVolume : kDefaultMicRestoreVolume;
+                    ms.volume = std::clamp(restored, 1, 100);
+                    ms.preMuteVolume = ms.volume;
+                    ms.stamp = stamp;
+                }
+                else if (ms.preMuteVolume <= 0 && ms.volume > 0)
+                {
+                    ms.preMuteVolume = ms.volume;
+                }
             }
-            ms.muted = false;
-            ms.stamp = stamp;
             return true;
+        }
+
+        // 单麦排他路由激活与翻转（M5-1.3 / 1.4 / 1.6）：
+        // - 若 activeMicGlobalId != micGlobalId：切为该麦，清空其他主机 micReceivers 仅置 hostId=true，
+        //   原样保留 micStates[micGlobalId] 预设（若 !muted && volume == 0，恢复 preMuteVolume > 0 ? preMuteVolume : 70）；
+        // - 若 activeMicGlobalId == micGlobalId：翻转 micReceivers[hostId]；若所有主机均为 false，
+        //   立即清空 activeMicGlobalId 与 micReceivers。
+        static bool ActivateMicRoute(
+            DistributedAudioMixerState& state,
+            std::string const& micGlobalId,
+            std::string const& hostId,
+            EntityVersionStamp const& stamp)
+        {
+            if (micGlobalId.empty() || hostId.empty())
+            {
+                return false;
+            }
+
+            bool const isSameActiveMic = state.activeMicGlobalId.has_value()
+                && (*state.activeMicGlobalId == micGlobalId);
+
+            if (!isSameActiveMic)
+            {
+                state.activeMicGlobalId = micGlobalId;
+                state.activeMicSelectionStamp = stamp;
+
+                std::unordered_set<std::string> priorHosts;
+                for (auto const& [prevHost, prevEnabled] : state.micReceivers)
+                {
+                    (void)prevEnabled;
+                    priorHosts.insert(prevHost);
+                }
+                for (auto const& [prevHost, prevStamp] : state.micReceiverStamps)
+                {
+                    (void)prevStamp;
+                    priorHosts.insert(prevHost);
+                }
+                for (auto const& prevHost : priorHosts)
+                {
+                    if (prevHost != hostId)
+                    {
+                        state.micReceiverStamps[prevHost] = stamp;
+                    }
+                }
+                state.micReceivers.clear();
+                state.micReceivers[hostId] = true;
+                state.micReceiverStamps[hostId] = stamp;
+
+                auto it = state.micStates.find(micGlobalId);
+                if (it == state.micStates.end())
+                {
+                    state.micStates.emplace(
+                        micGlobalId,
+                        VolumeMuteState{ kDefaultMicRestoreVolume, kDefaultMicRestoreVolume, false, stamp });
+                }
+                else
+                {
+                    auto& ms = it->second;
+                    if (!ms.muted && ms.volume <= 0)
+                    {
+                        int const restored = (ms.preMuteVolume > 0) ? ms.preMuteVolume : kDefaultMicRestoreVolume;
+                        ms.volume = std::clamp(restored, 1, 100);
+                        ms.preMuteVolume = ms.volume;
+                        ms.stamp = stamp;
+                    }
+                    else if (ms.preMuteVolume <= 0 && ms.volume > 0)
+                    {
+                        ms.preMuteVolume = ms.volume;
+                    }
+                }
+                return true;
+            }
+
+            bool const nextEnabled = !ResolveMicReceiveEnabled(state.micReceivers, hostId);
+            state.micReceivers[hostId] = nextEnabled;
+            state.micReceiverStamps[hostId] = stamp;
+
+            bool anyEnabled = false;
+            for (auto const& [hid, en] : state.micReceivers)
+            {
+                (void)hid;
+                if (en)
+                {
+                    anyEnabled = true;
+                    break;
+                }
+            }
+            if (!anyEnabled)
+            {
+                std::unordered_set<std::string> priorHosts;
+                for (auto const& [hid, en] : state.micReceivers)
+                {
+                    (void)en;
+                    priorHosts.insert(hid);
+                }
+                for (auto const& [hid, prevStamp] : state.micReceiverStamps)
+                {
+                    (void)prevStamp;
+                    priorHosts.insert(hid);
+                }
+                for (auto const& hid : priorHosts)
+                {
+                    state.micReceiverStamps[hid] = stamp;
+                }
+                state.micReceivers.clear();
+                state.activeMicGlobalId.reset();
+                state.activeMicSelectionStamp = stamp;
+            }
+            return nextEnabled;
+        }
+
+        // 独立按 micGlobalId 更新麦克风预设音量（严禁修改 activeMicGlobalId 或 micReceivers）
+        static VolumeMuteState& SetMicPresetVolume(
+            DistributedAudioMixerState& state,
+            std::string const& micGlobalId,
+            int volume,
+            EntityVersionStamp const& stamp)
+        {
+            auto it = state.micStates.find(micGlobalId);
+            if (it == state.micStates.end())
+            {
+                VolumeMuteState init{ kDefaultMicRestoreVolume, kDefaultMicRestoreVolume, false, stamp };
+                it = state.micStates.emplace(micGlobalId, init).first;
+            }
+            SetVolume(it->second, volume, stamp);
+            return it->second;
+        }
+
+        // 独立按 micGlobalId 翻转麦克风预设静音（严禁修改 activeMicGlobalId 或 micReceivers）
+        static VolumeMuteState& ToggleMicPresetMute(
+            DistributedAudioMixerState& state,
+            std::string const& micGlobalId,
+            EntityVersionStamp const& stamp)
+        {
+            auto it = state.micStates.find(micGlobalId);
+            if (it == state.micStates.end())
+            {
+                VolumeMuteState init{ kDefaultMicRestoreVolume, kDefaultMicRestoreVolume, false, stamp };
+                it = state.micStates.emplace(micGlobalId, init).first;
+            }
+            ToggleMute(it->second, kDefaultMicRestoreVolume, stamp);
+            return it->second;
         }
 
         static void ToggleMute(
@@ -3027,14 +4207,11 @@ namespace AudioMixer
             for (auto const& [hostId, rStamp] : remote.micReceiverStamps)
             {
                 auto const rValIt = remote.micReceivers.find(hostId);
-                if (rValIt == remote.micReceivers.end())
-                {
-                    continue;
-                }
+                bool const rEnabled = (rValIt != remote.micReceivers.end()) ? rValIt->second : false;
                 auto const lStIt = local.micReceiverStamps.find(hostId);
                 if (lStIt == local.micReceiverStamps.end() || lStIt->second < rStamp)
                 {
-                    local.micReceivers[hostId] = rValIt->second;
+                    local.micReceivers[hostId] = rEnabled;
                     local.micReceiverStamps[hostId] = rStamp;
                 }
             }
@@ -3145,7 +4322,16 @@ namespace AudioMixer
             {
                 if (local.activeMicSelectionStamp < rStamp)
                 {
-                    local.activeMicGlobalId = mut.entityId;
+                    if (mut.entityId == "__none__"
+                        || mut.entityId.empty()
+                        || (mut.enabled.has_value() && !*mut.enabled))
+                    {
+                        local.activeMicGlobalId.reset();
+                    }
+                    else
+                    {
+                        local.activeMicGlobalId = mut.entityId;
+                    }
                     local.activeMicSelectionStamp = rStamp;
                     return true;
                 }

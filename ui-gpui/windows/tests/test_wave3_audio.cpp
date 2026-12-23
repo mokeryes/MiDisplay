@@ -2,8 +2,10 @@
 #include "ipc_protocol.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
@@ -23,17 +25,19 @@ struct JsonValue
 {
     using Object = std::map<std::string, JsonValue>;
     using Array = std::vector<JsonValue>;
-    std::variant<std::nullptr_t, bool, int64_t, std::string, Array, Object> data{ nullptr };
+    std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object> data{ nullptr };
 
     bool IsNull() const noexcept { return std::holds_alternative<std::nullptr_t>(data); }
     bool IsBool() const noexcept { return std::holds_alternative<bool>(data); }
     bool IsInt() const noexcept { return std::holds_alternative<int64_t>(data); }
+    bool IsDouble() const noexcept { return std::holds_alternative<double>(data); }
     bool IsString() const noexcept { return std::holds_alternative<std::string>(data); }
     bool IsArray() const noexcept { return std::holds_alternative<Array>(data); }
     bool IsObject() const noexcept { return std::holds_alternative<Object>(data); }
 
     bool AsBool() const { return std::get<bool>(data); }
     int64_t AsInt() const { return std::get<int64_t>(data); }
+    double AsDouble() const { return std::get<double>(data); }
     const std::string& AsString() const { return std::get<std::string>(data); }
     const Array& AsArray() const { return std::get<Array>(data); }
     const Object& AsObject() const { return std::get<Object>(data); }
@@ -108,7 +112,7 @@ private:
         }
         if (c == '-' || (c >= '0' && c <= '9'))
         {
-            return ParseInt();
+            return ParseNumber();
         }
         return std::nullopt;
     }
@@ -120,8 +124,9 @@ private:
         return true;
     }
 
-    std::optional<JsonValue> ParseInt() noexcept
+    std::optional<JsonValue> ParseNumber() noexcept
     {
+        size_t const startPos = pos_;
         bool neg = false;
         if (s_[pos_] == '-')
         {
@@ -130,14 +135,26 @@ private:
         }
         if (pos_ >= s_.size()) return std::nullopt;
         uint64_t mag = 0u;
+        bool isFloat = false;
         if (s_[pos_] == '0')
         {
             ++pos_;
-            if (pos_ < s_.size() && ((s_[pos_] >= '0' && s_[pos_] <= '9') || s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E'))
+            if (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9')
             {
                 return std::nullopt;
             }
-            if (neg) return std::nullopt;
+            if (pos_ < s_.size() && s_[pos_] == '.')
+            {
+                isFloat = true;
+            }
+            else if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E'))
+            {
+                return std::nullopt;
+            }
+            else if (neg)
+            {
+                return std::nullopt;
+            }
         }
         else if (s_[pos_] >= '1' && s_[pos_] <= '9')
         {
@@ -151,7 +168,11 @@ private:
                 mag = mag * 10u + digit;
                 ++pos_;
             }
-            if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E'))
+            if (pos_ < s_.size() && s_[pos_] == '.')
+            {
+                isFloat = true;
+            }
+            else if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E'))
             {
                 return std::nullopt;
             }
@@ -159,6 +180,31 @@ private:
         else
         {
             return std::nullopt;
+        }
+        if (isFloat)
+        {
+            ++pos_; // skip '.'
+            size_t fracDigits = 0u;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9')
+            {
+                ++pos_;
+                ++fracDigits;
+            }
+            if (fracDigits == 0u) return std::nullopt;
+            if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E'))
+            {
+                return std::nullopt;
+            }
+            std::string numStr(s_.substr(startPos, pos_ - startPos));
+            char* endPtr = nullptr;
+            double const dval = std::strtod(numStr.c_str(), &endPtr);
+            if (!endPtr || static_cast<size_t>(endPtr - numStr.c_str()) != numStr.size())
+            {
+                return std::nullopt;
+            }
+            JsonValue v;
+            v.data = dval;
+            return v;
         }
         int64_t signedVal = 0;
         if (neg)
@@ -332,6 +378,7 @@ struct MockAudioBackend final : IAudioBackend
     std::string disconnectedOutput;
     int masterMuteToggles{ 0 };
     std::string focusedOutput;
+    std::string focusedMic;
     std::string selectedMic;
     std::string lastRouteOutput;
     std::string lastRouteHost;
@@ -401,6 +448,12 @@ struct MockAudioBackend final : IAudioBackend
     {
         if (!MaybeFail("FocusOutput")) return false;
         focusedOutput = outputGlobalId;
+        return true;
+    }
+    bool FocusMic(std::string const& micGlobalId) override
+    {
+        if (!MaybeFail("FocusMic")) return false;
+        focusedMic = micGlobalId;
         return true;
     }
     bool SelectActiveMic(std::string const& micGlobalId) override
@@ -556,6 +609,8 @@ AudioHostSnapshot MakeBaseSnapshot()
     mic1.displayName = "USB Condenser";
     mic1.online = true;
     mic1.hostShortName = "Win";
+    mic1.volume = 78u;
+    mic1.muted = true;
     snap.inputs.push_back(mic1);
 
     AudioMicInput mic2{};
@@ -563,6 +618,8 @@ AudioHostSnapshot MakeBaseSnapshot()
     mic2.displayName = "Studio Mic";
     mic2.online = true;
     mic2.hostShortName = "Mac";
+    mic2.volume = 45u;
+    mic2.muted = true;
     snap.inputs.push_back(mic2);
 
     AudioMicInput micOff{};
@@ -630,7 +687,7 @@ void TestHostSlotInvariantAndJsonSchema()
     assert(dto.outputs[1].effective[0] == 22u);
     assert(dto.outputs[1].effective[1] == 0u);
 
-    // Online mics only: mic-1 (active, receivesActiveMic only on Mac = bit 1), mic-2 (inactive)
+    // Online mics only: mic-1 (active routing on Mac = bit 1), mic-2 (inactive routing, preserves own volume/muted!)
     assert(dto.inputs.size() == 2u);
     assert(dto.inputs[0].active);
     assert(dto.inputs[0].icon == "mic");
@@ -638,13 +695,18 @@ void TestHostSlotInvariantAndJsonSchema()
     assert(dto.inputs[0].muted);
     assert(dto.inputs[0].bits == kMacHostBit);
     assert(!dto.inputs[1].active);
-    assert(dto.inputs[1].volume == 0u);
-    assert(!dto.inputs[1].muted);
+    assert(dto.inputs[1].volume == 45u);
+    assert(dto.inputs[1].muted);
     assert(dto.inputs[1].bits == 0u);
+    // Muted active mic forces micLevelPermille to 0.
+    assert(dto.micLevelPermille == 0u);
+    assert(dto.micHint.empty());
 
-    // Validate strict RFC 8259 JSON structure and omitted sync key when nullopt.
+    // Validate strict RFC 8259 JSON structure, micLevel/micHint defaults, and omitted sync key when nullopt.
     JsonValue json = ParseAudioJson(dto);
     assert(!json.Has("sync"));
+    assert(json.At("micLevel").IsDouble() && std::fabs(json.At("micLevel").AsDouble() - 0.0) < 1e-6);
+    assert(json.At("micHint").AsString().empty());
     assert(json.At("hosts").AsArray().size() == 2u);
     assert(json.At("hosts").AsArray()[0].At("icon").AsString() == "win");
     assert(json.At("hosts").AsArray()[1].At("icon").AsString() == "mac");
@@ -655,6 +717,58 @@ void TestHostSlotInvariantAndJsonSchema()
     assert(json.At("master").At("id").AsInt() == 0);
     assert(json.At("bridge").AsString() == "MiDisplay Virtual Mic");
     assert(json.At("tap").AsBool());
+
+    // Verify focusedMicGlobalId decouples Dial focus from active routing, and micLevel/micHint serialize cleanly.
+    auto focusedSnap = snap;
+    focusedSnap.focusedMicGlobalId = "mic-2";
+    focusedSnap.inputs[0].muted = false;
+    focusedSnap.micLevelPermille = 642u;
+    focusedSnap.micHint = "需安装 VB-Cable 虚拟声卡";
+    auto focusedDto = ctrl.BuildState(focusedSnap, ids);
+    assert(!focusedDto.inputs[0].active && focusedDto.inputs[0].bits == kMacHostBit);
+    assert(focusedDto.inputs[1].active && focusedDto.inputs[1].bits == 0u);
+    assert(focusedDto.micLevelPermille == 642u);
+    assert(focusedDto.micHint == "需安装 VB-Cable 虚拟声卡");
+    {
+        JsonWriter rawW;
+        SerializeAudioSection(rawW, focusedDto);
+        assert(rawW.Str().find("\"micLevel\":0.642") != std::string::npos);
+        assert(rawW.Str().find("\"micHint\":\"需安装 VB-Cable 虚拟声卡\"") != std::string::npos);
+        JsonValue fj = ParseAudioJson(focusedDto);
+        assert(std::fabs(fj.At("micLevel").AsDouble() - 0.642) < 1e-6);
+        assert(fj.At("micHint").AsString() == "需安装 VB-Cable 虚拟声卡");
+    }
+
+    // Clamping > 1000 -> 1.000, and muted or unrouted forces 0.000.
+    focusedSnap.micLevelPermille = 1500u;
+    auto clampedDto = ctrl.BuildState(focusedSnap, ids);
+    assert(clampedDto.micLevelPermille == 1000u);
+    {
+        JsonWriter rawW;
+        SerializeAudioSection(rawW, clampedDto);
+        assert(rawW.Str().find("\"micLevel\":1.000") != std::string::npos);
+    }
+
+    focusedSnap.inputs[0].muted = true;
+    auto mutedLevelDto = ctrl.BuildState(focusedSnap, ids);
+    assert(mutedLevelDto.micLevelPermille == 0u);
+    {
+        JsonWriter rawW;
+        SerializeAudioSection(rawW, mutedLevelDto);
+        assert(rawW.Str().find("\"micLevel\":0.000") != std::string::npos);
+    }
+
+    focusedSnap.inputs[0].muted = false;
+    focusedSnap.hosts[0].receivesActiveMic = false;
+    focusedSnap.hosts[1].receivesActiveMic = false;
+    auto unroutedLevelDto = ctrl.BuildState(focusedSnap, ids);
+    assert(unroutedLevelDto.micLevelPermille == 0u);
+
+    // Fallback focus order when focusedMicGlobalId and activeMicGlobalId are absent: first online mic.
+    focusedSnap.focusedMicGlobalId.clear();
+    focusedSnap.activeMicGlobalId.clear();
+    auto fallbackFocusDto = ctrl.BuildState(focusedSnap, ids);
+    assert(fallbackFocusDto.inputs[0].active && !fallbackFocusDto.inputs[1].active);
 
     // ID stability across rebuilds.
     auto dto2 = ctrl.BuildState(snap, ids);
@@ -834,7 +948,7 @@ void TestRouterModesTapAndSyncTelemetry()
     snap.volumeHookRunning = false;
     assert(!ctrl.BuildState(snap, ids).tap);
 
-    // Sync telemetry serialization (positive, negative, rustSyncV3/legacy, opus/pcm16/idle)
+    // Sync telemetry serialization (positive, negative, rustSyncV3/legacy, opus/pcm16/idle, hint)
     snap.sync = AudioSyncInput{
         "rustSyncV3",
         "sync",
@@ -844,6 +958,7 @@ void TestRouterModesTapAndSyncTelemetry()
         -12400,
         350,
         "ok:+12.4ms",
+        "多设备含默认输出需虚拟声卡对齐",
     };
     auto syncDto = ctrl.BuildState(snap, ids);
     JsonValue syncJson = ParseAudioJson(syncDto);
@@ -857,6 +972,7 @@ void TestRouterModesTapAndSyncTelemetry()
     assert(s.At("clockOffsetUs").AsInt() == -12400);
     assert(s.At("syncErrorUs").AsInt() == 350);
     assert(s.At("calibration").AsString() == "ok:+12.4ms");
+    assert(s.At("hint").AsString() == "多设备含默认输出需虚拟声卡对齐");
 
     snap.sync = AudioSyncInput{
         "legacy",
@@ -867,6 +983,7 @@ void TestRouterModesTapAndSyncTelemetry()
         0,
         -110,
         "running",
+        "",
     };
     JsonValue legacyJson = ParseAudioJson(ctrl.BuildState(snap, ids));
     const auto& ls = legacyJson.At("sync");
@@ -878,6 +995,7 @@ void TestRouterModesTapAndSyncTelemetry()
     assert(ls.At("clockOffsetUs").AsInt() == 0);
     assert(ls.At("syncErrorUs").AsInt() == -110);
     assert(ls.At("calibration").AsString() == "running");
+    assert(ls.At("hint").AsString().empty());
 }
 
 void TestAllThirteenAudioCommands()
@@ -942,14 +1060,18 @@ void TestAllThirteenAudioCommands()
     // 8. audio.master
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.master", 0u, 0u), backend) == "ok" && backend.masterMuteToggles == 1);
 
-    // 9. audio.focus (output, active mic no-op, inactive mic selects, host/unknown denied)
+    // 9. audio.focus (output calls FocusOutput, mic calls FocusMic ONLY with 0 SelectActiveMic, host/unknown denied)
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.focus", idleId, 0u), backend) == "ok");
     assert(backend.focusedOutput == "out-idle");
     backend.calls.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.focus", mic1Id, 0u), backend) == "ok");
-    assert(backend.calls.empty()); // Already active mic
+    assert(backend.calls.size() == 1u && backend.calls[0] == "FocusMic");
+    assert(backend.focusedMic == "mic-1");
+    backend.calls.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.focus", mic2Id, 0u), backend) == "ok");
-    assert(backend.selectedMic == "mic-2" && ctrl.ActiveMicGlobalId() == "mic-2");
+    assert(backend.calls.size() == 1u && backend.calls[0] == "FocusMic");
+    assert(backend.focusedMic == "mic-2");
+    assert(backend.selectedMic.empty()); // Never implicitly activates hardware mic
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.focus", winId, 0u), backend) == "denied");
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.focus", unknownId, 0u), backend) == "denied");
 
@@ -978,60 +1100,55 @@ void TestAllThirteenAudioCommands()
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.enable", idleId, winId), backend) == "ok");
     assert(!backend.lastEnableUnmuteHost);
 
-    // audio.route / audio.enable on mic mirrors Audio.swift:127-135:
-    // Case A: inactive mic2 + Mac (already receiving active mic) -> SelectActiveMic ONLY, no toggle!
+    // audio.route / audio.enable on mic: direct single ToggleMicReceiver(micId, hostId), 0 SelectActiveMic!
     dto = ctrl.BuildState(snap, ids);
     backend.calls.clear();
-    assert(ctrl.HandleCommand(MakeAudioCmd("audio.route", mic2Id, macId), backend) == "ok");
-    assert(backend.calls.size() == 1u && backend.calls[0] == "SelectActiveMic");
-    assert(backend.selectedMic == "mic-2");
-
-    // Case B: now mic2 is active + Mac (receiving) -> ToggleMicReceiver!
-    backend.calls.clear();
+    backend.selectedMic.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.route", mic2Id, macId), backend) == "ok");
     assert(backend.calls.size() == 1u && backend.calls[0] == "ToggleMicReceiver");
     assert(backend.lastMicToggleId == "mic-2" && backend.lastMicToggleHost == "mac-peer");
+    assert(backend.selectedMic.empty());
 
-    // Case C: inactive mic1 + Win (NOT receiving active mic) -> SelectActiveMic AND ToggleMicReceiver!
-    dto = ctrl.BuildState(snap, ids);
-    ctrl.HandleCommand(MakeAudioCmd("audio.focus", mic2Id, 0u), backend);
     backend.calls.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.enable", mic1Id, winId), backend) == "ok");
-    assert(backend.calls.size() == 2u);
-    assert(backend.calls[0] == "SelectActiveMic");
-    assert(backend.calls[1] == "ToggleMicReceiver");
+    assert(backend.calls.size() == 1u && backend.calls[0] == "ToggleMicReceiver");
     assert(backend.lastMicToggleId == "mic-1" && backend.lastMicToggleHost == "win-local");
+    assert(backend.selectedMic.empty());
 
-    // Case D: SelectActiveMic failure stops before ToggleMicReceiver.
+    // ToggleMicReceiver failure propagates "denied".
     dto = ctrl.BuildState(snap, ids);
-    backend.failOp = "SelectActiveMic";
+    backend.failOp = "ToggleMicReceiver";
     backend.calls.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.route", mic2Id, winId), backend) == "denied");
-    assert(backend.calls.size() == 1u && backend.calls[0] == "SelectActiveMic");
+    assert(backend.calls.size() == 1u && backend.calls[0] == "ToggleMicReceiver");
     backend.failOp.clear();
 
-    // 12. audio.volume (host, output, active mic, inactive mic, >100 rejected)
+    // 12. audio.volume (host, output, active mic, inactive mic — 0 SelectActiveMic, >100 rejected)
     dto = ctrl.BuildState(snap, ids);
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", winId, 0u), backend) == "ok");
     assert(backend.lastHostVolId == "win-local" && backend.lastHostVol == 0u);
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", hpId, 100u), backend) == "ok");
     assert(backend.lastOutputVolId == "out-hp" && backend.lastOutputVol == 100u);
+
+    backend.calls.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", mic1Id, 42u), backend) == "ok");
+    assert(backend.calls.size() == 1u && backend.calls[0] == "SetActiveMicVolume");
     assert(backend.lastMicVolId == "mic-1" && backend.lastMicVol == 42u);
 
-    // Inactive mic volume selects first then commits volume.
+    // Inactive mic volume directly calls SetActiveMicVolume with 0 SelectActiveMic.
     backend.calls.clear();
+    backend.selectedMic.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", mic2Id, 66u), backend) == "ok");
-    assert(backend.calls.size() == 2u);
-    assert(backend.calls[0] == "SelectActiveMic" && backend.calls[1] == "SetActiveMicVolume");
+    assert(backend.calls.size() == 1u && backend.calls[0] == "SetActiveMicVolume");
     assert(backend.lastMicVolId == "mic-2" && backend.lastMicVol == 66u);
+    assert(backend.selectedMic.empty());
 
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", winId, 101u), backend) == "denied");
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", hpId, 101u), backend) == "denied");
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", mic2Id, 101u), backend) == "denied");
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.volume", unknownId, 50u), backend) == "denied");
 
-    // 13. audio.mute (host, output, active mic, inactive mic selects only, >100 rejected)
+    // 13. audio.mute (host, output, active mic, inactive mic — direct ToggleActiveMicMute, 0 SelectActiveMic)
     dto = ctrl.BuildState(snap, ids);
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.mute", winId, 0u), backend) == "ok");
     assert(backend.lastHostMuteId == "win-local");
@@ -1048,11 +1165,13 @@ void TestAllThirteenAudioCommands()
     assert(backend.calls.size() == 1u && backend.calls[0] == "ToggleActiveMicMute");
     assert(backend.lastMicMuteId == "mic-1");
 
-    // Inactive mic mute selects mic and returns ok without toggling mute (Audio.swift:151-153).
+    // Inactive mic mute directly toggles mute without selecting or swallowing mute!
     backend.calls.clear();
+    backend.selectedMic.clear();
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.mute", mic2Id, 0u), backend) == "ok");
-    assert(backend.calls.size() == 1u && backend.calls[0] == "SelectActiveMic");
-    assert(backend.selectedMic == "mic-2");
+    assert(backend.calls.size() == 1u && backend.calls[0] == "ToggleActiveMicMute");
+    assert(backend.lastMicMuteId == "mic-2");
+    assert(backend.selectedMic.empty());
 
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.mute", mic2Id, 101u), backend) == "denied");
     assert(ctrl.HandleCommand(MakeAudioCmd("audio.mute", unknownId, 0u), backend) == "denied");

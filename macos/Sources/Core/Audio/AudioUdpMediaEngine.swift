@@ -717,6 +717,7 @@ public final class AudioUdpMediaEngine {
     // Optional observer callbacks (off RT audio callback thread)
     private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
     private var _onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)?
+    private var _onMicFrameDecoded: ((AudioStreamKey, [Float]) -> Void)?
     private var _onVerifiedDatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ streamKind: AudioStreamKind, _ arrivalMonotonicUs: Int64) -> Void)?
     private var _onRawMda2DatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ arrivalMonotonicUs: Int64) -> Void)?
     private var _onUnknownPeerDatagram: ((_ sourceHostShortId: UInt32) -> Void)?
@@ -795,6 +796,19 @@ public final class AudioUdpMediaEngine {
         set {
             lock.lock()
             _onFrameDecoded = newValue
+            lock.unlock()
+        }
+    }
+
+    public var onMicFrameDecoded: ((AudioStreamKey, [Float]) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onMicFrameDecoded
+        }
+        set {
+            lock.lock()
+            _onMicFrameDecoded = newValue
             lock.unlock()
         }
     }
@@ -1971,6 +1985,7 @@ public final class AudioUdpMediaEngine {
         var streamChannels = 1
         var heartbeatCb: ((AudioStreamKey, UInt32) -> Void)?
         var decodedCb: ((AudioStreamKey, UInt32, Int) -> Void)?
+        var micDecodedCb: ((AudioStreamKey, [Float]) -> Void)?
         var verifiedDatagramCb: ((Data, UInt32, AudioStreamKind, Int64) -> Void)?
 
         lock.lock()
@@ -2026,6 +2041,7 @@ public final class AudioUdpMediaEngine {
         streamChannels = max(1, streamState.jitterBuffer.channels)
         heartbeatCb = _onHeartbeatReceived
         decodedCb = _onFrameDecoded
+        micDecodedCb = _onMicFrameDecoded
         lock.unlock()
 
         verifiedDatagramCb?(datagram, verifiedHeader.sourceHostShortId, verifiedHeader.streamKind, Int64(arrivalUs))
@@ -2037,13 +2053,22 @@ public final class AudioUdpMediaEngine {
                     _ = ring.write(interleavedSamples: samples)
                 }
                 decodedCb?(key, seq, samples.count / streamChannels)
+                if key.streamKind == .globalActiveMic {
+                    micDecodedCb?(key, samples)
+                }
             case .plc(let seq, _, let samples):
                 for ring in targetRings {
                     _ = ring.write(interleavedSamples: samples)
                 }
                 decodedCb?(key, seq, samples.count / streamChannels)
+                if key.streamKind == .globalActiveMic {
+                    micDecodedCb?(key, samples)
+                }
             case .dtxSilence:
                 heartbeatCb?(key, verifiedHeader.seq)
+                if key.streamKind == .globalActiveMic {
+                    micDecodedCb?(key, [])
+                }
             case .empty:
                 break
             }

@@ -171,6 +171,10 @@ public:
     void SetAudioRouterExpanded(bool expanded);
     void SetAudioMicExpanded(bool expanded);
     void RescanVirtualMic();
+    uint16_t GetLiveAudioMicLevelPermille() const;
+    bool ShouldPollLiveAudioMicLevel() const;
+    bool ShouldSendAudioMicLevelToPeer() const;
+    void TickAudioMicLevelSync();
 
     // 声学 Log-Chirp 标定与音频同步 / 核心引擎真实遥测
     struct AcousticCalibrationPollResult
@@ -741,6 +745,18 @@ private:
     std::vector<std::string> OnlineAudioHostIds() const;
     std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
     void EnsureAudioMixerDefaults();
+    struct ActiveMicLiveState
+    {
+        bool activeOnline{ false };
+        bool isLocal{ false };
+        bool muted{ false };
+        bool hasEffectiveRoute{ false };
+        bool localReceives{ false };
+    };
+    ActiveMicLiveState EvaluateActiveMicLiveState() const;
+    void ApplyPersistedAudioAcousticOffsets();
+    void ArmBluetoothMicTransitionGuardIfNeeded(std::string const& micGlobalId);
+    bool IsBluetoothHeadsetOutputGuarded(std::string const& endpointGlobalId) const;
     void CaptureMonitorAudioTransferOnConfigChange(
         PeerProtocol::PhysicalTopologyConfig const& prevConfig,
         PeerProtocol::PhysicalTopologyConfig const& nextConfig);
@@ -965,6 +981,12 @@ private:
     bool m_audioRouterExpanded{ false };
     bool m_audioMicExpanded{ true };
     std::string m_audioFocusedOutputId;
+    std::string m_focusedMicGlobalId;
+    std::string m_audioMicHint;
+    std::atomic<uint16_t> m_remoteActiveMicLevelPermille{ 0u };
+    uint16_t m_lastSentMicLevelPermille{ 0u };
+    uint64_t m_lastSentMicLevelMs{ 0u };
+    uint64_t m_btHeadsetMicGuardUntilMs{ 0u };
     std::map<std::string, int> m_masterDragStartVolumes;
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
