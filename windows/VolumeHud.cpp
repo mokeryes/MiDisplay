@@ -19,8 +19,8 @@ namespace
     // 四周预留 20 DIP 纯透明阴影羽化边距，确保底部偏移投影在位图边界前衰减至 0 Alpha，绝不出现硬切边
     constexpr float kShadowInsetDip = 20.0f;
 
-    // 1:1 对齐 macOS VolumeHUD.swift (288 × 68 pt, r = 34 pt 半圆胶囊)
-    constexpr double kCapsuleWidthDip = 288.0;
+    // 1:1 对齐 macOS VolumeHUD.swift 与 GPUI Role 3 HUD (356 × 68 pt, r = 34 pt 半圆胶囊)
+    constexpr double kCapsuleWidthDip = 356.0;
     constexpr double kCapsuleHeightDip = 68.0;
     constexpr double kIdentifyWidthDip = 360.0;
     constexpr double kIdentifyHeightDip = 118.0;

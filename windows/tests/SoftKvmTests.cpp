@@ -7,6 +7,7 @@
 #include "SoftKvmEngine.h"
 #include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
+#include "VolumeKeyPolicy.h"
 #include "WinDragSessionMonitor.h"
 
 #include <chrono>
@@ -7012,6 +7013,123 @@ namespace
             EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0u), 0);
         }
     }
+
+    // 85. Mission 3: RemoteVolumeKeyTracker 跨屏防黑洞纯状态机测试（0xAD/0xAE/0xAF、Mute 连发抑制、修饰键放行与孤儿 KeyUp 消费）
+    void TestRemoteVolumeKeyTrackerStateMachine()
+    {
+        RemoteVolumeKeyTracker tracker;
+
+        // 1. 非音量键一律不拦截
+        {
+            auto const dDown = tracker.DecideInRemoteFocus(0x41u, true, 0u, true);
+            EXPECT_TRUE(!dDown.consume && !dDown.action.has_value());
+            auto const dUp = tracker.DecideInRemoteFocus(0x41u, false, 0u, true);
+            EXPECT_TRUE(!dUp.consume && !dUp.action.has_value());
+            auto const dF15 = tracker.DecideInRemoteFocus(SoftKvm::kVkF15, true, 0u, true);
+            EXPECT_TRUE(!dF15.consume && !dF15.action.has_value());
+        }
+
+        // 2. captureEnabled == false 时不拦截
+        {
+            auto const d = tracker.DecideInRemoteFocus(kVkVolumeUp, true, 0u, false);
+            EXPECT_TRUE(!d.consume && !d.action.has_value());
+            EXPECT_TRUE(!tracker.AnySwallowedDown());
+        }
+
+        // 3. 带 Ctrl / Alt / Shift / Win 修饰键时不拦截
+        for (uint32_t mod : { SoftKvm::kTriggerModCtrl, SoftKvm::kTriggerModAlt,
+                              SoftKvm::kTriggerModShift, SoftKvm::kTriggerModWin })
+        {
+            auto const d = tracker.DecideInRemoteFocus(kVkVolumeUp, true, mod, true);
+            EXPECT_TRUE(!d.consume && !d.action.has_value());
+            EXPECT_TRUE(!tracker.AnySwallowedDown());
+        }
+
+        // 4. Volume Up / Down 首次 KeyDown、长按 Repeat 放行、配对 KeyUp 静默消费
+        {
+            auto const d1 = tracker.DecideInRemoteFocus(kVkVolumeUp, true, 0u, true);
+            EXPECT_TRUE(d1.consume && d1.action.has_value());
+            EXPECT_EQ(d1.action->key, VolumeKey::Up);
+            EXPECT_TRUE(!d1.action->repeat);
+            EXPECT_TRUE(tracker.IsSwallowedDown(VolumeKey::Up));
+
+            auto const dRep = tracker.DecideInRemoteFocus(kVkVolumeUp, true, 0u, true);
+            EXPECT_TRUE(dRep.consume && dRep.action.has_value());
+            EXPECT_EQ(dRep.action->key, VolumeKey::Up);
+            EXPECT_TRUE(dRep.action->repeat);
+
+            auto const dUp = tracker.DecideInRemoteFocus(kVkVolumeUp, false, 0u, true);
+            EXPECT_TRUE(dUp.consume && !dUp.action.has_value());
+            EXPECT_TRUE(!tracker.IsSwallowedDown(VolumeKey::Up));
+
+            // 未配对的多余 KeyUp 不消费
+            auto const dExtraUp = tracker.DecideInRemoteFocus(kVkVolumeUp, false, 0u, true);
+            EXPECT_TRUE(!dExtraUp.consume && !dExtraUp.action.has_value());
+        }
+        {
+            auto const d1 = tracker.DecideInRemoteFocus(kVkVolumeDown, true, 0u, true);
+            EXPECT_TRUE(d1.consume && d1.action.has_value());
+            EXPECT_EQ(d1.action->key, VolumeKey::Down);
+            EXPECT_TRUE(!d1.action->repeat);
+
+            auto const dRep = tracker.DecideInRemoteFocus(kVkVolumeDown, true, 0u, true);
+            EXPECT_TRUE(dRep.consume && dRep.action.has_value());
+            EXPECT_EQ(dRep.action->key, VolumeKey::Down);
+            EXPECT_TRUE(dRep.action->repeat);
+
+            auto const dUp = tracker.DecideInRemoteFocus(kVkVolumeDown, false, 0u, true);
+            EXPECT_TRUE(dUp.consume && !dUp.action.has_value());
+        }
+
+        // 5. Volume Mute (0xAD) 首次触发，长按 repeat 吞掉但抑制重复动作，松开后下次可重新触发
+        {
+            auto const m1 = tracker.DecideInRemoteFocus(kVkVolumeMute, true, 0u, true);
+            EXPECT_TRUE(m1.consume && m1.action.has_value());
+            EXPECT_EQ(m1.action->key, VolumeKey::Mute);
+            EXPECT_TRUE(!m1.action->repeat);
+
+            auto const mRep = tracker.DecideInRemoteFocus(kVkVolumeMute, true, 0u, true);
+            EXPECT_TRUE(mRep.consume && !mRep.action.has_value());
+
+            auto const mUp = tracker.DecideInRemoteFocus(kVkVolumeMute, false, 0u, true);
+            EXPECT_TRUE(mUp.consume && !mUp.action.has_value());
+
+            auto const m2 = tracker.DecideInRemoteFocus(kVkVolumeMute, true, 0u, true);
+            EXPECT_TRUE(m2.consume && m2.action.has_value());
+            EXPECT_EQ(m2.action->key, VolumeKey::Mute);
+            EXPECT_TRUE(!m2.action->repeat);
+            (void)tracker.DecideInRemoteFocus(kVkVolumeMute, false, 0u, true);
+        }
+
+        // 6. 跨屏按住后切回 PooledLocalFocus：孤儿 KeyUp 静默消费防泄漏给系统
+        {
+            auto const downRemote = tracker.DecideInRemoteFocus(kVkVolumeUp, true, 0u, true);
+            EXPECT_TRUE(downRemote.consume && downRemote.action.has_value());
+            EXPECT_TRUE(tracker.IsSwallowedDown(VolumeKey::Up));
+
+            // KeyDown 不应被 ConsumeOrphanKeyUp 消费
+            EXPECT_TRUE(!tracker.ConsumeOrphanKeyUp(kVkVolumeUp, true));
+            EXPECT_TRUE(tracker.IsSwallowedDown(VolumeKey::Up));
+
+            // 切回本机后收到孤儿 KeyUp：消费并清除标记
+            EXPECT_TRUE(tracker.ConsumeOrphanKeyUp(kVkVolumeUp, false));
+            EXPECT_TRUE(!tracker.IsSwallowedDown(VolumeKey::Up));
+
+            // 二次 KeyUp 不再误消费
+            EXPECT_TRUE(!tracker.ConsumeOrphanKeyUp(kVkVolumeUp, false));
+        }
+
+        // 7. Reset 清空全部按住状态
+        {
+            (void)tracker.DecideInRemoteFocus(kVkVolumeDown, true, 0u, true);
+            (void)tracker.DecideInRemoteFocus(kVkVolumeMute, true, 0u, true);
+            EXPECT_TRUE(tracker.AnySwallowedDown());
+            tracker.Reset();
+            EXPECT_TRUE(!tracker.AnySwallowedDown());
+            EXPECT_TRUE(!tracker.ConsumeOrphanKeyUp(kVkVolumeDown, false));
+            EXPECT_TRUE(!tracker.ConsumeOrphanKeyUp(kVkVolumeMute, false));
+        }
+    }
 } // namespace
 
 int main()
@@ -7101,6 +7219,7 @@ int main()
     RunTest("M5-W1: auto_pool focus guard interception & symmetric zero-ping-pong convergence", TestAutoPoolFocusGuardInterceptionAndZeroPingPong);
     RunTest("M5-W1: auto_pool focus guard exemptions (headless, toggle_on, lock/secure desktop, expired)", TestAutoPoolFocusGuardExemptions);
     RunTest("M5-W2: Remote brightness hotkey matcher (custom, default F14/F15, strict modifiers, disabled)", TestRemoteBrightnessHotkeyMatcher);
+    RunTest("M5-W3: RemoteVolumeKeyTracker state machine (0xAD/0xAE/0xAF, mute repeat suppress, mods, orphan key-up)", TestRemoteVolumeKeyTrackerStateMachine);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

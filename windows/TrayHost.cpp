@@ -566,6 +566,7 @@ namespace
             if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
             if (Config::EffectiveCaptureVolumeKeys() && !SetCapture(true))
                 Log::Line(L"Volume key listener could not start");
+            state->SetCaptureVolumeKeys(capture);
 
             {
                 auto const& hk = state->HotkeyConfig();
@@ -4112,6 +4113,7 @@ namespace
                 state->ReloadHotkeyConfig();
                 ApplyActiveHotkeys();
                 keys.SetCaptureEnabled(capture);
+                if (state) state->SetCaptureVolumeKeys(capture);
                 break;
             case Command::SetDebugLogging: Config::SetDebugLoggingEnabled(value != 0); break;
             case Command::ReloadOffHostAutoDisconnect: state->ReloadOffHostAutoDisconnectSetting(); break;
@@ -4127,6 +4129,7 @@ namespace
             case Command::ReloadExternalDisplayPrefs:
                 state->ReloadExternalDisplayPrefs();
                 keys.SetCaptureEnabled(capture);
+                if (state) state->SetCaptureVolumeKeys(capture);
                 break;
             case Command::PeerScanNow: state->ScanPeersNow(); break;
             case Command::PeerConnectDiscovered: state->ConnectPeerByDiscoveredIndex(value); break;
@@ -4201,6 +4204,7 @@ namespace
             }
             capture = enabled;
             keys.SetCaptureEnabled(enabled);
+            if (state) state->SetCaptureVolumeKeys(enabled);
             if (!enabled)
             {
                 keys.Stop();
@@ -4299,6 +4303,7 @@ namespace
         void Changed()
         {
             keys.SetCaptureEnabled(capture);
+            if (state) state->SetCaptureVolumeKeys(capture);
             TrayVisualState visual = TrayVisualState::NotConfigured;
             if (state->AdbMissing())
             {

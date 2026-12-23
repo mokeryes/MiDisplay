@@ -145,6 +145,9 @@ namespace SoftKvm
 
         // PooledRemoteFocus 下拦截亮度热键后的远端转发回调（无锁上下文：direction=+1/-1，转发 0x16 DisplayBrightnessStep）
         std::function<void(int /*direction*/, bool /*isRepeat*/, bool /*released*/)> onRemoteBrightnessKey;
+
+        // PooledRemoteFocus 或本地双盘合并窗口下拦截音量键后的回调（无锁上下文：vk=0xAD/0xAE/0xAF，isRemoteFocus 区分远端/本地目标主机）
+        std::function<void(uint32_t /*vk*/, bool /*isRepeat*/, bool /*isRemoteFocus*/)> onRemoteVolumeKey;
     };
 
     class Engine
@@ -167,6 +170,7 @@ namespace SoftKvm
 
         void UpdateConfig(SoftKvmConfig const& config);
         void SetBrightnessHotkeyMatcher(BrightnessHotkeyMatcher const& matcher);
+        void SetCaptureVolumeKeys(bool enabled);
 
         // 本机角色切换（用户在设置页点击 [主控 | 被控] 或本机裁决后调用）：
         // 非 Locked 时先 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。

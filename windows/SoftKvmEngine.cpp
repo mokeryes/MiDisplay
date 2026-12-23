@@ -2,6 +2,7 @@
 #include "RustKvmBatch.h"
 #include "InputServiceClient.h"
 #include "InputServiceProtocol.h"
+#include "VolumeKeyPolicy.h"
 
 #include <algorithm>
 #include <array>
@@ -792,6 +793,8 @@ namespace SoftKvm
         HeldModifierKeys heldMods{};
         BrightnessHotkeyMatcher brightnessHotkeyMatcher{};
         std::array<int8_t, 256> vkSwallowedBrightnessDir{};
+        std::atomic<bool> atomicCaptureVolumeKeys{ true };
+        RemoteVolumeKeyTracker remoteVolumeTracker{};
         bool toggleKeyHeld{ false };
         std::array<bool, 256> vkSwallowedToggleUp{};
         std::array<bool, 256> vkPassedToLocalOs{};
@@ -3096,6 +3099,7 @@ namespace SoftKvm
             toggleKeyHeld = false;
             vkSwallowedToggleUp.fill(false);
             vkSwallowedBrightnessDir.fill(0);
+            remoteVolumeTracker.Reset();
             vkPassedToLocalOs.fill(false);
             vkSuppressedAsTrigger.fill(false);
             vkForwardedToRemote.fill(false);
@@ -5398,6 +5402,15 @@ namespace SoftKvm
                     };
                     RemoteBrightnessDispatch remoteBrightnessEv{};
                     std::function<void(int, bool, bool)> remoteBrightnessCb;
+                    struct RemoteVolumeDispatch
+                    {
+                        bool fire{ false };
+                        uint32_t vk{ 0u };
+                        bool isRepeat{ false };
+                        bool isRemoteFocus{ true };
+                    };
+                    RemoteVolumeDispatch remoteVolumeEv{};
+                    std::function<void(uint32_t, bool, bool)> remoteVolumeCb;
                     uint64_t nowMs = MonotonicNowMs();
                     bool extended = (kb.flags & LLKHF_EXTENDED) != 0;
                     UINT vk = kb.vkCode;
@@ -5610,6 +5623,30 @@ namespace SoftKvm
                                     remoteBrightnessEv = { true, dir, isRepeat, false };
                                     remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
                                 }
+                                else if (auto const volDec = self->remoteVolumeTracker.DecideInRemoteFocus(
+                                             static_cast<uint32_t>(vk),
+                                             isDown,
+                                             self->EffectiveLocalModMaskLocked(self->sm.State()),
+                                             self->atomicCaptureVolumeKeys.load(std::memory_order_acquire));
+                                         volDec.consume)
+                                {
+                                    consume = true;
+                                    if (vk < 256)
+                                    {
+                                        self->vkForwardedToRemote[vk] = false;
+                                        self->vkForwardedHid[vk] = 0;
+                                    }
+                                    if (volDec.action.has_value())
+                                    {
+                                        remoteVolumeEv = {
+                                            true,
+                                            RemoteVolumeKeyTracker::VolumeKeyToVk(volDec.action->key),
+                                            volDec.action->repeat,
+                                            true
+                                        };
+                                        remoteVolumeCb = self->callbacks.onRemoteVolumeKey;
+                                    }
+                                }
                                 else if (auto hid = Win32ToHid(static_cast<uint16_t>(kb.scanCode), extended, static_cast<uint16_t>(vk)))
                                 {
                                     auto const clk = self->CurrentClockSync();
@@ -5659,6 +5696,17 @@ namespace SoftKvm
                                     orphanConsumed = true;
                                     remoteBrightnessEv = { true, dir, false, true };
                                     remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
+                                }
+                                else if (isUp && self->remoteVolumeTracker.ConsumeOrphanKeyUp(static_cast<uint32_t>(vk), isDown))
+                                {
+                                    if (vk < 256)
+                                    {
+                                        self->vkConsumedDownInRemote[vk] = false;
+                                        self->vkPassedToLocalOs[vk] = false;
+                                        self->vkSuppressedAsTrigger[vk] = false;
+                                    }
+                                    consume = true;
+                                    orphanConsumed = true;
                                 }
                                 else if (vk < 256 && isUp && self->vkConsumedDownInRemote[vk])
                                 {
@@ -5773,6 +5821,11 @@ namespace SoftKvm
                                             remoteBrightnessEv = { true, dir, false, true };
                                             remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
                                         }
+                                        else if (self->remoteVolumeTracker.ConsumeOrphanKeyUp(static_cast<uint32_t>(vk), isDown))
+                                        {
+                                            self->vkConsumedDownInRemote[vk] = false;
+                                            consume = true;
+                                        }
                                         else if (self->vkConsumedDownInRemote[vk])
                                         {
                                             // 消费配对孤儿 WM_KEYUP / WM_SYSKEYUP，防止孤儿 Alt Up 误激活本地窗口菜单栏
@@ -5809,6 +5862,13 @@ namespace SoftKvm
                             remoteBrightnessEv.direction,
                             remoteBrightnessEv.isRepeat,
                             remoteBrightnessEv.released);
+                    }
+                    if (remoteVolumeEv.fire && remoteVolumeCb)
+                    {
+                        remoteVolumeCb(
+                            remoteVolumeEv.vk,
+                            remoteVolumeEv.isRepeat,
+                            remoteVolumeEv.isRemoteFocus);
                     }
 
                     if (consume)
@@ -6565,6 +6625,14 @@ namespace SoftKvm
             };
             std::vector<RelayedBrightnessEvent> relayedBrightnessEvents;
             std::function<void(int, bool, bool)> relayedBrightnessCb;
+            struct RelayedVolumeEvent
+            {
+                uint32_t vk{ 0u };
+                bool isRepeat{ false };
+                bool isRemoteFocus{ true };
+            };
+            std::vector<RelayedVolumeEvent> relayedVolumeEvents;
+            std::function<void(uint32_t, bool, bool)> relayedVolumeCb;
 
             // Phase 3 Rust core-rs 协同引擎：在获取 stateMutex 之前先喂入本地钩子事件（避免与 on_inject_ready 形成锁环）
             if (IsRustCoreActive())
@@ -6715,6 +6783,28 @@ namespace SoftKvm
                                 relayedBrightnessEvents.push_back(RelayedBrightnessEvent{ dir, isRepeat, false });
                                 if (!relayedBrightnessCb) relayedBrightnessCb = callbacks.onRemoteBrightnessKey;
                             }
+                            else if (auto const volDec = remoteVolumeTracker.DecideInRemoteFocus(
+                                         static_cast<uint32_t>(vk),
+                                         isDown,
+                                         EffectiveLocalModMaskLocked(sm.State()),
+                                         atomicCaptureVolumeKeys.load(std::memory_order_acquire));
+                                     volDec.consume)
+                            {
+                                if (vk < 256)
+                                {
+                                    vkForwardedToRemote[vk] = false;
+                                    vkForwardedHid[vk] = 0;
+                                }
+                                if (volDec.action.has_value())
+                                {
+                                    relayedVolumeEvents.push_back(RelayedVolumeEvent{
+                                        RemoteVolumeKeyTracker::VolumeKeyToVk(volDec.action->key),
+                                        volDec.action->repeat,
+                                        true
+                                    });
+                                    if (!relayedVolumeCb) relayedVolumeCb = callbacks.onRemoteVolumeKey;
+                                }
+                            }
                             else if (auto hid = Win32ToHid(scanCode, extended, static_cast<uint16_t>(vk)))
                             {
                                 auto const clk = CurrentClockSync();
@@ -6757,6 +6847,33 @@ namespace SoftKvm
                                 relayedBrightnessEvents.push_back(RelayedBrightnessEvent{ dir, false, true });
                                 if (!relayedBrightnessCb) relayedBrightnessCb = callbacks.onRemoteBrightnessKey;
                                 break;
+                            }
+                            if (!isDown && remoteVolumeTracker.ConsumeOrphanKeyUp(static_cast<uint32_t>(vk), isDown))
+                            {
+                                break;
+                            }
+                            // 双盘 500ms 合并窗口期间服务已吞并按键（alreadyPassed == false），本机 AudioAwareVolumeKeys 收不到，
+                            // 在此直接兜底消费并按本地焦点派发音量步进，避免音量键掉黑洞
+                            if (!alreadyPassed)
+                            {
+                                auto const volDec = remoteVolumeTracker.DecideInRemoteFocus(
+                                    static_cast<uint32_t>(vk),
+                                    isDown,
+                                    EffectiveLocalModMaskLocked(sm.State()),
+                                    atomicCaptureVolumeKeys.load(std::memory_order_acquire));
+                                if (volDec.consume)
+                                {
+                                    if (volDec.action.has_value())
+                                    {
+                                        relayedVolumeEvents.push_back(RelayedVolumeEvent{
+                                            RemoteVolumeKeyTracker::VolumeKeyToVk(volDec.action->key),
+                                            volDec.action->repeat,
+                                            false
+                                        });
+                                        if (!relayedVolumeCb) relayedVolumeCb = callbacks.onRemoteVolumeKey;
+                                    }
+                                    break;
+                                }
                             }
                             // 高权/UAC 零重零漏协同（§4.3）：
                             // - alreadyPassed == true：Helper 已放行原生按键，仅同步 PerSourceKeyTracker[Local] 与水位，绝不二次入队！
@@ -6807,6 +6924,10 @@ namespace SoftKvm
                                 }
                                 SyncMotionLeaseAndMergeAtomicsLocked(eventMonoUs);
                             }
+                        }
+                        else if (!isDown)
+                        {
+                            (void)remoteVolumeTracker.ConsumeOrphanKeyUp(static_cast<uint32_t>(vk), isDown);
                         }
                         break;
                     }
@@ -7440,6 +7561,13 @@ namespace SoftKvm
                 for (auto const& bev : relayedBrightnessEvents)
                 {
                     relayedBrightnessCb(bev.direction, bev.isRepeat, bev.released);
+                }
+            }
+            if (!relayedVolumeEvents.empty() && relayedVolumeCb)
+            {
+                for (auto const& vev : relayedVolumeEvents)
+                {
+                    relayedVolumeCb(vev.vk, vev.isRepeat, vev.isRemoteFocus);
                 }
             }
             if (stateChanged || policyMayHaveChanged)
@@ -9042,6 +9170,7 @@ namespace SoftKvm
             std::lock_guard lock(m_impl->stateMutex);
             m_impl->calibrationEscInterceptor.Reset();
             m_impl->atomicCalibrationEscPendingUp.store(false, std::memory_order_release);
+            m_impl->remoteVolumeTracker.Reset();
         }
         m_impl->running.store(false);
     }
@@ -9058,6 +9187,12 @@ namespace SoftKvm
         if (!m_impl) return;
         std::lock_guard lock(m_impl->stateMutex);
         m_impl->brightnessHotkeyMatcher = matcher;
+    }
+
+    void Engine::SetCaptureVolumeKeys(bool enabled)
+    {
+        if (!m_impl) return;
+        m_impl->atomicCaptureVolumeKeys.store(enabled, std::memory_order_release);
     }
 
     void Engine::SetLocalRole(KvmRole, std::string, int64_t)
@@ -10557,6 +10692,7 @@ namespace SoftKvm
     void Engine::Stop() {}
     void Engine::UpdateConfig(SoftKvmConfig const&) {}
     void Engine::SetBrightnessHotkeyMatcher(BrightnessHotkeyMatcher const&) {}
+    void Engine::SetCaptureVolumeKeys(bool) {}
     void Engine::SetLocalRole(KvmRole, std::string, int64_t) {}
     void Engine::SendRoleSyncToPeer() {}
     void Engine::SetKnownPeerInfo(std::string_view, std::string_view, std::string_view) {}
