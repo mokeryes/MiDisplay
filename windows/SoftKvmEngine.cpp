@@ -790,6 +790,8 @@ namespace SoftKvm
             }
         };
         HeldModifierKeys heldMods{};
+        BrightnessHotkeyMatcher brightnessHotkeyMatcher{};
+        std::array<int8_t, 256> vkSwallowedBrightnessDir{};
         bool toggleKeyHeld{ false };
         std::array<bool, 256> vkSwallowedToggleUp{};
         std::array<bool, 256> vkPassedToLocalOs{};
@@ -3093,6 +3095,7 @@ namespace SoftKvm
             heldMods = {};
             toggleKeyHeld = false;
             vkSwallowedToggleUp.fill(false);
+            vkSwallowedBrightnessDir.fill(0);
             vkPassedToLocalOs.fill(false);
             vkSuppressedAsTrigger.fill(false);
             vkForwardedToRemote.fill(false);
@@ -5386,6 +5389,15 @@ namespace SoftKvm
                     KvmState nextState = KvmState::Locked;
                     std::vector<PendingInjectOp> mergeInjectOps;
                     bool shouldArmMergeTimer = false;
+                    struct RemoteBrightnessDispatch
+                    {
+                        bool fire{ false };
+                        int direction{ 0 };
+                        bool isRepeat{ false };
+                        bool released{ false };
+                    };
+                    RemoteBrightnessDispatch remoteBrightnessEv{};
+                    std::function<void(int, bool, bool)> remoteBrightnessCb;
                     uint64_t nowMs = MonotonicNowMs();
                     bool extended = (kb.flags & LLKHF_EXTENDED) != 0;
                     UINT vk = kb.vkCode;
@@ -5567,6 +5579,37 @@ namespace SoftKvm
                                         self->vkSuppressedAsTrigger[vk] = false;
                                     }
                                 }
+                                else if (isUp && vk < 256 && self->vkSwallowedBrightnessDir[vk] != 0)
+                                {
+                                    int const dir = static_cast<int>(self->vkSwallowedBrightnessDir[vk]);
+                                    self->vkSwallowedBrightnessDir[vk] = 0;
+                                    self->vkForwardedToRemote[vk] = false;
+                                    self->vkForwardedHid[vk] = 0;
+                                    consume = true;
+                                    remoteBrightnessEv = { true, dir, false, true };
+                                    remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
+                                }
+                                else if (isDown && MatchRemoteBrightnessHotkey(
+                                             self->brightnessHotkeyMatcher,
+                                             static_cast<uint32_t>(vk),
+                                             self->EffectiveLocalModMaskLocked(self->sm.State())) != 0)
+                                {
+                                    int const dir = MatchRemoteBrightnessHotkey(
+                                        self->brightnessHotkeyMatcher,
+                                        static_cast<uint32_t>(vk),
+                                        self->EffectiveLocalModMaskLocked(self->sm.State()));
+                                    bool const isRepeat = (vk < 256)
+                                        && (self->vkSwallowedBrightnessDir[vk] == static_cast<int8_t>(dir));
+                                    if (vk < 256)
+                                    {
+                                        self->vkSwallowedBrightnessDir[vk] = static_cast<int8_t>(dir);
+                                        self->vkForwardedToRemote[vk] = false;
+                                        self->vkForwardedHid[vk] = 0;
+                                    }
+                                    consume = true;
+                                    remoteBrightnessEv = { true, dir, isRepeat, false };
+                                    remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
+                                }
                                 else if (auto hid = Win32ToHid(static_cast<uint16_t>(kb.scanCode), extended, static_cast<uint16_t>(vk)))
                                 {
                                     auto const clk = self->CurrentClockSync();
@@ -5605,7 +5648,19 @@ namespace SoftKvm
                                 // 3c. PooledLocalFocus 双盘协同（§4.2）：单盘 0ms 直通，500ms 双盘共现走 UnifiedKeyMergeQueue 微滑窗定序
                                 consume = false;
                                 bool orphanConsumed = false;
-                                if (vk < 256 && isUp && self->vkConsumedDownInRemote[vk])
+                                if (vk < 256 && isUp && self->vkSwallowedBrightnessDir[vk] != 0)
+                                {
+                                    int const dir = static_cast<int>(self->vkSwallowedBrightnessDir[vk]);
+                                    self->vkSwallowedBrightnessDir[vk] = 0;
+                                    self->vkConsumedDownInRemote[vk] = false;
+                                    self->vkPassedToLocalOs[vk] = false;
+                                    self->vkSuppressedAsTrigger[vk] = false;
+                                    consume = true;
+                                    orphanConsumed = true;
+                                    remoteBrightnessEv = { true, dir, false, true };
+                                    remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
+                                }
+                                else if (vk < 256 && isUp && self->vkConsumedDownInRemote[vk])
                                 {
                                     self->vkConsumedDownInRemote[vk] = false;
                                     self->vkPassedToLocalOs[vk] = false;
@@ -5709,7 +5764,16 @@ namespace SoftKvm
                                     }
                                     else if (isUp)
                                     {
-                                        if (self->vkConsumedDownInRemote[vk])
+                                        if (self->vkSwallowedBrightnessDir[vk] != 0)
+                                        {
+                                            int const dir = static_cast<int>(self->vkSwallowedBrightnessDir[vk]);
+                                            self->vkSwallowedBrightnessDir[vk] = 0;
+                                            self->vkConsumedDownInRemote[vk] = false;
+                                            consume = true;
+                                            remoteBrightnessEv = { true, dir, false, true };
+                                            remoteBrightnessCb = self->callbacks.onRemoteBrightnessKey;
+                                        }
+                                        else if (self->vkConsumedDownInRemote[vk])
                                         {
                                             // 消费配对孤儿 WM_KEYUP / WM_SYSKEYUP，防止孤儿 Alt Up 误激活本地窗口菜单栏
                                             self->vkConsumedDownInRemote[vk] = false;
@@ -5738,6 +5802,13 @@ namespace SoftKvm
                     if (stateChanged && self->callbacks.onStateChanged)
                     {
                         self->callbacks.onStateChanged(nextState);
+                    }
+                    if (remoteBrightnessEv.fire && remoteBrightnessCb)
+                    {
+                        remoteBrightnessCb(
+                            remoteBrightnessEv.direction,
+                            remoteBrightnessEv.isRepeat,
+                            remoteBrightnessEv.released);
                     }
 
                     if (consume)
@@ -6486,6 +6557,14 @@ namespace SoftKvm
             std::vector<PendingInjectOp> mergeInjectOps;
             bool shouldArmMergeTimer = false;
             bool policyMayHaveChanged = false;
+            struct RelayedBrightnessEvent
+            {
+                int direction{ 0 };
+                bool isRepeat{ false };
+                bool released{ false };
+            };
+            std::vector<RelayedBrightnessEvent> relayedBrightnessEvents;
+            std::function<void(int, bool, bool)> relayedBrightnessCb;
 
             // Phase 3 Rust core-rs 协同引擎：在获取 stateMutex 之前先喂入本地钩子事件（避免与 on_inject_ready 形成锁环）
             if (IsRustCoreActive())
@@ -6607,6 +6686,35 @@ namespace SoftKvm
                                     vkSuppressedAsTrigger[vk] = false;
                                 }
                             }
+                            else if (!isDown && vk < 256 && vkSwallowedBrightnessDir[vk] != 0)
+                            {
+                                int const dir = static_cast<int>(vkSwallowedBrightnessDir[vk]);
+                                vkSwallowedBrightnessDir[vk] = 0;
+                                vkForwardedToRemote[vk] = false;
+                                vkForwardedHid[vk] = 0;
+                                relayedBrightnessEvents.push_back(RelayedBrightnessEvent{ dir, false, true });
+                                if (!relayedBrightnessCb) relayedBrightnessCb = callbacks.onRemoteBrightnessKey;
+                            }
+                            else if (isDown && MatchRemoteBrightnessHotkey(
+                                         brightnessHotkeyMatcher,
+                                         static_cast<uint32_t>(vk),
+                                         EffectiveLocalModMaskLocked(sm.State())) != 0)
+                            {
+                                int const dir = MatchRemoteBrightnessHotkey(
+                                    brightnessHotkeyMatcher,
+                                    static_cast<uint32_t>(vk),
+                                    EffectiveLocalModMaskLocked(sm.State()));
+                                bool const isRepeat = (vk < 256)
+                                    && (vkSwallowedBrightnessDir[vk] == static_cast<int8_t>(dir));
+                                if (vk < 256)
+                                {
+                                    vkSwallowedBrightnessDir[vk] = static_cast<int8_t>(dir);
+                                    vkForwardedToRemote[vk] = false;
+                                    vkForwardedHid[vk] = 0;
+                                }
+                                relayedBrightnessEvents.push_back(RelayedBrightnessEvent{ dir, isRepeat, false });
+                                if (!relayedBrightnessCb) relayedBrightnessCb = callbacks.onRemoteBrightnessKey;
+                            }
                             else if (auto hid = Win32ToHid(scanCode, extended, static_cast<uint16_t>(vk)))
                             {
                                 auto const clk = CurrentClockSync();
@@ -6642,6 +6750,14 @@ namespace SoftKvm
                         }
                         else if (IsLocalFocusReceivableState(sm.State()) && !calActive)
                         {
+                            if (!isDown && vk < 256 && vkSwallowedBrightnessDir[vk] != 0)
+                            {
+                                int const dir = static_cast<int>(vkSwallowedBrightnessDir[vk]);
+                                vkSwallowedBrightnessDir[vk] = 0;
+                                relayedBrightnessEvents.push_back(RelayedBrightnessEvent{ dir, false, true });
+                                if (!relayedBrightnessCb) relayedBrightnessCb = callbacks.onRemoteBrightnessKey;
+                                break;
+                            }
                             // 高权/UAC 零重零漏协同（§4.3）：
                             // - alreadyPassed == true：Helper 已放行原生按键，仅同步 PerSourceKeyTracker[Local] 与水位，绝不二次入队！
                             // - alreadyPassed == false：Helper 已吞并按键，送入 UnifiedKeyMergeQueue 排序并经 SubmitInjectBatch 注入！
@@ -7318,6 +7434,13 @@ namespace SoftKvm
             if (stateChanged && callbacks.onStateChanged)
             {
                 callbacks.onStateChanged(nextState);
+            }
+            if (!relayedBrightnessEvents.empty() && relayedBrightnessCb)
+            {
+                for (auto const& bev : relayedBrightnessEvents)
+                {
+                    relayedBrightnessCb(bev.direction, bev.isRepeat, bev.released);
+                }
             }
             if (stateChanged || policyMayHaveChanged)
             {
@@ -8930,6 +9053,13 @@ namespace SoftKvm
         m_impl->ApplyConfigLocked(config);
     }
 
+    void Engine::SetBrightnessHotkeyMatcher(BrightnessHotkeyMatcher const& matcher)
+    {
+        if (!m_impl) return;
+        std::lock_guard lock(m_impl->stateMutex);
+        m_impl->brightnessHotkeyMatcher = matcher;
+    }
+
     void Engine::SetLocalRole(KvmRole, std::string, int64_t)
     {
         // Symmetric KVM v2：已废除运行时主从设备角色，保留无操作兼容桩
@@ -10426,6 +10556,7 @@ namespace SoftKvm
     bool Engine::Start(SoftKvmConfig const&, std::string, EngineCallbacks) { return true; }
     void Engine::Stop() {}
     void Engine::UpdateConfig(SoftKvmConfig const&) {}
+    void Engine::SetBrightnessHotkeyMatcher(BrightnessHotkeyMatcher const&) {}
     void Engine::SetLocalRole(KvmRole, std::string, int64_t) {}
     void Engine::SendRoleSyncToPeer() {}
     void Engine::SetKnownPeerInfo(std::string_view, std::string_view, std::string_view) {}
