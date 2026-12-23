@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreAudio
 import CryptoKit
 import Darwin
@@ -334,10 +335,11 @@ public struct CoreAudioLatencyMeasurement: Equatable, Sendable {
     public let streamLatencyFrames: UInt32
     public let safetyOffsetFrames: UInt32
     public let bufferFrameSize: UInt32
+    public let audioUnitLatencyUs: UInt32
     public let sampleRateHz: Double
     public let totalFrames: UInt32
     public let totalLatencyUs: UInt32
-    /// 仅包含 `deviceLatencyFrames + streamLatencyFrames`（`inOutputTime.mHostTime` 之后剩余硬件管线延迟）。
+    /// 仅包含 `deviceLatencyFrames + streamLatencyFrames` 与 AUHAL 内部延迟 `audioUnitLatencyUs`（`inOutputTime.mHostTime` 之后剩余硬件管线延迟）。
     public let postHostTimeLatencyUs: UInt32
 
     public init(
@@ -347,7 +349,8 @@ public struct CoreAudioLatencyMeasurement: Equatable, Sendable {
         streamLatencyFrames: UInt32,
         safetyOffsetFrames: UInt32,
         bufferFrameSize: UInt32,
-        sampleRateHz: Double
+        sampleRateHz: Double,
+        audioUnitLatencyUs: UInt32 = 0
     ) {
         self.deviceId = deviceId
         self.isInput = isInput
@@ -355,6 +358,7 @@ public struct CoreAudioLatencyMeasurement: Equatable, Sendable {
         self.streamLatencyFrames = streamLatencyFrames
         self.safetyOffsetFrames = safetyOffsetFrames
         self.bufferFrameSize = bufferFrameSize
+        self.audioUnitLatencyUs = audioUnitLatencyUs
         let safeRate = (sampleRateHz.isFinite && sampleRateHz >= 8_000.0) ? sampleRateHz : 48_000.0
         self.sampleRateHz = safeRate
         let sum64 = UInt64(deviceLatencyFrames)
@@ -362,31 +366,64 @@ public struct CoreAudioLatencyMeasurement: Equatable, Sendable {
             + UInt64(safetyOffsetFrames)
             + UInt64(bufferFrameSize)
         self.totalFrames = UInt32(min(sum64, UInt64(UInt32.max)))
-        let micros = (Double(sum64) / safeRate * 1_000_000.0).rounded()
-        if micros <= 0 || !micros.isFinite {
+        let deviceMicros = (Double(sum64) / safeRate * 1_000_000.0).rounded()
+        let totalMicros = (deviceMicros.isFinite && deviceMicros > 0 ? deviceMicros : 0.0) + Double(audioUnitLatencyUs)
+        if totalMicros <= 0 || !totalMicros.isFinite {
             self.totalLatencyUs = 0
-        } else if micros >= Double(UInt32.max) {
+        } else if totalMicros >= Double(UInt32.max) {
             self.totalLatencyUs = UInt32.max
         } else {
-            self.totalLatencyUs = UInt32(micros)
+            self.totalLatencyUs = UInt32(totalMicros)
         }
         let postHostFrames64 = UInt64(deviceLatencyFrames) + UInt64(streamLatencyFrames)
-        let postHostMicros = (Double(postHostFrames64) / safeRate * 1_000_000.0).rounded()
-        if postHostMicros <= 0 || !postHostMicros.isFinite {
+        let postHostDeviceMicros = (Double(postHostFrames64) / safeRate * 1_000_000.0).rounded()
+        let postHostTotalMicros = (postHostDeviceMicros.isFinite && postHostDeviceMicros > 0 ? postHostDeviceMicros : 0.0)
+            + Double(audioUnitLatencyUs)
+        if postHostTotalMicros <= 0 || !postHostTotalMicros.isFinite {
             self.postHostTimeLatencyUs = 0
-        } else if postHostMicros >= Double(UInt32.max) {
+        } else if postHostTotalMicros >= Double(UInt32.max) {
             self.postHostTimeLatencyUs = UInt32.max
         } else {
-            self.postHostTimeLatencyUs = UInt32(postHostMicros)
+            self.postHostTimeLatencyUs = UInt32(postHostTotalMicros)
         }
     }
 }
 
 /// CoreAudio 硬件管线延迟自动探测工具：
 /// 汇总 `kAudioDevicePropertyLatency` + `kAudioStreamPropertyLatency` + `kAudioDevicePropertySafetyOffset` +
-/// `kAudioDevicePropertyBufferFrameSize`，按设备标称采样率折算为 `hw_latency_us`。
+/// `kAudioDevicePropertyBufferFrameSize` + 可选 `kAudioUnitProperty_Latency`，按设备标称采样率折算为 `hw_latency_us`。
 public enum CoreAudioLatencyProbe {
-    public static func probe(deviceId: AudioDeviceID, isInput: Bool) -> CoreAudioLatencyMeasurement {
+    public static func readAudioUnitLatencyUs(audioUnit: AudioComponentInstance?) -> UInt32 {
+        guard let unit = audioUnit else { return 0 }
+        var latencySeconds: Float64 = 0.0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let status = AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_Latency,
+            kAudioUnitScope_Global,
+            0,
+            &latencySeconds,
+            &size
+        )
+        guard status == noErr, latencySeconds.isFinite, latencySeconds > 0.0 else {
+            return 0
+        }
+        let micros = (latencySeconds * 1_000_000.0).rounded()
+        if micros <= 0 || !micros.isFinite {
+            return 0
+        } else if micros >= Double(UInt32.max) {
+            return UInt32.max
+        } else {
+            return UInt32(micros)
+        }
+    }
+
+    public static func probe(
+        deviceId: AudioDeviceID,
+        isInput: Bool,
+        audioUnit: AudioComponentInstance? = nil
+    ) -> CoreAudioLatencyMeasurement {
+        let auLatencyUs = readAudioUnitLatencyUs(audioUnit: audioUnit)
         guard deviceId != AudioDeviceID(kAudioObjectUnknown) else {
             return CoreAudioLatencyMeasurement(
                 deviceId: deviceId,
@@ -395,7 +432,8 @@ public enum CoreAudioLatencyProbe {
                 streamLatencyFrames: 0,
                 safetyOffsetFrames: 0,
                 bufferFrameSize: 0,
-                sampleRateHz: 48_000.0
+                sampleRateHz: 48_000.0,
+                audioUnitLatencyUs: auLatencyUs
             )
         }
 
@@ -435,7 +473,8 @@ public enum CoreAudioLatencyProbe {
             streamLatencyFrames: streamLatency,
             safetyOffsetFrames: safetyOffset,
             bufferFrameSize: bufferFrames,
-            sampleRateHz: sampleRate
+            sampleRateHz: sampleRate,
+            audioUnitLatencyUs: auLatencyUs
         )
     }
 

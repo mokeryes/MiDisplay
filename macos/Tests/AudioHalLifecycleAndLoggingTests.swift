@@ -670,6 +670,7 @@ func runAudioHalLifecycleAndLoggingTests() {
     testProcessTapSuppressionPolicyAndTopologySignatureConsistency()
     testHdmiDpProactivePacked16BitPhysicalFormatNegotiation()
     testStereoLinearResamplerZeroAllocAccuracy()
+    testDefaultInputTakeoverWalAndBluetoothTransitionGuard()
 
     print("✅ 全部 23 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
@@ -2255,4 +2256,149 @@ private func testStereoLinearResamplerZeroAllocAccuracy() {
     }
 
     print("  ✓ [StereoLinearResampler] 44.1kHz/96kHz -> 48kHz 零分配流式重采样帧数与波形精度验证通过")
+}
+
+private func testDefaultInputTakeoverWalAndBluetoothTransitionGuard() {
+    // 1. 远端麦接管默认输入、WAL 崩溃恢复、单机发远端不切系统输入、停用/静音/stop 还原及原设备拔出回退
+    do {
+        var currentDefaultUid: String? = "BuiltInMic_UID"
+        var walStore: String? = nil
+        var onlinePhysicalInputs: [String] = ["BuiltInMic_UID", "UsbMic_UID"]
+        var setCalls: [String] = []
+
+        let makeReconciler: () -> MacDefaultInputDeviceReconciler = {
+            MacDefaultInputDeviceReconciler(
+                readCurrentDefaultInputUid: { currentDefaultUid },
+                setDefaultInputUid: { uid in
+                    setCalls.append(uid)
+                    currentDefaultUid = uid
+                    return true
+                },
+                isVirtualLoopbackUid: { uid in
+                    uid.lowercased().contains("blackhole")
+                },
+                onlineNonVirtualInputUids: { onlinePhysicalInputs },
+                walRead: { walStore },
+                walWrite: { walStore = $0 }
+            )
+        }
+
+        let reconciler = makeReconciler()
+
+        // A. 缺虚拟麦驱动时远端麦给本机 Mac + 必须拒绝接管，不修改默认输入也不写 WAL
+        let noDriverOutcome = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: true,
+            virtualMicAvailable: false,
+            virtualMicRunning: false,
+            virtualMicUid: nil
+        ))
+        halAssert(noDriverOutcome == .unchanged, "missing virtual mic must refuse takeover")
+        halAssert(currentDefaultUid == "BuiltInMic_UID", "default input must remain unchanged without BlackHole")
+        halAssert(walStore == nil, "WAL must stay nil when takeover is refused")
+
+        // B. 本机麦仅分发给远端（localMacReceives == false）时绝不乱切 macOS 默认输入
+        let localOnlyToRemote = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "mac-host",
+            activeMicPlatformUid: "UsbMic_UID",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: false,
+            virtualMicAvailable: true,
+            virtualMicRunning: false,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(localOnlyToRemote == .unchanged, "local mic routed only to remote must not change macOS default input")
+        halAssert(currentDefaultUid == "BuiltInMic_UID" && setCalls.isEmpty, "must not touch HAL default input")
+
+        // C. 远端 Windows 麦点亮本机 Mac +（有 BlackHole 64ch）-> 记录原输入至内存与 WAL，切换默认输入为 BlackHole 64ch
+        let takeover = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: true,
+            virtualMicAvailable: true,
+            virtualMicRunning: true,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(
+            takeover == .switchedTo(targetUid: "BlackHole64ch_UID", savedOriginalUid: "BuiltInMic_UID"),
+            "remote mic takeover should switch to BlackHole and save BuiltInMic_UID, got \(takeover)"
+        )
+        halAssert(currentDefaultUid == "BlackHole64ch_UID", "default input must now be BlackHole64ch_UID")
+        halAssert(walStore == "BuiltInMic_UID", "WAL must persist original non-virtual input")
+
+        // D. 静音或关闭本机 + -> 自动还原原始默认输入并清 WAL
+        let mutedRestore = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: true,
+            localMacReceives: true,
+            virtualMicAvailable: true,
+            virtualMicRunning: false,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(mutedRestore == .restored(targetUid: "BuiltInMic_UID", usedFallback: false), "muting must restore BuiltInMic_UID")
+        halAssert(currentDefaultUid == "BuiltInMic_UID", "default input must be restored")
+        halAssert(walStore == nil, "WAL must be cleared after restore")
+
+        // E. 模拟崩溃遗留 WAL（进程重启后新实例在 start() 检测当前默认输入仍为 BlackHole 64ch 且原 USB 麦已拔出 -> 回退首台在线物理麦并清 WAL）
+        currentDefaultUid = "BlackHole64ch_UID"
+        walStore = "UnpluggedUsbMic_UID"
+        onlinePhysicalInputs = ["BuiltInMic_UID"]
+        let crashedInstance = makeReconciler()
+        let crashRecovery = crashedInstance.recoverFromCrashIfNeeded()
+        halAssert(crashRecovery == .restored(targetUid: "BuiltInMic_UID", usedFallback: true), "crash recovery must fallback to BuiltInMic_UID")
+        halAssert(currentDefaultUid == "BuiltInMic_UID", "crash recovery must restore physical input")
+        halAssert(walStore == nil, "crash recovery must clear WAL")
+
+        // F. stop() 同步还原路径
+        _ = crashedInstance.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: true,
+            virtualMicAvailable: true,
+            virtualMicRunning: true,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(currentDefaultUid == "BlackHole64ch_UID", "must be taken over before stop")
+        let stopRestore = crashedInstance.restoreOriginalIfTakenOver()
+        halAssert(stopRestore == .restored(targetUid: "BuiltInMic_UID", usedFallback: false), "stop() must synchronously restore original default input")
+        halAssert(currentDefaultUid == "BuiltInMic_UID" && walStore == nil, "after stop(), default input must be restored and WAL empty")
+    }
+
+    // 2. 蓝牙耳机 3.0s HFP/A2DP 切换保护窗内抑制防外放断连静音判定
+    do {
+        var guardState = BluetoothProfileTransitionGuard()
+        guardState.arm(bluetoothDeviceUid: "AA-BB-CC-DD-EE-FF:input", nowUptime: 100.0)
+
+        // 2.5s 内同副蓝牙耳机（冒号或连字符 MAC 格式均应匹配）受保护 -> 抑制防外放静音
+        halAssert(
+            guardState.isProtected(outputDeviceUid: "AA-BB-CC-DD-EE-FF:output", nowUptime: 102.5),
+            "same BT headset output within 3.0s window must suppress disconnect mute"
+        )
+        halAssert(
+            guardState.isProtected(outputDeviceUid: "Bluetooth-aa:bb:cc:dd:ee:ff-output", nowUptime: 103.0),
+            "normalized MAC match at 3.0s boundary must remain protected"
+        )
+        // 不同副蓝牙耳机绝不被误抑制
+        halAssert(
+            !guardState.isProtected(outputDeviceUid: "11-22-33-44-55-66:output", nowUptime: 101.0),
+            "different BT headset must NOT be protected"
+        )
+        // 超过 3.0s 保护窗后恢复正常防外放断连保护
+        halAssert(
+            !guardState.isProtected(outputDeviceUid: "AA-BB-CC-DD-EE-FF:output", nowUptime: 103.01),
+            "after 3.0s window expires, normal disconnect guard must resume"
+        )
+    }
+
+    print("  ✓ [M5-AudioMicSync] 远端麦接管/WAL 崩溃恢复/stop 还原 与 蓝牙 3.0s 切换保护窗单测通过")
 }

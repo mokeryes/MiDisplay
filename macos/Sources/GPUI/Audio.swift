@@ -14,11 +14,14 @@ extension DisplaySession {
     let clockOffsetUs: Int64
     let syncErrorUs: Int32
     let calibration: String
+    let hint: String
   }
   struct Audio: Encodable, Equatable {
     var hosts = [Track?](repeating: nil, count: 2), outputs = [Track](), inputs = [Track]()
     let dial: Bool, visible: Bool, aec: Bool, processing: Bool, keys: Bool, tap: Bool,
       bridge: String, master: Track
+    let micLevel: Float
+    let micHint: String
     let sync: AudioSyncTelemetryDTO?
   }
   func audioID(_ key: String) -> UInt32 { choice("audio/" + key, "").id }
@@ -34,7 +37,8 @@ extension DisplaySession {
       clockSynced: telemetry.clockSynced,
       clockOffsetUs: telemetry.clockOffsetUs,
       syncErrorUs: telemetry.syncErrorUs,
-      calibration: telemetry.calibration)
+      calibration: telemetry.calibration,
+      hint: telemetry.hint)
     var model = Audio(
       dial: a.routerViewMode == .dial, visible: state.showAudioMixerInPanel, aec: a.autoSpeakerAec,
       processing: a.aecCurrentlyActive, keys: state.captureVolumeKeys, tap: state.volumeTapActive,
@@ -42,8 +46,12 @@ extension DisplaySession {
       master: Track(
         id: 0, name: a.collapsedMasterTargetTitle, icon: "sound",
         volume: min(100, max(0, summary.volume)), muted: summary.muted),
+      micLevel: min(1.0, max(0.0, a.micLevel)),
+      micHint: a.micHint,
       sync: syncDTO)
     let hosts = [a.hosts.first { !$0.isLocal }, a.hosts.first { $0.isLocal }]
+    let localHostId = hosts[1]?.hostId
+    let localHasVirtualMic = a.virtualMicStatus.isAvailable
     var receivers = 0
     for (i, h) in hosts.enumerated() {
       guard let host = h else { continue }
@@ -71,13 +79,30 @@ extension DisplaySession {
       }
       model.outputs.append(t)
     }
-    for m in a.mics.filter({ $0.isOnline }).prefix(30) {
-      let active = m.globalId == a.activeMicGlobalId
+    let onlineMics = Array(a.mics.filter({ $0.isOnline }).prefix(30))
+    let resolvedFocusedMicId: String? = {
+      if let focused = a.focusedMicGlobalId,
+         onlineMics.contains(where: { $0.globalId == focused }) {
+        return focused
+      }
+      if let active = a.activeMicGlobalId,
+         onlineMics.contains(where: { $0.globalId == active }) {
+        return active
+      }
+      return onlineMics.first?.globalId
+    }()
+    for m in onlineMics {
+      let micSt = a.micState(for: m.globalId)
+      let isRoutedActive = (m.globalId == a.activeMicGlobalId)
+      var micBits = isRoutedActive ? receivers : 0
+      if isRoutedActive, let localHostId, m.hostId != localHostId, !localHasVirtualMic {
+        micBits &= ~(1 << 1)
+      }
       model.inputs.append(
         Track(
           id: audioID("m/" + m.globalId), name: String(m.displayName.prefix(100)), icon: "mic",
-          volume: min(100, max(0, active ? a.micVolume : 0)), muted: active && a.micMuted,
-          bits: active ? receivers : 0, active: active, hint: m.hostShortName))
+          volume: min(100, max(0, micSt.volume)), muted: micSt.muted,
+          bits: micBits, active: m.globalId == resolvedFocusedMicId, hint: m.hostShortName))
     }
     return model
   }
@@ -110,7 +135,7 @@ extension DisplaySession {
       if let out {
         a.focusedOutputId = out.globalId
       } else if let mic {
-        if a.activeMicGlobalId != mic.globalId { a.selectActiveMic(globalId: mic.globalId) }
+        a.focusedMicGlobalId = mic.globalId
       } else {
         return false
       }
@@ -127,13 +152,12 @@ extension DisplaySession {
           a.toggleOutputHostRoute(outputGlobalId: out.globalId, hostId: h.hostId)
         }
       } else if let mic {
-        let previous = a.activeMicGlobalId
-        if previous != mic.globalId { a.selectActiveMic(globalId: mic.globalId) }
-        guard a.activeMicGlobalId == mic.globalId else { return false }
-        if previous == mic.globalId
-          || a.hosts.first(where: { $0.hostId == h.hostId })?.receivesActiveMic != true
-        {
-          a.toggleMicReceiver(hostId: h.hostId)
+        if c.op == "audio.enable" {
+          if a.activeMicGlobalId != mic.globalId || !h.receivesActiveMic {
+            a.toggleMicReceiver(micGlobalId: mic.globalId, hostId: h.hostId)
+          }
+        } else {
+          a.toggleMicReceiver(micGlobalId: mic.globalId, hostId: h.hostId)
         }
       } else {
         return false
@@ -154,12 +178,11 @@ extension DisplaySession {
           a.commitOutputVolume(globalId: out.globalId, volume: v)
         }
       } else if let mic {
-        if a.activeMicGlobalId != mic.globalId {
-          a.selectActiveMic(globalId: mic.globalId)
-          if mute { return true }
+        if mute {
+          a.toggleMicMute(globalId: mic.globalId)
+        } else {
+          a.setMicVolume(globalId: mic.globalId, volume: v)
         }
-        guard a.activeMicGlobalId == mic.globalId else { return false }
-        if mute { a.toggleActiveMicMute() } else { a.commitActiveMicVolume(v) }
       } else {
         return false
       }

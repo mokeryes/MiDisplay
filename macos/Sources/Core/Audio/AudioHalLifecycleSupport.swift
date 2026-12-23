@@ -794,3 +794,384 @@ public struct AudioSubscriptionLogDeduplicator: Sendable {
         lastRxByPeer.removeAll()
     }
 }
+
+// MARK: - Default Input Device Takeover, WAL Crash Recovery & Synchronous Restore (1.1)
+
+public struct DefaultInputReconcileRequest: Equatable, Sendable {
+    public let activeMicHostId: String?
+    public let activeMicPlatformUid: String?
+    public let localHostId: String
+    public let micMuted: Bool
+    public let localMacReceives: Bool
+    public let virtualMicAvailable: Bool
+    public let virtualMicRunning: Bool
+    public let virtualMicUid: String?
+
+    public init(
+        activeMicHostId: String?,
+        activeMicPlatformUid: String?,
+        localHostId: String,
+        micMuted: Bool,
+        localMacReceives: Bool,
+        virtualMicAvailable: Bool,
+        virtualMicRunning: Bool,
+        virtualMicUid: String?
+    ) {
+        self.activeMicHostId = activeMicHostId
+        self.activeMicPlatformUid = activeMicPlatformUid
+        self.localHostId = localHostId
+        self.micMuted = micMuted
+        self.localMacReceives = localMacReceives
+        self.virtualMicAvailable = virtualMicAvailable
+        self.virtualMicRunning = virtualMicRunning
+        self.virtualMicUid = virtualMicUid
+    }
+}
+
+public enum DefaultInputReconcileOutcome: Equatable, Sendable {
+    case unchanged
+    case switchedTo(targetUid: String, savedOriginalUid: String?)
+    case restored(targetUid: String, usedFallback: Bool)
+    case clearedWalOnly
+}
+
+/// 串行运行于 `hardwareControlQueue` 的 macOS 默认输入设备接管与 WAL 崩溃恢复状态机（纯 Core、可 100% 注入单测）：
+/// - 远端麦给本机 Mac `+` 且本机有虚拟麦驱动时，接管系统默认输入为虚拟麦；
+/// - 本机麦仅分发给远端时（`localMacReceives == false`）绝不乱切 macOS 默认输入；
+/// - 首次接管将原非虚拟默认输入写入内存与 `UserDefaults("midisplay.audio.crashRecoveryDefaultInputUid")` WAL；
+/// - 停用/静音/断连/退出同步还原原默认输入（原设备已拔出时回退首台在线非虚拟本机输入）并清 WAL；
+/// - 启动时自动清理上次崩溃遗留虚拟默认输入。
+public final class MacDefaultInputDeviceReconciler: @unchecked Sendable {
+    public static let crashRecoveryWalKey = "midisplay.audio.crashRecoveryDefaultInputUid"
+
+    private let lock = NSLock()
+    private let readCurrentDefaultInputUid: () -> String?
+    private let setDefaultInputUid: (String) -> Bool
+    private let isVirtualLoopbackUid: (String) -> Bool
+    private let onlineNonVirtualInputUids: () -> [String]
+    private let walRead: () -> String?
+    private let walWrite: (String?) -> Void
+
+    private var _savedOriginalDefaultInputUid: String?
+    public var savedOriginalDefaultInputUid: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _savedOriginalDefaultInputUid
+    }
+
+    public init(
+        readCurrentDefaultInputUid: @escaping () -> String?,
+        setDefaultInputUid: @escaping (String) -> Bool,
+        isVirtualLoopbackUid: @escaping (String) -> Bool,
+        onlineNonVirtualInputUids: @escaping () -> [String],
+        walRead: @escaping () -> String? = {
+            UserDefaults.standard.string(forKey: MacDefaultInputDeviceReconciler.crashRecoveryWalKey)
+        },
+        walWrite: @escaping (String?) -> Void = { value in
+            if let value, !value.isEmpty {
+                UserDefaults.standard.set(value, forKey: MacDefaultInputDeviceReconciler.crashRecoveryWalKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: MacDefaultInputDeviceReconciler.crashRecoveryWalKey)
+            }
+        }
+    ) {
+        self.readCurrentDefaultInputUid = readCurrentDefaultInputUid
+        self.setDefaultInputUid = setDefaultInputUid
+        self.isVirtualLoopbackUid = isVirtualLoopbackUid
+        self.onlineNonVirtualInputUids = onlineNonVirtualInputUids
+        self.walRead = walRead
+        self.walWrite = walWrite
+    }
+
+    public static func computeDesiredInputUid(for request: DefaultInputReconcileRequest) -> String? {
+        guard let micHostId = request.activeMicHostId,
+              !micHostId.isEmpty,
+              let micUid = request.activeMicPlatformUid,
+              !micUid.isEmpty,
+              request.localMacReceives,
+              !request.micMuted else {
+            return nil
+        }
+        if micHostId != request.localHostId {
+            guard request.virtualMicAvailable,
+                  let vUid = request.virtualMicUid,
+                  !vUid.isEmpty else {
+                return nil
+            }
+            return vUid
+        } else {
+            if request.virtualMicRunning,
+               let vUid = request.virtualMicUid,
+               !vUid.isEmpty {
+                return vUid
+            }
+            return micUid
+        }
+    }
+
+    /// 启动时检测上次进程异常崩溃遗留的 WAL：若当前系统默认输入仍为虚拟回环设备，立即自动还原并清 WAL。
+    @discardableResult
+    public func recoverFromCrashIfNeeded() -> DefaultInputReconcileOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let walUid = walRead(), !walUid.isEmpty else {
+            return .unchanged
+        }
+        let currentUid = readCurrentDefaultInputUid()
+        if let currentUid, isVirtualLoopbackUid(currentUid) {
+            let outcome = restoreTargetLocked(preferredUid: walUid)
+            _savedOriginalDefaultInputUid = nil
+            walWrite(nil)
+            return outcome
+        }
+        _savedOriginalDefaultInputUid = nil
+        walWrite(nil)
+        return .clearedWalOnly
+    }
+
+    /// 按最新路由快照协调 macOS 系统默认输入设备。
+    @discardableResult
+    public func reconcile(_ request: DefaultInputReconcileRequest) -> DefaultInputReconcileOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        if let desiredUid = Self.computeDesiredInputUid(for: request) {
+            let currentUid = readCurrentDefaultInputUid()
+            if currentUid == desiredUid {
+                return .unchanged
+            }
+            if _savedOriginalDefaultInputUid == nil,
+               let currentUid,
+               !currentUid.isEmpty,
+               !isVirtualLoopbackUid(currentUid) {
+                _savedOriginalDefaultInputUid = currentUid
+                walWrite(currentUid)
+            }
+            if setDefaultInputUid(desiredUid) {
+                return .switchedTo(targetUid: desiredUid, savedOriginalUid: _savedOriginalDefaultInputUid)
+            }
+            return .unchanged
+        } else {
+            return restoreOriginalIfTakenOverLocked()
+        }
+    }
+
+    /// 停用/静音/断连/退出时同步还原被接管前的原始默认输入设备，并清空 WAL。
+    @discardableResult
+    public func restoreOriginalIfTakenOver() -> DefaultInputReconcileOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        return restoreOriginalIfTakenOverLocked()
+    }
+
+    private func restoreOriginalIfTakenOverLocked() -> DefaultInputReconcileOutcome {
+        if let originalUid = _savedOriginalDefaultInputUid {
+            let outcome = restoreTargetLocked(preferredUid: originalUid)
+            _savedOriginalDefaultInputUid = nil
+            walWrite(nil)
+            return outcome
+        }
+        if let walUid = walRead(), !walUid.isEmpty {
+            let currentUid = readCurrentDefaultInputUid()
+            if let currentUid, isVirtualLoopbackUid(currentUid) {
+                let outcome = restoreTargetLocked(preferredUid: walUid)
+                walWrite(nil)
+                return outcome
+            }
+            walWrite(nil)
+            return .clearedWalOnly
+        }
+        return .unchanged
+    }
+
+    private func restoreTargetLocked(preferredUid: String) -> DefaultInputReconcileOutcome {
+        let onlinePhysical = onlineNonVirtualInputUids().filter { !$0.isEmpty && !isVirtualLoopbackUid($0) }
+        if !isVirtualLoopbackUid(preferredUid),
+           onlinePhysical.contains(preferredUid),
+           setDefaultInputUid(preferredUid) {
+            return .restored(targetUid: preferredUid, usedFallback: false)
+        }
+        if let fallback = onlinePhysical.first, setDefaultInputUid(fallback) {
+            return .restored(targetUid: fallback, usedFallback: true)
+        }
+        // Best-effort attempt with preferredUid even if snapshot was momentarily stale
+        if !isVirtualLoopbackUid(preferredUid), setDefaultInputUid(preferredUid) {
+            return .restored(targetUid: preferredUid, usedFallback: false)
+        }
+        return .clearedWalOnly
+    }
+}
+
+// MARK: - Bluetooth HFP/A2DP 3.0s Profile Transition Protection Guard (1.5)
+
+/// 蓝牙耳机启停麦克风时 HFP <-> A2DP 切换 3.0s 保护窗（按蓝牙设备 UID/MAC 前缀精确匹配同副耳机）：
+/// 在保护窗内抑制防外放耳机断连误杀，避免 AirPods/蓝牙耳机切 eSCO 瞬间触发静音挂起。
+public struct BluetoothProfileTransitionGuard: Equatable, Sendable {
+    public static let defaultProtectionWindowSeconds: TimeInterval = 3.0
+
+    private var protectedUntilByPrefix: [String: TimeInterval] = [:]
+
+    public init() {}
+
+    /// 提取蓝牙设备的规范化身份前缀（去除 `:input` / `:output` / `-input` / `-output` 后缀并统一 6 字节 MAC 十六进制）。
+    public static func canonicalBluetoothPrefix(for deviceUid: String) -> String? {
+        let trimmed = deviceUid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+
+        // Extract 6-byte MAC address pattern (xx-xx-xx-xx-xx-xx or xx:xx:xx:xx:xx:xx) if present
+        let chars = Array(trimmed)
+        if chars.count >= 17 {
+            for start in 0...(chars.count - 17) {
+                let sep = chars[start + 2]
+                guard sep == "-" || sep == ":" else { continue }
+                var valid = true
+                var hexPairs: [String] = []
+                hexPairs.reserveCapacity(6)
+                for octet in 0..<6 {
+                    let base = start + octet * 3
+                    let c0 = chars[base]
+                    let c1 = chars[base + 1]
+                    guard c0.isHexDigit, c1.isHexDigit else {
+                        valid = false
+                        break
+                    }
+                    if octet < 5 && chars[base + 2] != sep {
+                        valid = false
+                        break
+                    }
+                    hexPairs.append(String([c0, c1]))
+                }
+                if valid {
+                    return hexPairs.joined(separator: "-")
+                }
+            }
+        }
+
+        var base = trimmed
+        for suffix in [":input", ":output", "-input", "-output", "_input", "_output"] {
+            if base.hasSuffix(suffix) {
+                base = String(base.dropLast(suffix.count))
+                break
+            }
+        }
+        return base.isEmpty ? nil : base
+    }
+
+    public mutating func arm(
+        bluetoothDeviceUid: String,
+        nowUptime: TimeInterval,
+        windowSeconds: TimeInterval = BluetoothProfileTransitionGuard.defaultProtectionWindowSeconds
+    ) {
+        guard let prefix = Self.canonicalBluetoothPrefix(for: bluetoothDeviceUid) else { return }
+        let until = nowUptime + max(0.0, windowSeconds)
+        if let existing = protectedUntilByPrefix[prefix] {
+            protectedUntilByPrefix[prefix] = max(existing, until)
+        } else {
+            protectedUntilByPrefix[prefix] = until
+        }
+    }
+
+    public func isProtected(outputDeviceUid: String, nowUptime: TimeInterval) -> Bool {
+        guard let prefix = Self.canonicalBluetoothPrefix(for: outputDeviceUid),
+              let until = protectedUntilByPrefix[prefix] else {
+            return false
+        }
+        return nowUptime <= until
+    }
+
+    public mutating func pruneExpired(nowUptime: TimeInterval) {
+        protectedUntilByPrefix = protectedUntilByPrefix.filter { $0.value >= nowUptime }
+    }
+
+    public mutating func reset() {
+        protectedUntilByPrefix.removeAll()
+    }
+}
+
+// MARK: - Calibration Temporary Mic Selection & Post-Start Latency Resolution (2.3)
+
+public struct CalibrationMicPlanSelection: Equatable, Sendable {
+    public let deviceId: AudioDeviceID
+    public let deviceUid: String
+    public let isCalibrationOnlyTemporaryMic: Bool
+
+    public init(
+        deviceId: AudioDeviceID,
+        deviceUid: String,
+        isCalibrationOnlyTemporaryMic: Bool
+    ) {
+        self.deviceId = deviceId
+        self.deviceUid = deviceUid
+        self.isCalibrationOnlyTemporaryMic = isCalibrationOnlyTemporaryMic
+    }
+}
+
+public enum CalibrationMicPlanSelector {
+    /// 20ms Log-Chirp 声学延迟标定用本机物理麦选择策略：
+    /// - 若当前已有在线且非虚拟的本机激活麦，可直接沿用其采集流；
+    /// - 否则（含 `activeMicGlobalId == nil`、当前激活麦在远端或已静音/未路由）自动临时借用本机内置麦或首台在线非虚拟物理麦，
+    ///   且标记 `isCalibrationOnlyTemporaryMic = true`（不改 `activeMicGlobalId`、不切默认输入、不发远端）。
+    public static func selectLocalMicForCalibration(
+        activeMicGlobalId: String?,
+        activeMicAlreadyCapturingNormally: Bool,
+        catalog: [AudioEndpointDescriptor],
+        localEndpoints: [LocalAudioEndpointSnapshot],
+        localHostId: String
+    ) -> CalibrationMicPlanSelection? {
+        let onlinePhysicalInputs = localEndpoints.filter {
+            $0.isInput && !$0.isVirtualLoopback && !$0.isPrivateAggregate
+        }
+        guard !onlinePhysicalInputs.isEmpty else { return nil }
+
+        if let activeMicGlobalId,
+           let activeDesc = catalog.first(where: {
+               $0.globalId == activeMicGlobalId && $0.isInput && $0.hostId == localHostId && $0.isOnline
+           }),
+           let activeEp = onlinePhysicalInputs.first(where: { $0.deviceUid == activeDesc.platformUid }) {
+            return CalibrationMicPlanSelection(
+                deviceId: activeEp.deviceId,
+                deviceUid: activeEp.deviceUid,
+                isCalibrationOnlyTemporaryMic: !activeMicAlreadyCapturingNormally
+            )
+        }
+
+        if let builtInDesc = catalog.first(where: {
+            $0.isInput && $0.hostId == localHostId && $0.isOnline && $0.kind == .builtInMic
+        }), let builtInEp = onlinePhysicalInputs.first(where: { $0.deviceUid == builtInDesc.platformUid }) {
+            return CalibrationMicPlanSelection(
+                deviceId: builtInEp.deviceId,
+                deviceUid: builtInEp.deviceUid,
+                isCalibrationOnlyTemporaryMic: true
+            )
+        }
+
+        if let builtInEp = onlinePhysicalInputs.first(where: { $0.inputKind == .builtInMic }) {
+            return CalibrationMicPlanSelection(
+                deviceId: builtInEp.deviceId,
+                deviceUid: builtInEp.deviceUid,
+                isCalibrationOnlyTemporaryMic: true
+            )
+        }
+
+        let firstEp = onlinePhysicalInputs[0]
+        return CalibrationMicPlanSelection(
+            deviceId: firstEp.deviceId,
+            deviceUid: firstEp.deviceUid,
+            isCalibrationOnlyTemporaryMic: true
+        )
+    }
+
+    /// 防止 `commitStartedLocalOutputSink` 使用启动前陈旧 `preStartLatencyUs` 覆盖启动后或监听器已探测出的最新硬件延迟。
+    public static func resolveEffectivePostStartLatencyUs(
+        preStartLatencyUs: UInt32,
+        postStartLatencyUs: UInt32?,
+        latestObservedLatencyUs: UInt32?
+    ) -> UInt32 {
+        if let latest = latestObservedLatencyUs, latest > 0 {
+            return latest
+        }
+        if let postStart = postStartLatencyUs, postStart > 0 {
+            return postStart
+        }
+        return preStartLatencyUs
+    }
+}
