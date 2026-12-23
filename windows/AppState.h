@@ -969,6 +969,7 @@ private:
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
+    uint32_t m_lastSentMaxActiveHwLatencyUs{ 0u };
     std::string m_lastSentAudioCatalogSig;
     mutable std::string m_lastAudioTopoDiagSig;
     std::string m_lastTopoAudioVisibilitySig;
