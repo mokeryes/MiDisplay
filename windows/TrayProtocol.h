@@ -317,6 +317,7 @@ namespace TrayProtocol
         SetMasterOutputVolume = 13,
         ToggleMasterOutputMute = 14,
         BeginMasterOutputDrag = 15,
+        SelectFocusedMic = 16,
     };
 
     struct AudioMixerCommandPayload
@@ -675,6 +676,10 @@ namespace TrayProtocol
         bool audioRouterExpanded{ false };
         bool audioMicExpanded{ true };
         char audioFocusedOutputId[128]{};
+        char focusedMicGlobalId[128]{};
+        uint16_t audioActiveMicLevelPermille{ 0 };
+        char audioMicHint[96]{};
+        char audioSyncHint[96]{};
         char localVirtualMicName[64]{};
         int audioMicCount{ 0 };
         int audioHostCount{ 0 };

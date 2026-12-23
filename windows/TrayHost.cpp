@@ -77,6 +77,7 @@ namespace
     constexpr UINT_PTR AudioCalibrateTimer = 9;
     constexpr UINT_PTR HudAutoHideTimer = 10;
     constexpr UINT_PTR NoticeAutoHideTimer = 11;
+    constexpr UINT_PTR AudioMicLevelTimer = 12;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
     constexpr ULONGLONG UiResidentMinUptimeMs = 5000;
 
@@ -604,6 +605,8 @@ namespace
             if (tray.Window())
             {
                 KillTimer(tray.Window(), AudioCalibrateTimer);
+                KillTimer(tray.Window(), AudioMicLevelTimer);
+                audioMicLevelTimerActive_ = false;
                 KillTimer(tray.Window(), HudAutoHideTimer);
                 KillTimer(tray.Window(), NoticeAutoHideTimer);
             }
@@ -1096,6 +1099,11 @@ namespace
                     host.audioCalibrationStatus_ = "failed";
                     host.QueuePublish();
                 }
+                return 0;
+            }
+            if (msg == WM_TIMER && w == AudioMicLevelTimer)
+            {
+                host.OnAudioMicLevelTimerTick();
                 return 0;
             }
             if (msg == WM_TIMER && w == HudAutoHideTimer)
@@ -1901,6 +1909,9 @@ namespace
             audioIn.captureVolumeKeys = capture;
             audioIn.volumeHookRunning = keys.Running();
             audioIn.virtualMicDeviceName = BoundedAsciiString(snapshot.localVirtualMicName);
+            audioIn.focusedMicGlobalId = BoundedAsciiString(snapshot.focusedMicGlobalId);
+            audioIn.micLevelPermille = static_cast<uint32_t>(snapshot.audioActiveMicLevelPermille);
+            audioIn.micHint = BoundedAsciiString(snapshot.audioMicHint);
 
             int const hCount = (std::min)(snapshot.audioHostCount, MaxAudioHosts);
             std::vector<std::string> slotHostIds(static_cast<size_t>(hCount));
@@ -1981,11 +1992,13 @@ namespace
                 mi.displayName = BoundedAsciiString(ms.name);
                 mi.online = ms.online;
                 mi.hostShortName = BoundedAsciiString(ms.hostShortName);
+                mi.volume = static_cast<uint32_t>(std::clamp(ms.volume, 0, 100));
+                mi.muted = ms.muted;
                 if (ms.isActive)
                 {
                     audioIn.activeMicGlobalId = mi.globalId;
-                    audioIn.micVolume = static_cast<uint32_t>(std::clamp(ms.volume, 0, 100));
-                    audioIn.micMuted = ms.muted;
+                    audioIn.micVolume = mi.volume;
+                    audioIn.micMuted = mi.muted;
                 }
                 audioIn.inputs.push_back(std::move(mi));
             }
@@ -2000,6 +2013,7 @@ namespace
             syncIn.clockOffsetUs = audioSync.clockOffsetUs;
             syncIn.syncErrorUs = audioSync.syncErrorUs;
             syncIn.calibration = audioCalibrationStatus_;
+            syncIn.hint = BoundedAsciiString(snapshot.audioSyncHint);
             audioIn.sync = std::move(syncIn);
 
             outAudio = audioCtrl_.BuildState(audioIn, gpuiBridge_.IdTable());
@@ -2702,6 +2716,11 @@ namespace
                             app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SelectFocusedOutput, 0, outputGlobalId));
                             return true;
                         }
+                        bool FocusMic(std::string const& micGlobalId) override
+                        {
+                            app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SelectFocusedMic, 0, micGlobalId));
+                            return true;
+                        }
                         bool SelectActiveMic(std::string const& micGlobalId) override
                         {
                             app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SelectActiveMic, 0, micGlobalId));
@@ -2724,9 +2743,9 @@ namespace
                             app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SetOutputHostRoute, 1, outputGlobalId, hostId));
                             return true;
                         }
-                        bool ToggleMicReceiver(std::string const&, std::string const& hostId) override
+                        bool ToggleMicReceiver(std::string const& micGlobalId, std::string const& hostId) override
                         {
-                            app.HandleAudioMixerCommand(MakePayload(AudioUiOp::ToggleMicReceiver, 0, hostId));
+                            app.HandleAudioMixerCommand(MakePayload(AudioUiOp::ToggleMicReceiver, 0, micGlobalId, hostId));
                             return true;
                         }
                         bool SetHostVolume(std::string const& hostId, uint32_t volume) override
@@ -4194,7 +4213,146 @@ namespace
             {
                 Show(View::SettingsSynergy);
             }
+            SyncAudioMicLevelTimer();
             QueuePublish();
+        }
+
+        bool IsAudioUiVisible() const
+        {
+            if (!child || !endpoint) return false;
+            DWORD const uiPid = GetProcessId(child.get());
+            if (uiPid == 0u) return false;
+            struct Probe
+            {
+                DWORD pid{ 0u };
+                bool visible{ false };
+            } probe{ uiPid, false };
+            EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* p = reinterpret_cast<Probe*>(lp);
+                if (!IsWindowVisible(hwnd)) return TRUE;
+                DWORD wPid = 0u;
+                GetWindowThreadProcessId(hwnd, &wPid);
+                if (wPid != p->pid) return TRUE;
+                wchar_t title[64]{};
+                int const n = GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+                if (n > 0)
+                {
+                    std::wstring_view const sv(title, static_cast<size_t>(n));
+                    if (sv == L"MiDisplay Panel" || sv == L"MiDisplay")
+                    {
+                        p->visible = true;
+                        return FALSE;
+                    }
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&probe));
+            return probe.visible;
+        }
+
+        void SyncAudioMicLevelTimer()
+        {
+            HWND const hwnd = tray.Window();
+            if (!hwnd || !state) return;
+
+            bool const pollUi = state->ShouldPollLiveAudioMicLevel();
+            bool const sendRemote = state->ShouldSendAudioMicLevelToPeer();
+            bool const visibleNow = IsAudioUiVisible();
+            if (visibleNow)
+            {
+                audioMicUiShowGraceUntil_ = 0u;
+            }
+            bool const inGrace = (audioMicUiShowGraceUntil_ != 0u && GetTickCount64() < audioMicUiShowGraceUntil_);
+            if (!inGrace)
+            {
+                audioMicUiShowGraceUntil_ = 0u;
+            }
+            bool const needUiTicks = pollUi && (visibleNow || inGrace);
+            bool const needTimer = needUiTicks || sendRemote;
+
+            if (needTimer)
+            {
+                if (!audioMicLevelTimerActive_)
+                {
+                    SetTimer(hwnd, AudioMicLevelTimer, 40, nullptr);
+                    audioMicLevelTimerActive_ = true;
+                }
+            }
+            else
+            {
+                if (audioMicLevelTimerActive_)
+                {
+                    KillTimer(hwnd, AudioMicLevelTimer);
+                    audioMicLevelTimerActive_ = false;
+                }
+                if (lastPublishedAudioMicLevel_ != 0u)
+                {
+                    lastPublishedAudioMicLevel_ = 0u;
+                    QueuePublish();
+                }
+            }
+        }
+
+        void OnAudioMicLevelTimerTick()
+        {
+            HWND const hwnd = tray.Window();
+            if (!state)
+            {
+                if (hwnd && audioMicLevelTimerActive_)
+                {
+                    KillTimer(hwnd, AudioMicLevelTimer);
+                    audioMicLevelTimerActive_ = false;
+                }
+                return;
+            }
+
+            state->TickAudioMicLevelSync();
+
+            bool const pollUi = state->ShouldPollLiveAudioMicLevel();
+            bool const sendRemote = state->ShouldSendAudioMicLevelToPeer();
+            bool const visibleNow = IsAudioUiVisible();
+            if (visibleNow)
+            {
+                audioMicUiShowGraceUntil_ = 0u;
+            }
+            bool const inGrace = (audioMicUiShowGraceUntil_ != 0u && GetTickCount64() < audioMicUiShowGraceUntil_);
+            if (!inGrace)
+            {
+                audioMicUiShowGraceUntil_ = 0u;
+            }
+            bool const needUiTicks = pollUi && (visibleNow || inGrace);
+
+            if (!needUiTicks && !sendRemote)
+            {
+                if (hwnd && audioMicLevelTimerActive_)
+                {
+                    KillTimer(hwnd, AudioMicLevelTimer);
+                    audioMicLevelTimerActive_ = false;
+                }
+                if (lastPublishedAudioMicLevel_ != 0u)
+                {
+                    lastPublishedAudioMicLevel_ = 0u;
+                    QueuePublish();
+                }
+                return;
+            }
+
+            if (needUiTicks)
+            {
+                uint16_t const cur = state->GetLiveAudioMicLevelPermille();
+                uint16_t const diff = (cur >= lastPublishedAudioMicLevel_)
+                    ? static_cast<uint16_t>(cur - lastPublishedAudioMicLevel_)
+                    : static_cast<uint16_t>(lastPublishedAudioMicLevel_ - cur);
+                if (diff >= 8u || (cur == 0u && lastPublishedAudioMicLevel_ != 0u))
+                {
+                    lastPublishedAudioMicLevel_ = cur;
+                    QueuePublish();
+                }
+            }
+            else if (lastPublishedAudioMicLevel_ != 0u)
+            {
+                lastPublishedAudioMicLevel_ = 0u;
+                QueuePublish();
+            }
         }
 
         void QueuePublish()
@@ -4254,6 +4412,7 @@ namespace
                 &result) != FALSE && result != 0;
             if (delivered)
             {
+                lastPublishedAudioMicLevel_ = snapshot.audioActiveMicLevelPermille;
                 gpuiBridge_.ClearPendingAck();
                 if (!firstSnapshotLogged_)
                 {
@@ -4291,6 +4450,7 @@ namespace
             endpoint = nullptr;
             KillTimer(tray.Window(), PublishRetryTimer);
             KillTimer(tray.Window(), UiExitTimer);
+            SyncAudioMicLevelTimer();
             state->CancelDrags();
             if (!retiring) pendingViews.clear();
             retiring = false;
@@ -4343,6 +4503,16 @@ namespace
             if (!child && !StartUi()) return;
             if (view != View::Hud || pendingViews.empty() || pendingViews.back() != view)
                 pendingViews.push_back(view);
+            if (view == View::Panel || view == View::Settings || view == View::SettingsAudio)
+            {
+                audioMicUiShowGraceUntil_ = GetTickCount64() + 600u;
+                SyncAudioMicLevelTimer();
+            }
+            else if (view == View::TogglePanel)
+            {
+                audioMicUiShowGraceUntil_ = IsAudioUiVisible() ? 0u : (GetTickCount64() + 600u);
+                SyncAudioMicLevelTimer();
+            }
             QueuePublish();
         }
 
@@ -4602,6 +4772,9 @@ namespace
 
         std::string audioCalibrationStatus_{ "idle" };
         ULONGLONG audioCalibrationStartedAt_{ 0 };
+        bool audioMicLevelTimerActive_{ false };
+        uint16_t lastPublishedAudioMicLevel_{ 0u };
+        ULONGLONG audioMicUiShowGraceUntil_{ 0u };
 
         bool brightnessKeysEnabled_{ false };
         bool hudEnabled_{ true };

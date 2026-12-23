@@ -1666,6 +1666,13 @@ TrayProtocol::Snapshot AppState::Snapshot() const
     snap.audioRouterExpanded = m_audioRouterExpanded;
     snap.audioMicExpanded = m_audioMicExpanded;
     CopyAsciiTruncated(snap.audioFocusedOutputId, std::size(snap.audioFocusedOutputId), m_audioFocusedOutputId);
+    CopyAsciiTruncated(snap.focusedMicGlobalId, std::size(snap.focusedMicGlobalId), m_focusedMicGlobalId);
+    snap.audioActiveMicLevelPermille = GetLiveAudioMicLevelPermille();
+    CopyAsciiTruncated(snap.audioMicHint, std::size(snap.audioMicHint), m_audioMicHint);
+    std::string const audioSyncHint = (m_audioEngine && m_audioEngine->IsLevel3VirtualBusUnavailableHint())
+        ? std::string("多设备含默认输出需虚拟声卡对齐")
+        : std::string{};
+    CopyAsciiTruncated(snap.audioSyncHint, std::size(snap.audioSyncHint), audioSyncHint);
     CopyAsciiTruncated(snap.localVirtualMicName, std::size(snap.localVirtualMicName), m_localAudioCatalog.virtualMicName);
 
     auto const combinedCatalog = BuildCombinedAudioCatalog();
@@ -8852,6 +8859,11 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         m_lastSentWantActiveMic = false;
         m_lastSentMaxActiveHwLatencyUs = 0u;
         m_lastSentAudioCatalogSig.clear();
+        m_remoteActiveMicLevelPermille.store(0u, std::memory_order_relaxed);
+        m_lastSentMicLevelPermille = 0u;
+        m_lastSentMicLevelMs = 0u;
+        m_audioMicHint.clear();
+        EnsureAudioMixerDefaults();
         SyncAudioMixerRoutingAndHardware();
         if (m_softKvm)
         {
@@ -11100,8 +11112,24 @@ AppState::AcousticCalibrationPollResult AppState::PollAcousticChirpCalibration()
             if (!m_calibratingAudioEndpointId.empty())
             {
                 (void)m_audioEngine->SetEndpointUserAcousticOffsetMs(m_calibratingAudioEndpointId, delayMs);
+                std::string const localPrefix = LocalAudioHostId() + "::";
+                std::string persistUid = m_calibratingAudioEndpointId;
+                if (persistUid.size() > localPrefix.size()
+                    && persistUid.compare(0, localPrefix.size(), localPrefix) == 0)
+                {
+                    persistUid = persistUid.substr(localPrefix.size());
+                }
+                if (!persistUid.empty())
+                {
+                    (void)Config::SetAudioEndpointAcousticOffsetMs(persistUid, delayMs);
+                }
             }
         }
+        m_calibratingAudioEndpointId.clear();
+    }
+    else if (rc < 0)
+    {
+        m_calibratingAudioEndpointId.clear();
     }
     return res;
 }
@@ -14757,6 +14785,7 @@ void AppState::StartAudioMixer()
                 }
             }
             self->m_lastRequestedHwVolumeByUid = std::move(nextHwCache);
+            self->ApplyPersistedAudioAcousticOffsets();
             self->EnsureAudioMixerDefaults();
             self->ReconcilePhysicalTopologyAudio();
             self->SyncAudioMixerRoutingAndHardware();
@@ -14859,9 +14888,30 @@ void AppState::StartAudioMixer()
         dispatch([weakSelf, stats]() {
             auto self = weakSelf.lock();
             if (!self || !self->m_peerLink || !self->m_peerState.controlConnected) return;
+            AudioMixer::AudioDiagnosticStatsPacket pkt = stats;
+            auto const live = self->EvaluateActiveMicLiveState();
+            bool const localCapturingUnmuted = live.activeOnline && live.isLocal
+                && live.hasEffectiveRoute && !live.muted;
+            if (localCapturingUnmuted && pkt.activeMicLevelPermille.has_value())
+            {
+                uint16_t const clamped = std::clamp<uint16_t>(*pkt.activeMicLevelPermille, 0u, 1000u);
+                pkt.activeMicLevelPermille = clamped;
+                self->m_lastSentMicLevelPermille = clamped;
+                self->m_lastSentMicLevelMs = MonotonicNowMs();
+            }
+            else if (self->m_lastSentMicLevelPermille != 0u)
+            {
+                pkt.activeMicLevelPermille = 0u;
+                self->m_lastSentMicLevelPermille = 0u;
+                self->m_lastSentMicLevelMs = MonotonicNowMs();
+            }
+            else
+            {
+                pkt.activeMicLevelPermille.reset();
+            }
             self->m_peerLink->SendControlJson(
                 PeerProtocol::PeerMessageType::AudioDiagnosticStats,
-                AudioMixer::SerializeAudioDiagnosticStats(stats));
+                AudioMixer::SerializeAudioDiagnosticStats(pkt));
         });
     };
     cbs.onUnknownPeerUdpPacket = [weakSelf, dispatch](uint32_t peerShortId) {
@@ -14890,6 +14940,7 @@ void AppState::StartAudioMixer()
     if (m_audioEngine->Start(LocalAudioHostId(), LocalAudioHostShortName(), std::move(cbs)))
     {
         m_localAudioCatalog = m_audioEngine->GetLocalCatalog();
+        ApplyPersistedAudioAcousticOffsets();
         {
             std::ostringstream oss;
             oss << "[Audio] StartAudioMixer ok hostId=" << LocalAudioHostId()
@@ -15151,18 +15202,9 @@ void AppState::EnsureAudioMixerDefaults()
         (void)hid;
         AudioMixer::NormalizeHostSourceState(hSt);
     }
-    if (m_audioState.micReceivers.find(localHostId) == m_audioState.micReceivers.end())
-    {
-        // 与 macOS 一致按需开启麦克风接收，杜绝空闲单机/bypass 场景下 24/7 空转物理麦与虚拟麦
-        m_audioState.micReceivers[localHostId] = false;
-    }
-    if (m_audioState.micReceiverStamps.find(localHostId) == m_audioState.micReceiverStamps.end())
-    {
-        m_audioState.micReceiverStamps[localHostId] = NextAudioStamp();
-    }
 
     auto const catalog = BuildCombinedAudioCatalog();
-    // 为本机物理麦克风继承真实 OS 音量与静音初值（在自动选麦前填充，避免覆盖为默认 70%）
+    // 为本机物理麦克风继承真实 OS 音量与静音初值（独立预设，绝不自动激活任何麦克风）
     for (auto const& d : catalog)
     {
         if (!d.isInput || !d.isOnline || d.hostId != localHostId) continue;
@@ -15183,10 +15225,12 @@ void AppState::EnsureAudioMixerDefaults()
         };
     }
 
-    // 若当前无激活主麦，自动选择首只在线麦克风
-    bool activeMicOnline = false;
-    if (m_audioState.activeMicGlobalId.has_value())
+    // 麦克风单一真源与无默认激活契约（M5-1.4 / 1.6）：
+    // - 冷启动与列表更新绝不自动激活首只在线麦克风；
+    // - 当当前激活麦离线/拔出时，立即清空 activeMicGlobalId 与 micReceivers 并清零远端电平。
+    if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
     {
+        bool activeMicOnline = false;
         for (auto const& d : catalog)
         {
             if (d.isInput && d.isOnline && d.globalId == *m_audioState.activeMicGlobalId)
@@ -15195,17 +15239,39 @@ void AppState::EnsureAudioMixerDefaults()
                 break;
             }
         }
+        if (!activeMicOnline)
+        {
+            auto const clearStamp = NextAudioStamp();
+            for (auto const& [hid, enabled] : m_audioState.micReceivers)
+            {
+                (void)enabled;
+                m_audioState.micReceiverStamps[hid] = clearStamp;
+            }
+            m_audioState.micReceivers.clear();
+            m_audioState.activeMicGlobalId.reset();
+            m_audioState.activeMicSelectionStamp = clearStamp;
+            m_remoteActiveMicLevelPermille.store(0u, std::memory_order_relaxed);
+        }
     }
-    if (!activeMicOnline)
+    if (!m_focusedMicGlobalId.empty())
     {
+        bool focusedMicOnline = false;
         for (auto const& d : catalog)
         {
-            if (d.isInput && d.isOnline)
+            if (d.isInput && d.isOnline && d.globalId == m_focusedMicGlobalId)
             {
-                AudioMixer::StateReducer::SelectActiveMic(m_audioState, d.globalId, NextAudioStamp());
+                focusedMicOnline = true;
                 break;
             }
         }
+        if (!focusedMicOnline)
+        {
+            m_focusedMicGlobalId.clear();
+        }
+    }
+    if (m_audioEngine && m_audioEngine->HasVirtualMicSink())
+    {
+        m_audioMicHint.clear();
     }
 
     // 1. 为所有在线发声设备补全初始音量状态：本机端点仅继承真实物理硬件静音态，彻底取消非默认输出强制 muted=true
@@ -15967,7 +16033,8 @@ void AppState::SyncAudioMixerRoutingAndHardware()
         }
     }
 
-    // RC-4: 对当前激活的本机物理麦克风异步下发 WASAPI eCapture 硬件输入音量与静音策略（零 Tray 阻塞）
+    // M5-1.2: 彻底废除 RC-4 物理麦 OS 硬件静音（永远传 muted=false，闭麦仅走纯软件零帧门控）；
+    // 仅当当前激活的本机物理麦存在有效接收方（含本机接收、对端 0x45 订阅或 micReceivers 路由）时异步下发输入音量。
     if (m_audioState.activeMicGlobalId.has_value() && !m_audioState.activeMicGlobalId->empty())
     {
         for (auto const& d : catalog)
@@ -15993,10 +16060,34 @@ void AppState::SyncAudioMixerRoutingAndHardware()
                     break;
                 }
             }
-            bool const hardwareInputMuted = AudioMixer::ComputeMicHardwareMutePolicy(
-                micMuted, localReceivesMic, anyPeerWantsActiveMic);
-            writeHwVolumeIfDirty(d, micVol, hardwareInputMuted);
+            if (!anyPeerWantsActiveMic && m_peerState.controlConnected && !m_peerState.peerHostId.empty())
+            {
+                if (AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, m_peerState.peerHostId))
+                {
+                    anyPeerWantsActiveMic = true;
+                }
+            }
+            if (localReceivesMic || anyPeerWantsActiveMic)
+            {
+                bool const hardwareInputMuted = AudioMixer::ComputeMicHardwareMutePolicy(
+                    micMuted, localReceivesMic, anyPeerWantsActiveMic);
+                writeHwVolumeIfDirty(d, micVol, hardwareInputMuted);
+            }
             break;
+        }
+    }
+
+    // 激活麦变为本机/静音/无路由时清零远端缓存电平，并在停采/静音边沿立即补发 1 帧 0x46 归零包
+    {
+        auto const liveMic = EvaluateActiveMicLiveState();
+        if (!liveMic.activeOnline || liveMic.isLocal || liveMic.muted || !liveMic.hasEffectiveRoute)
+        {
+            m_remoteActiveMicLevelPermille.store(0u, std::memory_order_relaxed);
+        }
+        if ((!liveMic.activeOnline || !liveMic.isLocal || liveMic.muted || !liveMic.hasEffectiveRoute)
+            && m_lastSentMicLevelPermille != 0u)
+        {
+            TickAudioMicLevelSync();
         }
     }
 
@@ -16012,6 +16103,17 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     {
         m_audioFocusedOutputId = Config::SanitizeAudioFocusedOutputId(targetId);
         Config::SetAudioFocusedOutputId(m_audioFocusedOutputId);
+        Notify();
+        return;
+    }
+
+    if (payload.op == TrayProtocol::AudioUiOp::SelectFocusedMic)
+    {
+        if (targetId != m_focusedMicGlobalId)
+        {
+            m_audioMicHint.clear();
+        }
+        m_focusedMicGlobalId = targetId;
         Notify();
         return;
     }
@@ -16095,51 +16197,170 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     std::optional<AudioMixer::AudioTileMutationPacket> extraTileMut;
     bool sendFullSync = false;
     bool sendTileMut = false;
+    bool skipRoutingSync = false;
 
     switch (payload.op)
     {
     case TrayProtocol::AudioUiOp::SelectActiveMic:
         if (!targetId.empty())
         {
+            ArmBluetoothMicTransitionGuardIfNeeded(targetId);
             AudioMixer::StateReducer::SelectActiveMic(m_audioState, targetId, stamp);
+            m_focusedMicGlobalId = targetId;
             sendFullSync = true;
         }
         break;
     case TrayProtocol::AudioUiOp::ToggleMicMute:
-        if (!targetId.empty())
+    {
+        std::string const micId = !targetId.empty()
+            ? targetId
+            : m_audioState.activeMicGlobalId.value_or(std::string{});
+        if (!micId.empty())
         {
-            AudioMixer::StateReducer::ToggleMicMute(m_audioState, targetId, stamp);
-            auto const& st = m_audioState.micStates[targetId];
+            bool const isActiveMic = m_audioState.activeMicGlobalId.has_value()
+                && (*m_audioState.activeMicGlobalId == micId);
+            bool hasRoute = false;
+            for (auto const& [hid, enabled] : m_audioState.micReceivers)
+            {
+                (void)hid;
+                if (enabled)
+                {
+                    hasRoute = true;
+                    break;
+                }
+            }
+            if (isActiveMic && hasRoute)
+            {
+                ArmBluetoothMicTransitionGuardIfNeeded(micId);
+            }
+            auto const& st = AudioMixer::StateReducer::ToggleMicPresetMute(m_audioState, micId, stamp);
             mut.entityKind = "mic";
-            mut.entityId = targetId;
+            mut.entityId = micId;
             mut.volume = st.volume;
             mut.preMuteVolume = st.preMuteVolume;
             mut.muted = st.muted;
             sendTileMut = true;
+            if (!isActiveMic || !hasRoute)
+            {
+                skipRoutingSync = true;
+            }
+            else if (st.muted)
+            {
+                m_remoteActiveMicLevelPermille.store(0u, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            skipRoutingSync = true;
         }
         break;
+    }
     case TrayProtocol::AudioUiOp::SetMicVolume:
-        if (!targetId.empty())
+    {
+        std::string const micId = !targetId.empty()
+            ? targetId
+            : m_audioState.activeMicGlobalId.value_or(std::string{});
+        if (!micId.empty())
         {
-            auto& st = m_audioState.micStates[targetId];
-            AudioMixer::StateReducer::SetVolume(st, payload.value, stamp);
+            auto const& st = AudioMixer::StateReducer::SetMicPresetVolume(m_audioState, micId, payload.value, stamp);
             mut.entityKind = "mic";
-            mut.entityId = targetId;
+            mut.entityId = micId;
             mut.volume = st.volume;
             mut.preMuteVolume = st.preMuteVolume;
             mut.muted = st.muted;
             sendTileMut = true;
+            bool const isActiveMic = m_audioState.activeMicGlobalId.has_value()
+                && (*m_audioState.activeMicGlobalId == micId);
+            bool hasRoute = false;
+            for (auto const& [hid, enabled] : m_audioState.micReceivers)
+            {
+                (void)hid;
+                if (enabled)
+                {
+                    hasRoute = true;
+                    break;
+                }
+            }
+            if (!isActiveMic || !hasRoute)
+            {
+                skipRoutingSync = true;
+            }
+        }
+        else
+        {
+            skipRoutingSync = true;
         }
         break;
+    }
     case TrayProtocol::AudioUiOp::ToggleMicReceiver:
-        if (!targetId.empty())
+    {
+        std::string micId;
+        std::string hostId;
+        if (secondaryId.empty())
         {
-            bool const prev = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, targetId);
-            m_audioState.micReceivers[targetId] = !prev;
-            m_audioState.micReceiverStamps[targetId] = stamp;
+            hostId = targetId;
+            micId = m_audioState.activeMicGlobalId.value_or(std::string{});
+        }
+        else
+        {
+            micId = !targetId.empty() ? targetId : m_audioState.activeMicGlobalId.value_or(std::string{});
+            hostId = secondaryId;
+        }
+        if (!micId.empty() && !hostId.empty())
+        {
+            auto const catalog = BuildCombinedAudioCatalog();
+            AudioMixer::AudioEndpointDescriptor const* micDesc = nullptr;
+            for (auto const& d : catalog)
+            {
+                if (d.isInput && d.isOnline && d.globalId == micId)
+                {
+                    micDesc = &d;
+                    break;
+                }
+            }
+            if (!micDesc)
+            {
+                skipRoutingSync = true;
+                break;
+            }
+            std::string const localHostId = LocalAudioHostId();
+            bool const isRemoteMic = (micDesc->hostId != localHostId);
+            bool const isTargetLocal = (hostId == localHostId);
+            bool const isEnabling = !m_audioState.activeMicGlobalId.has_value()
+                || (*m_audioState.activeMicGlobalId != micId)
+                || !AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, hostId);
+            bool const hasVirtualMic = m_audioEngine && m_audioEngine->HasVirtualMicSink();
+            if (isTargetLocal && isRemoteMic && isEnabling && !hasVirtualMic)
+            {
+                m_focusedMicGlobalId = micId;
+                m_audioMicHint = "需安装 VB-Cable 虚拟声卡";
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[Audio] rejected local Windows receiver for remote mic (" + micId
+                        + "): VB-Cable virtual mic driver not installed",
+                    MiDisplay::LogCategory::App);
+                Notify();
+                return;
+            }
+            m_audioMicHint.clear();
+            if (m_audioState.activeMicGlobalId.has_value() && *m_audioState.activeMicGlobalId != micId)
+            {
+                ArmBluetoothMicTransitionGuardIfNeeded(*m_audioState.activeMicGlobalId);
+            }
+            ArmBluetoothMicTransitionGuardIfNeeded(micId);
+            AudioMixer::StateReducer::ActivateMicRoute(m_audioState, micId, hostId, stamp);
+            m_focusedMicGlobalId = micId;
+            if (!m_audioState.activeMicGlobalId.has_value())
+            {
+                m_remoteActiveMicLevelPermille.store(0u, std::memory_order_relaxed);
+            }
             sendFullSync = true;
         }
+        else
+        {
+            skipRoutingSync = true;
+        }
         break;
+    }
     case TrayProtocol::AudioUiOp::ToggleHostMute:
         if (!targetId.empty())
         {
@@ -16312,6 +16533,7 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
         }
         break;
     case TrayProtocol::AudioUiOp::SelectFocusedOutput:
+    case TrayProtocol::AudioUiOp::SelectFocusedMic:
     case TrayProtocol::AudioUiOp::BeginMasterOutputDrag:
         break;
     case TrayProtocol::AudioUiOp::SetMasterOutputVolume:
@@ -16451,7 +16673,10 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
     }
     }
 
-    SyncAudioMixerRoutingAndHardware();
+    if (!skipRoutingSync)
+    {
+        SyncAudioMixerRoutingAndHardware();
+    }
     if (sendFullSync)
     {
         SendAudioStateSyncToPeer();
@@ -16547,6 +16772,212 @@ void AppState::RescanVirtualMic()
     if (m_audioEngine)
     {
         m_audioEngine->TriggerCatalogRefresh();
+    }
+}
+
+void AppState::ApplyPersistedAudioAcousticOffsets()
+{
+    if (!m_audioEngine) return;
+    auto const offsets = Config::LoadAudioEndpointAcousticOffsets();
+    for (auto const& [endpointId, offsetMs] : offsets)
+    {
+        if (!endpointId.empty() && std::isfinite(offsetMs))
+        {
+            (void)m_audioEngine->SetEndpointUserAcousticOffsetMs(endpointId, offsetMs);
+        }
+    }
+}
+
+void AppState::ArmBluetoothMicTransitionGuardIfNeeded(std::string const& micGlobalId)
+{
+    if (micGlobalId.empty()) return;
+    for (auto const& m : m_localAudioCatalog.mics)
+    {
+        if (m.globalId == micGlobalId
+            && (m.kind == AudioMixer::AudioEndpointKind::HeadsetMic
+                || AudioMixer::IsBluetoothAudioEndpointName(m.displayName)))
+        {
+            uint64_t const guardUntil = MonotonicNowMs() + 3000u;
+            if (guardUntil > m_btHeadsetMicGuardUntilMs)
+            {
+                m_btHeadsetMicGuardUntilMs = guardUntil;
+            }
+            break;
+        }
+    }
+}
+
+bool AppState::IsBluetoothHeadsetOutputGuarded(std::string const& endpointGlobalId) const
+{
+    if (endpointGlobalId.empty()) return false;
+    if (MonotonicNowMs() > m_btHeadsetMicGuardUntilMs) return false;
+    for (auto const& o : m_localAudioCatalog.outputs)
+    {
+        if (o.globalId == endpointGlobalId)
+        {
+            return AudioMixer::IsPersonalHeadphoneOutput(o.kind)
+                && AudioMixer::IsBluetoothAudioEndpointName(o.displayName);
+        }
+    }
+    return false;
+}
+
+AppState::ActiveMicLiveState AppState::EvaluateActiveMicLiveState() const
+{
+    ActiveMicLiveState res{};
+    if (!m_audioState.activeMicGlobalId.has_value() || m_audioState.activeMicGlobalId->empty())
+    {
+        return res;
+    }
+
+    std::string const& activeId = *m_audioState.activeMicGlobalId;
+    for (auto const& m : m_localAudioCatalog.mics)
+    {
+        if (m.isOnline && m.globalId == activeId)
+        {
+            res.activeOnline = true;
+            res.isLocal = true;
+            break;
+        }
+    }
+    if (!res.activeOnline && m_peerState.controlConnected && !m_peerState.peerHostId.empty())
+    {
+        if (auto catIt = m_remoteAudioCatalogs.find(m_peerState.peerHostId); catIt != m_remoteAudioCatalogs.end())
+        {
+            for (auto const& m : catIt->second.mics)
+            {
+                if (m.isOnline && m.globalId == activeId)
+                {
+                    res.activeOnline = true;
+                    res.isLocal = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (!res.activeOnline)
+    {
+        return res;
+    }
+
+    if (auto it = m_audioState.micStates.find(activeId); it != m_audioState.micStates.end())
+    {
+        res.muted = it->second.muted || (it->second.volume <= 0);
+    }
+
+    std::string const localHostId = LocalAudioHostId();
+    res.localReceives = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, localHostId);
+    bool const hasVirtualMic = (m_audioEngine && m_audioEngine->HasVirtualMicSink())
+        || m_localAudioCatalog.hasVirtualMicSink;
+    bool const localEffective = res.isLocal ? res.localReceives : (res.localReceives && hasVirtualMic);
+
+    bool peerReceives = false;
+    bool anyRemoteSubWantsMic = false;
+    if (m_peerState.controlConnected && !m_peerState.peerHostId.empty())
+    {
+        peerReceives = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, m_peerState.peerHostId);
+        for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
+        {
+            (void)pid;
+            if (sub.wantActiveMic)
+            {
+                anyRemoteSubWantsMic = true;
+                break;
+            }
+        }
+    }
+    res.hasEffectiveRoute = localEffective || peerReceives || (res.isLocal && anyRemoteSubWantsMic);
+    return res;
+}
+
+uint16_t AppState::GetLiveAudioMicLevelPermille() const
+{
+    auto const live = EvaluateActiveMicLiveState();
+    if (!live.activeOnline || !live.hasEffectiveRoute || live.muted)
+    {
+        return 0u;
+    }
+    if (live.isLocal)
+    {
+        return m_audioEngine ? std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u) : 0u;
+    }
+    bool const hasVirtualMic = (m_audioEngine && m_audioEngine->HasVirtualMicSink())
+        || m_localAudioCatalog.hasVirtualMicSink;
+    if (live.localReceives && hasVirtualMic)
+    {
+        return m_audioEngine ? std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u) : 0u;
+    }
+    return std::clamp<uint16_t>(m_remoteActiveMicLevelPermille.load(std::memory_order_relaxed), 0u, 1000u);
+}
+
+bool AppState::ShouldPollLiveAudioMicLevel() const
+{
+    auto const live = EvaluateActiveMicLiveState();
+    return live.activeOnline && live.hasEffectiveRoute && !live.muted;
+}
+
+bool AppState::ShouldSendAudioMicLevelToPeer() const
+{
+    if (!m_peerLink || !m_peerState.controlConnected)
+    {
+        return false;
+    }
+    if (m_lastSentMicLevelPermille != 0u)
+    {
+        return true;
+    }
+    auto const live = EvaluateActiveMicLiveState();
+    return live.activeOnline && live.isLocal && live.hasEffectiveRoute && !live.muted;
+}
+
+void AppState::TickAudioMicLevelSync()
+{
+    if (!m_peerLink || !m_peerState.controlConnected)
+    {
+        m_lastSentMicLevelPermille = 0u;
+        m_lastSentMicLevelMs = 0u;
+        return;
+    }
+
+    auto const live = EvaluateActiveMicLiveState();
+    bool const localCapturingUnmuted = live.activeOnline && live.isLocal && live.hasEffectiveRoute
+        && !live.muted && m_audioEngine && m_audioEngine->IsRunning();
+    uint64_t const nowMs = MonotonicNowMs();
+
+    if (!localCapturingUnmuted)
+    {
+        if (m_lastSentMicLevelPermille != 0u)
+        {
+            AudioMixer::AudioDiagnosticStatsPacket pkt = m_audioEngine
+                ? m_audioEngine->GetDiagnostics()
+                : AudioMixer::AudioDiagnosticStatsPacket{};
+            if (pkt.hostId.empty()) pkt.hostId = LocalAudioHostId();
+            pkt.activeMicLevelPermille = 0u;
+            m_peerLink->SendControlJson(
+                PeerProtocol::PeerMessageType::AudioDiagnosticStats,
+                AudioMixer::SerializeAudioDiagnosticStats(pkt));
+            m_lastSentMicLevelPermille = 0u;
+            m_lastSentMicLevelMs = nowMs;
+        }
+        return;
+    }
+
+    uint16_t const cur = std::clamp<uint16_t>(m_audioEngine->GetActiveMicLevelPermille(), 0u, 1000u);
+    uint16_t const delta = (cur >= m_lastSentMicLevelPermille)
+        ? static_cast<uint16_t>(cur - m_lastSentMicLevelPermille)
+        : static_cast<uint16_t>(m_lastSentMicLevelPermille - cur);
+    bool const deltaReached = (delta >= 15u) || (cur == 0u && m_lastSentMicLevelPermille != 0u);
+    bool const intervalElapsed = (m_lastSentMicLevelMs == 0u) || (nowMs >= m_lastSentMicLevelMs + 65u);
+    if (deltaReached && intervalElapsed)
+    {
+        AudioMixer::AudioDiagnosticStatsPacket pkt = m_audioEngine->GetDiagnostics();
+        if (pkt.hostId.empty()) pkt.hostId = LocalAudioHostId();
+        pkt.activeMicLevelPermille = cur;
+        m_peerLink->SendControlJson(
+            PeerProtocol::PeerMessageType::AudioDiagnosticStats,
+            AudioMixer::SerializeAudioDiagnosticStats(pkt));
+        m_lastSentMicLevelPermille = cur;
+        m_lastSentMicLevelMs = nowMs;
     }
 }
 
@@ -16738,17 +17169,23 @@ void AppState::SendAudioStreamSubscriptionToPeer()
     auto const catalog = BuildCombinedAudioCatalog();
 
     // 1. 精确门控 0x45 wantSystemAudio（统一委托 AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio）：
+    //    同时感知 m_audioState.micReceivers[peerHostId] 与 m_remoteAudioSubscriptions，解除跨机 0x45 订阅死锁；
     //    严禁在无跨机输出路由且对端未订阅本机麦的空载状态下，仅因本机装有 VB-Cable 虚拟麦就发 wantSys=1 把对端拉出 bypass。
-    bool anyPeerWantsMic = false;
-    for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
+    bool anyPeerWantsMic = AudioMixer::ResolveMicReceiveEnabled(m_audioState.micReceivers, peerHostId);
+    if (!anyPeerWantsMic)
     {
-        (void)pid;
-        if (sub.wantActiveMic)
+        for (auto const& [pid, sub] : m_remoteAudioSubscriptions)
         {
-            anyPeerWantsMic = true;
-            break;
+            (void)pid;
+            if (sub.wantActiveMic)
+            {
+                anyPeerWantsMic = true;
+                break;
+            }
         }
     }
+    bool const localHasVirtualMic = (m_audioEngine && m_audioEngine->HasVirtualMicSink())
+        || m_localAudioCatalog.hasVirtualMicSink;
     bool const wantSysAudio = AudioMixer::StateReducer::ShouldSubscribeRemoteSystemAudio(
         m_audioState,
         catalog,
@@ -16756,7 +17193,7 @@ void AppState::SendAudioStreamSubscriptionToPeer()
         localHostId,
         peerHostId,
         anyPeerWantsMic,
-        m_localAudioCatalog.hasVirtualMicSink,
+        localHasVirtualMic,
         m_autoSpeakerAecEnabled);
 
     // 2. 是否需要拉取对端激活麦克风：当前唯一主麦归属对端、在线、未闭麦、本机勾选接收收音，且本机已安装虚拟麦桥接（修复 H9）
@@ -16781,7 +17218,7 @@ void AppState::SendAudioStreamSubscriptionToPeer()
                 break;
             }
         }
-        wantActiveMic = micOnPeer && !activeMicMuted && localReceivesMic && m_localAudioCatalog.hasVirtualMicSink;
+        wantActiveMic = micOnPeer && !activeMicMuted && localReceivesMic && localHasVirtualMic;
     }
 
     uint32_t const localMaxHwUs = m_audioEngine ? m_audioEngine->GetMaxActiveOutputHwLatencyUs() : 0u;
@@ -16985,7 +17422,17 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
             if (pkt->lamportSeq > m_audioLamportClock) m_audioLamportClock = pkt->lamportSeq;
             if (AudioMixer::StateReducer::ApplyTileMutation(m_audioState, *pkt))
             {
-                SyncAudioMixerRoutingAndHardware();
+                bool const isInactiveMicPreset = (pkt->entityKind == "mic")
+                    && (!m_audioState.activeMicGlobalId.has_value()
+                        || *m_audioState.activeMicGlobalId != pkt->entityId);
+                if (!isInactiveMicPreset)
+                {
+                    if (pkt->entityKind == "mic" && pkt->muted)
+                    {
+                        m_remoteActiveMicLevelPermille.store(0u, std::memory_order_relaxed);
+                    }
+                    SyncAudioMixerRoutingAndHardware();
+                }
                 Notify();
             }
         }
@@ -17054,7 +17501,11 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
     case PeerProtocol::PeerMessageType::AudioDiagnosticStats:
         if (auto pkt = AudioMixer::ParseAudioDiagnosticStats(json))
         {
-            (void)pkt;
+            if (pkt->hostId != LocalAudioHostId() && pkt->activeMicLevelPermille.has_value())
+            {
+                uint16_t const clamped = std::clamp<uint16_t>(*pkt->activeMicLevelPermille, 0u, 1000u);
+                m_remoteActiveMicLevelPermille.store(clamped, std::memory_order_relaxed);
+            }
         }
         break;
 
@@ -17065,6 +17516,15 @@ void AppState::HandlePeerAudioControlMessage(PeerProtocol::PeerMessageType msgTy
 
 void AppState::HandleAudioOutputDisconnected(std::string const& endpointGlobalId, bool /*isPersonalHeadphone*/)
 {
+    if (IsBluetoothHeadsetOutputGuarded(endpointGlobalId))
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "[Audio] suppressed transient Bluetooth headset disconnect during 3s HFP/A2DP guard endpoint="
+                + endpointGlobalId,
+            MiDisplay::LogCategory::App);
+        return;
+    }
+
     auto const res = AudioMixer::StateReducer::HandleOutputDisconnected(
         m_audioState,
         m_localAudioCatalog.outputs,
@@ -17099,6 +17559,14 @@ void AppState::HandleAudioOutputDisconnected(std::string const& endpointGlobalId
 void AppState::HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId)
 {
     if (endpointGlobalId.empty()) return;
+    if (IsBluetoothHeadsetOutputGuarded(endpointGlobalId))
+    {
+        MiDisplay::AppLogger::Shared().Info(
+            "[Audio] suppressed transient Bluetooth headset degraded fallback during 3s HFP/A2DP guard endpoint="
+                + endpointGlobalId,
+            MiDisplay::LogCategory::App);
+        return;
+    }
     {
         std::ostringstream oss;
         oss << "[Audio] output degraded fallback muted endpoint=" << endpointGlobalId
