@@ -3,12 +3,15 @@
 #include "bridge_preferences.hpp"
 #include "ipc_protocol.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -470,6 +473,21 @@ void TestTopologySwitchCapabilitiesAndCommands()
     assert(host.lastLightMonitorId == 42u && host.lastLightValue == 73u);
 }
 
+template <size_t N>
+void CopyWide(wchar_t (&dst)[N], wchar_t const* src) noexcept
+{
+    static_assert(N > 0);
+    size_t i = 0;
+    if (src)
+    {
+        for (; i + 1 < N && src[i] != L'\0'; ++i)
+        {
+            dst[i] = src[i];
+        }
+    }
+    dst[i] = L'\0';
+}
+
 void TestStandaloneVsPeerOnlineCanOffProtection()
 {
     TrayProtocol::Snapshot s{};
@@ -477,10 +495,10 @@ void TestStandaloneVsPeerOnlineCanOffProtection()
     s.selectedMonitor = 0;
     s.physicalDisplayCount = 1;
     std::snprintf(s.monitors[0].id, sizeof(s.monitors[0].id), "mon-1");
-    std::wcsncpy(s.monitors[0].name, L"Redmi 27U", 39);
-    std::wcsncpy(s.monitors[0].stableKey, L"KEY_1", 95);
+    CopyWide(s.monitors[0].name, L"Redmi 27U");
+    CopyWide(s.monitors[0].stableKey, L"KEY_1");
     s.monitors[0].online = true;
-    std::wcsncpy(s.physicalDisplays[0].stableKey, L"KEY_1", 95);
+    CopyWide(s.physicalDisplays[0].stableKey, L"KEY_1");
     s.physicalDisplays[0].bounds = RECT{ 0, 0, 3840, 2160 };
     s.physicalDisplays[0].isSoftDisconnected = false;
 
@@ -501,21 +519,31 @@ void TestStandaloneVsPeerOnlineCanOffProtection()
     assert(online->displays[0].canOff);
 }
 
+std::optional<std::string> ReadTextNormalized(std::filesystem::path const& p)
+{
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) return std::nullopt;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    std::string s = ss.str();
+    s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+    return s;
+}
+
 std::string ReadHostCppSource()
 {
-    const char* candidates[] = {
-        "ui-gpui/windows/host.cpp",
-        "../host.cpp",
-        "host.cpp",
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "host.cpp",
+        std::filesystem::path("windows/host.cpp"),
+        std::filesystem::path("ui-gpui/windows/host.cpp"),
+        std::filesystem::path("../host.cpp"),
+        std::filesystem::path("host.cpp"),
     };
-    for (const char* path : candidates)
+    for (const auto& path : candidates)
     {
-        std::ifstream in(path, std::ios::binary);
-        if (in.is_open())
+        if (auto text = ReadTextNormalized(path))
         {
-            std::ostringstream ss;
-            ss << in.rdbuf();
-            return ss.str();
+            return std::move(*text);
         }
     }
     assert(false && "Could not locate ui-gpui/windows/host.cpp for static contract checks");
@@ -590,20 +618,19 @@ void TestHostCppStaticSourceContract()
 
 std::string ReadRepoFile(std::string_view relPath)
 {
-    const std::string candidates[] = {
-        std::string(relPath),
-        "../" + std::string(relPath),
-        "../../" + std::string(relPath),
-        "../../../" + std::string(relPath),
+    const std::filesystem::path rel(relPath);
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() / rel,
+        rel,
+        std::filesystem::path("..") / rel,
+        std::filesystem::path("../..") / rel,
+        std::filesystem::path("../../..") / rel,
     };
     for (const auto& path : candidates)
     {
-        std::ifstream in(path, std::ios::binary);
-        if (in.is_open())
+        if (auto text = ReadTextNormalized(path))
         {
-            std::ostringstream ss;
-            ss << in.rdbuf();
-            return ss.str();
+            return std::move(*text);
         }
     }
     assert(false && "Could not locate repository source file for static contract checks");
