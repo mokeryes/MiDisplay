@@ -2,6 +2,10 @@ import AppKit
 
 // Sensitive text never enters the UI model. AppKit handles IME, secure fields
 // and paste. Commands are revalidated after the modal event loop returns.
+// Callers arrive via `MainRunLoopDispatcher.performOnMainRunLoop` (`defaultMode`
+// CFRunLoop block rather than `DispatchQueue.main.async`), so `a.runModal()`
+// never holds the serial `DispatchQueue.main` lock and Soft KVM 0x32 keepalives
+// & main-queue timers continue running smoothly while the dialog is open.
 @MainActor enum NativePrompt {
   static func ask(
     _ title: String, _ message: String, fields: [(String, String)] = [],
@@ -27,6 +31,7 @@ import AppKit
       a.accessoryView = view
       a.window.initialFirstResponder = first
     }
+    NSApp.activate(ignoringOtherApps: true)
     guard a.runModal() == .alertFirstButtonReturn else { return nil }
     return inputs.map { $0.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
   }

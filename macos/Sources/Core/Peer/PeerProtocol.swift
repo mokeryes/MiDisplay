@@ -1,3 +1,4 @@
+import CoreFoundation
 import CoreGraphics
 import Foundation
 
@@ -3855,5 +3856,34 @@ public enum SoftKvmSessionUnlockGate {
             }
         }
         return .allow
+    }
+}
+
+// MARK: - Non-blocking Main RunLoop Dispatcher (avoids holding DispatchQueue.main serial lock)
+
+public enum MainRunLoopDispatcher {
+    /// 在主线程 `defaultMode` RunLoop 上调度执行（不持有 `DispatchQueue.main` 串行队列执行锁）。
+    /// 当回调内运行 `NSAlert.runModal()` 等模态事件循环时，`DispatchQueue.main.async` 与挂载在
+    /// `commonModes` 的 `DispatchSourceTimer(queue: .main)` 仍可流畅流转，不阻塞 `0x32` 保活与心跳；
+    /// 同时后续排队的 `defaultMode` 命令会自然等待模态循环结束后再串行执行，避免 UI 命令重入竞争。
+    public static func performOnMainRunLoop(_ body: @escaping @MainActor () -> Void) {
+        let runLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) {
+            MainActor.assumeIsolated {
+                body()
+            }
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    /// 供 `async` / `Task { @MainActor ... }` 脱离 `DispatchQueue.main` 执行器锁后再同步弹窗并返回结果。
+    public static func performOnMainRunLoopAsync<T: Sendable>(
+        _ body: @escaping @MainActor () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            performOnMainRunLoop {
+                continuation.resume(returning: body())
+            }
+        }
     }
 }
