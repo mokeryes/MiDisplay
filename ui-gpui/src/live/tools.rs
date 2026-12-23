@@ -125,10 +125,10 @@ impl Kit {
             .w(ui(116.))
             .h(ui(34.))
             .children(["关", "开"].into_iter().enumerate().map(|(i, label)| {
-                self.segment(
+                self.choice(
                     op,
                     &format!("{op}{i}"),
-                    Device(Op::Setting(key, op, i as u32)),
+                    Some(Device(Op::Setting(key, op, i as u32))),
                     on == (i == 1),
                 )
                 .child(txt(label, 13.))
@@ -149,21 +149,25 @@ impl Kit {
             .gap(ui(12.))
             .child(
                 row()
-                    .child(bold(t.backend.clone(), 15.))
+                    .child(bold(t.backend.clone(), 15.).truncate())
                     .child(div().flex_1())
                     .child(b("重新检测", "probe", 0)),
             )
-            .child(txt(t.capabilities.clone(), 13.).text_color(self.sub))
+            .child(
+                txt(t.capabilities.clone(), 13.)
+                    .text_color(self.sub)
+                    .whitespace_normal(),
+            )
             .child(
                 self.track().h(ui(38.)).children(
                     ["自动", "Gamma", "遮罩"]
                         .into_iter()
                         .enumerate()
                         .map(|(i, label)| {
-                            self.segment(
+                            self.choice(
                                 "backend",
                                 label,
-                                Device(Op::Setting(key, "backend", i as u32)),
+                                Some(Device(Op::Setting(key, "backend", i as u32))),
                                 mode == i,
                             )
                             .child(txt(label, 13.))
@@ -232,7 +236,11 @@ impl Kit {
         let b = |name: &str, op, v| self.tool_btn(key, name, op, v);
         let mut items = col()
             .gap(ui(12.))
-            .child(txt(s.detail.status.clone(), 13.).text_color(self.sub))
+            .child(
+                txt(s.detail.status.clone(), 13.)
+                    .text_color(self.sub)
+                    .whitespace_normal(),
+            )
             .child(
                 row()
                     .child(bold("无线 ADB", 15.))
@@ -252,6 +260,7 @@ impl Kit {
                 row()
                     .child(
                         bold(t.address.clone(), 13.)
+                            .truncate()
                             .id("address")
                             .cursor_move()
                             .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone())),
@@ -295,6 +304,7 @@ impl Kit {
                     row()
                         .child(
                             txt(entry.label.clone(), 13.)
+                                .truncate()
                                 .id(("ip", entry.id as usize))
                                 .cursor_move()
                                 .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone())),
@@ -332,10 +342,10 @@ impl Kit {
             items = items.child(
                 col()
                     .rounded(ui(14.))
-                    .bg(self.pad)
+                    .bg(self.glass(9))
                     .p(ui(12.))
                     .gap(ui(10.))
-                    .child(txt(guidance, 12.).text_color(self.sub))
+                    .child(txt(guidance, 12.).text_color(self.sub).whitespace_normal())
                     .child(
                         row()
                             .flex_wrap()
@@ -424,42 +434,52 @@ impl Kit {
         items
     }
     fn tool_content(&self, l: &State, key: u32) -> Div {
-        let mut body = col().gap(ui(14.));
+        let mut body = col().gap(ui(14.)).min_h_0();
         let Some(s) = l.screen(key) else {
             return body.child(txt("未发现可配置的外接屏", 14.));
         };
         let generation = l.snapshot.generation;
-        let tabs = row().id("tool-tabs").overflow_x_scroll().children(
-            l.snapshot
-                .displays
-                .iter()
-                .filter(|p| p.detail.smart || p.detail.ddc)
-                .map(|p| {
-                    let id = p.key;
-                    self.btn(
-                        &format!("tool{id}"),
-                        Device(Op::Setting(id, "tools", 0)),
-                        "",
-                        &p.name,
-                        id == key,
-                    )
-                    .flex_none()
-                    .when(p.detail.smart && p.physical(), |d| {
-                        d.on_drop(move |drag: &Binding, _, _| {
-                            if let Some(a) = drag.action(generation, id) {
-                                dispatch(a)
-                            }
+        let tabs = row()
+            .id("tool-tabs")
+            .flex_none()
+            .py(ui(3.))
+            .overflow_x_scroll()
+            .children(
+                l.snapshot
+                    .displays
+                    .iter()
+                    .filter(|p| p.detail.smart || p.detail.ddc)
+                    .map(|p| {
+                        let id = p.key;
+                        self.btn(
+                            &format!("tool{id}"),
+                            Device(Op::Setting(id, "tools", 0)),
+                            "",
+                            &p.name,
+                            id == key,
+                        )
+                        .flex_none()
+                        .when(p.detail.smart && p.physical(), |d| {
+                            d.on_drop(move |drag: &Binding, _, _| {
+                                if let Some(a) = drag.action(generation, id) {
+                                    dispatch(a)
+                                }
+                            })
                         })
-                    })
-                }),
-        );
+                    }),
+            );
         body = body.child(tabs);
         if !s.detail.tools.feedback.is_empty() {
-            body = body.child(txt(s.detail.tools.feedback.clone(), 13.).text_color(self.sub));
+            body = body.child(
+                txt(s.detail.tools.feedback.clone(), 13.)
+                    .text_color(self.sub)
+                    .whitespace_normal(),
+            );
         }
         body.child(self.live_status(l)).child(
             col()
                 .id(("tool-scroll", key as usize))
+                .min_h_0()
                 .overflow_y_scroll()
                 .child(if s.detail.ddc {
                     self.ddc_tools(s)
@@ -479,7 +499,7 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
         .occlude()
         .child(
             col()
-                .bg(k.bg)
+                .bg(k.glass(6))
                 .border_1()
                 .border_color(k.line)
                 .rounded(ui(28.))
@@ -511,9 +531,7 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
 }
 #[cfg(test)]
 mod tests {
-    use super::{
-        Binding, SmartDeployPlan, Tools, bluetooth_status_subtitle, smart_deploy_plan,
-    };
+    use super::{Binding, SmartDeployPlan, Tools, bluetooth_status_subtitle, smart_deploy_plan};
 
     #[test]
     fn binding_cannot_cross_generations_or_drop_on_itself() {
@@ -640,10 +658,7 @@ mod tests {
 
         // Paired status subtitle with and without device_id
         t.paired = true;
-        assert_eq!(
-            bluetooth_status_subtitle(&t).as_deref(),
-            Some("已完成配对")
-        );
+        assert_eq!(bluetooth_status_subtitle(&t).as_deref(), Some("已完成配对"));
         t.device_id = "BLE-9F02".into();
         assert_eq!(
             bluetooth_status_subtitle(&t).as_deref(),

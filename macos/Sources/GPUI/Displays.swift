@@ -150,7 +150,11 @@ import Combine
     }
     state.clipboardSync.onOpenFilesPanel = { host.openCenterPage(6) }
     state.peerLink.isSynergyPageVisibleProvider = {
-      (host.openWindowRoles & (1 << 2)) != 0 && host.activeCenterPage == 4
+      // Only the visible Devices page has the inline approval controls.
+      guard (host.openWindowRoles & (1 << 2)) != 0, host.activeCenterPage == 3,
+            let center = host.center else { return false }
+      return center.isKeyWindow && center.isVisible && !center.isMiniaturized
+        && center.occlusionState.contains(.visible)
     }
     bindCollaboration()
     for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {

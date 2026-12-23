@@ -4823,6 +4823,7 @@ namespace
                 md.hardwareSwitchKind = std::string(PhysicalTopology::HardwareSwitchKindToString(m.hardwareSwitchKind));
                 md.needsSmartPairing = m.needsSmartPairing;
                 md.remoteLight = m.remoteLight;
+                md.desktopUm = ResolveDesktopFrame(m, layoutMetaByKey_);
 
                 size_t const portCount = (std::min)(m.ports.size(), kMaxTopologyPortsPerMonitor);
                 md.ports.reserve(portCount);

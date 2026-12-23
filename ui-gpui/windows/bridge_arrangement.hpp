@@ -3,6 +3,7 @@
 #include "bridge_types.hpp"
 #include "ipc_protocol.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,35 @@ struct TopoPortDto
     bool operator==(const TopoPortDto&) const = default;
 };
 
+// Keep sub-millimetre coordinates exact across both host adapters. Tile handles
+// are independent of topology handles. Never expose endpoint keys to the UI.
+using DesktopFrameUm = std::array<int32_t, 4>;
+
+template<typename Monitor, typename Placements>
+inline std::optional<DesktopFrameUm> ResolveDesktopFrame(
+    Monitor const& monitor, Placements const& placements)
+{
+    auto const active = std::find_if(monitor.ports.begin(), monitor.ports.end(),
+        [](auto const& p) { return p.active; });
+    std::optional<DesktopFrameUm> candidate;
+    bool ambiguous = false;
+    for (auto const& key : monitor.endpointKeys)
+    {
+        auto const it = placements.find(key);
+        if (it == placements.end()) continue;
+        auto const& d = it->second;
+        if (!(std::abs(d.xMm) <= kMaxArrangementCoordMm && std::abs(d.yMm) <= kMaxArrangementCoordMm &&
+            d.widthMm >= 0.001 && d.widthMm <= kMaxArrangementExtentMm &&
+            d.heightMm >= 0.001 && d.heightMm <= kMaxArrangementExtentMm)) continue;
+        auto um = [](double value) { return static_cast<int32_t>(std::round(value * 1000.)); };
+        DesktopFrameUm const rect{um(d.xMm), um(d.yMm), um(d.widthMm), um(d.heightMm)};
+        if (active != monitor.ports.end() && active->endpointKey == key) return rect;
+        if (candidate && *candidate != rect) ambiguous = true;
+        candidate = rect;
+    }
+    return ambiguous ? std::nullopt : candidate;
+}
+
 struct TopoMonitorDto
 {
     uint32_t id{ 0u };
@@ -70,6 +100,7 @@ struct TopoMonitorDto
     std::string hardwareSwitchKind{ "none" }; // "none" | "smart" | "ddc" | "peerDdc"
     bool needsSmartPairing{ false };
     int32_t remoteLight{ -1 };
+    std::optional<DesktopFrameUm> desktopUm;
 
     bool operator==(const TopoMonitorDto&) const = default;
 };
@@ -585,6 +616,13 @@ inline bool SerializeArrangementSection(
             w.KeyString("hardwareSwitchKind", normSwitchKind);
             w.KeyBool("needsSmartPairing", m.needsSmartPairing);
             w.KeyInt("remoteLight", m.remoteLight < 0 ? -1 : std::clamp(m.remoteLight, 0, 100));
+            if (m.desktopUm)
+            {
+                w.Key("desktopUm");
+                w.BeginArray();
+                for (auto const v : *m.desktopUm) w.Int(v);
+                w.EndArray();
+            }
 
             w.Key("ports");
             w.BeginArray();

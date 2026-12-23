@@ -151,8 +151,16 @@ final class GPUIHost: NSObject {
     openWindowRoles = newRoles
     MainActor.assumeIsolated {
       hardware?.setOpenWindowRoles(newRoles)
-      hardware?.state.peerLink.setDiscoveryActiveForUi((newRoles & (1 << 2)) != 0)
+      refreshDiscoveryVisibility()
     }
+  }
+
+  // Stop the UI-only discovery boost while the center is hidden or covered.
+  // Scans and paired-device discovery have their own independent policy.
+  @objc func refreshDiscoveryVisibility() {
+    let visible = (openWindowRoles & (1 << 2)) != 0 && center?.isVisible == true
+      && center?.isMiniaturized == false && center?.occlusionState.contains(.visible) == true
+    MainActor.assumeIsolated { hardware?.state.peerLink.setDiscoveryActiveForUi(visible) }
   }
 
   func installPanelOutsideMonitor() {
@@ -607,8 +615,12 @@ final class GPUIHost: NSObject {
       if center !== win {
         NotificationCenter.default.addObserver(
           self, selector: #selector(syncLights), name: NSWindow.didResizeNotification, object: win)
+        NotificationCenter.default.addObserver(
+          self, selector: #selector(refreshDiscoveryVisibility),
+          name: NSWindow.didChangeOcclusionStateNotification, object: win)
       }
       center = win
+      refreshDiscoveryVisibility()
       syncLights()
       win.titlebarAppearsTransparent = true
       win.titleVisibility = .hidden
@@ -954,6 +966,7 @@ final class GPUIHost: NSObject {
     case 107: updateIcon(value)
     case 108:
       activeTab = value
+    case 114:
       activeCenterPage = Int(value)
     case 103:
       if mode == "--gallery" {

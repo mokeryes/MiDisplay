@@ -36,6 +36,7 @@ extension DisplaySession {
     let hardwareSwitchKind: String
     let needsSmartPairing: Bool
     let remoteLight: Int32
+    let desktopUm: [Int32]?  // x, y, width, height in µm, oriented and calibrated.
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [TopoPort]
@@ -100,6 +101,25 @@ extension DisplaySession {
     var activeMonKeys = Set<String>()
     var activePortKeys = Set<String>()
 
+    // Tile and monitor handles are independent. Resolve endpoints here, where the
+    // stable keys are available, and send only the calibrated geometry to Rust.
+    let positions = Dictionary(grouping: placements) {
+      PhysicalTopologyConfig.endpointKey(hostId: $0.hostId, displayKey: $0.displayKey)
+    }
+    func geometry(_ mon: ResolvedPhysicalMonitor) -> [Int32]? {
+      func frame(_ key: String) -> [Int32]? {
+        guard let matches = positions[key], matches.count == 1, let d = matches.first,
+          abs(d.xMm) <= 1_000_000, abs(d.yMm) <= 1_000_000,
+          (0.001...100_000).contains(d.widthMm), (0.001...100_000).contains(d.heightMm)
+        else { return nil }
+        return [d.xMm, d.yMm, d.widthMm, d.heightMm].map { Int32(($0 * 1000).rounded()) }
+      }
+      if let key = mon.ports.first(where: { $0.active })?.endpointKey,
+        mon.endpointKeys.contains(key), let active = frame(key) { return active }
+      let candidates = Set(mon.endpointKeys.compactMap(frame))
+      return candidates.count == 1 ? candidates.first : nil
+    }
+
     let monitors: [TopoMonitor] = resolved.monitors.prefix(PhysicalTopologyEngine.maxMonitors).map { mon in
       activeMonKeys.insert(mon.stableKey)
       let monId = internTopoMonitorId(for: mon.stableKey)
@@ -152,6 +172,7 @@ extension DisplaySession {
         hardwareSwitchKind: mon.hardwareSwitchKind.rawValue,
         needsSmartPairing: mon.needsSmartPairing,
         remoteLight: mon.remoteLight,
+        desktopUm: geometry(mon),
         suspectGroup: mon.suspectGroup,
         suspectHint: mon.suspectHint,
         ports: ports

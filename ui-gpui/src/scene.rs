@@ -9,6 +9,7 @@ pub struct Surface {
     pub role: u32,
     pub index: usize,
     pub model: Model,
+    pub gestures: crate::gesture::Gestures,
     pub motion: motion::Motion,
 }
 impl Render for Surface {
@@ -18,6 +19,8 @@ impl Render for Surface {
         }
         w.set_rem_size(px(16. * layout::fit(self.role, w.viewport_size())));
         let mut k = Kit::new(self.model);
+        self.gestures.begin();
+        k.gestures = self.gestures.clone();
         *k.motion.get_mut() = std::mem::take(&mut self.motion);
         let root = col()
             .font_family(UI_FONT)
@@ -62,6 +65,10 @@ impl Render for Surface {
         if self.motion.finish() {
             w.request_animation_frame();
         }
-        view
+        div()
+            .relative()
+            .size_full()
+            .child(view)
+            .child(self.gestures.observer())
     }
 }

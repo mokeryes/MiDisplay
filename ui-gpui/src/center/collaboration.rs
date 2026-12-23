@@ -28,6 +28,20 @@ pub(crate) struct Peers {
     status: String,
 }
 impl Peers {
+    pub(crate) fn quick_kvm(&self) -> Option<(&str, bool, Action)> {
+        let peer = self.connected()?;
+        let cross = self
+            .keyboard
+            .iter()
+            .find(|row| row.actions.iter().any(|a| a == "cross"))?;
+        Some((&peer.title, cross.enabled?, command("peer.cross", cross.id)))
+    }
+    pub(super) fn connected_devices(&self) -> impl Iterator<Item = (&str, i32)> {
+        self.active
+            .iter()
+            .filter(|e| !e.link.is_empty())
+            .map(|e| (e.title.as_str(), e.host))
+    }
     fn connected(&self) -> Option<&Entry> {
         self.active.iter().find(|a| !a.link.is_empty())
     }
@@ -122,7 +136,7 @@ impl Kit {
                 div().bg(self.pad).rounded_full().h(ui(3.)).child(
                     div()
                         .rounded_full()
-                        .bg(self.ink)
+                        .bg(self.jade)
                         .h_full()
                         .w(relative(v.clamp(0, 100) as f32 / 100.)),
                 ),
@@ -173,7 +187,7 @@ impl Kit {
                     row()
                         .gap(ui(8.))
                         .child(bold("已连接设备", 17.))
-                        .child(self.count(usize::from(c.connected().is_some())))
+                        .child(self.count(c.connected_devices().count()))
                         .child(div().flex_1())
                         .child(self.pill("手动连接", command("peer.manual", 0), ""))
                         .child(self.pill(
@@ -229,42 +243,74 @@ impl Kit {
     }
     pub(super) fn peer_keyboard(&self, c: &Peers) -> Div {
         let active = c.connected();
-        let linked = active.is_some() && c.keyboard.first().and_then(|e| e.enabled) == Some(true);
-        let mut remote = self.m.screens[if active.is_some_and(|h| h.host == 1) {
-            4
-        } else {
-            3
-        }];
-        remote.off = active.is_none();
+        let linked = c.quick_kvm().is_some_and(|(_, enabled, _)| enabled);
+        let device = |local: bool| {
+            let host = if local {
+                if cfg!(windows) { 0 } else { 1 }
+            } else {
+                active.map_or(-1, |peer| peer.host)
+            };
+            let name = if local {
+                "本机"
+            } else {
+                active.map_or("未连接", |e| e.title.as_str())
+            };
+            let glyph = match host {
+                0 => "monitor",
+                1 => "laptop",
+                _ => "link",
+            };
+            col()
+                .items_center()
+                .gap(ui(10.))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    row()
+                        .justify_center()
+                        .w(ui(84.))
+                        .h(ui(64.))
+                        .rounded(ui(20.))
+                        .bg(self.glass(if local || linked { 9 } else { 0 }))
+                        .child(icon(glyph, 36.).text_color(if local || linked {
+                            self.accent
+                        } else {
+                            self.sub
+                        })),
+                )
+                .child(bold(name.to_owned(), 13.).max_w(ui(210.)).truncate())
+        };
         let diagram = row()
-            .h(ui(255.))
+            .h(ui(160.))
             .rounded(ui(19.))
-            .bg(self.pad)
-            .my(ui(18.))
-            .gap(ui(44.))
-            .justify_center()
+            .bg(self.glass(1))
+            .my(ui(14.))
+            .gap(ui(10.))
+            .child(device(true))
             .child(
                 col()
-                    .gap(ui(10.))
                     .items_center()
-                    .child(self.monitor(remote, 202.))
+                    .gap(ui(8.))
+                    .child(icon("transfer", 24.).text_color(if linked {
+                        self.accent
+                    } else {
+                        self.sub
+                    }))
                     .child(
                         txt(
-                            active.map_or("未连接", |e| e.title.as_str()).to_owned(),
-                            13.,
+                            if linked {
+                                "跨屏已开启"
+                            } else if active.is_some() {
+                                "跨屏已关闭"
+                            } else {
+                                "等待连接"
+                            },
+                            12.,
                         )
-                        .max_w(ui(220.))
-                        .truncate(),
+                        .text_color(self.sub),
                     ),
             )
-            .child(self.icon(if linked { "transfer" } else { "x" }, 32.))
-            .child(
-                col()
-                    .gap(ui(10.))
-                    .items_center()
-                    .child(self.monitor(self.m.screens[4], 202.))
-                    .child(txt("本机", 13.)),
-            );
+            .child(device(false));
         col()
             .gap(ui(16.))
             .child(
@@ -274,7 +320,13 @@ impl Kit {
                             .justify_between()
                             .h(ui(32.))
                             .child(bold("跨设备控制", 17.))
-                            .child(self.jump(2, "排列与校准")),
+                            .child(self.btn(
+                                "peer-arrange",
+                                LayoutTab(0),
+                                "layout",
+                                "空间排列",
+                                false,
+                            )),
                     )
                     .child(diagram)
                     .child(self.peer_rows(&c.keyboard, "", false)),

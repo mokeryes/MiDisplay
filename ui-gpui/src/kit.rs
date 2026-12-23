@@ -2,10 +2,13 @@ use super::{
     dispatch, icons,
     model::{Action, Model},
 };
-use crate::layout::ui;
+use crate::{
+    gesture::{Gestures, Kind},
+    layout::ui,
+    material::Comfort,
+};
 use gpui::{prelude::*, *};
 use std::{
-    cell::Cell,
     rc::Rc,
     sync::{Arc, OnceLock},
 };
@@ -66,31 +69,40 @@ fn asset_bytes(i: usize) -> &'static [u8] {
         8 => include_bytes!("../assets/v2-bg.png"),
         9 => include_bytes!("../assets/stand.png"),
         10 => include_bytes!("../assets/dial-metal.png"),
+        11 => include_bytes!("../assets/panorama.png"),
         _ => panic!("image slot out of bounds: {i}"),
     }
 }
-static IMAGES: [OnceLock<Arc<Image>>; 11] = [const { OnceLock::new() }; 11];
+static IMAGES: [OnceLock<Arc<Image>>; 12] = [const { OnceLock::new() }; 12];
 pub fn art(i: usize) -> Img {
     img(IMAGES[i]
         .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, asset_bytes(i).to_vec())))
         .clone())
 }
 pub fn act(id: &str, a: Action) -> Button {
+    act_plain(id, a)
+        .hover(|s| s.bg(rgba(0x19b9801c)))
+        .active(|s| s.bg(rgba(0x19b98033)))
+}
+// GPUI permits exactly one hover and active style per interactive div.
+pub fn act_plain(id: &str, a: Action) -> Button {
     row()
         .id(SharedString::from(id.to_owned()))
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
         .justify_center()
-        .focus_visible(|s| s.border_2().border_color(rgb(0x82929e)))
-        .hover(|s| s.opacity(0.78))
-        .active(|s| s.opacity(0.56))
+        .focus_visible(|s| s.border_2().border_color(rgb(0x17936b)))
         .on_click(move |_, _, _| dispatch(a))
 }
 pub struct Kit {
     rails: std::cell::RefCell<
         std::collections::HashMap<String, Rc<std::cell::RefCell<crate::motion::Rail>>>,
     >,
+    pub gestures: Gestures,
+    pub comfort: Comfort,
+    pub jade: Rgba,
+    pub accent: Rgba,
     pub motion: std::cell::RefCell<crate::motion::Motion>,
     now: std::time::Instant,
     pub ink: Rgba,
@@ -106,10 +118,10 @@ impl Kit {
         if !playing {
             return row().child(self.icon("silent", 16.));
         }
-        self.signal(self.ink)
+        self.signal(self.accent)
     }
     pub fn signal(&self, fg: Rgba) -> Div {
-        let moving = !self.m.on(12);
+        let moving = !self.still() && !crate::live::enabled();
         row()
             .gap(ui(2.))
             .children(
@@ -142,15 +154,28 @@ impl Kit {
         logo(h, w).text_color(self.ink)
     }
     pub fn new(m: Model) -> Self {
-        let [ink, sub, bg, pad, face, line] = match (m.dark, m.soft) {
-            (false, false) => [0x18191d, 0x686b74, 0xf3f4f6, 0xf2f3f6, 0xffffff, 0xe8e9ec],
-            (false, true) => [0x222931, 0x596574, 0xe9edf2, 0xdfe5ec, 0xe9edf2, 0xd6dce6],
-            (true, false) => [0xf9f9fa, 0xb2b4bc, 0x1d1f23, 0x383b41, 0x292b30, 0x393a40],
-            (true, true) => [0xf0f4f9, 0xb7c1cd, 0x292e36, 0x22272e, 0x292e36, 0x383e49],
+        let comfort = Comfort::current();
+        let [ink, sub, bg, pad, face, line, accent, jade] = match (m.dark, comfort.contrast) {
+            (false, false) => [
+                0x171b1d, 0x545f63, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
+            ],
+            (true, false) => [
+                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272c2f, 0x3d4547, 0x69efbf, 0x22ac7c,
+            ],
+            (false, true) => [
+                0x111114, 0x30383a, 0xeef1f2, 0xdce4e3, 0xffffff, 0x697575, 0x004a31, 0x006648,
+            ],
+            (true, true) => [
+                0xffffff, 0xf1f5f4, 0x0c1012, 0x23292b, 0x171b1e, 0xa7b9b3, 0x9ffed6, 0x60edb3,
+            ],
         }
         .map(rgb);
         Self {
             rails: Default::default(),
+            gestures: Default::default(),
+            comfort,
+            jade,
+            accent,
             motion: Default::default(),
             now: std::time::Instant::now(),
             ink,
@@ -162,12 +187,15 @@ impl Kit {
             m,
         }
     }
+    pub fn still(&self) -> bool {
+        self.m.on(12) || self.comfort.still
+    }
     pub fn shadow(&self, inset: bool) -> Vec<BoxShadow> {
         self.relief(inset, false)
     }
     fn relief(&self, inset: bool, lift: bool) -> Vec<BoxShadow> {
         let z = self.m.depth as f32 / 100.;
-        if !self.m.soft || z == 0. {
+        if !self.m.soft || z == 0. || self.comfort.contrast {
             return vec![];
         }
         let (a, b, c) = if inset {
@@ -203,8 +231,13 @@ impl Kit {
     pub fn card(&self) -> Div {
         col()
             .flex_none()
-            .rounded(ui(24.))
-            .bg(self.face)
+            .rounded(ui(17.))
+            .bg(self
+                .face
+                .opacity(if self.comfort.opaque { 1. } else { 0.955 }))
+            .when(self.comfort.contrast, |d| {
+                d.border_1().border_color(self.line)
+            })
             .shadow(if self.m.soft {
                 self.relief(false, true)
             } else {
@@ -220,37 +253,43 @@ impl Kit {
             .gap_0()
             .rounded_full()
             .p(ui(3.))
-            .bg(self.pad)
+            .bg(self.glass(1))
             .shadow(self.shadow(true))
     }
     #[track_caller]
     pub fn selection(&self, id: &str, on: bool) -> f32 {
         self.motion
             .borrow_mut()
-            .select(id, on, self.m.on(12), self.now)
+            .select(id, on, self.still(), self.now)
     }
     #[track_caller]
     pub fn btn(&self, id: &str, a: Action, symbol: &str, label: &str, active: bool) -> Button {
-        let t = self.selection(id, active);
+        let primary = self.primary_ink();
         let tab = matches!(a, Action::Tab(_));
-        let fg = crate::motion::mix(self.ink, self.bg, t);
-        let mut b = act(id, a)
-            .h(ui(38.))
-            .px(ui(14.))
-            .rounded_full()
-            .when_else(
-                tab,
-                |d| self.thumb(d, "panel-tabs", t, self.ink, self.shadow(true)),
-                |d| {
-                    d.bg(crate::motion::mix(self.pad, self.ink, t))
-                        .shadow(self.shadow(active))
-                },
-            )
-            .text_color(crate::motion::mix(
-                if tab { self.sub } else { self.ink },
-                self.bg,
-                t,
-            ));
+        let fg = if active {
+            if tab { self.accent } else { primary }
+        } else {
+            self.ink
+        };
+        let mut b = if tab {
+            self.segment("panel-tabs", id, a, active)
+        } else {
+            let base = self.glass(if active { 8 } else { 0 });
+            act_plain(id, a)
+                .bg(base)
+                .shadow(if self.m.soft {
+                    self.shadow(false)
+                } else {
+                    vec![shade(1., 4., 0x15262113)]
+                })
+                .hover(move |s| s.bg(base).opacity(0.88))
+                .active(move |s| s.bg(base).opacity(0.71))
+        }
+        .h(ui(36.))
+        .px(ui(13.))
+        .rounded_full()
+        .gap(ui(6.))
+        .text_color(fg);
         if !symbol.is_empty() {
             b = b.child(icon(symbol, 17.).text_color(fg))
         }
@@ -265,7 +304,7 @@ impl Kit {
         button: Button,
         group: &str,
         t: f32,
-        color: Rgba,
+        color: Hsla,
         shadows: Vec<BoxShadow>,
     ) -> Button {
         let rail = self
@@ -303,18 +342,83 @@ impl Kit {
     }
 
     pub fn segment(&self, group: &str, id: &str, a: Action, on: bool) -> Button {
-        let t = self.selection(&format!("{group}/{id}"), on);
-        let button = act(id, a)
+        self.choice(group, id, Some(a), on)
+    }
+    pub fn choice(&self, group: &str, id: &str, a: Option<Action>, on: bool) -> Button {
+        let press = self.gestures.active(group);
+        let hot = press.as_ref().map_or(on, |(hot, _)| hot.as_ref() == id);
+        let t = self.selection(&format!("{group}/{id}"), hot);
+        let lifted = press.is_some() && !self.still();
+        let b = row()
+            .id(SharedString::from(id.to_owned()))
+            .justify_center()
             .flex_1()
             .h_full()
             .rounded_full()
-            .text_color(crate::motion::mix(self.sub, self.ink, t));
+            .text_color(crate::motion::mix(self.ink, self.accent, t));
+        let b = if a.is_some() || on {
+            self.gestures
+                .bind(b, group, id, a, Kind::Choice)
+                .hover(|s| s.bg(rgba(0x12b88714)))
+        } else {
+            b.opacity(0.61)
+        };
         let shadows = if self.m.soft {
             self.shadow(false)
         } else {
-            vec![shade(1., 4., 0x181e2c1c)]
+            vec![shade(1., 4., 0x10252229)]
         };
-        self.thumb(button, group, t, self.face, shadows)
+        self.thumb(b, group, t, self.glass(if lifted { 3 } else { 2 }), shadows)
+    }
+    // Use a pale lens even on a dark rail. A dark segment backing carries text,
+    // while the silhouette alone has to make this handle easy to find.
+    fn handle_material(&self, raised: bool) -> Hsla {
+        crate::material::surface(if raised { 3 } else { 2 }, false, self.comfort.opaque)
+    }
+    pub fn toggle(&self, id: &str, on: bool, a: Action) -> Button {
+        let held = self.gestures.active(id);
+        let t = self.selection(id, held.as_ref().and_then(|v| v.1).map_or(on, |n| n > 0));
+        let raised = held.is_some() && !self.still();
+        let w = if raised { 32. } else { 25. };
+        let h = if raised { 28. } else { 18. };
+        let bg = crate::motion::mix(
+            if self.m.dark {
+                rgb(0x535d60)
+            } else {
+                rgb(0xbfc7c8)
+            },
+            self.jade,
+            t,
+        );
+        let b = row()
+            .id(SharedString::from(id.to_owned()))
+            .flex_none()
+            .w(ui(46.))
+            .h(ui(28.))
+            .justify_center()
+            .child(
+                div()
+                    .w(ui(46.))
+                    .h(ui(22.))
+                    .rounded_full()
+                    .bg(bg)
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(ui(2. + t * 17. - (w - 25.) * 0.5))
+                            .top(ui((22. - h) * 0.5))
+                            .w(ui(w))
+                            .h(ui(h))
+                            .rounded_full()
+                            .shadow(vec![shade(1., 3., 0x0f281f38)])
+                            .bg(self.handle_material(raised)),
+                    ),
+            );
+        self.gestures
+            .bind(b, id, id, Some(a), Kind::Toggle(on))
+            .rounded_full()
+            .hover(|s| s.opacity(0.88))
     }
     pub fn slider(
         &self,
@@ -322,89 +426,63 @@ impl Kit {
         v: u32,
         f: impl Fn(u32) -> Action + Copy + 'static,
     ) -> Button {
-        let id: SharedString = id.into();
-        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let track = bounds.clone();
-        let is_brightness = id.as_ref() == "brightness" || id.as_ref().starts_with("lum-");
-        let (thumb, height) = if self.m.soft && !is_brightness {
-            (20., 8.)
-        } else if is_brightness {
-            (22., 9.)
-        } else {
-            (17., 6.)
-        };
-        let set = move |x: Pixels, w: &Window| {
-            let thumb = thumb * crate::layout::scale(w);
-            let b = bounds.get();
-            if b.size.width > px(thumb) {
-                dispatch(f(
-                    (((x - b.origin.x - px(thumb / 2.)) / (b.size.width - px(thumb))).clamp(0., 1.)
-                        * 100.)
-                        .round() as u32,
-                ))
-            }
-        };
-        let down = set.clone();
-        row()
-            .id(id)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|s| s.border_1().border_color(self.sub))
-            .h(ui(26.))
+        let id = id.into();
+        let hold = self.gestures.active(&id);
+        let t = hold.as_ref().and_then(|(_, v)| *v).unwrap_or(v).min(100) as f32 / 100.;
+        let raised = hold.is_some() && !self.still();
+        let (w, h) = if raised { (38., 28.) } else { (28., 18.) };
+        // A fixed center range keeps the ends under the cursor even while the lens lifts.
+        let b = row()
+            .id(id.clone())
+            .h(ui(28.))
+            .min_w(ui(46.))
             .relative()
-            .cursor_pointer()
             .flex_1()
             .child(
-                canvas(move |b, _, _| track.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .child(
                 div()
-                    .w_full()
-                    .h(ui(height))
+                    .absolute()
+                    .left(ui(7.))
+                    .right(ui(7.))
+                    .h(ui(5.))
                     .rounded_full()
-                    .bg(self.line)
-                    .shadow(self.shadow(true))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(self.ink)
-                            .w(relative(v as f32 / 100.)),
-                    ),
+                    .bg(if self.m.dark {
+                        rgb(0x525c5c)
+                    } else {
+                        rgb(0xcdd5d4)
+                    })
+                    .child(div().h_full().rounded_full().bg(self.jade).w(relative(t))),
             )
             .child(
                 div()
                     .absolute()
-                    .left(relative(v as f32 / 100.))
-                    .ml(ui(-thumb * v as f32 / 100.))
-                    .size(ui(thumb))
+                    .left(relative(t))
+                    .ml(ui(14. - 28. * t - w * 0.5))
+                    .w(ui(w))
+                    .h(ui(h))
                     .rounded_full()
-                    .bg(rgb(0xffffff))
-                    .shadow_md()
-                    .border_1()
-                    .border_color(rgb(0xdedfe4)),
-            )
-            .on_mouse_down(MouseButton::Left, move |e, w, _| down(e.position.x, w))
-            .on_mouse_move(move |e, w, _| {
-                if e.pressed_button == Some(MouseButton::Left) {
-                    set(e.position.x, w)
-                }
-            })
+                    .shadow(vec![shade(1., if raised { 8. } else { 5. }, 0x102c2436)])
+                    .bg(self.handle_material(raised)),
+            );
+        self.gestures
+            .bind(b, &id, &id, Some(f(0)), Kind::Range(Rc::new(f)))
+            .rounded_full()
+            .hover(|s| s.bg(rgba(0x0ac5940a)))
             .on_key_down(move |e, _, cx| {
-                let d = if e.keystroke.modifiers.shift { 10 } else { 1 };
-                match e.keystroke.key.as_str() {
-                    "left" | "down" => dispatch(f(v.saturating_sub(d))),
-                    "right" | "up" => dispatch(f((v + d).min(100))),
+                let delta = if e.keystroke.modifiers.shift { 10 } else { 1 };
+                let next = match e.keystroke.key.as_str() {
+                    "left" | "down" => v.saturating_sub(delta),
+                    "right" | "up" => (v + delta).min(100),
+                    "home" => 0,
+                    "end" => 100,
                     _ => return,
-                }
-                cx.stop_propagation()
+                };
+                dispatch(f(next));
+                cx.stop_propagation();
             })
     }
 }
 
-fn dial_value(x: f32, y: f32) -> Option<u32> {
+pub(crate) fn dial_value(x: f32, y: f32) -> Option<u32> {
     if x.hypot(y) < 16. {
         return None;
     }
@@ -424,21 +502,18 @@ pub(crate) fn dial_center_click_toggles_mute(
 impl Kit {
     pub fn knob(&self, v: u32, label: &str) -> Button {
         let endpoint = self.m.endpoint;
-        let center = Rc::new(Cell::new(Point::<Pixels>::default()));
-        let pressed_center = Rc::new(Cell::new(false));
-        let dragged_ring = Rc::new(Cell::new(false));
-        let c = center.clone();
-        let down_center = center.clone();
-        let down_pressed = pressed_center.clone();
-        let down_dragged = dragged_ring.clone();
-        let move_center = center.clone();
-        let move_pressed = pressed_center.clone();
-        let move_dragged = dragged_ring.clone();
-        let up_center = center.clone();
-        let up_pressed = pressed_center.clone();
-        let up_dragged = dragged_ring.clone();
-        let out_pressed = pressed_center;
-        let out_dragged = dragged_ring;
+        let mic = self.m.mic;
+        let track = crate::live::with(|s| {
+            s.snapshot
+                .audio
+                .as_ref()?
+                .list(mic)
+                .get(endpoint)
+                .map(|t| t.id)
+        })
+        .flatten();
+        let id = format!("gain-dial-{mic}-{endpoint}-{track:?}");
+        let pressed = self.gestures.active(&id).is_some() && !self.still();
         let mut ticks = String::new();
         let muted = self.m.cut(endpoint + 2);
         for i in 0..=70 {
@@ -460,34 +535,25 @@ impl Kit {
         let path = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="174" height="174" viewBox="0 0 174 174" stroke="white" stroke-linecap="round">{ticks}<path transform="rotate({a} 87 87)" opacity="{needle_alpha}" stroke-width="3" d="M87 29v8"/></svg>"#
         );
-        row()
+        let dial = row()
             .id("gain-dial")
             .size(ui(174.))
             .relative()
             .justify_center()
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
             .rounded_full()
-            .focus_visible(|s| s.border_1().border_color(self.sub))
-            .child(
-                canvas(move |b, _, _| c.set(b.center()), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
             .child(
                 col()
                     .size(ui(128.))
                     .rounded_full()
                     .relative()
-                    .text_color(rgb(0x18191d))
+                    .text_color(self.ink)
+                    .bg(self.glass(if pressed { 3 } else { 0 }))
                     .shadow(vec![shade(4., 8., 0x20233222), shade(0., 1., 0x11111424)])
-                    .child(art(10).absolute().inset_0().size_full().rounded_full())
                     .items_center()
                     .justify_center()
                     .when_else(
                         muted,
-                        |d| d.child(bold("静音", 22.).text_color(rgb(0x18191d)).opacity(0.68)),
+                        |d| d.child(bold("静音", 22.).text_color(self.sub)),
                         |d| {
                             d.child(
                                 row()
@@ -500,7 +566,7 @@ impl Kit {
                     )
                     .child(
                         txt(label.to_owned(), 12.)
-                            .text_color(rgb(0x5a5a63))
+                            .text_color(self.sub)
                             .max_w(ui(105.))
                             .truncate(),
                     ),
@@ -508,43 +574,18 @@ impl Kit {
             .child(
                 svg()
                     .data(path.as_bytes())
-                    .text_color(self.ink)
+                    .text_color(if muted { self.sub } else { self.accent })
                     .absolute()
                     .size_full(),
+            );
+        self.gestures
+            .bind(
+                dial,
+                &id,
+                &id,
+                Some(Action::ToggleGain(endpoint + 2)),
+                Kind::Dial,
             )
-            .on_mouse_down(MouseButton::Left, move |e, w, _| {
-                let d = (e.position - down_center.get()) / crate::layout::scale(w);
-                if let Some(level) = dial_value(d.x.into(), d.y.into()) {
-                    down_pressed.set(false);
-                    down_dragged.set(true);
-                    dispatch(Action::Gain(level));
-                } else {
-                    down_pressed.set(true);
-                    down_dragged.set(false);
-                }
-            })
-            .on_mouse_move(move |e, w, _| {
-                if e.pressed_button == Some(MouseButton::Left) {
-                    let d = (e.position - move_center.get()) / crate::layout::scale(w);
-                    if let Some(level) = dial_value(d.x.into(), d.y.into()) {
-                        move_pressed.set(false);
-                        move_dragged.set(true);
-                        dispatch(Action::Gain(level));
-                    }
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |e, w, _| {
-                let was_center = up_pressed.replace(false);
-                let was_ring = up_dragged.replace(false);
-                let d = (e.position - up_center.get()) / crate::layout::scale(w);
-                if dial_center_click_toggles_mute(was_center, was_ring, d.x.into(), d.y.into()) {
-                    dispatch(Action::ToggleGain(endpoint + 2));
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_, _, _| {
-                out_pressed.set(false);
-                out_dragged.set(false);
-            })
             .on_scroll(move |e, _, cx| {
                 let delta = e.delta.pixel_delta(px(10.)).y;
                 if delta != px(0.) {

@@ -105,6 +105,7 @@ Import-VcVars64
 $fxcPath = Find-FxcExe
 if ($fxcPath) {
     Write-Host "Found fxc.exe: $fxcPath"
+    if (-not $env:GPUI_FXC_PATH) { $env:GPUI_FXC_PATH = $fxcPath }
     if (-not (Get-Command fxc.exe -ErrorAction SilentlyContinue)) {
         $env:PATH = "$(Split-Path -Parent $fxcPath);$env:PATH"
     }
