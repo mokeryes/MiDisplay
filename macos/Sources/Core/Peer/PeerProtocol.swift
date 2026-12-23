@@ -3825,17 +3825,53 @@ public struct AudioGlobalVolumeStepPacket: Codable, Equatable, Sendable {
     public let action: String       // "up" | "down" | "mute"
     public let deltaPct: Int
     public let eventId: UInt64
+    public let targetHostId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case senderHostId
+        case action
+        case deltaPct
+        case eventId
+        case targetHostId
+    }
+
+    private static func normalizeTargetHostId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     public init(
         senderHostId: String,
         action: String,
         deltaPct: Int,
-        eventId: UInt64
+        eventId: UInt64,
+        targetHostId: String? = nil
     ) {
         self.senderHostId = senderHostId
         self.action = action
         self.deltaPct = deltaPct
         self.eventId = eventId
+        self.targetHostId = Self.normalizeTargetHostId(targetHostId)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.senderHostId = try c.decode(String.self, forKey: .senderHostId)
+        self.action = try c.decode(String.self, forKey: .action)
+        self.deltaPct = try c.decode(Int.self, forKey: .deltaPct)
+        self.eventId = try c.decode(UInt64.self, forKey: .eventId)
+        let rawTarget = try c.decodeIfPresent(String.self, forKey: .targetHostId)
+        self.targetHostId = Self.normalizeTargetHostId(rawTarget)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(senderHostId, forKey: .senderHostId)
+        try c.encode(action, forKey: .action)
+        try c.encode(deltaPct, forKey: .deltaPct)
+        try c.encode(eventId, forKey: .eventId)
+        try c.encodeIfPresent(Self.normalizeTargetHostId(targetHostId), forKey: .targetHostId)
     }
 }
 

@@ -131,6 +131,7 @@ final class AudioMixerCoordinator: ObservableObject {
     var smartControllersProvider: () -> [MonitorController] = { [] }
     var externalControllersProvider: () -> [ExternalDisplayController] = { [] }
     var systemDisplaysProvider: () -> [SystemDisplayInfo] = { [] }
+    var cursorDisplayIdProvider: () -> CGDirectDisplayID? = { nil }
 
     // MARK: Underlying Wave 2 & Phase 1 Rust Sync Engines
 
@@ -423,7 +424,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var catalogRevision: UInt64 = 0
     private var stateEpoch: UInt64 = 0
     private var volumeEventCounter: UInt64 = 0
-    private var seenRemoteVolumeEvents: Set<UInt64> = []
+    private var seenRemoteVolumeEvents: Set<String> = []
 
     private var localEndpointsRaw: [LocalAudioEndpointSnapshot] = []
     private var localMics: [AudioEndpointDescriptor] = []
@@ -433,8 +434,11 @@ final class AudioMixerCoordinator: ObservableObject {
     private var topologyTransferTracker = PhysicalTopologyAudioTransferTracker()
 
     private var lastActiveOutputSet: [String] = []
+    private var lastActiveOutputSetByHost: [String: [String]] = [:]
     private var masterDragStartVolumes: [String: Int] = [:]
     private var volumeAccelerator = VolumeStepAccelerator()
+    private var hudPresentThrottle = AudioHudPresentThrottle()
+    private var pendingHudTrailingWorkItem: DispatchWorkItem?
 
     // 50ms Trailing Coalesce throttling
     private var pendingThrottleWorkItems: [String: DispatchWorkItem] = [:]
@@ -490,7 +494,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var pendingChirpOutputGlobalId: String?
     private var hasCompletedInitialCatalogProbe: Bool = false
 
-    private var localHostId: String {
+    var localHostId: String {
         peerLink?.localHostId ?? Config.hostId
     }
 
@@ -851,6 +855,10 @@ final class AudioMixerCoordinator: ObservableObject {
         }
         pendingThrottleWorkItems.removeAll()
         pendingThrottleMutations.removeAll()
+        pendingHudTrailingWorkItem?.cancel()
+        pendingHudTrailingWorkItem = nil
+        hudPresentThrottle.reset()
+        seenRemoteVolumeEvents.removeAll()
 
         let threadBox = UncheckedSendableThreadBox(thread: detachAudioPumpThreadForAsyncStop())
         detachRemoteAecRefRing()
@@ -1560,7 +1568,11 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // MARK: Column 2 Actions (Host Audio Sources)
 
-    func toggleHostMute(hostId: String) {
+    func toggleHostMute(
+        hostId: String,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.toggleMute(
             state: &mixerState,
@@ -1571,9 +1583,21 @@ final class AudioMixerCoordinator: ObservableObject {
         publishViewState()
         reconcileAudioPipeline()
         sendTileMutationImmediately(entityKind: "host", entityId: hostId, state: updated)
+        if showHud {
+            presentVolumeHudForSliderControl(
+                .host(hostId: hostId),
+                targetDisplayId: hudDisplayId,
+                force: true
+            )
+        }
     }
 
-    func previewHostVolume(hostId: String, volume: Int) {
+    func previewHostVolume(
+        hostId: String,
+        volume: Int,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.setVolume(
             state: &mixerState,
@@ -1585,9 +1609,21 @@ final class AudioMixerCoordinator: ObservableObject {
         publishViewState()
         applyDigitalGainsToLocalSinks()
         scheduleThrottledMutation(entityKind: "host", entityId: hostId, state: updated)
+        if showHud {
+            presentVolumeHudForSliderControl(
+                .host(hostId: hostId),
+                targetDisplayId: hudDisplayId,
+                force: false
+            )
+        }
     }
 
-    func commitHostVolume(hostId: String, volume: Int) {
+    func commitHostVolume(
+        hostId: String,
+        volume: Int,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.setVolume(
             state: &mixerState,
@@ -1599,6 +1635,13 @@ final class AudioMixerCoordinator: ObservableObject {
         publishViewState()
         reconcileAudioPipeline()
         flushThrottledMutation(entityKind: "host", entityId: hostId, state: updated)
+        if showHud {
+            presentVolumeHudForSliderControl(
+                .host(hostId: hostId),
+                targetDisplayId: hudDisplayId,
+                force: false
+            )
+        }
     }
 
     func toggleAllHostSources() {
@@ -1638,7 +1681,11 @@ final class AudioMixerCoordinator: ObservableObject {
         publishViewState()
     }
 
-    func toggleOutputMute(globalId: String) {
+    func toggleOutputMute(
+        globalId: String,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         if let idx = allEndpointsCatalog.firstIndex(where: { $0.globalId == globalId }),
            allEndpointsCatalog[idx].isSuspendedByDisconnect && !allEndpointsCatalog[idx].isOnline {
             return
@@ -1655,9 +1702,21 @@ final class AudioMixerCoordinator: ObservableObject {
         publishViewState()
         reconcileAudioPipeline(forceHalReconcile: didResetBackoff && !updated.muted)
         sendTileMutationImmediately(entityKind: "output", entityId: globalId, state: updated)
+        if showHud {
+            presentVolumeHudForSliderControl(
+                .output(outputGlobalId: globalId),
+                targetDisplayId: hudDisplayId,
+                force: true
+            )
+        }
     }
 
-    func previewOutputVolume(globalId: String, volume: Int) {
+    func previewOutputVolume(
+        globalId: String,
+        volume: Int,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         beginOutputDrag()
         cancelBluetoothMuteDebounce(forGlobalId: globalId)
         var didResetBackoff = false
@@ -1677,9 +1736,21 @@ final class AudioMixerCoordinator: ObservableObject {
             reconcileAudioPipeline(forceHalReconcile: true)
         }
         scheduleThrottledOutputApply(globalId: globalId, state: updated)
+        if showHud {
+            presentVolumeHudForSliderControl(
+                .output(outputGlobalId: globalId),
+                targetDisplayId: hudDisplayId,
+                force: false
+            )
+        }
     }
 
-    func commitOutputVolume(globalId: String, volume: Int) {
+    func commitOutputVolume(
+        globalId: String,
+        volume: Int,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         let didResetBackoff = volume > 0 ? resetOutputBackoffIfNeeded(forGlobalId: globalId) : false
         let stamp = nextStamp()
         let updated = AudioMixerStateReducer.setVolume(
@@ -1693,6 +1764,13 @@ final class AudioMixerCoordinator: ObservableObject {
         applyOutputGainAndMute(globalId: globalId, state: updated)
         reconcileAudioPipeline(forceHalReconcile: didResetBackoff && !updated.muted)
         flushThrottledMutation(entityKind: "output", entityId: globalId, state: updated)
+        if showHud {
+            presentVolumeHudForSliderControl(
+                .output(outputGlobalId: globalId),
+                targetDisplayId: hudDisplayId,
+                force: false
+            )
+        }
     }
 
     // MARK: Collapsed Router Read-Only Summaries & Master Volume Actions
@@ -1733,16 +1811,26 @@ final class AudioMixerCoordinator: ObservableObject {
         beginOutputDrag()
     }
 
-    func previewCollapsedMasterVolume(_ volume: Int) {
+    func previewCollapsedMasterVolume(
+        _ volume: Int,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         let clamped = max(0, min(100, volume))
         let routed = routedOnlineOutputRows
         if routed.count == 1 {
-            previewOutputVolume(globalId: routed[0].globalId, volume: clamped)
+            previewOutputVolume(globalId: routed[0].globalId, volume: clamped, showHud: false)
+            if showHud {
+                presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: false)
+            }
             return
         }
         if routed.isEmpty {
             if let fallback = collapsedMasterFallbackOutputRow {
-                previewOutputVolume(globalId: fallback.globalId, volume: clamped)
+                previewOutputVolume(globalId: fallback.globalId, volume: clamped, showHud: false)
+            }
+            if showHud {
+                presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: false)
             }
             return
         }
@@ -1779,21 +1867,34 @@ final class AudioMixerCoordinator: ObservableObject {
         if didResetBackoff || anyMuteChanged {
             reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
         }
+        if showHud {
+            presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: false)
+        }
     }
 
-    func commitCollapsedMasterVolume(_ volume: Int) {
+    func commitCollapsedMasterVolume(
+        _ volume: Int,
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         defer { masterDragStartVolumes.removeAll() }
         let clamped = max(0, min(100, volume))
         let routed = routedOnlineOutputRows
         if routed.count == 1 {
-            commitOutputVolume(globalId: routed[0].globalId, volume: clamped)
+            commitOutputVolume(globalId: routed[0].globalId, volume: clamped, showHud: false)
+            if showHud {
+                presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: false)
+            }
             return
         }
         if routed.isEmpty {
             if let fallback = collapsedMasterFallbackOutputRow {
-                commitOutputVolume(globalId: fallback.globalId, volume: clamped)
+                commitOutputVolume(globalId: fallback.globalId, volume: clamped, showHud: false)
             } else {
                 endOutputDrag()
+            }
+            if showHud {
+                presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: false)
             }
             return
         }
@@ -1823,18 +1924,30 @@ final class AudioMixerCoordinator: ObservableObject {
         endOutputDrag()
         reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
         broadcastFullMixerState()
+        if showHud {
+            presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: false)
+        }
     }
 
-    func toggleCollapsedMasterMute() {
+    func toggleCollapsedMasterMute(
+        showHud: Bool = true,
+        hudDisplayId: CGDirectDisplayID? = nil
+    ) {
         let routed = routedOnlineOutputRows
         if routed.isEmpty {
             if let fallback = collapsedMasterFallbackOutputRow {
-                toggleOutputMute(globalId: fallback.globalId)
+                toggleOutputMute(globalId: fallback.globalId, showHud: false)
+            }
+            if showHud {
+                presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: true)
             }
             return
         }
         if routed.count == 1 {
-            toggleOutputMute(globalId: routed[0].globalId)
+            toggleOutputMute(globalId: routed[0].globalId, showHud: false)
+            if showHud {
+                presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: true)
+            }
             return
         }
 
@@ -1881,6 +1994,9 @@ final class AudioMixerCoordinator: ObservableObject {
             publishViewState()
             reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
             broadcastFullMixerState()
+        }
+        if showHud {
+            presentVolumeHudForSliderControl(.collapsedMaster, targetDisplayId: hudDisplayId, force: true)
         }
     }
 
@@ -2060,6 +2176,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
     func handleGlobalVolumeKey(
         action: VolumeKeyAction,
+        targetHostId: String? = nil,
         displayId hudDisplayId: CGDirectDisplayID? = nil
     ) {
         let mappedAction: GlobalVolumeAction
@@ -2082,20 +2199,32 @@ final class AudioMixerCoordinator: ObservableObject {
             return
         }
 
-        let activeIds = currentActiveOutputIds()
+        let effectiveTargetHostId: String = {
+            if let trimmed = targetHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty {
+                return trimmed
+            }
+            return localHostId
+        }()
+
+        let onlineHostIds = currentOnlineHostIds()
+        let resolvedTopology = currentResolvedPhysicalTopology()
         let stamp = nextStamp()
         let result = AudioMixerStateReducer.applyGlobalVolumeStep(
             state: &mixerState,
             action: mappedAction,
             deltaPct: deltaPct,
-            activeOutputIds: activeIds,
-            lastActiveOutputSet: lastActiveOutputSet,
-            nowStamp: stamp,
-            onlineHostIds: currentOnlineHostIds()
+            targetHostId: effectiveTargetHostId,
+            catalog: allEndpointsCatalog,
+            onlineHostIds: onlineHostIds,
+            localHostId: localHostId,
+            resolvedTopology: resolvedTopology,
+            lastActiveOutputSetByHost: &lastActiveOutputSetByHost,
+            legacyLastActiveOutputSet: &lastActiveOutputSet,
+            nowStamp: stamp
         )
-        lastActiveOutputSet = result.lastActiveOutputSet
 
-        // Apply to local hardware & digital outputs
+        // Apply to local hardware & digital outputs (including cross-host routed local sinks)
         var didResetBackoff = false
         for outId in result.updatedOutputIds {
             if let st = mixerState.outputDevices[outId] {
@@ -2111,19 +2240,31 @@ final class AudioMixerCoordinator: ObservableObject {
         publishViewState()
         reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
 
-        // Forward 0x44 to connected peer if peer is online
+        // Forward single 0x44 to connected peer (never emit 0x43/0x42 alongside 0x44)
         if peerLink?.isConnected == true {
             volumeEventCounter &+= 1
             let packet = AudioGlobalVolumeStepPacket(
                 senderHostId: localHostId,
                 action: mappedAction.rawValue,
                 deltaPct: deltaPct,
-                eventId: volumeEventCounter
+                eventId: volumeEventCounter,
+                targetHostId: effectiveTargetHostId
             )
             _ = peerLink?.sendAudioControlJSON(type: .audioGlobalVolumeStep, value: packet)
         }
 
-        presentVolumeHud(for: result, targetDisplayId: hudDisplayId)
+        // Sender HUD display gate: strictly present on this host ONLY when targetHostId == localHostId
+        if AudioVolumeHudDisplayGate.shouldPresentHudOnSender(
+            targetHostId: effectiveTargetHostId,
+            localHostId: localHostId
+        ) {
+            presentVolumeHud(
+                forTargetHostId: effectiveTargetHostId,
+                focusedOutputId: focusedOutputId.isEmpty ? nil : focusedOutputId,
+                targetDisplayId: hudDisplayId ?? cursorDisplayIdProvider(),
+                force: true
+            )
+        }
     }
 
     func resetVolumeAccelerator() {
@@ -2138,42 +2279,156 @@ final class AudioMixerCoordinator: ObservableObject {
         }
     }
 
-    private func presentVolumeHud(
-        for result: GlobalVolumeStepResult,
-        targetDisplayId: CGDirectDisplayID?
+    func presentVolumeHudForSliderControl(
+        _ control: AudioSliderHudControl,
+        targetDisplayId: CGDirectDisplayID? = nil,
+        force: Bool = false
     ) {
-        let ids = result.updatedOutputIds
-        let title: String
-        let iconName: String
-
-        if ids.count == 1, let onlyId = ids.first,
-           let desc = allEndpointsCatalog.first(where: { $0.globalId == onlyId }) {
-            title = outputs.first(where: { $0.globalId == onlyId })?.displayName ?? desc.displayName
-            iconName = Self.hudIconName(for: desc.kind)
-        } else if ids.count >= 2 {
-            title = "混合输出 · \(ids.count) 路"
-            iconName = "speaker.wave.2"
-        } else {
-            title = "无激活发声设备"
-            iconName = "speaker.slash"
+        let onlineHostIds = currentOnlineHostIds()
+        let resolvedDisplayId = targetDisplayId ?? cursorDisplayIdProvider()
+        let target = AudioVolumeHudFormatter.resolveSliderHudTarget(
+            control: control,
+            state: mixerState,
+            onlineHostIds: onlineHostIds,
+            localHostId: localHostId
+        )
+        switch target {
+        case .routedHost(let hostId, let controlFocusedOutputId):
+            let focusId = controlFocusedOutputId ?? (focusedOutputId.isEmpty ? nil : focusedOutputId)
+            presentVolumeHud(
+                forTargetHostId: hostId,
+                focusedOutputId: focusId,
+                targetDisplayId: resolvedDisplayId,
+                force: force
+            )
+        case .directUnroutedOutput(let outputGlobalId):
+            let resolvedTopology = currentResolvedPhysicalTopology()
+            let projectedOutputs = PhysicalTopologyAudioResolver.resolveOutputs(
+                allEndpointsCatalog,
+                topology: resolvedTopology,
+                localHostId: localHostId
+            )
+            guard let desc = projectedOutputs.first(where: { $0.globalId == outputGlobalId })
+                ?? allEndpointsCatalog.first(where: { $0.globalId == outputGlobalId && !$0.isInput }) else {
+                return
+            }
+            let hostShort = hudHostShortName(forHostId: desc.hostId)
+            let presentation = AudioVolumeHudFormatter.formatDirectUnroutedOutput(
+                output: desc,
+                state: mixerState,
+                hostShortNameOverride: hostShort
+            )
+            submitVolumeHudPresentation(
+                presentation,
+                targetDisplayId: resolvedDisplayId,
+                force: force
+            )
         }
+    }
 
-        VolumeHUDController.shared.showAudioMixer(
-            title: title,
-            volume: result.averagePercent,
-            isMuted: result.allMuted,
-            headerIconName: iconName,
-            targetDisplayId: targetDisplayId
+    func presentVolumeHud(
+        forTargetHostId targetHostId: String,
+        focusedOutputId preferredFocusId: String? = nil,
+        targetDisplayId: CGDirectDisplayID? = nil,
+        force: Bool = true
+    ) {
+        let onlineHostIds = currentOnlineHostIds()
+        let resolvedTopology = currentResolvedPhysicalTopology()
+        let routed = AudioMixerStateReducer.routedOutputs(
+            forTargetHostId: targetHostId,
+            state: mixerState,
+            catalog: allEndpointsCatalog,
+            onlineHostIds: onlineHostIds,
+            localHostId: localHostId,
+            resolvedTopology: resolvedTopology
+        )
+        let hostShort = hudHostShortName(forHostId: targetHostId)
+        let presentation = AudioVolumeHudFormatter.format(
+            targetHostId: targetHostId,
+            hostShortName: hostShort,
+            routedOutputs: routed,
+            state: mixerState,
+            focusedOutputId: preferredFocusId
+        )
+        submitVolumeHudPresentation(
+            presentation,
+            targetDisplayId: targetDisplayId ?? cursorDisplayIdProvider(),
+            force: force
         )
     }
 
-    private static func hudIconName(for kind: AudioEndpointKind) -> String {
-        switch kind {
-        case .headphones: return "headphones"
-        case .displaySpeaker: return "display"
-        case .builtInSpeaker, .externalSpeaker: return "speaker.wave.2"
-        case .builtInMic, .headsetMic, .externalMic: return "mic"
+    private func submitVolumeHudPresentation(
+        _ presentation: AudioVolumeHudPresentation,
+        targetDisplayId: CGDirectDisplayID?,
+        force: Bool
+    ) {
+        let payload = AudioHudPresentPayload(
+            label: presentation.label,
+            value: presentation.value,
+            muted: presentation.muted,
+            targetDisplayId: targetDisplayId.map { UInt32($0) }
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+        switch hudPresentThrottle.evaluate(payload, nowUptime: now, force: force) {
+        case .presentNow(let ready):
+            pendingHudTrailingWorkItem?.cancel()
+            pendingHudTrailingWorkItem = nil
+            showVolumeHudPayload(ready)
+        case .deferTrailing(let delay):
+            if pendingHudTrailingWorkItem == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.pendingHudTrailingWorkItem = nil
+                        if let flushed = self.hudPresentThrottle.flushTrailing(
+                            nowUptime: ProcessInfo.processInfo.systemUptime
+                        ) {
+                            self.showVolumeHudPayload(flushed)
+                        }
+                    }
+                }
+                pendingHudTrailingWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        case .skip:
+            if hudPresentThrottle.pendingTrailing == nil {
+                pendingHudTrailingWorkItem?.cancel()
+                pendingHudTrailingWorkItem = nil
+            }
         }
+    }
+
+    private func showVolumeHudPayload(_ payload: AudioHudPresentPayload) {
+        VolumeHUDController.shared.showVolume(
+            label: payload.label,
+            value: payload.value,
+            muted: payload.muted,
+            headerIconName: payload.muted ? "speaker.slash" : "speaker.wave.2",
+            targetDisplayId: payload.targetDisplayId.map { CGDirectDisplayID($0) }
+        )
+    }
+
+    private func hudHostShortName(forHostId hostId: String) -> String {
+        if hostId == localHostId {
+            return AudioVolumeHudFormatter.deriveHudHostShortName(rawName: localHostName, isMac: true)
+        }
+        if let peer = peerLink, peer.connectedPeerHostId == hostId {
+            let peerOs = (peer.connectedPeerOs ?? "windows").lowercased()
+            let isMac = peerOs.contains("mac") || peerOs.contains("darwin")
+            let rawName = peer.connectedPeerHostName
+                ?? remoteCatalogsByHostId[hostId]?.outputs.first?.hostShortName
+                ?? (isMac ? "Mac" : "Windows")
+            return AudioVolumeHudFormatter.deriveHudHostShortName(rawName: rawName, isMac: isMac)
+        }
+        if let row = hosts.first(where: { $0.hostId == hostId }) {
+            let isMac = row.isLocal || row.osLabel.lowercased().contains("mac")
+            return AudioVolumeHudFormatter.deriveHudHostShortName(rawName: row.name, isMac: isMac)
+        }
+        if let desc = allEndpointsCatalog.first(where: { $0.hostId == hostId }) {
+            let isMac = desc.hostShortName.lowercased().contains("mac")
+            return AudioVolumeHudFormatter.deriveHudHostShortName(rawName: desc.hostShortName, isMac: isMac)
+        }
+        return AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "", isMac: false)
     }
 
     // MARK: Local Catalog Building & Display Speaker Linking
@@ -3764,7 +4019,8 @@ final class AudioMixerCoordinator: ObservableObject {
                 volume: 0,
                 isMuted: true,
                 headerIconName: "speaker.slash.fill",
-                autoHideDelay: 2.0
+                autoHideDelay: 2.0,
+                targetDisplayId: cursorDisplayIdProvider()
             )
             AudioDiagnosticsLog.info("防社死保护已触发：耳机「\(displayName)」断连，已挂起并静默默认扬声器")
         }
@@ -5793,6 +6049,7 @@ final class AudioMixerCoordinator: ObservableObject {
         remotePeerDiagMicLevelPermille = 0
         micLevelBox.resetRemoteRx()
         micLevelTxGate.reset()
+        seenRemoteVolumeEvents.removeAll()
 
         // 若断连前激活的是远端麦克风，清空激活状态并立即还原系统默认输入设备
         if let activeId = mixerState.activeMicGlobalId, !activeId.hasPrefix("\(localHostId)::") {
@@ -6134,45 +6391,7 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
                 return
             }
-            guard step.senderHostId != localHostId,
-                  !seenRemoteVolumeEvents.contains(step.eventId) else {
-                return
-            }
-            guard let action = GlobalVolumeAction(rawValue: step.action) else {
-                AudioDiagnosticsLog.throttledWarn(key: "ctrl::invalidAction::0x44") { suppressed in
-                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
-                    return "control 0x44 audioGlobalVolumeStep unknown action=\(step.action)\(suffix)"
-                }
-                return
-            }
-            seenRemoteVolumeEvents.insert(step.eventId)
-            if seenRemoteVolumeEvents.count > 256 {
-                seenRemoteVolumeEvents.removeAll()
-                seenRemoteVolumeEvents.insert(step.eventId)
-            }
-            let activeIds = currentActiveOutputIds()
-            let stamp = nextStamp()
-            let result = AudioMixerStateReducer.applyGlobalVolumeStep(
-                state: &mixerState,
-                action: action,
-                deltaPct: step.deltaPct,
-                activeOutputIds: activeIds,
-                lastActiveOutputSet: lastActiveOutputSet,
-                nowStamp: stamp,
-                onlineHostIds: currentOnlineHostIds()
-            )
-            lastActiveOutputSet = result.lastActiveOutputSet
-            var didResetBackoff = false
-            for outId in result.updatedOutputIds {
-                if let st = mixerState.outputDevices[outId] {
-                    if !st.muted, resetOutputBackoffIfNeeded(forGlobalId: outId) {
-                        didResetBackoff = true
-                    }
-                    applyOutputGainAndMute(globalId: outId, state: st)
-                }
-            }
-            publishViewState()
-            reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
+            handleRemoteGlobalVolumeStep(step)
 
         case .audioStreamSubscription:
             let sub: AudioStreamSubscriptionPacket
@@ -6841,34 +7060,74 @@ final class AudioMixerCoordinator: ObservableObject {
         return ids
     }
 
+    private func handleRemoteGlobalVolumeStep(_ step: AudioGlobalVolumeStepPacket) {
+        let dedupKey = "\(step.senderHostId)::\(step.eventId)"
+        guard step.senderHostId != localHostId,
+              !seenRemoteVolumeEvents.contains(dedupKey) else {
+            return
+        }
+        guard let action = GlobalVolumeAction(rawValue: step.action) else {
+            AudioDiagnosticsLog.throttledWarn(key: "ctrl::invalidAction::0x44") { suppressed in
+                let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                return "control 0x44 audioGlobalVolumeStep unknown action=\(step.action)\(suffix)"
+            }
+            return
+        }
+        seenRemoteVolumeEvents.insert(dedupKey)
+        if seenRemoteVolumeEvents.count > 256 {
+            seenRemoteVolumeEvents.removeAll()
+            seenRemoteVolumeEvents.insert(dedupKey)
+        }
+
+        let onlineHostIds = currentOnlineHostIds()
+        let resolvedTopology = currentResolvedPhysicalTopology()
+        let stamp = nextStamp()
+        let result = AudioMixerStateReducer.applyGlobalVolumeStep(
+            state: &mixerState,
+            action: action,
+            deltaPct: step.deltaPct,
+            targetHostId: step.targetHostId,
+            catalog: allEndpointsCatalog,
+            onlineHostIds: onlineHostIds,
+            localHostId: localHostId,
+            resolvedTopology: resolvedTopology,
+            lastActiveOutputSetByHost: &lastActiveOutputSetByHost,
+            legacyLastActiveOutputSet: &lastActiveOutputSet,
+            nowStamp: stamp
+        )
+
+        var didResetBackoff = false
+        for outId in result.updatedOutputIds {
+            if let st = mixerState.outputDevices[outId] {
+                if !st.muted, resetOutputBackoffIfNeeded(forGlobalId: outId) {
+                    didResetBackoff = true
+                }
+                applyOutputGainAndMute(globalId: outId, state: st)
+            }
+        }
+        publishViewState()
+        reconcileAudioPipeline(forceHalReconcile: didResetBackoff)
+
+        // Receiver HUD display gate: ONLY present on this host when packet.targetHostId == localHostId
+        if AudioVolumeHudDisplayGate.shouldPresentHudOnReceiver(
+            packetTargetHostId: step.targetHostId,
+            localHostId: localHostId
+        ) {
+            presentVolumeHud(
+                forTargetHostId: localHostId,
+                focusedOutputId: focusedOutputId.isEmpty ? nil : focusedOutputId,
+                targetDisplayId: cursorDisplayIdProvider(),
+                force: true
+            )
+        }
+    }
+
     private func effectiveRoutedHosts(for outputGlobalId: String) -> [String] {
         AudioMixerStateReducer.resolveEffectiveRoutedHosts(
             state: mixerState,
             outputGlobalId: outputGlobalId,
             onlineHostIds: currentOnlineHostIds()
         )
-    }
-
-    private func currentActiveOutputIds() -> [String] {
-        let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
-            from: allEndpointsCatalog
-        )
-        let topologyIndex = currentResolvedPhysicalTopology().map {
-            PhysicalTopologyAudioResolver.buildIndex(
-                resolved: $0,
-                onlineCatalogCanonicalEndpoints: onlineSpeakerEps
-            )
-        } ?? [:]
-        return allEndpointsCatalog
-            .filter { desc in
-                !desc.isInput
-                    && desc.isOnline
-                    && !desc.isSuspendedByDisconnect
-                    && !PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: topologyIndex)
-                    && (mixerState.outputDevices[desc.globalId]?.muted == false)
-                    && !effectiveRoutedHosts(for: desc.globalId).isEmpty
-            }
-            .map(\.globalId)
     }
 
     private static func interfaceLabel(for transport: AudioOutputTransportCategory) -> String? {

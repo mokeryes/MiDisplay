@@ -33,7 +33,7 @@ private struct VolumeHUDView: View {
     @Environment(\.colorSchemeContrast) private var colorContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    static let capsuleSize = NSSize(width: 288, height: 68)
+    static let capsuleSize = NSSize(width: 356, height: 68)
     static let shadowInset: CGFloat = 18
 
     private var progress: CGFloat {
@@ -180,6 +180,24 @@ final class VolumeHUDController {
         present(targetDisplayId: targetDisplayId)
     }
 
+    func showVolume(
+        label: String,
+        value: Int,
+        muted: Bool,
+        headerIconName: String = "speaker.wave.2",
+        autoHideDelay: TimeInterval = 1.6,
+        targetDisplayId: CGDirectDisplayID? = nil
+    ) {
+        model.mode = .volume
+        model.monitorName = label
+        model.headerIconName = headerIconName
+        model.showPercentSuffix = true
+        model.value = max(0, min(100, value))
+        model.maxValue = 100
+        model.isMuted = muted
+        present(targetDisplayId: targetDisplayId, autoHide: true, autoHideDelay: autoHideDelay)
+    }
+
     func showAudioMixer(
         title: String,
         volume: Int,
@@ -188,14 +206,14 @@ final class VolumeHUDController {
         autoHideDelay: TimeInterval = 1.15,
         targetDisplayId: CGDirectDisplayID? = nil
     ) {
-        model.mode = .volume
-        model.monitorName = title
-        model.headerIconName = headerIconName
-        model.showPercentSuffix = true
-        model.value = max(0, min(100, volume))
-        model.maxValue = 100
-        model.isMuted = isMuted
-        present(targetDisplayId: targetDisplayId, autoHide: true, autoHideDelay: autoHideDelay)
+        showVolume(
+            label: title,
+            value: volume,
+            muted: isMuted,
+            headerIconName: headerIconName,
+            autoHideDelay: autoHideDelay,
+            targetDisplayId: targetDisplayId
+        )
     }
 
     func showBrightness(
@@ -244,7 +262,7 @@ final class VolumeHUDController {
             let hold = model.mode == .brightnessHoldToOff
             let label = hold ? "\(model.holdRemainingSeconds) 秒后熄屏" : model.monitorName
             let percent = hold ? Int(model.holdProgress * 100) : model.value * 100 / max(1, model.maxValue)
-            hardware.presentLevel(label, percent, model.mode == .volume, model.isMuted, targetDisplayId)
+            hardware.presentLevel(label, percent, model.mode == .volume, model.isMuted, targetDisplayId, detail: nil)
             return
         }
         guard Config.showScreenHudOverlay else { return }
