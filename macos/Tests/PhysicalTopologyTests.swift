@@ -1601,6 +1601,179 @@ func runPhysicalTopologyTests() {
         try topoExpect(failed.revision < lastReconciledRev, "stale failed revision must stay below lastReconciledTopologyRevision")
     }
 
+    // 21. stripOsDuplicateOrdinalSuffix boundary cases
+    test("stripOsDuplicateOrdinalSuffix 边界用例：仅剥离有效 OS 重复序号，保留年份/接口/无效序号") {
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Mi Monitor (2)"), "Mi Monitor")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Mi Monitor (1)"), "Mi Monitor")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("  Mi Monitor (12)  "), "Mi Monitor")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("竖屏 (2)"), "竖屏")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Redmi (2025)"), "Redmi (2025)")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Monitor (HDMI)"), "Monitor (HDMI)")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix(" (2)"), "(2)")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Mi Monitor (0)"), "Mi Monitor (0)")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Mi Monitor (01)"), "Mi Monitor (01)")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("Mi Monitor(2)"), "Mi Monitor(2)")
+        try topoExpectEqual(PhysicalTopologyEngine.stripOsDuplicateOrdinalSuffix("主副屏"), "主副屏")
+    }
+
+    // 22. Dual-host real-world topology canonical naming & deterministic numbering invariance across hosts & port switches
+    test("跨端规范命名与确定性编号：双同型号 grp-193027ed/grp-38886189 在 Mac/Win 视角与切源前后编号 (1)/(2) 绝对稳定") {
+        let macHost = "MAC-HOST"
+        let winHost = "WIN-MPC"
+
+        func makeScene(
+            landscapeActiveOnMac: Bool,
+            portraitActiveOnMac: Bool
+        ) -> (macTopo: PeerHostTopology, winTopo: PeerHostTopology, cfg: PhysicalTopologyConfig) {
+            let macLandscape = makeTopoDisplay(
+                key: "MAC-UUID-LAND",
+                name: "Mi Monitor (2)",
+                pnpId: "XMI27B3",
+                serialNumber: 0,
+                boundsW: 2560, boundsH: 1440,
+                pixelWidth: 3840, pixelHeight: 2160,
+                rotationDegrees: 0,
+                widthMm: 597, heightMm: 336,
+                isActive: landscapeActiveOnMac,
+                manufactureWeek: 45, manufactureYear: 2025,
+                transportFamily: "hdmi"
+            )
+            let macPortrait = makeTopoDisplay(
+                key: "MAC-UUID-PORT",
+                name: "Mi Monitor (1)",
+                pnpId: "XMI27B3",
+                serialNumber: 0,
+                boundsW: 1440, boundsH: 2560,
+                pixelWidth: 2160, pixelHeight: 3840,
+                rotationDegrees: 90,
+                widthMm: 336, heightMm: 597,
+                isActive: portraitActiveOnMac,
+                manufactureWeek: 19, manufactureYear: 2025,
+                transportFamily: "dp"
+            )
+            let winLandscape = makeTopoDisplay(
+                key: "WIN-DISP-LAND",
+                name: "Mi Monitor",
+                pnpId: "XMI27B3",
+                serialNumber: 0,
+                boundsW: 2560, boundsH: 1440,
+                pixelWidth: 3840, pixelHeight: 2160,
+                rotationDegrees: 0,
+                widthMm: 597, heightMm: 336,
+                isActive: !landscapeActiveOnMac,
+                manufactureWeek: 45, manufactureYear: 2025,
+                transportFamily: "dp"
+            )
+            let winPortrait = makeTopoDisplay(
+                key: "WIN-DISP-PORT",
+                name: "Mi Monitor",
+                pnpId: "XMI27B3",
+                serialNumber: 0,
+                boundsW: 1440, boundsH: 2560,
+                pixelWidth: 2160, pixelHeight: 3840,
+                rotationDegrees: 90,
+                widthMm: 336, heightMm: 597,
+                isActive: !portraitActiveOnMac,
+                manufactureWeek: 19, manufactureYear: 2025,
+                transportFamily: "hdmi"
+            )
+            let cfg = PhysicalTopologyConfig(
+                revision: 5,
+                updatedAtMs: 20_000,
+                originHostId: macHost,
+                mergedGroups: [
+                    PhysicalMergedGroup(
+                        groupId: "grp-193027ed",
+                        endpointKeys: ["\(macHost)|MAC-UUID-LAND", "\(winHost)|WIN-DISP-LAND"],
+                        activePortId: landscapeActiveOnMac ? "p-land-mac" : "p-land-win",
+                        ports: [
+                            PhysicalPortEntry(portId: "p-land-mac", kind: "hdmi", label: "HDMI 1", hostId: macHost, endpointKey: "\(macHost)|MAC-UUID-LAND", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "p-land-win", kind: "dp", label: "DP", hostId: winHost, endpointKey: "\(winHost)|WIN-DISP-LAND", confirmed: true, detected: true),
+                        ]
+                    ),
+                    PhysicalMergedGroup(
+                        groupId: "grp-38886189",
+                        endpointKeys: ["\(macHost)|MAC-UUID-PORT", "\(winHost)|WIN-DISP-PORT"],
+                        activePortId: portraitActiveOnMac ? "p-port-mac" : "p-port-win",
+                        ports: [
+                            PhysicalPortEntry(portId: "p-port-mac", kind: "dp", label: "DP", hostId: macHost, endpointKey: "\(macHost)|MAC-UUID-PORT", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "p-port-win", kind: "hdmi", label: "HDMI 1", hostId: winHost, endpointKey: "\(winHost)|WIN-DISP-PORT", confirmed: true, detected: true),
+                        ]
+                    ),
+                ]
+            )
+            return (
+                PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macLandscape, macPortrait]),
+                PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winLandscape, winPortrait]),
+                cfg
+            )
+        }
+
+        // Before switch: landscape on Mac, portrait on Win
+        let before = makeScene(landscapeActiveOnMac: true, portraitActiveOnMac: false)
+        let macViewBefore = PhysicalTopologyEngine.resolve(
+            localTopology: before.macTopo, peerTopology: before.winTopo,
+            localHostId: macHost, localHostName: "Mac",
+            peerHostId: winHost, peerHostName: "mpc", peerOs: "windows",
+            peerOnline: true, config: before.cfg, activeLocalPhysicalCount: 1
+        )
+        let winViewBefore = PhysicalTopologyEngine.resolve(
+            localTopology: before.winTopo, peerTopology: before.macTopo,
+            localHostId: winHost, localHostName: "mpc",
+            peerHostId: macHost, peerHostName: "Mac", peerOs: "macos",
+            peerOnline: true, config: before.cfg, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(macViewBefore.monitors.first(where: { $0.stableKey == "grp:grp-193027ed" })?.name, "Mi Monitor (1)")
+        try topoExpectEqual(macViewBefore.monitors.first(where: { $0.stableKey == "grp:grp-38886189" })?.name, "Mi Monitor (2)")
+        try topoExpectEqual(winViewBefore.monitors.first(where: { $0.stableKey == "grp:grp-193027ed" })?.name, "Mi Monitor (1)")
+        try topoExpectEqual(winViewBefore.monitors.first(where: { $0.stableKey == "grp:grp-38886189" })?.name, "Mi Monitor (2)")
+
+        // After switch: flip activePortId on both monitors -> zero drift on both hosts
+        let after = makeScene(landscapeActiveOnMac: false, portraitActiveOnMac: true)
+        let macViewAfter = PhysicalTopologyEngine.resolve(
+            localTopology: after.macTopo, peerTopology: after.winTopo,
+            localHostId: macHost, localHostName: "Mac",
+            peerHostId: winHost, peerHostName: "mpc", peerOs: "windows",
+            peerOnline: true, config: after.cfg, activeLocalPhysicalCount: 1
+        )
+        let winViewAfter = PhysicalTopologyEngine.resolve(
+            localTopology: after.winTopo, peerTopology: after.macTopo,
+            localHostId: winHost, localHostName: "mpc",
+            peerHostId: macHost, peerHostName: "Mac", peerOs: "macos",
+            peerOnline: true, config: after.cfg, activeLocalPhysicalCount: 1
+        )
+        try topoExpectEqual(macViewAfter.monitors.first(where: { $0.stableKey == "grp:grp-193027ed" })?.name, "Mi Monitor (1)")
+        try topoExpectEqual(macViewAfter.monitors.first(where: { $0.stableKey == "grp:grp-38886189" })?.name, "Mi Monitor (2)")
+        try topoExpectEqual(winViewAfter.monitors.first(where: { $0.stableKey == "grp:grp-193027ed" })?.name, "Mi Monitor (1)")
+        try topoExpectEqual(winViewAfter.monitors.first(where: { $0.stableKey == "grp:grp-38886189" })?.name, "Mi Monitor (2)")
+    }
+
+    // 23. Single merged monitor strips OS ordinal suffix; standalone custom name stays untouched
+    test("单台合并屏剥离孤立 OS 序号后缀，独立未合并用户自定义名保持原样") {
+        let macHost = "MAC-HOST"
+        let winHost = "WIN-MPC"
+        let macSingleMerged = makeTopoDisplay(key: "mac-m1", name: "Mi Monitor (2)", pnpId: "XMI27B3", serialNumber: 1234, transportFamily: "dp")
+        let winSingleMerged = makeTopoDisplay(key: "win-m1", name: "Mi Monitor (2)", pnpId: "XMI27B3", serialNumber: 1234, transportFamily: "hdmi")
+        let macCustomStandalone = makeTopoDisplay(key: "mac-custom", name: "主副屏", pnpId: "DEL1234", serialNumber: 5678, transportFamily: "usbc")
+        let macOrphanOrdinal = makeTopoDisplay(key: "mac-orphan", name: "Studio (2)", pnpId: "APP9999", serialNumber: 0, transportFamily: "usbc")
+
+        let resolved = PhysicalTopologyEngine.resolve(
+            localTopology: PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: 3, displays: [macSingleMerged, macCustomStandalone, macOrphanOrdinal]),
+            peerTopology: PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winSingleMerged]),
+            localHostId: macHost, localHostName: "Mac",
+            peerHostId: winHost, peerHostName: "mpc",
+            peerOnline: true, config: .empty, activeLocalPhysicalCount: 3
+        )
+        let mergedMon = try topoUnwrap(resolved.monitors.first(where: \.merged))
+        try topoExpectEqual(mergedMon.name, "Mi Monitor", "single merged monitor must strip redundant (2) suffix")
+
+        let customMon = try topoUnwrap(resolved.monitors.first(where: { $0.endpointKeys == ["\(macHost)|mac-custom"] }))
+        try topoExpectEqual(customMon.name, "主副屏", "standalone custom monitor name must remain untouched")
+
+        let orphanMon = try topoUnwrap(resolved.monitors.first(where: { $0.endpointKeys == ["\(macHost)|mac-orphan"] }))
+        try topoExpectEqual(orphanMon.name, "Studio", "standalone orphan OS duplicate suffix must be cleaned")
+    }
+
     if failed > 0 {
         fputs("❌ PhysicalTopology 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

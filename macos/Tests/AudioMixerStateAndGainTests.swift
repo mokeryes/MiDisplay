@@ -2463,12 +2463,12 @@ func runAudioMixerStateAndGainTests() {
         try amsExpect(!visibleIds.contains(macOut1.globalId), "Inactive Mac M1 port must be hidden")
         try amsExpect(!visibleIds.contains(winOut2.globalId), "Inactive Win M2 port must be hidden")
 
-        // 展示名称必须统一投影为 M.name（无冗余 NVIDIA / 旧后缀）
+        // 展示名称必须统一投影为跨端规范化的 M.name（无冗余 NVIDIA / 旧后缀，编号 (1)/(2) 确定稳定）
         let projectedMacM2 = visible.first(where: { $0.globalId == macOut2.globalId })
         let projectedWinM1 = visible.first(where: { $0.globalId == winOut1.globalId })
         try amsExpectEqual(projectedMacM2?.displayName, "Mi Monitor (2)")
         try amsExpectEqual(projectedMacM2?.hostShortName, "Mac")
-        try amsExpectEqual(projectedWinM1?.displayName, "Mi Monitor")
+        try amsExpectEqual(projectedWinM1?.displayName, "Mi Monitor (1)")
         try amsExpectEqual(projectedWinM1?.hostShortName, "mpc")
 
         // 铁律：共享物理显示器非活跃端口绝对禁止硬件静音；活跃端口与本机设备正常放行
@@ -2768,6 +2768,355 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(transferPlan.immediateTransfers[0].outputGlobalId, macOut.globalId)
         try amsExpectEqual(transferPlan.immediateTransfers[0].routedHostIds, [macHost, winHost])
         try amsExpectEqual(transferPlan.immediateTransfers[0].wasFocused, true)
+    }
+
+    check("M5: 实机双同型号拓扑 (grp-193027ed + grp-38886189) 切源前后音频投影名零漂移且归属精确翻转") {
+        let macHost = "MAC-HOST"
+        let winHost = "WIN-MPC"
+
+        func resolveScene(landscapeOnMac: Bool, portraitOnMac: Bool) -> ResolvedPhysicalTopology {
+            let macLand = PeerDisplayDescriptor(
+                displayKey: "MAC-LAND-UUID", name: "Mi Monitor (2)", pnpId: "XMI27B3", serialNumber: 0,
+                boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 3840, pixelHeight: 2160,
+                scaleFactor: 2.0, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+                isActive: landscapeOnMac, isBuiltin: false, isPrimary: landscapeOnMac, isSmartMonitor: true,
+                supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: nil,
+                manufactureWeek: 45, manufactureYear: 2025, transportFamily: "hdmi"
+            )
+            let macPort = PeerDisplayDescriptor(
+                displayKey: "MAC-PORT-UUID", name: "Mi Monitor (1)", pnpId: "XMI27B3", serialNumber: 0,
+                boundsX: 2560, boundsY: 0, boundsW: 1440, boundsH: 2560, pixelWidth: 2160, pixelHeight: 3840,
+                scaleFactor: 2.0, rotationDegrees: 90, orientedWidthMm: 336, orientedHeightMm: 597,
+                isActive: portraitOnMac, isBuiltin: false, isPrimary: false, isSmartMonitor: true,
+                supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: nil,
+                manufactureWeek: 19, manufactureYear: 2025, transportFamily: "dp"
+            )
+            let winLand = PeerDisplayDescriptor(
+                displayKey: "WIN-LAND-KEY", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 0,
+                boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, pixelWidth: 3840, pixelHeight: 2160,
+                scaleFactor: 1.5, rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+                isActive: !landscapeOnMac, isBuiltin: false, isPrimary: !landscapeOnMac, isSmartMonitor: true,
+                supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: nil,
+                manufactureWeek: 45, manufactureYear: 2025, transportFamily: "dp"
+            )
+            let winPort = PeerDisplayDescriptor(
+                displayKey: "WIN-PORT-KEY", name: "Mi Monitor", pnpId: "XMI27B3", serialNumber: 0,
+                boundsX: 2560, boundsY: 0, boundsW: 1440, boundsH: 2560, pixelWidth: 2160, pixelHeight: 3840,
+                scaleFactor: 1.5, rotationDegrees: 90, orientedWidthMm: 336, orientedHeightMm: 597,
+                isActive: !portraitOnMac, isBuiltin: false, isPrimary: false, isSmartMonitor: true,
+                supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: nil,
+                manufactureWeek: 19, manufactureYear: 2025, transportFamily: "hdmi"
+            )
+            let cfg = PhysicalTopologyConfig(
+                revision: 2,
+                updatedAtMs: 8000,
+                originHostId: macHost,
+                mergedGroups: [
+                    PhysicalMergedGroup(
+                        groupId: "grp-193027ed",
+                        endpointKeys: ["\(macHost)|MAC-LAND-UUID", "\(winHost)|WIN-LAND-KEY"],
+                        activePortId: landscapeOnMac ? "p-mac-land" : "p-win-land",
+                        ports: [
+                            PhysicalPortEntry(portId: "p-mac-land", kind: "hdmi", label: "HDMI 1", hostId: macHost, endpointKey: "\(macHost)|MAC-LAND-UUID", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "p-win-land", kind: "dp", label: "DP", hostId: winHost, endpointKey: "\(winHost)|WIN-LAND-KEY", confirmed: true, detected: true),
+                        ]
+                    ),
+                    PhysicalMergedGroup(
+                        groupId: "grp-38886189",
+                        endpointKeys: ["\(macHost)|MAC-PORT-UUID", "\(winHost)|WIN-PORT-KEY"],
+                        activePortId: portraitOnMac ? "p-mac-port" : "p-win-port",
+                        ports: [
+                            PhysicalPortEntry(portId: "p-mac-port", kind: "dp", label: "DP", hostId: macHost, endpointKey: "\(macHost)|MAC-PORT-UUID", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "p-win-port", kind: "hdmi", label: "HDMI 1", hostId: winHost, endpointKey: "\(winHost)|WIN-PORT-KEY", confirmed: true, detected: true),
+                        ]
+                    ),
+                ]
+            )
+            return PhysicalTopologyEngine.resolve(
+                localTopology: PeerHostTopology(hostId: macHost, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macLand, macPort]),
+                peerTopology: PeerHostTopology(hostId: winHost, hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winLand, winPort]),
+                localHostId: macHost, localHostName: "Mac",
+                peerHostId: winHost, peerHostName: "mpc",
+                peerOnline: true, config: cfg, activeLocalPhysicalCount: 1
+            )
+        }
+
+        let macLandOut = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "Mac-HDMI-Land", displayName: "Mi Monitor (HDMI 横屏)", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "MAC-LAND-UUID")
+        let macPortOut = AudioEndpointDescriptor(hostId: macHost, hostShortName: "Mac", platformUid: "Mac-DP-Port", displayName: "Mi Monitor (DP 竖屏)", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "MAC-PORT-UUID")
+        let winLandOut = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-DP-Land", displayName: "Mi Monitor (NVIDIA)", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "WIN-LAND-KEY")
+        let winPortOut = AudioEndpointDescriptor(hostId: winHost, hostShortName: "mpc", platformUid: "Win-HDMI-Port", displayName: "Mi Monitor (NVIDIA 2)", isInput: false, kind: .displaySpeaker, physicalDisplayKey: "WIN-PORT-KEY")
+        let catalog = [macLandOut, macPortOut, winLandOut, winPortOut]
+
+        // 切源前：横屏 grp-193027ed 归 Mac，竖屏 grp-38886189 归 mpc
+        let beforeTopo = resolveScene(landscapeOnMac: true, portraitOnMac: false)
+        let visibleBefore = PhysicalTopologyAudioResolver.resolveOutputs(catalog, topology: beforeTopo, localHostId: macHost)
+        try amsExpectEqual(visibleBefore.count, 2)
+        let beforeLand = visibleBefore.first(where: { $0.globalId == macLandOut.globalId })
+        let beforePort = visibleBefore.first(where: { $0.globalId == winPortOut.globalId })
+        try amsExpectEqual(beforeLand?.displayName, "Mi Monitor (1)")
+        try amsExpectEqual(beforeLand?.hostShortName, "Mac")
+        try amsExpectEqual(beforePort?.displayName, "Mi Monitor (2)")
+        try amsExpectEqual(beforePort?.hostShortName, "mpc")
+
+        // 切源后：横屏 grp-193027ed 切给 mpc，竖屏 grp-38886189 切给 Mac -> 编号严格锁死在物理屏上，仅归属主机翻转
+        let afterTopo = resolveScene(landscapeOnMac: false, portraitOnMac: true)
+        let visibleAfter = PhysicalTopologyAudioResolver.resolveOutputs(catalog, topology: afterTopo, localHostId: macHost)
+        try amsExpectEqual(visibleAfter.count, 2)
+        let afterLand = visibleAfter.first(where: { $0.globalId == winLandOut.globalId })
+        let afterPort = visibleAfter.first(where: { $0.globalId == macPortOut.globalId })
+        try amsExpectEqual(afterLand?.displayName, "Mi Monitor (1)")
+        try amsExpectEqual(afterLand?.hostShortName, "mpc")
+        try amsExpectEqual(afterPort?.displayName, "Mi Monitor (2)")
+        try amsExpectEqual(afterPort?.hostShortName, "Mac")
+    }
+
+    check("M5: DisplayAudioControllerMatcher 活跃优先、传输冲突安全回退与软断连智能屏防抢占") {
+        // 1. 活跃外接屏缺失 transportIsHdmi/week，软断开屏元数据齐全且无冲突 -> matchSystemDisplay 必须优先绑定活跃外接屏
+        let activeSparse = SystemDisplayAudioCandidate(
+            stableSettingsKey: "UUID-ACTIVE-SPARSE",
+            displayId: 21,
+            name: "Mi Monitor",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            manufactureWeek: nil,
+            manufactureYear: nil,
+            transportIsHdmi: nil,
+            isActive: true,
+            isOnline: true,
+            isPhysicalExternal: true
+        )
+        let softRich = SystemDisplayAudioCandidate(
+            stableSettingsKey: "UUID-SOFT-RICH",
+            displayId: 22,
+            name: "Mi Monitor",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            manufactureWeek: 19,
+            manufactureYear: 2025,
+            transportIsHdmi: false,
+            isActive: false,
+            isOnline: false,
+            isPhysicalExternal: true
+        )
+        let dpEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 201,
+            deviceUid: "61A9B327-0000-0000-1323-0103803C2278",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        let matchedActiveFirst = DisplayAudioControllerMatcher.matchSystemDisplay(
+            for: dpEndpoint,
+            candidates: [softRich, activeSparse]
+        )
+        try amsExpectEqual(
+            matchedActiveFirst?.stableSettingsKey,
+            "UUID-ACTIVE-SPARSE",
+            "Active external display without explicit conflict must beat metadata-rich soft-disconnected display"
+        )
+
+        // 2. 唯一活跃外接屏 (HDMI) 经扩展坞/转接头被 CoreAudio 报成 .displayPort -> 必须安全降级回退到活跃外接屏
+        let activeHdmiSys = SystemDisplayAudioCandidate(
+            stableSettingsKey: "UUID-ACTIVE-HDMI-DOCK",
+            displayId: 31,
+            name: "Mi Monitor",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            manufactureWeek: nil,
+            manufactureYear: nil,
+            transportIsHdmi: true,
+            isActive: true,
+            isOnline: true,
+            isPhysicalExternal: true
+        )
+        let softDpNoDateSys = SystemDisplayAudioCandidate(
+            stableSettingsKey: "UUID-SOFT-DP-NODATE",
+            displayId: 32,
+            name: "Mi Monitor",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            manufactureWeek: nil,
+            manufactureYear: nil,
+            transportIsHdmi: false,
+            isActive: false,
+            isOnline: false,
+            isPhysicalExternal: true
+        )
+        let dockDpEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 202,
+            deviceUid: "61A9B327-0000-0000-2D23-0103803C2278",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        // 2a) 有同型号无日期软断开 DP 屏时，仍必须安全降级回退到唯一活跃外接屏而非误绑软断开屏
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSystemDisplay(
+                for: dockDpEndpoint,
+                candidates: [softDpNoDateSys, activeHdmiSys]
+            )?.stableSettingsKey,
+            "UUID-ACTIVE-HDMI-DOCK",
+            "SystemDisplay matcher must safely fall back to active HDMI display over dateless soft DP display"
+        )
+        // 2b) 仅有唯一活跃外接屏时，也不得因传输冲突过滤为空返回 nil
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSystemDisplay(
+                for: dockDpEndpoint,
+                candidates: [activeHdmiSys]
+            )?.stableSettingsKey,
+            "UUID-ACTIVE-HDMI-DOCK",
+            "SystemDisplay matcher must not return nil for sole active external display on adapter transport mismatch"
+        )
+
+        // 2c) matchExternalDisplay 对称验证（含无日期软断开 DP 屏与单活跃 HDMI 屏两种场景）
+        let activeHdmiExt = ExternalDisplayAudioCandidate(
+            displayKey: "EXT-ACTIVE-HDMI",
+            displayName: "Mi Monitor",
+            systemDisplayName: "Mi Monitor",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            manufactureWeek: nil,
+            manufactureYear: nil,
+            transportIsHdmi: true,
+            isPhysicallyPresent: true,
+            isActive: true,
+            online: true
+        )
+        let softDpNoDateExt = ExternalDisplayAudioCandidate(
+            displayKey: "EXT-SOFT-DP-NODATE",
+            displayName: "Mi Monitor",
+            systemDisplayName: "Mi Monitor",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            manufactureWeek: nil,
+            manufactureYear: nil,
+            transportIsHdmi: false,
+            isPhysicallyPresent: true,
+            isActive: false,
+            online: false
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchExternalDisplay(
+                for: dockDpEndpoint,
+                candidates: [softDpNoDateExt, activeHdmiExt]
+            )?.displayKey,
+            "EXT-ACTIVE-HDMI",
+            "ExternalDisplay matcher must prefer active display via safe transport fallback over dateless soft display"
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchExternalDisplay(
+                for: dockDpEndpoint,
+                candidates: [activeHdmiExt]
+            )?.displayKey,
+            "EXT-ACTIVE-HDMI",
+            "ExternalDisplay matcher must not return nil for sole active display on adapter transport mismatch"
+        )
+
+        // 3. matchSoftDisconnectedSmartDisplay 在 hasOtherUnboundActiveExternalDisplays == true 时不得由 Step 2 抢占非智能活跃外接屏端点
+        let softOnlySmartId = UUID()
+        let softOnlySmart = SmartDisplayAudioCandidate(
+            id: softOnlySmartId,
+            displayName: "软断开智能屏",
+            linkedDisplayId: 41,
+            linkedDisplayName: "Mi Monitor",
+            linkedVendorId: 0x61A9,
+            linkedModelId: 0x27B3,
+            linkedManufactureWeek: nil,
+            linkedManufactureYear: nil,
+            linkedTransportIsHdmi: nil,
+            isAutoSoftDisconnected: true,
+            isSoftDisconnected: true,
+            online: true
+        )
+        // 默认 hasOtherUnboundActiveExternalDisplays == false 时 Step 2 仍命中
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
+                for: dockDpEndpoint,
+                candidates: [softOnlySmart]
+            )?.id,
+            softOnlySmartId
+        )
+        // 当存在其他未绑定非智能活跃外接屏时，Step 2 必须让路返回 nil
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
+                for: dockDpEndpoint,
+                candidates: [softOnlySmart],
+                hasOtherUnboundActiveExternalDisplays: true
+            ),
+            nil,
+            "matchSoftDisconnectedSmartDisplay Step 2 must NOT hijack endpoint when other unbound active external displays exist"
+        )
+
+        // 4. 双同接口（双 USB-C/DP）同型号智能屏（1 软断连 + 1 活跃，同批次或无日期 UID）：活跃智能屏严格优先，绝不退化丢失 BLE/ADB 绑定
+        let dualDpSoftId = UUID()
+        let dualDpActiveId = UUID()
+        let dualDpDatelessCandidates = [
+            SmartDisplayAudioCandidate(
+                id: dualDpSoftId,
+                displayName: "竖屏",
+                linkedDisplayId: 51,
+                linkedDisplayName: "Mi Monitor",
+                linkedVendorId: 0x61A9,
+                linkedModelId: 0x27B3,
+                linkedManufactureWeek: 19,
+                linkedManufactureYear: 2025,
+                linkedTransportIsHdmi: false,
+                isAutoSoftDisconnected: false,
+                isSoftDisconnected: true,
+                online: true,
+                hasKnownVolume: true
+            ),
+            SmartDisplayAudioCandidate(
+                id: dualDpActiveId,
+                displayName: "横屏",
+                linkedDisplayId: 52,
+                linkedDisplayName: "Mi Monitor",
+                linkedVendorId: 0x61A9,
+                linkedModelId: 0x27B3,
+                linkedManufactureWeek: 19,
+                linkedManufactureYear: 2025,
+                linkedTransportIsHdmi: false,
+                isAutoSoftDisconnected: false,
+                isSoftDisconnected: false,
+                online: true,
+                hasKnownVolume: true
+            ),
+        ]
+        // 无日期 UID（不含第 4 段 WWYY）与同批次 W19 UID 均应优先命中活跃智能屏
+        let datelessDpEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 302,
+            deviceUid: "61A9B327-DP-ENDPOINT",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSmartDisplay(
+                for: datelessDpEndpoint,
+                candidates: dualDpDatelessCandidates
+            )?.id,
+            dualDpActiveId,
+            "Dual DP same-model smart monitors with dateless UID must bind active smart monitor"
+        )
+        let sameBatchW19DpEndpoint = LocalAudioEndpointSnapshot(
+            deviceId: 303,
+            deviceUid: "61A9B327-0000-0000-1323-0104B53C2278",
+            name: "Mi Monitor",
+            isInput: false,
+            isOutput: true,
+            transport: .displayPort
+        )
+        try amsExpectEqual(
+            DisplayAudioControllerMatcher.matchSmartDisplay(
+                for: sameBatchW19DpEndpoint,
+                candidates: dualDpDatelessCandidates
+            )?.id,
+            dualDpActiveId,
+            "Dual DP same-batch (both W19) smart monitors must bind active smart monitor instead of yielding to soft-disconnected one"
+        )
     }
 
     check("M5: BleProvisioner.isPackageInstalled 解析 pm path 输出") {

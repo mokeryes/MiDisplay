@@ -391,6 +391,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var lastSentSubscriptionToPeer: AudioStreamSubscriptionPacket?
     private var lastSentLocalCatalogSnapshot: LocalCatalogSyncSnapshot?
     private var lastLoggedRoutingSummary: String?
+    private var lastLoggedDisplaySpeakerTopoDiagSummary: String?
     private var subscriptionLogDedup = AudioSubscriptionLogDeduplicator()
     private var telemetryHeartbeatTimer: DispatchSourceTimer?
     private var lastTelemetryHeartbeatSnapshot: AudioTelemetryHeartbeatSnapshot?
@@ -684,6 +685,7 @@ final class AudioMixerCoordinator: ObservableObject {
         cancelTelemetryHeartbeatTimer()
         lastTelemetryHeartbeatSnapshot = nil
         lastLoggedRoutingSummary = nil
+        lastLoggedDisplaySpeakerTopoDiagSummary = nil
         subscriptionLogDedup.reset()
         cancelBackoffRetryTimer()
         removeWakeObservers()
@@ -1879,6 +1881,7 @@ final class AudioMixerCoordinator: ObservableObject {
         var builtMics: [AudioEndpointDescriptor] = []
         var builtOutputs: [AudioEndpointDescriptor] = []
         var displayDisambiguationMeta: [String: DisplayAudioDisambiguationMeta] = [:]
+        var pendingOutputs: [(ep: LocalAudioEndpointSnapshot, baseOut: AudioEndpointDescriptor)] = []
 
         for ep in allRaw where !ep.isFilteredFromStandardCatalog {
             let (micOpt, outOpt) = ep.toEndpointDescriptors(hostId: hostId, hostShortName: hostShort)
@@ -1898,198 +1901,468 @@ final class AudioMixerCoordinator: ObservableObject {
                 }
             }
             if let baseOut = outOpt {
-                var resolvedGainMode = baseOut.gainMode
-                var resolvedLinkedKey = baseOut.linkedDisplayKey
-                var resolvedPhysicalDisplayKey: String? = nil
-                var resolvedName = baseOut.displayName
-                var resolvedInterfaceLabel: String? = Self.interfaceLabel(for: ep.transport)
-                var resolvedOrientation: DisplayAudioOrientation? = nil
+                pendingOutputs.append((ep: ep, baseOut: baseOut))
+            }
+        }
 
-                if baseOut.kind == .displaySpeaker {
-                    if let softDiscMatch = matchSoftDisconnectedSmartMonitorController(
-                        for: ep,
-                        controllers: smartControllers,
-                        excluding: usedSmartControllerIds
-                    ) {
-                        usedSmartControllerIds.insert(softDiscMatch.id)
-                        resolvedGainMode = (softDiscMatch.online && softDiscMatch.hasKnownVolume)
-                            ? .smartMonitorBleAdb
-                            : .pureSoftwareDigital
-                        resolvedLinkedKey = softDiscMatch.id.uuidString
-                        if !softDiscMatch.profile.displayName.isEmpty {
-                            resolvedName = softDiscMatch.profile.displayName
-                        }
-                        let linkedInfo = softDiscMatch.resolveLinkedSmartDisplay?()
-                        let fallbackDisplay = linkedInfo ?? DisplayAudioControllerMatcher.matchSystemDisplay(
-                            for: ep,
-                            systemDisplays: systemDisplays,
-                            excluding: usedPhysicalDisplayKeys
-                        )
-                        resolvedPhysicalDisplayKey = fallbackDisplay?.stableSettingsKey
-                            ?? softDiscMatch.profile.linkedDisplayUUID
-                        if let pk = resolvedPhysicalDisplayKey {
-                            usedPhysicalDisplayKeys.insert(pk)
-                        }
-                        if resolvedInterfaceLabel == nil, let family = fallbackDisplay?.transportFamily {
-                            resolvedInterfaceLabel = Self.interfaceLabel(for: family)
-                        }
-                        resolvedOrientation = Self.resolveDisplayOrientation(
-                            displayId: softDiscMatch.resolveLinkedDisplayId?() ?? fallbackDisplay?.id,
-                            info: fallbackDisplay
-                        )
-                    } else if let smartMatch = matchSmartMonitorController(
-                        for: ep,
-                        controllers: smartControllers,
-                        excluding: usedSmartControllerIds
-                    ) {
-                        usedSmartControllerIds.insert(smartMatch.id)
-                        resolvedGainMode = (smartMatch.online && smartMatch.hasKnownVolume)
-                            ? .smartMonitorBleAdb
-                            : .pureSoftwareDigital
-                        resolvedLinkedKey = smartMatch.id.uuidString
-                        if !smartMatch.profile.displayName.isEmpty {
-                            resolvedName = smartMatch.profile.displayName
-                        }
-                        let linkedInfo = smartMatch.resolveLinkedSmartDisplay?()
-                        let fallbackDisplay = linkedInfo ?? DisplayAudioControllerMatcher.matchSystemDisplay(
-                            for: ep,
-                            systemDisplays: systemDisplays,
-                            excluding: usedPhysicalDisplayKeys
-                        )
-                        resolvedPhysicalDisplayKey = fallbackDisplay?.stableSettingsKey
-                            ?? smartMatch.profile.linkedDisplayUUID
-                        if let pk = resolvedPhysicalDisplayKey {
-                            usedPhysicalDisplayKeys.insert(pk)
-                        }
-                        if resolvedInterfaceLabel == nil, let family = fallbackDisplay?.transportFamily {
-                            resolvedInterfaceLabel = Self.interfaceLabel(for: family)
-                        }
-                        resolvedOrientation = Self.resolveDisplayOrientation(
-                            displayId: smartMatch.resolveLinkedDisplayId?() ?? fallbackDisplay?.id,
-                            info: fallbackDisplay
-                        )
-                    } else if let extMatch = matchExternalDisplayController(
-                        for: ep,
-                        controllers: externalControllers,
-                        excluding: usedExternalDisplayKeys
-                    ) {
-                        usedExternalDisplayKeys.insert(extMatch.displayKey)
-                        resolvedPhysicalDisplayKey = extMatch.displayKey
-                        usedPhysicalDisplayKeys.insert(extMatch.displayKey)
-                        if extMatch.backendKind == .ddc && extMatch.capabilities.supportsVolume {
-                            resolvedGainMode = .ddcHardwareVcp62
-                            resolvedLinkedKey = extMatch.displayKey
-                        } else {
-                            resolvedGainMode = .pureSoftwareDigital
-                            resolvedLinkedKey = extMatch.displayKey
-                        }
-                        if !extMatch.displayName.isEmpty {
-                            resolvedName = extMatch.displayName
-                        }
-                        if resolvedInterfaceLabel == nil, let family = extMatch.display.transportFamily {
-                            resolvedInterfaceLabel = Self.interfaceLabel(for: family)
-                        }
-                        resolvedOrientation = Self.resolveDisplayOrientation(
-                            displayId: extMatch.displayId,
-                            info: extMatch.display
-                        )
-                    } else {
-                        if let matchedSysDisplay = DisplayAudioControllerMatcher.matchSystemDisplay(
-                            for: ep,
-                            systemDisplays: systemDisplays,
-                            excluding: usedPhysicalDisplayKeys
-                        ) {
-                            usedPhysicalDisplayKeys.insert(matchedSysDisplay.stableSettingsKey)
-                            resolvedPhysicalDisplayKey = matchedSysDisplay.stableSettingsKey
-                            if resolvedInterfaceLabel == nil, let family = matchedSysDisplay.transportFamily {
-                                resolvedInterfaceLabel = Self.interfaceLabel(for: family)
-                            }
-                            resolvedOrientation = Self.resolveDisplayOrientation(
-                                displayId: matchedSysDisplay.id,
-                                info: matchedSysDisplay
-                            )
-                        }
-                        if !ep.supportsHardwareVolume {
-                            resolvedGainMode = .pureSoftwareDigital
-                        }
-                    }
+        // 两阶段全局绑定所有 .displaySpeaker 端点（活跃外接物理屏严格优先 → 传输冲突安全回退 → 软断开/非活跃兜底）
+        struct DisplaySpeakerBindingResult {
+            let gainMode: OutputGainControlMode
+            let linkedDisplayKey: String?
+            let physicalDisplayKey: String?
+            let displayName: String
+            let interfaceLabel: String?
+            let orientation: DisplayAudioOrientation?
+        }
 
-                    displayDisambiguationMeta[baseOut.globalId] = DisplayAudioDisambiguationMeta(
-                        interfaceLabel: resolvedInterfaceLabel,
-                        orientation: resolvedOrientation
-                    )
+        let smartCandidates = buildSmartDisplayAudioCandidates(from: smartControllers)
+        let externalCandidates = buildExternalDisplayAudioCandidates(from: externalControllers)
+        let activeExternalControllers = externalControllers.filter { $0.display.isActive }
+        let inactiveExternalControllers = externalControllers.filter { !$0.display.isActive }
+        let activeSystemDisplays = systemDisplays.filter { $0.isPhysicalExternal && $0.isActive }
+        let inactiveSystemDisplays = systemDisplays.filter { $0.isPhysicalExternal && !$0.isActive }
+
+        let displaySpeakerIndices = pendingOutputs.indices.filter { pendingOutputs[$0].baseOut.kind == .displaySpeaker }
+        var bindingsByOutputIndex: [Int: DisplaySpeakerBindingResult] = [:]
+
+        func markPhysicalDisplayKeyUsed(_ rawKey: String?) {
+            guard let rawKey, !rawKey.isEmpty else { return }
+            usedPhysicalDisplayKeys.insert(rawKey)
+            let keyLower = rawKey.lowercased()
+            for ext in externalControllers where ext.displayKey.lowercased() == keyLower {
+                usedExternalDisplayKeys.insert(ext.displayKey)
+            }
+            for ctrl in smartControllers {
+                let linkedKey = ctrl.resolveLinkedSmartDisplay?()?.stableSettingsKey ?? ctrl.profile.linkedDisplayUUID
+                if let linkedKey, !linkedKey.isEmpty, linkedKey.lowercased() == keyLower {
+                    usedSmartControllerIds.insert(ctrl.id)
                 }
+            }
+        }
 
-                // 铁律：严禁给 .displaySpeaker 设置 isSuspendedByDisconnect = true（专用于耳机断连防社死保护）
-                let descriptor = AudioEndpointDescriptor(
-                    globalId: baseOut.globalId,
-                    hostId: hostId,
-                    hostShortName: hostShort,
-                    platformUid: ep.deviceUid,
-                    displayName: resolvedName,
-                    isInput: false,
-                    kind: baseOut.kind,
+        func bindToSmartController(
+            _ smartMatch: MonitorController,
+            ep: LocalAudioEndpointSnapshot,
+            baseOut: AudioEndpointDescriptor
+        ) -> DisplaySpeakerBindingResult {
+            usedSmartControllerIds.insert(smartMatch.id)
+            let resolvedGainMode: OutputGainControlMode = (smartMatch.online && smartMatch.hasKnownVolume)
+                ? .smartMonitorBleAdb
+                : .pureSoftwareDigital
+            let resolvedLinkedKey = smartMatch.id.uuidString
+            let resolvedName = !smartMatch.profile.displayName.isEmpty
+                ? smartMatch.profile.displayName
+                : baseOut.displayName
+            let linkedInfo = smartMatch.resolveLinkedSmartDisplay?()
+            let fallbackDisplay = linkedInfo ?? DisplayAudioControllerMatcher.matchSystemDisplay(
+                for: ep,
+                systemDisplays: systemDisplays,
+                excluding: usedPhysicalDisplayKeys
+            )
+            let resolvedPhysicalDisplayKey = fallbackDisplay?.stableSettingsKey
+                ?? smartMatch.profile.linkedDisplayUUID
+            markPhysicalDisplayKeyUsed(resolvedPhysicalDisplayKey)
+            var resolvedInterfaceLabel = Self.interfaceLabel(for: ep.transport)
+            if resolvedInterfaceLabel == nil, let family = fallbackDisplay?.transportFamily {
+                resolvedInterfaceLabel = Self.interfaceLabel(for: family)
+            }
+            let resolvedOrientation = Self.resolveDisplayOrientation(
+                displayId: smartMatch.resolveLinkedDisplayId?() ?? fallbackDisplay?.id,
+                info: fallbackDisplay
+            )
+            return DisplaySpeakerBindingResult(
+                gainMode: resolvedGainMode,
+                linkedDisplayKey: resolvedLinkedKey,
+                physicalDisplayKey: resolvedPhysicalDisplayKey,
+                displayName: resolvedName,
+                interfaceLabel: resolvedInterfaceLabel,
+                orientation: resolvedOrientation
+            )
+        }
+
+        func bindToExternalController(
+            _ extMatch: ExternalDisplayController,
+            ep: LocalAudioEndpointSnapshot,
+            baseOut: AudioEndpointDescriptor
+        ) -> DisplaySpeakerBindingResult {
+            usedExternalDisplayKeys.insert(extMatch.displayKey)
+            markPhysicalDisplayKeyUsed(extMatch.displayKey)
+            let resolvedGainMode: OutputGainControlMode = (extMatch.backendKind == .ddc && extMatch.capabilities.supportsVolume)
+                ? .ddcHardwareVcp62
+                : .pureSoftwareDigital
+            let resolvedLinkedKey = extMatch.displayKey
+            let resolvedName = !extMatch.displayName.isEmpty ? extMatch.displayName : baseOut.displayName
+            var resolvedInterfaceLabel = Self.interfaceLabel(for: ep.transport)
+            if resolvedInterfaceLabel == nil, let family = extMatch.display.transportFamily {
+                resolvedInterfaceLabel = Self.interfaceLabel(for: family)
+            }
+            let resolvedOrientation = Self.resolveDisplayOrientation(
+                displayId: extMatch.displayId,
+                info: extMatch.display
+            )
+            return DisplaySpeakerBindingResult(
+                gainMode: resolvedGainMode,
+                linkedDisplayKey: resolvedLinkedKey,
+                physicalDisplayKey: extMatch.displayKey,
+                displayName: resolvedName,
+                interfaceLabel: resolvedInterfaceLabel,
+                orientation: resolvedOrientation
+            )
+        }
+
+        func bindToSystemDisplay(
+            _ matchedSysDisplay: SystemDisplayInfo,
+            ep: LocalAudioEndpointSnapshot,
+            baseOut: AudioEndpointDescriptor
+        ) -> DisplaySpeakerBindingResult {
+            markPhysicalDisplayKeyUsed(matchedSysDisplay.stableSettingsKey)
+            var resolvedInterfaceLabel = Self.interfaceLabel(for: ep.transport)
+            if resolvedInterfaceLabel == nil, let family = matchedSysDisplay.transportFamily {
+                resolvedInterfaceLabel = Self.interfaceLabel(for: family)
+            }
+            let resolvedOrientation = Self.resolveDisplayOrientation(
+                displayId: matchedSysDisplay.id,
+                info: matchedSysDisplay
+            )
+            let resolvedGainMode: OutputGainControlMode = ep.supportsHardwareVolume
+                ? baseOut.gainMode
+                : .pureSoftwareDigital
+            return DisplaySpeakerBindingResult(
+                gainMode: resolvedGainMode,
+                linkedDisplayKey: baseOut.linkedDisplayKey,
+                physicalDisplayKey: matchedSysDisplay.stableSettingsKey,
+                displayName: baseOut.displayName,
+                interfaceLabel: resolvedInterfaceLabel,
+                orientation: resolvedOrientation
+            )
+        }
+
+        func hasConflictFreeSoftDisconnectedExactDateMatch(for ep: LocalAudioEndpointSnapshot) -> Bool {
+            if smartCandidates.contains(where: { cand in
+                !usedSmartControllerIds.contains(cand.id)
+                    && cand.linkedDisplayId != nil
+                    && cand.isSoftDisconnected
+                    && DisplayAudioControllerMatcher.hasConflictFreeExactEdidDateMatch(
+                        endpoint: ep,
+                        week: cand.linkedManufactureWeek,
+                        year: cand.linkedManufactureYear,
+                        transportIsHdmi: cand.linkedTransportIsHdmi
+                    )
+            }) {
+                return true
+            }
+            if externalCandidates.contains(where: { cand in
+                !usedExternalDisplayKeys.contains(cand.displayKey)
+                    && cand.isPhysicallyPresent
+                    && !cand.isActive
+                    && DisplayAudioControllerMatcher.hasConflictFreeExactEdidDateMatch(
+                        endpoint: ep,
+                        week: cand.manufactureWeek,
+                        year: cand.manufactureYear,
+                        transportIsHdmi: cand.transportIsHdmi
+                    )
+            }) {
+                return true
+            }
+            if inactiveSystemDisplays.contains(where: { disp in
+                !disp.stableSettingsKey.isEmpty
+                    && !usedPhysicalDisplayKeys.contains(disp.stableSettingsKey)
+                    && DisplayAudioControllerMatcher.hasConflictFreeExactEdidDateMatch(
+                        endpoint: ep,
+                        week: disp.manufactureWeek,
+                        year: disp.manufactureYear,
+                        transportIsHdmi: disp.transportFamily.map { $0 == .hdmi }
+                    )
+            }) {
+                return true
+            }
+            return false
+        }
+
+        func hasConflictFreeActiveExactDateMatch(for ep: LocalAudioEndpointSnapshot) -> Bool {
+            if smartCandidates.contains(where: { cand in
+                !usedSmartControllerIds.contains(cand.id)
+                    && cand.linkedDisplayId != nil
+                    && !cand.isSoftDisconnected
+                    && DisplayAudioControllerMatcher.hasConflictFreeExactEdidDateMatch(
+                        endpoint: ep,
+                        week: cand.linkedManufactureWeek,
+                        year: cand.linkedManufactureYear,
+                        transportIsHdmi: cand.linkedTransportIsHdmi
+                    )
+            }) {
+                return true
+            }
+            if externalCandidates.contains(where: { cand in
+                !usedExternalDisplayKeys.contains(cand.displayKey)
+                    && cand.isPhysicallyPresent
+                    && cand.isActive
+                    && DisplayAudioControllerMatcher.hasConflictFreeExactEdidDateMatch(
+                        endpoint: ep,
+                        week: cand.manufactureWeek,
+                        year: cand.manufactureYear,
+                        transportIsHdmi: cand.transportIsHdmi
+                    )
+            }) {
+                return true
+            }
+            if activeSystemDisplays.contains(where: { disp in
+                !disp.stableSettingsKey.isEmpty
+                    && !usedPhysicalDisplayKeys.contains(disp.stableSettingsKey)
+                    && DisplayAudioControllerMatcher.hasConflictFreeExactEdidDateMatch(
+                        endpoint: ep,
+                        week: disp.manufactureWeek,
+                        year: disp.manufactureYear,
+                        transportIsHdmi: disp.transportFamily.map { $0 == .hdmi }
+                    )
+            }) {
+                return true
+            }
+            return false
+        }
+
+        func hasAnySoftDisconnectedExactDateMatch(for ep: LocalAudioEndpointSnapshot) -> Bool {
+            if smartCandidates.contains(where: { cand in
+                !usedSmartControllerIds.contains(cand.id)
+                    && cand.linkedDisplayId != nil
+                    && cand.isSoftDisconnected
+                    && DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(
+                        week: cand.linkedManufactureWeek,
+                        year: cand.linkedManufactureYear,
+                        deviceUid: ep.deviceUid
+                    ) == true
+            }) {
+                return true
+            }
+            if externalCandidates.contains(where: { cand in
+                !usedExternalDisplayKeys.contains(cand.displayKey)
+                    && cand.isPhysicallyPresent
+                    && !cand.isActive
+                    && DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(
+                        week: cand.manufactureWeek,
+                        year: cand.manufactureYear,
+                        deviceUid: ep.deviceUid
+                    ) == true
+            }) {
+                return true
+            }
+            if inactiveSystemDisplays.contains(where: { disp in
+                !disp.stableSettingsKey.isEmpty
+                    && !usedPhysicalDisplayKeys.contains(disp.stableSettingsKey)
+                    && DisplayAudioControllerMatcher.edidDateMatchesDeviceUid(
+                        week: disp.manufactureWeek,
+                        year: disp.manufactureYear,
+                        deviceUid: ep.deviceUid
+                    ) == true
+            }) {
+                return true
+            }
+            return false
+        }
+
+        func hasUnboundActiveExternalPhysicalDisplay() -> Bool {
+            smartCandidates.contains(where: {
+                !usedSmartControllerIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isSoftDisconnected
+            })
+            || externalCandidates.contains(where: {
+                !usedExternalDisplayKeys.contains($0.displayKey) && $0.isPhysicallyPresent && $0.isActive
+            })
+            || activeSystemDisplays.contains(where: {
+                !$0.stableSettingsKey.isEmpty && !usedPhysicalDisplayKeys.contains($0.stableSettingsKey)
+            })
+        }
+
+        // Phase 1A: 严格无冲突活跃外接屏绑定（跳过精确命中软断开屏 EDID 生产日期的端点）
+        for idx in displaySpeakerIndices {
+            let (ep, baseOut) = pendingOutputs[idx]
+            if hasConflictFreeSoftDisconnectedExactDateMatch(for: ep)
+                && !hasConflictFreeActiveExactDateMatch(for: ep) {
+                continue
+            }
+            if let smartMatch = matchSmartMonitorController(
+                for: ep,
+                controllers: smartControllers,
+                excluding: usedSmartControllerIds,
+                allowTransportConflictFallback: false
+            ) {
+                bindingsByOutputIndex[idx] = bindToSmartController(smartMatch, ep: ep, baseOut: baseOut)
+            } else if let extMatch = matchExternalDisplayController(
+                for: ep,
+                controllers: activeExternalControllers,
+                excluding: usedExternalDisplayKeys,
+                allowTransportConflictFallback: false
+            ) {
+                bindingsByOutputIndex[idx] = bindToExternalController(extMatch, ep: ep, baseOut: baseOut)
+            } else if let matchedSysDisplay = DisplayAudioControllerMatcher.matchSystemDisplay(
+                for: ep,
+                systemDisplays: activeSystemDisplays,
+                excluding: usedPhysicalDisplayKeys,
+                allowTransportConflictFallback: false
+            ) {
+                bindingsByOutputIndex[idx] = bindToSystemDisplay(matchedSysDisplay, ep: ep, baseOut: baseOut)
+            }
+        }
+
+        // Phase 1B: 传输冲突安全放宽回退（仅当仍有未绑定活跃外接物理屏且仍有未绑定端点，解决扩展坞/转接头 HDMI vs DP 错报）
+        if hasUnboundActiveExternalPhysicalDisplay() {
+            for idx in displaySpeakerIndices where bindingsByOutputIndex[idx] == nil {
+                guard hasUnboundActiveExternalPhysicalDisplay() else { break }
+                let (ep, baseOut) = pendingOutputs[idx]
+                if hasAnySoftDisconnectedExactDateMatch(for: ep) {
+                    continue
+                }
+                if let smartMatch = matchSmartMonitorController(
+                    for: ep,
+                    controllers: smartControllers,
+                    excluding: usedSmartControllerIds,
+                    allowTransportConflictFallback: true
+                ) {
+                    bindingsByOutputIndex[idx] = bindToSmartController(smartMatch, ep: ep, baseOut: baseOut)
+                } else if let extMatch = matchExternalDisplayController(
+                    for: ep,
+                    controllers: activeExternalControllers,
+                    excluding: usedExternalDisplayKeys,
+                    allowTransportConflictFallback: true
+                ) {
+                    bindingsByOutputIndex[idx] = bindToExternalController(extMatch, ep: ep, baseOut: baseOut)
+                } else if let matchedSysDisplay = DisplayAudioControllerMatcher.matchSystemDisplay(
+                    for: ep,
+                    systemDisplays: activeSystemDisplays,
+                    excluding: usedPhysicalDisplayKeys,
+                    allowTransportConflictFallback: true
+                ) {
+                    bindingsByOutputIndex[idx] = bindToSystemDisplay(matchedSysDisplay, ep: ep, baseOut: baseOut)
+                }
+            }
+        }
+
+        // Phase 2: 软断开 / 非活跃兜底（仅针对 Phase 1 结束后仍未绑定的 .displaySpeaker 端点）
+        for idx in displaySpeakerIndices where bindingsByOutputIndex[idx] == nil {
+            let (ep, baseOut) = pendingOutputs[idx]
+            if let softDiscMatch = matchSoftDisconnectedSmartMonitorController(
+                for: ep,
+                controllers: smartControllers,
+                excluding: usedSmartControllerIds,
+                hasOtherUnboundActiveExternalDisplays: false
+            ) {
+                bindingsByOutputIndex[idx] = bindToSmartController(softDiscMatch, ep: ep, baseOut: baseOut)
+            } else if let extMatch = matchExternalDisplayController(
+                for: ep,
+                controllers: inactiveExternalControllers,
+                excluding: usedExternalDisplayKeys,
+                allowTransportConflictFallback: true
+            ) {
+                bindingsByOutputIndex[idx] = bindToExternalController(extMatch, ep: ep, baseOut: baseOut)
+            } else if let matchedSysDisplay = DisplayAudioControllerMatcher.matchSystemDisplay(
+                for: ep,
+                systemDisplays: inactiveSystemDisplays,
+                excluding: usedPhysicalDisplayKeys,
+                allowTransportConflictFallback: true
+            ) {
+                bindingsByOutputIndex[idx] = bindToSystemDisplay(matchedSysDisplay, ep: ep, baseOut: baseOut)
+            } else {
+                let resolvedGainMode: OutputGainControlMode = ep.supportsHardwareVolume
+                    ? baseOut.gainMode
+                    : .pureSoftwareDigital
+                bindingsByOutputIndex[idx] = DisplaySpeakerBindingResult(
                     gainMode: resolvedGainMode,
-                    linkedDisplayKey: resolvedLinkedKey,
-                    physicalDisplayKey: resolvedPhysicalDisplayKey,
-                    isOnline: true,
-                    isSuspendedByDisconnect: false
+                    linkedDisplayKey: baseOut.linkedDisplayKey,
+                    physicalDisplayKey: nil,
+                    displayName: baseOut.displayName,
+                    interfaceLabel: Self.interfaceLabel(for: ep.transport),
+                    orientation: nil
                 )
-                builtOutputs.append(descriptor)
+            }
+        }
 
-                // Seed initial output volume/mute state if unseen, or sync hardware volume when upgrading
-                // from .pureSoftwareDigital -> .smartMonitorBleAdb before any user mutation (stamp == .zero).
-                // Per-Output Routing v2: 非默认输出不再强制置 muted=true，仅反映底层物理硬件真实静音态；
-                // 未接入路由的设备依靠 outputRoutes == [] 天然静默，连线即可直接出声。
-                if mixerState.outputDevices[descriptor.globalId] == nil {
-                    let initialVol: Int
-                    let initialMuted: Bool
-                    switch resolvedGainMode {
-                    case .smartMonitorBleAdb:
-                        if let smart = smartControllers.first(where: { $0.id.uuidString == resolvedLinkedKey }) {
-                            let maxV = max(smart.volumeMax, 1)
-                            initialVol = max(0, min(100, Int((smart.volume / maxV * 100.0).rounded())))
-                            initialMuted = smart.isMuted
-                        } else {
-                            initialVol = ep.volumePercent
-                            initialMuted = ep.isMuted
-                        }
-                    case .ddcHardwareVcp62:
-                        if let ext = externalControllers.first(where: { $0.displayKey == resolvedLinkedKey }) {
-                            initialVol = max(0, min(100, Int(ext.volume.rounded())))
-                            initialMuted = ext.isMuted
-                        } else {
-                            initialVol = ep.volumePercent
-                            initialMuted = ep.isMuted
-                        }
-                    case .osEndpointHardware:
+        for (idx, entry) in pendingOutputs.enumerated() {
+            let ep = entry.ep
+            let baseOut = entry.baseOut
+            var resolvedGainMode = baseOut.gainMode
+            var resolvedLinkedKey = baseOut.linkedDisplayKey
+            var resolvedPhysicalDisplayKey: String? = nil
+            var resolvedName = baseOut.displayName
+
+            if baseOut.kind == .displaySpeaker, let bound = bindingsByOutputIndex[idx] {
+                resolvedGainMode = bound.gainMode
+                resolvedLinkedKey = bound.linkedDisplayKey
+                resolvedPhysicalDisplayKey = bound.physicalDisplayKey
+                resolvedName = bound.displayName
+                displayDisambiguationMeta[baseOut.globalId] = DisplayAudioDisambiguationMeta(
+                    interfaceLabel: bound.interfaceLabel,
+                    orientation: bound.orientation
+                )
+            }
+
+            // 铁律：严禁给 .displaySpeaker 设置 isSuspendedByDisconnect = true（专用于耳机断连防社死保护）
+            let descriptor = AudioEndpointDescriptor(
+                globalId: baseOut.globalId,
+                hostId: hostId,
+                hostShortName: hostShort,
+                platformUid: ep.deviceUid,
+                displayName: resolvedName,
+                isInput: false,
+                kind: baseOut.kind,
+                gainMode: resolvedGainMode,
+                linkedDisplayKey: resolvedLinkedKey,
+                physicalDisplayKey: resolvedPhysicalDisplayKey,
+                isOnline: true,
+                isSuspendedByDisconnect: false
+            )
+            builtOutputs.append(descriptor)
+
+            // Seed initial output volume/mute state if unseen, or sync hardware volume when upgrading
+            // from .pureSoftwareDigital -> .smartMonitorBleAdb before any user mutation (stamp == .zero).
+            // Per-Output Routing v2: 非默认输出不再强制置 muted=true，仅反映底层物理硬件真实静音态；
+            // 未接入路由的设备依靠 outputRoutes == [] 天然静默，连线即可直接出声。
+            if mixerState.outputDevices[descriptor.globalId] == nil {
+                let initialVol: Int
+                let initialMuted: Bool
+                switch resolvedGainMode {
+                case .smartMonitorBleAdb:
+                    if let smart = smartControllers.first(where: { $0.id.uuidString == resolvedLinkedKey }) {
+                        let maxV = max(smart.volumeMax, 1)
+                        initialVol = max(0, min(100, Int((smart.volume / maxV * 100.0).rounded())))
+                        initialMuted = smart.isMuted
+                    } else {
                         initialVol = ep.volumePercent
                         initialMuted = ep.isMuted
-                    case .pureSoftwareDigital:
-                        initialVol = 70
-                        initialMuted = false
                     }
-
-                    mixerState.outputDevices[descriptor.globalId] = VolumeMuteState(
-                        volume: initialVol,
-                        preMuteVolume: initialVol > 0 ? initialVol : AudioMixerStateReducer.outputDefaultVolume,
-                        muted: initialMuted,
-                        stamp: .zero
-                    )
-                } else if prevOutputGainModes[descriptor.globalId] == .pureSoftwareDigital,
-                          resolvedGainMode == .smartMonitorBleAdb,
-                          let existing = mixerState.outputDevices[descriptor.globalId],
-                          existing.stamp == .zero,
-                          let smart = smartControllers.first(where: { $0.id.uuidString == resolvedLinkedKey }) {
-                    let maxV = max(smart.volumeMax, 1)
-                    let hwVol = max(0, min(100, Int((smart.volume / maxV * 100.0).rounded())))
-                    mixerState.outputDevices[descriptor.globalId] = VolumeMuteState(
-                        volume: hwVol,
-                        preMuteVolume: hwVol > 0 ? hwVol : existing.preMuteVolume,
-                        muted: existing.muted,
-                        stamp: .zero
-                    )
+                case .ddcHardwareVcp62:
+                    if let ext = externalControllers.first(where: { $0.displayKey == resolvedLinkedKey }) {
+                        initialVol = max(0, min(100, Int(ext.volume.rounded())))
+                        initialMuted = ext.isMuted
+                    } else {
+                        initialVol = ep.volumePercent
+                        initialMuted = ep.isMuted
+                    }
+                case .osEndpointHardware:
+                    initialVol = ep.volumePercent
+                    initialMuted = ep.isMuted
+                case .pureSoftwareDigital:
+                    initialVol = 70
+                    initialMuted = false
                 }
+
+                mixerState.outputDevices[descriptor.globalId] = VolumeMuteState(
+                    volume: initialVol,
+                    preMuteVolume: initialVol > 0 ? initialVol : AudioMixerStateReducer.outputDefaultVolume,
+                    muted: initialMuted,
+                    stamp: .zero
+                )
+            } else if prevOutputGainModes[descriptor.globalId] == .pureSoftwareDigital,
+                      resolvedGainMode == .smartMonitorBleAdb,
+                      let existing = mixerState.outputDevices[descriptor.globalId],
+                      existing.stamp == .zero,
+                      let smart = smartControllers.first(where: { $0.id.uuidString == resolvedLinkedKey }) {
+                let maxV = max(smart.volumeMax, 1)
+                let hwVol = max(0, min(100, Int((smart.volume / maxV * 100.0).rounded())))
+                mixerState.outputDevices[descriptor.globalId] = VolumeMuteState(
+                    volume: hwVol,
+                    preMuteVolume: hwVol > 0 ? hwVol : existing.preMuteVolume,
+                    muted: existing.muted,
+                    stamp: .zero
+                )
             }
         }
 
@@ -2329,44 +2602,10 @@ final class AudioMixerCoordinator: ObservableObject {
         }
     }
 
-    private func matchSoftDisconnectedSmartMonitorController(
-        for endpoint: LocalAudioEndpointSnapshot,
-        controllers: [MonitorController],
-        excluding usedIds: Set<UUID>
-    ) -> MonitorController? {
-        let candidates = buildSmartDisplayAudioCandidates(from: controllers)
-        guard let matched = DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
-            for: endpoint,
-            candidates: candidates,
-            excluding: usedIds
-        ) else {
-            return nil
-        }
-        return controllers.first(where: { $0.id == matched.id })
-    }
-
-    private func matchSmartMonitorController(
-        for endpoint: LocalAudioEndpointSnapshot,
-        controllers: [MonitorController],
-        excluding usedIds: Set<UUID>
-    ) -> MonitorController? {
-        let candidates = buildSmartDisplayAudioCandidates(from: controllers)
-        guard let matched = DisplayAudioControllerMatcher.matchSmartDisplay(
-            for: endpoint,
-            candidates: candidates,
-            excluding: usedIds
-        ) else {
-            return nil
-        }
-        return controllers.first(where: { $0.id == matched.id })
-    }
-
-    private func matchExternalDisplayController(
-        for endpoint: LocalAudioEndpointSnapshot,
-        controllers: [ExternalDisplayController],
-        excluding usedKeys: Set<String>
-    ) -> ExternalDisplayController? {
-        let candidates: [ExternalDisplayAudioCandidate] = controllers.map { ext in
+    private func buildExternalDisplayAudioCandidates(
+        from controllers: [ExternalDisplayController]
+    ) -> [ExternalDisplayAudioCandidate] {
+        controllers.map { ext in
             let transportIsHdmi: Bool? = ext.display.transportFamily.map { $0 == .hdmi }
             return ExternalDisplayAudioCandidate(
                 displayKey: ext.displayKey,
@@ -2378,13 +2617,60 @@ final class AudioMixerCoordinator: ObservableObject {
                 manufactureYear: ext.display.manufactureYear,
                 transportIsHdmi: transportIsHdmi,
                 isPhysicallyPresent: ext.display.isActive || ext.display.isOnline,
+                isActive: ext.display.isActive,
                 online: ext.online
             )
         }
+    }
+
+    private func matchSoftDisconnectedSmartMonitorController(
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [MonitorController],
+        excluding usedIds: Set<UUID>,
+        hasOtherUnboundActiveExternalDisplays: Bool = false
+    ) -> MonitorController? {
+        let candidates = buildSmartDisplayAudioCandidates(from: controllers)
+        guard let matched = DisplayAudioControllerMatcher.matchSoftDisconnectedSmartDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedIds,
+            hasOtherUnboundActiveExternalDisplays: hasOtherUnboundActiveExternalDisplays
+        ) else {
+            return nil
+        }
+        return controllers.first(where: { $0.id == matched.id })
+    }
+
+    private func matchSmartMonitorController(
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [MonitorController],
+        excluding usedIds: Set<UUID>,
+        allowTransportConflictFallback: Bool = false
+    ) -> MonitorController? {
+        let candidates = buildSmartDisplayAudioCandidates(from: controllers)
+        guard let matched = DisplayAudioControllerMatcher.matchSmartDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedIds,
+            allowTransportConflictFallback: allowTransportConflictFallback
+        ) else {
+            return nil
+        }
+        return controllers.first(where: { $0.id == matched.id })
+    }
+
+    private func matchExternalDisplayController(
+        for endpoint: LocalAudioEndpointSnapshot,
+        controllers: [ExternalDisplayController],
+        excluding usedKeys: Set<String>,
+        allowTransportConflictFallback: Bool = true
+    ) -> ExternalDisplayController? {
+        let candidates = buildExternalDisplayAudioCandidates(from: controllers)
         guard let matched = DisplayAudioControllerMatcher.matchExternalDisplay(
             for: endpoint,
             candidates: candidates,
-            excluding: usedKeys
+            excluding: usedKeys,
+            allowTransportConflictFallback: allowTransportConflictFallback
         ) else {
             return nil
         }
@@ -2471,6 +2757,32 @@ final class AudioMixerCoordinator: ObservableObject {
             topology: resolvedTopology,
             localHostId: hostId
         )
+
+        // 签名去重诊断日志：记录全部 .displaySpeaker 的物理绑定与拓扑可见性/投影名
+        let visibleByGlobalId = Dictionary(uniqueKeysWithValues: visibleOutputDescriptors.map { ($0.globalId, $0) })
+        let localTransportByUid = Dictionary(
+            localEndpointsRaw.filter(\.isOutput).map { ($0.deviceUid, $0.transport.rawValue) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let allDisplaySpeakers = allEndpointsCatalog
+            .filter { !$0.isInput && $0.kind == .displaySpeaker }
+            .sorted { PhysicalTopologyConfig.asciiLessThan($0.globalId, $1.globalId) }
+        let topoBindSummary: String = allDisplaySpeakers.isEmpty
+            ? "none"
+            : allDisplaySpeakers.map { desc in
+                let transport = (desc.hostId == hostId)
+                    ? (localTransportByUid[desc.platformUid] ?? "unknown")
+                    : "remote"
+                let physKey = desc.physicalDisplayKey ?? "nil"
+                let projected = visibleByGlobalId[desc.globalId]
+                let topoVisible = (projected != nil)
+                let projectedName = projected?.displayName ?? "-"
+                return "host=\(desc.hostShortName)(\(desc.hostId)) uid=\(desc.platformUid) transport=\(transport) physicalDisplayKey=\(physKey) topoVisible=\(topoVisible) projectedName=\"\(projectedName)\""
+            }.joined(separator: " | ")
+        if topoBindSummary != lastLoggedDisplaySpeakerTopoDiagSummary {
+            lastLoggedDisplaySpeakerTopoDiagSummary = topoBindSummary
+            AudioDiagnosticsLog.info("[AudioTopoBind] \(topoBindSummary)")
+        }
         let rawOutputRows: [AudioMixerOutputRow] = visibleOutputDescriptors
             .map { desc in
                 let st = mixerState.outputDevices[desc.globalId] ?? VolumeMuteState(

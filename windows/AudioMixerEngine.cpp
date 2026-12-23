@@ -1721,29 +1721,24 @@ namespace AudioMixer
 
         void ApplyLocalOutputOverridesLocked()
         {
-            if (localOutputOverridesByUid.empty()) return;
-            for (auto& out : localCatalog.outputs)
+            // localCatalog.outputs 始终保持原始干净的 WASAPI 端点元数据（displayName / physicalDisplayKey / linkedDisplayKey），
+            // 严禁把上一轮绑定结果回灌到 onLocalCatalogChanged / GetLocalCatalog() 污染下一轮 BindDisplaySpeakersInPlace；
+            // 仅将最新绑定覆盖同步至引擎内部 localOutputsByUid（供硬件控音 / 二级静音 / 级联增益 / 直通判定使用）。
+            for (auto const& rawOut : localCatalog.outputs)
             {
-                auto it = localOutputOverridesByUid.find(out.platformUid);
-                if (it == localOutputOverridesByUid.end()) continue;
-                out.gainMode = it->second.gainMode;
-                out.linkedDisplayKey = it->second.linkedDisplayKey;
-                out.physicalDisplayKey = it->second.physicalDisplayKey;
-                if (!it->second.displayName.empty())
+                if (rawOut.platformUid.empty()) continue;
+                auto& desc = localOutputsByUid[rawOut.platformUid];
+                desc = rawOut;
+                auto it = localOutputOverridesByUid.find(rawOut.platformUid);
+                if (it != localOutputOverridesByUid.end())
                 {
-                    out.displayName = it->second.displayName;
-                }
-            }
-            for (auto& [uid, desc] : localOutputsByUid)
-            {
-                auto it = localOutputOverridesByUid.find(uid);
-                if (it == localOutputOverridesByUid.end()) continue;
-                desc.gainMode = it->second.gainMode;
-                desc.linkedDisplayKey = it->second.linkedDisplayKey;
-                desc.physicalDisplayKey = it->second.physicalDisplayKey;
-                if (!it->second.displayName.empty())
-                {
-                    desc.displayName = it->second.displayName;
+                    desc.gainMode = it->second.gainMode;
+                    desc.linkedDisplayKey = it->second.linkedDisplayKey;
+                    desc.physicalDisplayKey = it->second.physicalDisplayKey;
+                    if (!it->second.displayName.empty())
+                    {
+                        desc.displayName = it->second.displayName;
+                    }
                 }
             }
         }
@@ -3810,6 +3805,10 @@ namespace AudioMixer
                     if (desc.kind == AudioEndpointKind::DisplaySpeaker)
                     {
                         probeDisplayJackHints(dev.Get(), hwHint);
+                        if (hwHint.deviceDesc.empty() && !friendlyName.empty())
+                        {
+                            hwHint.deviceDesc = friendlyName;
+                        }
                         if (hwHint.transportFamily.empty())
                         {
                             hwHint.transportFamily = NormalizeAudioTransportFamily(
@@ -7179,7 +7178,19 @@ namespace AudioMixer
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             stateCopy = desiredState;
-            allCatalog = localCatalog.outputs;
+            allCatalog.clear();
+            allCatalog.reserve(localCatalog.outputs.size() + localCatalog.mics.size() + peerEndpoints.size());
+            for (auto const& out : localCatalog.outputs)
+            {
+                if (auto it = localOutputsByUid.find(out.platformUid); it != localOutputsByUid.end())
+                {
+                    allCatalog.push_back(it->second);
+                }
+                else
+                {
+                    allCatalog.push_back(out);
+                }
+            }
             allCatalog.insert(allCatalog.end(), localCatalog.mics.begin(), localCatalog.mics.end());
             allCatalog.insert(allCatalog.end(), peerEndpoints.begin(), peerEndpoints.end());
             subsCopy = subscriptions;
@@ -9080,12 +9091,12 @@ namespace AudioMixer
                 localHostMuted = hIt->second.muted;
             }
             OutputGainControlMode defOutputGainMode = OutputGainControlMode::OsEndpointHardware;
-            for (auto const& out : m_impl->localCatalog.outputs)
+            if (!m_impl->defaultRenderPlatformUid.empty())
             {
-                if (!m_impl->defaultRenderPlatformUid.empty() && out.platformUid == m_impl->defaultRenderPlatformUid)
+                if (auto it = m_impl->localOutputsByUid.find(m_impl->defaultRenderPlatformUid);
+                    it != m_impl->localOutputsByUid.end())
                 {
-                    defOutputGainMode = out.gainMode;
-                    break;
+                    defOutputGainMode = it->second.gainMode;
                 }
             }
             int defOutVol = 50;
