@@ -3440,13 +3440,8 @@ public enum AudioSliderHudTarget: Equatable, Sendable {
 }
 
 public enum AudioVolumeHudFormatter {
-    /// 派生极简电脑短名（零 Emoji）：
-    /// - Trim 首尾空白、剥离 Emoji、不区分大小写剥离尾部 `.local` / `.lan`；
-    /// - Apple 机型归一化：`macbook` -> `"MacBook"`、`mac studio` -> `"Mac Studio"`、`mac mini` -> `"Mac mini"`、`imac` -> `"iMac"`、`mac pro` -> `"Mac Pro"`；
-    /// - 超过 12 个 Unicode scalar 截断至前 12 个并去除末尾空白与连字符；
-    /// - 空串兜底 `isMac ? "Mac" : "Windows"`。
-    public static func deriveHudHostShortName(rawName: String, isMac: Bool) -> String {
-        let cleanedScalars = rawName.unicodeScalars.filter { scalar in
+    private static func stripEmojiScalars(_ raw: String) -> String {
+        let cleanedScalars = raw.unicodeScalars.filter { scalar in
             if scalar.properties.isEmojiPresentation
                 || scalar.value == 0xFE0F
                 || scalar.value == 0x200D
@@ -3455,7 +3450,21 @@ public enum AudioVolumeHudFormatter {
             }
             return true
         }
-        var name = String(String.UnicodeScalarView(cleanedScalars))
+        return String(String.UnicodeScalarView(cleanedScalars))
+    }
+
+    private static func sanitizeHudOutputName(_ rawName: String) -> String {
+        let cleaned = stripEmojiScalars(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "音频输出" : cleaned
+    }
+
+    /// 派生极简电脑短名（零 Emoji）：
+    /// - Trim 首尾空白、剥离 Emoji、不区分大小写剥离尾部 `.local` / `.lan`；
+    /// - Apple 机型归一化：`macbook` -> `"MacBook"`、`mac studio` / `mac-studio` -> `"Mac Studio"`、`mac mini` / `mac-mini` -> `"Mac mini"`、`imac` -> `"iMac"`、`mac pro` / `mac-pro` -> `"Mac Pro"`；
+    /// - 超过 12 个 Unicode scalar 截断至前 12 个并去除末尾空白与连字符；
+    /// - 空串兜底 `isMac ? "Mac" : "Windows"`。
+    public static func deriveHudHostShortName(rawName: String, isMac: Bool) -> String {
+        var name = stripEmojiScalars(rawName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         while true {
@@ -3473,16 +3482,16 @@ public enum AudioVolumeHudFormatter {
         if lower.contains("macbook") {
             return "MacBook"
         }
-        if lower.contains("mac studio") {
+        if lower.contains("mac studio") || lower.contains("mac-studio") {
             return "Mac Studio"
         }
-        if lower.contains("mac mini") {
+        if lower.contains("mac mini") || lower.contains("mac-mini") {
             return "Mac mini"
         }
         if lower.contains("imac") {
             return "iMac"
         }
-        if lower.contains("mac pro") {
+        if lower.contains("mac pro") || lower.contains("mac-pro") {
             return "Mac Pro"
         }
 
@@ -3555,7 +3564,7 @@ public enum AudioVolumeHudFormatter {
             let silent = isOutputSilent(state: state, hostId: targetHostId, outputGlobalId: output.globalId)
             let pct = silent ? 0 : effectivePercent(state: state, hostId: targetHostId, outputGlobalId: output.globalId)
             return AudioVolumeHudPresentation(
-                label: "\(displayHost) · \(output.displayName)",
+                label: "\(displayHost) · \(sanitizeHudOutputName(output.displayName))",
                 value: pct,
                 muted: silent
             )
@@ -3579,7 +3588,7 @@ public enum AudioVolumeHudFormatter {
             primary = routedOutputs[0]
         }
 
-        let label = "\(displayHost) · \(primary.displayName) +\(routedOutputs.count - 1)"
+        let label = "\(displayHost) · \(sanitizeHudOutputName(primary.displayName)) +\(routedOutputs.count - 1)"
         guard !liveOutputs.isEmpty else {
             return AudioVolumeHudPresentation(
                 label: label,
@@ -3648,7 +3657,7 @@ public enum AudioVolumeHudFormatter {
         let outVol = max(0, min(100, outState?.volume ?? AudioMixerStateReducer.outputDefaultVolume))
         let isSilent = outMuted || outVol <= 0
         return AudioVolumeHudPresentation(
-            label: "\(hostShort) · \(output.displayName)",
+            label: "\(hostShort) · \(sanitizeHudOutputName(output.displayName))",
             value: isSilent ? 0 : outVol,
             muted: isSilent
         )

@@ -16048,6 +16048,12 @@ void AppState::RefreshVolumeHookCache()
 AppState::VolumeHookEvalResult AppState::EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept
 {
     VolumeHookEvalResult res{};
+    if (m_softKvm && m_softKvm->CurrentState() == SoftKvm::KvmState::PooledRemoteFocus)
+    {
+        // 光标在远端主机时统一交由 SoftKvm 依据真实 heldMods 裁决（避免 GetAsyncKeyState 漏判已吞修饰键）
+        res.deferToSoftKvm = true;
+        return res;
+    }
     if (m_audioEngine && m_audioEngine->IsRunning())
     {
         // Phase 5 统一全局音量键：直接由混合器统一作用于第 3 栏激活发声设备（Alt+音量键仍由 VolumeKeyPolicy 透传）
@@ -18751,7 +18757,7 @@ void AppState::HandleAudioMixerCommand(TrayProtocol::AudioMixerCommandPayload co
         SendAudioTileMutationToPeer(mut);
     }
     bool hudPresented = false;
-    if (hudControlKind.has_value())
+    if (hudControlKind.has_value() && !payload.suppressHud)
     {
         auto const resolved = AudioMixer::ResolveSliderHudTarget(
             *hudControlKind,

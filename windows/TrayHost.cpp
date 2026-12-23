@@ -404,6 +404,15 @@ namespace
                         try { eval = self->m_evaluateCapture(pt); }
                         catch (...) {}
                     }
+                    if (eval.deferToSoftKvm)
+                    {
+                        if (!isDown)
+                        {
+                            auto cleanup = self->m_policy.Decide(*key, false, modified, false);
+                            if (cleanup.consume) return 1;
+                        }
+                        return CallNextHookEx(nullptr, code, message, data);
+                    }
                     AudioOutputEndpointInfo activeOut{};
                     activeOut.category = eval.activeAudioCategory;
 
@@ -2822,7 +2831,9 @@ namespace
                         {
                             if (unmuteHostIfMuted)
                             {
-                                app.HandleAudioMixerCommand(MakePayload(AudioUiOp::ToggleHostMute, 0, hostId));
+                                auto unmutePayload = MakePayload(AudioUiOp::ToggleHostMute, 0, hostId);
+                                unmutePayload.suppressHud = true;
+                                app.HandleAudioMixerCommand(unmutePayload);
                             }
                             app.HandleAudioMixerCommand(MakePayload(AudioUiOp::SetOutputHostRoute, 1, outputGlobalId, hostId));
                             return true;

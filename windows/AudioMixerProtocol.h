@@ -4946,6 +4946,7 @@ namespace AudioMixer
                     if (st.volume <= 0)
                     {
                         st.volume = (st.preMuteVolume > 0) ? st.preMuteVolume : kDefaultOutputRestoreVolume;
+                        st.preMuteVolume = st.volume;
                     }
                     st.stamp = stamp;
                 }
@@ -5224,18 +5225,14 @@ namespace AudioMixer
         return truncated.empty() ? fallback : truncated;
     }
 
-    // 单路级联最终混音百分比（双端整数位级恒等：floor((hostVol * outVol + 50) / 100)）
-    inline int EffectiveCascadePercent(
+    // 与 macOS 对称的静音判定：宿主静音、输出静音或输出音量 <= 0
+    inline bool IsOutputSilent(
         DistributedAudioMixerState const& state,
         std::string const& hostId,
         std::string const& outputGlobalId) noexcept
     {
         auto const hostIt = state.hostSources.find(hostId);
         bool const hostMuted = (hostIt != state.hostSources.end()) && hostIt->second.muted;
-        int const hostVol = std::clamp(
-            (hostIt != state.hostSources.end()) ? hostIt->second.volume : 100,
-            1,
-            100);
 
         auto const outIt = state.outputDevices.find(outputGlobalId);
         bool const outMuted = (outIt != state.outputDevices.end()) && outIt->second.muted;
@@ -5243,9 +5240,31 @@ namespace AudioMixer
             (outIt != state.outputDevices.end()) ? outIt->second.volume : kDefaultOutputRestoreVolume,
             0,
             100);
+        return hostMuted || outMuted || outVol <= 0;
+    }
 
-        bool const silent = hostMuted || outMuted || outVol <= 0;
-        return silent ? 0 : (hostVol * outVol + 50) / 100;
+    // 单路级联最终混音百分比（双端整数位级恒等：floor((hostVol * outVol + 50) / 100)）
+    inline int EffectiveCascadePercent(
+        DistributedAudioMixerState const& state,
+        std::string const& hostId,
+        std::string const& outputGlobalId) noexcept
+    {
+        if (IsOutputSilent(state, hostId, outputGlobalId))
+        {
+            return 0;
+        }
+        auto const hostIt = state.hostSources.find(hostId);
+        int const hostVol = std::clamp(
+            (hostIt != state.hostSources.end()) ? hostIt->second.volume : 100,
+            1,
+            100);
+
+        auto const outIt = state.outputDevices.find(outputGlobalId);
+        int const outVol = std::clamp(
+            (outIt != state.outputDevices.end()) ? outIt->second.volume : kDefaultOutputRestoreVolume,
+            0,
+            100);
+        return (hostVol * outVol + 50) / 100;
     }
 
     struct VolumeHudPresentation
@@ -5284,11 +5303,12 @@ namespace AudioMixer
 
         if (targetedRoutedOutputs.size() == 1u)
         {
-            int const pct = EffectiveCascadePercent(state, targetHostId, targetedRoutedOutputs[0].globalId);
+            bool const silent = IsOutputSilent(state, targetHostId, targetedRoutedOutputs[0].globalId);
+            int const pct = silent ? 0 : EffectiveCascadePercent(state, targetHostId, targetedRoutedOutputs[0].globalId);
             return VolumeHudPresentation{
                 hostShort + std::string(kSep) + safeOutputName(targetedRoutedOutputs[0]),
                 pct,
-                pct == 0
+                silent
             };
         }
 
@@ -5297,9 +5317,9 @@ namespace AudioMixer
         int liveSum = 0;
         for (size_t i = 0u; i < targetedRoutedOutputs.size(); ++i)
         {
-            int const pct = EffectiveCascadePercent(state, targetHostId, targetedRoutedOutputs[i].globalId);
-            if (pct > 0)
+            if (!IsOutputSilent(state, targetHostId, targetedRoutedOutputs[i].globalId))
             {
+                int const pct = EffectiveCascadePercent(state, targetHostId, targetedRoutedOutputs[i].globalId);
                 liveIndices.push_back(i);
                 liveSum += pct;
             }
@@ -5348,7 +5368,7 @@ namespace AudioMixer
         int const avgPct = (liveSum + liveCount / 2) / liveCount;
         return VolumeHudPresentation{
             label,
-            std::clamp(avgPct, 1, 100),
+            std::clamp(avgPct, 0, 100),
             false
         };
     }
@@ -5560,11 +5580,12 @@ namespace AudioMixer
 
             bool const isMuteFlip = !m_hasPresented || (m_lastPresented.muted != key.muted);
             bool const isExtreme = (key.value <= 0 || key.value >= 100);
+            bool const isDisplaySwitch = m_hasPresented && (m_lastPresented.displayKey != key.displayKey);
             bool const isWindowElapsed = !m_hasPresented
                 || nowMs < m_lastPresentedMs
                 || (nowMs - m_lastPresentedMs) >= kSliderThrottleIntervalMs;
 
-            if (isMuteFlip || isExtreme || isWindowElapsed)
+            if (isMuteFlip || isExtreme || isDisplaySwitch || isWindowElapsed)
             {
                 m_hasPresented = true;
                 m_lastPresented = key;

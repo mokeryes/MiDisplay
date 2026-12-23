@@ -112,6 +112,7 @@ public:
         AudioOutputCategory activeAudioCategory{ AudioOutputCategory::Unknown };
         bool cursorOnExternalMonitor{ false };
         bool monitorSupportsVolume{ false };
+        bool deferToSoftKvm{ false };
     };
     VolumeHookEvalResult EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept;
     void RefreshAudioOutputAsync();

@@ -3548,6 +3548,14 @@ namespace SoftKvm
                     lastInboundFocusReturnMs = static_cast<int64_t>(MonotonicNowMs());
                 }
             }
+            if (prev == KvmState::PooledRemoteFocus
+                && cur != KvmState::PooledRemoteFocus
+                && atomicServiceHookRelayActive.load(std::memory_order_acquire))
+            {
+                // 服务中继模式离开远端焦点时，服务侧 keyConsumedRemote_ 会静默吞掉孤儿 KeyUp 而不中继事件；
+                // 同步重置本进程锁存状态，防止下次跨屏首次按 Mute 被误判为 repeat。
+                remoteVolumeTracker.Reset();
+            }
             SyncMotionLeaseAndMergeAtomicsLocked(PeerProtocol::MonotonicNowUs());
             SyncEffectivePollingHzLocked(/*forceBroadcast=*/cur == KvmState::PooledRemoteFocus, /*enqueueBroadcast=*/true);
             if (prev == KvmState::ArmedLocal && cur != KvmState::ArmedLocal)
@@ -6633,6 +6641,7 @@ namespace SoftKvm
             };
             std::vector<RelayedVolumeEvent> relayedVolumeEvents;
             std::function<void(uint32_t, bool, bool)> relayedVolumeCb;
+            std::vector<std::pair<uint16_t, bool>> passthroughVkKeys;
 
             // Phase 3 Rust core-rs 协同引擎：在获取 stateMutex 之前先喂入本地钩子事件（避免与 on_inject_ready 形成锁环）
             if (IsRustCoreActive())
@@ -6872,6 +6881,12 @@ namespace SoftKvm
                                         });
                                         if (!relayedVolumeCb) relayedVolumeCb = callbacks.onRemoteVolumeKey;
                                     }
+                                    break;
+                                }
+                                if (RemoteVolumeKeyTracker::VkToVolumeKey(static_cast<uint32_t>(vk)).has_value())
+                                {
+                                    // 关闭音量键接管或带修饰键（如 Alt+音量键）时，服务在合并窗口已吞下原生键，补注入还给本机系统
+                                    passthroughVkKeys.emplace_back(static_cast<uint16_t>(vk), isDown);
                                     break;
                                 }
                             }
@@ -7568,6 +7583,20 @@ namespace SoftKvm
                 for (auto const& vev : relayedVolumeEvents)
                 {
                     relayedVolumeCb(vev.vk, vev.isRepeat, vev.isRemoteFocus);
+                }
+            }
+            if (!passthroughVkKeys.empty())
+            {
+                for (auto const& [passVk, passDown] : passthroughVkKeys)
+                {
+                    INPUT in{};
+                    in.type = INPUT_KEYBOARD;
+                    in.ki.wVk = passVk;
+                    in.ki.dwFlags = passDown ? 0u : KEYEVENTF_KEYUP;
+                    in.ki.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                    NoteSyntheticSendInputAtomic();
+                    (void)SendInput(1, &in, sizeof(INPUT));
+                    NoteSyntheticSendInputAtomic();
                 }
             }
             if (stateChanged || policyMayHaveChanged)

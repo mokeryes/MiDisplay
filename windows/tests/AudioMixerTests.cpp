@@ -4904,11 +4904,46 @@ namespace
         EXPECT_EQ(hudDirect.value, 73);
         EXPECT_TRUE(!hudDirect.muted);
 
-        // 5) AudioHudPresentThrottle：800ms 语义去重 + 33ms 滑块尾沿合并 + 静音/极值/快捷键穿透
+        // 极低非静音级联音量（20% * 2% = 0.4% -> 0% 且 muted == false）与 macOS 位级对称
+        {
+            AudioMixer::DistributedAudioMixerState lowSt{};
+            lowSt.hostSources["win"] = { 20, 20, false, { 1, "win" } };
+            auto lowO1 = makeOut("win::o1", "win", "Win", "o1", "Spk 1", AudioMixer::AudioEndpointKind::BuiltInSpeaker);
+            auto lowO2 = makeOut("win::o2", "win", "Win", "o2", "Spk 2", AudioMixer::AudioEndpointKind::ExternalSpeaker);
+            lowSt.outputDevices["win::o1"] = { 2, 2, false, { 1, "win" } };
+            lowSt.outputDevices["win::o2"] = { 2, 2, false, { 1, "win" } };
+            lowSt.outputRoutes["win::o1"] = { "win" };
+            lowSt.outputRoutes["win::o2"] = { "win" };
+            auto const singleLow = AudioMixer::FormatVolumeHudPresentation(
+                "OfficePC", false, "win", lowSt, std::vector<AudioMixer::AudioEndpointDescriptor>{ lowO1 });
+            EXPECT_EQ(singleLow.value, 0);
+            EXPECT_TRUE(!singleLow.muted);
+            auto const multiLow = AudioMixer::FormatVolumeHudPresentation(
+                "OfficePC", false, "win", lowSt, std::vector<AudioMixer::AudioEndpointDescriptor>{ lowO1, lowO2 });
+            EXPECT_EQ(multiLow.value, 0);
+            EXPECT_TRUE(!multiLow.muted);
+            // P2-2: 全静音且 volume==0, preMuteVolume==0 时按 mute 恢复应同步 preMuteVolume == 40
+            lowSt.outputDevices["win::o1"] = { 0, 0, true, { 2, "win" } };
+            lowSt.outputDevices["win::o2"] = { 0, 0, true, { 2, "win" } };
+            AudioMixer::StateReducer::ApplyGlobalVolumeStep(
+                lowSt,
+                std::vector<AudioMixer::AudioEndpointDescriptor>{ lowO1, lowO2 },
+                std::vector<std::string>{ "win" },
+                "mute",
+                0,
+                { 3, "win" },
+                "win");
+            EXPECT_TRUE(!lowSt.outputDevices["win::o1"].muted);
+            EXPECT_EQ(lowSt.outputDevices["win::o1"].volume, 40);
+            EXPECT_EQ(lowSt.outputDevices["win::o1"].preMuteVolume, 40);
+        }
+
+        // 5) AudioHudPresentThrottle：800ms 语义去重 + 33ms 滑块尾沿合并 + 静音/极值/切屏/快捷键穿透
         AudioMixer::AudioHudPresentThrottle throttle;
         AudioMixer::AudioHudPresentKey k40{ "Windows · Speakers", 40, false, "disp1" };
         AudioMixer::AudioHudPresentKey k42{ "Windows · Speakers", 42, false, "disp1" };
         AudioMixer::AudioHudPresentKey k46{ "Windows · Speakers", 46, false, "disp1" };
+        AudioMixer::AudioHudPresentKey k46Disp2{ "Windows · Speakers", 46, false, "disp2" };
         AudioMixer::AudioHudPresentKey k100{ "Windows · Speakers", 100, false, "disp1" };
         AudioMixer::AudioHudPresentKey kMuted{ "Windows · Speakers", 0, true, "disp1" };
 
@@ -4929,6 +4964,8 @@ namespace
         EXPECT_TRUE(flushed.has_value());
         EXPECT_EQ(*flushed, k46);
         EXPECT_TRUE(!throttle.HasPendingTrailing());
+        // 33ms 窗口内跨显示器切换立即穿透（与 macOS 对称）
+        EXPECT_EQ(throttle.Evaluate(k46Disp2, 1548u, false).action, AudioMixer::AudioHudPresentAction::PresentNow);
         // 100% 极值立即穿透
         EXPECT_EQ(throttle.Evaluate(k100, 1550u, false).action, AudioMixer::AudioHudPresentAction::PresentNow);
         // 静音翻转立即穿透

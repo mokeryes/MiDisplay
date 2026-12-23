@@ -4320,16 +4320,33 @@ func runAudioMixerStateAndGainTests() {
         // 1. 电脑短名派生与零 Emoji 校验
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "  Moker's MacBook Pro.local  ", isMac: true), "MacBook")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Office Mac Studio.LOCAL", isMac: true), "Mac Studio")
+        try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Office-Mac-Studio.local", isMac: true), "Mac Studio")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Dev Mac mini.lan", isMac: true), "Mac mini")
+        try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Mokers-Mac-mini.local", isMac: true), "Mac mini")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Studio iMac Pro.local", isMac: true), "iMac")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Render Mac Pro", isMac: true), "Mac Pro")
+        try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "Rack-Mac-Pro.lan", isMac: true), "Mac Pro")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "WORKSTATION-01.lan", isMac: false), "WORKSTATION")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "DESKTOP-123456.LOCAL", isMac: false), "DESKTOP-1234")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "   .local ", isMac: true), "Mac")
         try amsExpectEqual(AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "   ", isMac: false), "Windows")
-        let cleanedEmoji = AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "🔥GamingPC🍎.local", isMac: false)
+        let cleanedEmoji = AudioVolumeHudFormatter.deriveHudHostShortName(rawName: "\u{1F525}GamingPC\u{1F34E}.local", isMac: false)
         try amsExpectEqual(cleanedEmoji, "GamingPC")
         try amsExpect(!cleanedEmoji.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }), "HUD host short name must contain zero Emoji")
+        // 1b. 输出设备名 Emoji 剥离与空串兜底，以及极低非静音级联音量（20% * 2% = 0.4% -> 0% 且 muted == false）双端对称校验
+        var lowState = DistributedAudioMixerState()
+        lowState.hostSources["mac"] = VolumeMuteState(volume: 20, muted: false)
+        let emojiOut = AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "e1", displayName: "\u{1F3A7}   ", isInput: false, kind: .headphones)
+        lowState.outputDevices[emojiOut.globalId] = VolumeMuteState(volume: 2, muted: false)
+        let lowHud = AudioVolumeHudFormatter.format(
+            targetHostId: "mac",
+            hostShortName: "Mac mini",
+            routedOutputs: [emojiOut],
+            state: lowState
+        )
+        try amsExpectEqual(lowHud.label, "Mac mini · 音频输出")
+        try amsExpectEqual(lowHud.value, 0)
+        try amsExpect(!lowHud.muted, "Unmuted ultra-low cascade gain must report muted=false (parity with Windows)")
 
         // 2. 级联有效百分比整数四舍五入公式
         let macId = "mac"
