@@ -1257,7 +1257,9 @@ int main()
         Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, true, PhysicalTopology::HardwareSwitchKind::Ddc, false), "本机发起但未确认硬件切源永远禁止 OS 软断开");
         Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, true, PhysicalTopology::HardwareSwitchKind::Ddc, false), "本机已确认硬件切源允许 OS 软断开");
         Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::None, false), "远端发起且无硬件切源能力永远禁止 OS 软断开");
-        Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::PeerDdc, false), "远端发起且具备硬件切源通道允许 OS 软断开");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::Ddc, false), "远端发起的普通 DDC 屏在 0x11 阶段禁止抢先 OS 软断开，须保持活跃接收后续 0x12");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::PeerDdc, false), "远端发起的 PeerDdc 屏在 0x11 阶段禁止抢先 OS 软断开，须待 0x12 I2C 完成后执行");
+        Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::Smart, false), "远端发起的已配对智能屏允许在 0x11 阶段执行 OS 软断开");
 
         auto const explicitRollback = PhysicalTopology::BuildAntiHeadlessRollbackConfig(prevCfg, nextCfg, "win", 1010);
         ExpectEqual(explicitRollback.revision, uint64_t(7u), "显式回滚配置 revision 必须严格递增至 7 覆盖失败的 6");
