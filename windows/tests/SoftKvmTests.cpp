@@ -4,6 +4,7 @@
 #include "LocalSeamWarp.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
+#include "SoftKvmEngine.h"
 #include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
 #include "WinDragSessionMonitor.h"
@@ -6930,6 +6931,87 @@ namespace
             EXPECT_TRUE(!fx.sendControlSync.has_value());
         }
     }
+
+    void TestRemoteBrightnessHotkeyMatcher()
+    {
+        // 1. Disabled matcher never intercepts default or custom bindings
+        {
+            SoftKvm::BrightnessHotkeyMatcher m{};
+            m.enabled = false;
+            m.defaultF14F15 = true;
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, 0u), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0u), 0);
+            m.upVk = 'U';
+            m.upMods = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt;
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 'U', m.upMods), 0);
+        }
+
+        // 2. Enabled with no custom bindings + defaultF14F15=true matches bare F14 (-1) / F15 (+1)
+        {
+            SoftKvm::BrightnessHotkeyMatcher m{};
+            m.enabled = true;
+            m.defaultF14F15 = true;
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, 0u), -1);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0u), 1);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0u, 0u), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 'A', 0u), 0);
+
+            // Strict modifier matching: Ctrl+F14 / Alt+F15 / Shift+F14 / Win+F15 MUST NOT match bare F14/F15
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, SoftKvm::kTriggerModCtrl), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, SoftKvm::kTriggerModAlt), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, SoftKvm::kTriggerModShift), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, SoftKvm::kTriggerModWin), 0);
+
+            // High garbage bits outside kTriggerModMask are masked off cleanly
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0xFFFF0000u), 1);
+        }
+
+        // 3. Enabled with defaultF14F15=false and no custom bindings intercepts nothing
+        {
+            SoftKvm::BrightnessHotkeyMatcher m{};
+            m.enabled = true;
+            m.defaultF14F15 = false;
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, 0u), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0u), 0);
+        }
+
+        // 4. Custom hotkeys take precedence over default F14/F15 with strict modifier equality
+        {
+            SoftKvm::BrightnessHotkeyMatcher m{};
+            m.enabled = true;
+            m.defaultF14F15 = true;
+            m.upVk = 0x26u; // VK_UP
+            m.upMods = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt;
+            m.downVk = 0x28u; // VK_DOWN
+            m.downMods = SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt;
+
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x26u, SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt), 1);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x28u, SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt), -1);
+
+            // Extra or missing modifier must NOT match
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x26u, SoftKvm::kTriggerModCtrl), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x26u, SoftKvm::kTriggerModCtrl | SoftKvm::kTriggerModAlt | SoftKvm::kTriggerModShift), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x28u, 0u), 0);
+
+            // Bare F14/F15 no longer intercepted once custom hotkeys are configured
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, 0u), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0u), 0);
+        }
+
+        // 5. Partial custom hotkey (only up configured) still disables default F14/F15 fallback
+        {
+            SoftKvm::BrightnessHotkeyMatcher m{};
+            m.enabled = true;
+            m.defaultF14F15 = true;
+            m.upVk = 0x7Bu; // VK_F12
+            m.upMods = SoftKvm::kTriggerModAlt;
+
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x7Bu, SoftKvm::kTriggerModAlt), 1);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, 0x7Bu, 0u), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF14, 0u), 0);
+            EXPECT_EQ(SoftKvm::MatchRemoteBrightnessHotkey(m, SoftKvm::kVkF15, 0u), 0);
+        }
+    }
 } // namespace
 
 int main()
@@ -7018,6 +7100,7 @@ int main()
     RunTest("M5-W1: TickWatchdog watchdog_timeout reason, epoch advance & 5s local focus guard", TestTickWatchdogReasonEpochAndLocalFocusGuard);
     RunTest("M5-W1: auto_pool focus guard interception & symmetric zero-ping-pong convergence", TestAutoPoolFocusGuardInterceptionAndZeroPingPong);
     RunTest("M5-W1: auto_pool focus guard exemptions (headless, toggle_on, lock/secure desktop, expired)", TestAutoPoolFocusGuardExemptions);
+    RunTest("M5-W2: Remote brightness hotkey matcher (custom, default F14/F15, strict modifiers, disabled)", TestRemoteBrightnessHotkeyMatcher);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

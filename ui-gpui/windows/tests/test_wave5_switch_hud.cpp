@@ -588,6 +588,179 @@ void TestHostCppStaticSourceContract()
     assert(clipNoticePos != std::string_view::npos && clipNoticePos > setPosCall);
 }
 
+std::string ReadRepoFile(std::string_view relPath)
+{
+    const std::string candidates[] = {
+        std::string(relPath),
+        "../" + std::string(relPath),
+        "../../" + std::string(relPath),
+        "../../../" + std::string(relPath),
+    };
+    for (const auto& path : candidates)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (in.is_open())
+        {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        }
+    }
+    assert(false && "Could not locate repository source file for static contract checks");
+    return {};
+}
+
+void TestWindowsAppLayerStaticSourceContracts()
+{
+    // 1. AppState.cpp contracts
+    {
+        const std::string appSrc = ReadRepoFile("windows/AppState.cpp");
+        assert(!appSrc.empty());
+
+        // 1a. BuildResolvedPhysicalTopology passes pairedSmartMonitorIds to ResolvePhysicalTopology
+        const size_t buildTopoPos = appSrc.find("AppState::BuildResolvedPhysicalTopology() const");
+        assert(buildTopoPos != std::string::npos);
+        const size_t buildTopoEnd = appSrc.find("\nvoid AppState::PruneStaleUndoMergeGroupId", buildTopoPos);
+        assert(buildTopoEnd != std::string::npos);
+        const std::string_view buildTopoBody = std::string_view(appSrc).substr(buildTopoPos, buildTopoEnd - buildTopoPos);
+        assert(buildTopoBody.find("pairedSmartMonitorIds") != std::string_view::npos);
+
+        // 1b. HandlePhysicalTopologyActivate has NO WillOsSoftDisconnectHitAntiHeadless rejection/rollback,
+        // handles mode=1 SwitchUnavailable & mode=2 manual attribution, and commits 0x11 BEFORE Reconcile.
+        const size_t actPos = appSrc.find("AppState::HandlePhysicalTopologyActivate(\n    std::string const& monitorKey,\n    std::string const& portId,\n    uint32_t mode");
+        assert(actPos != std::string::npos);
+        const size_t actEnd = appSrc.find("\nbool AppState::HandlePhysicalTopologyPortLabel", actPos);
+        assert(actEnd != std::string::npos);
+        const std::string_view actBody = std::string_view(appSrc).substr(actPos, actEnd - actPos);
+        assert(actBody.find("WillOsSoftDisconnectHitAntiHeadless") == std::string_view::npos);
+        assert(actBody.find("return PhysicalTopologyActivateOutcome::Protected") == std::string_view::npos);
+        assert(actBody.find("HardwareSwitchKind::None") != std::string_view::npos);
+        assert(actBody.find("SwitchUnavailable") != std::string_view::npos);
+        const size_t commitPos = actBody.find("CommitPhysicalTopology(");
+        const size_t reconcilePos = actBody.find("ReconcilePhysicalTopologyActivePorts(");
+        assert(commitPos != std::string_view::npos && reconcilePos != std::string_view::npos && commitPos < reconcilePos);
+
+        // 1c. ReconcilePhysicalTopologyActivePorts enforces CanExecuteOsSoftDisconnectForSwitch and tracks m_pendingDdcRelays
+        const size_t recPos = appSrc.find("AppState::ReconcilePhysicalTopologyActivePorts(");
+        assert(recPos != std::string::npos);
+        const size_t recEnd = appSrc.find("\nbool AppState::HandlePhysicalTopologyMerge", recPos);
+        assert(recEnd != std::string::npos);
+        const std::string_view recBody = std::string_view(appSrc).substr(recPos, recEnd - recPos);
+        assert(recBody.find("CanExecuteOsSoftDisconnectForSwitch(") != std::string_view::npos);
+        assert(recBody.find("m_pendingDdcRelays[") != std::string_view::npos);
+        assert(recBody.find("shouldRollback") == std::string_view::npos);
+
+        // 1d. Incoming 0x12 checks ddcInputSupported & smart monitors -> replies "ddc_unsupported"
+        const size_t ddcReqPos = appSrc.find("void AppState::HandleIncomingDdcRelayRequest(");
+        assert(ddcReqPos != std::string::npos);
+        const size_t ddcReqEnd = appSrc.find("\nvoid AppState::HandleIncomingDdcRelayAck(", ddcReqPos);
+        assert(ddcReqEnd != std::string::npos);
+        const std::string_view ddcReqBody = std::string_view(appSrc).substr(ddcReqPos, ddcReqEnd - ddcReqPos);
+        assert(ddcReqBody.find("ddc_unsupported") != std::string_view::npos);
+        assert(ddcReqBody.find("ddcInputSupported") != std::string_view::npos);
+        assert(ddcReqBody.find("IsConfigurableSmartMonitor") != std::string_view::npos);
+
+        // 1e. Incoming 0x13 verifies topology revision match before deferred disconnect or rollback
+        const size_t ddcAckEnd = appSrc.find("\nvoid AppState::HandlePendingDdcRelayTimeout(", ddcReqEnd);
+        assert(ddcAckEnd != std::string::npos);
+        const std::string_view ddcAckBody = std::string_view(appSrc).substr(ddcReqEnd, ddcAckEnd - ddcReqEnd);
+        assert(ddcAckBody.find("m_physicalTopology.revision != ctx.revision") != std::string_view::npos);
+        assert(ddcAckBody.find("RollbackPendingDdcRelay") != std::string_view::npos);
+
+        // 1f. PeerMessageType 0x16 DisplayBrightnessStep & 0x17 DisplayBrightnessHud dispatched
+        assert(appSrc.find("case PeerProtocol::PeerMessageType::DisplayBrightnessStep:") != std::string::npos);
+        assert(appSrc.find("case PeerProtocol::PeerMessageType::DisplayBrightnessHud:") != std::string::npos);
+        assert(appSrc.find("HandleIncomingDisplayBrightnessStep") != std::string::npos);
+        assert(appSrc.find("HandleIncomingDisplayBrightnessHud") != std::string::npos);
+
+        // 1g. CursorScreen has NO fallback to selected/ActiveEntryShared and supports targetBuiltin
+        const size_t cursorCasePos = appSrc.find("case Hotkeys::ControlTargetMode::CursorScreen:");
+        assert(cursorCasePos != std::string::npos);
+        const size_t cursorCaseEnd = appSrc.find("\nAppState::RoutedTarget AppState::ResolveBrightnessTarget", cursorCasePos);
+        assert(cursorCaseEnd != std::string::npos);
+        const std::string_view cursorBody = std::string_view(appSrc).substr(cursorCasePos, cursorCaseEnd - cursorCasePos);
+        assert(cursorBody.find("result.entries.push_back(selected)") == std::string_view::npos);
+        assert(cursorBody.find("ActiveEntryShared()") == std::string_view::npos);
+        assert(cursorBody.find("result.targetBuiltin = true;") != std::string_view::npos);
+        assert(cursorBody.find("FindPeerSmartRelayForMonitor") != std::string_view::npos);
+
+        // 1h. HandleBrightnessKeyDown guards PooledRemoteFocus & handles targetBuiltin
+        const size_t brightDownPos = appSrc.find("void AppState::HandleBrightnessKeyDown(");
+        assert(brightDownPos != std::string::npos);
+        const size_t brightDownEnd = appSrc.find("\nvoid AppState::HandleBrightnessKeyUp(", brightDownPos);
+        assert(brightDownEnd != std::string::npos);
+        const std::string_view brightDownBody = std::string_view(appSrc).substr(brightDownPos, brightDownEnd - brightDownPos);
+        assert(brightDownBody.find("IsSoftKvmRemoteFocusActive()") != std::string_view::npos);
+        assert(brightDownBody.find("route.targetBuiltin") != std::string_view::npos);
+        assert(brightDownBody.find("SetBuiltinBrightness(") != std::string_view::npos);
+        assert(brightDownBody.find("PublishBuiltinBrightnessHud(") != std::string_view::npos);
+    }
+
+    // 2. SoftKvmEngine.cpp contracts
+    {
+        const std::string kvmSrc = ReadRepoFile("windows/SoftKvmEngine.cpp");
+        assert(!kvmSrc.empty());
+        const size_t firstMatch = kvmSrc.find("MatchRemoteBrightnessHotkey(");
+        assert(firstMatch != std::string::npos);
+        // Must appear in BOTH KeyboardHookProc AND ProcessRelayedHooks!
+        const size_t secondMatch = kvmSrc.find("MatchRemoteBrightnessHotkey(", firstMatch + 64u);
+        assert(secondMatch != std::string::npos);
+        assert(kvmSrc.find("onRemoteBrightnessKey") != std::string::npos);
+        assert(kvmSrc.find("Engine::SetBrightnessHotkeyMatcher(") != std::string::npos);
+    }
+
+    // 3. TrayHost.cpp contracts
+    {
+        const std::string traySrc = ReadRepoFile("windows/TrayHost.cpp");
+        assert(!traySrc.empty());
+
+        // 3a. TopoMonitorDto fills new fields
+        assert(traySrc.find("md.hardwareSwitchKind =") != std::string::npos);
+        assert(traySrc.find("md.needsSmartPairing =") != std::string::npos);
+        assert(traySrc.find("md.remoteLight =") != std::string::npos);
+
+        // 3b. IArrangementHost implements TopologyActivateEx & TopologyLight (never returning Protected on switch)
+        const size_t actExPos = traySrc.find("TopologyActivateResult TopologyActivateEx(");
+        assert(actExPos != std::string::npos);
+        const size_t topoLightPos = traySrc.find("bool TopologyLight(", actExPos);
+        assert(topoLightPos != std::string::npos);
+        const std::string_view actExBody = std::string_view(traySrc).substr(actExPos, topoLightPos - actExPos);
+        assert(actExBody.find("TopologyActivateResult::SwitchUnavailable") != std::string_view::npos);
+        assert(actExBody.find("TopologyActivateResult::Protected") == std::string_view::npos);
+        assert(traySrc.find("app.HandleTopologyLight(") != std::string::npos);
+
+        // 3c. UI slider SetBrightness & SetBuiltinBrightness trigger HUD publishing
+        assert(traySrc.find("app.SetBrightnessForSlot(") != std::string::npos);
+        assert(traySrc.find("app.PublishSliderBrightnessHud(") != std::string::npos);
+        assert(traySrc.find("app.PublishBuiltinBrightnessHud(") != std::string::npos);
+
+        // 3d. HandleHudFeedback passes optTargetRect and synchronously calls SendSnapshot() BEFORE Show(View::Hud) / Show(View::Notice)
+        const size_t hudFnPos = traySrc.find("void HandleHudFeedback()");
+        assert(hudFnPos != std::string::npos);
+        const size_t hudFnEnd = traySrc.find("\n        void HandleUserNotice(", hudFnPos);
+        assert(hudFnEnd != std::string::npos);
+        const std::string_view hudBody = std::string_view(traySrc).substr(hudFnPos, hudFnEnd - hudFnPos);
+        assert(hudBody.find("hudHasTargetRect") != std::string_view::npos);
+        assert(hudBody.find("optTargetRect") != std::string_view::npos);
+        const size_t syncSnapHud = hudBody.find("SendSnapshot()");
+        const size_t showHudPos = hudBody.find("Show(View::Hud)");
+        assert(syncSnapHud != std::string_view::npos && showHudPos != std::string_view::npos && syncSnapHud < showHudPos);
+        const size_t syncSnapNotice = hudBody.find("SendSnapshot()", showHudPos);
+        const size_t showNoticePos = hudBody.find("Show(View::Notice)", showHudPos);
+        assert(syncSnapNotice != std::string_view::npos && showNoticePos != std::string_view::npos && syncSnapNotice < showNoticePos);
+
+        // 3e. ApplyActiveHotkeys binds default F14/F15 & updates SoftKvm brightness matcher
+        const size_t hkPos = traySrc.find("void ApplyActiveHotkeys()");
+        assert(hkPos != std::string::npos);
+        const size_t hkEnd = traySrc.find("\n        void StartHotkeys()", hkPos);
+        assert(hkEnd != std::string::npos);
+        const std::string_view hkBody = std::string_view(traySrc).substr(hkPos, hkEnd - hkPos);
+        assert(hkBody.find("SoftKvm::kVkF14") != std::string_view::npos);
+        assert(hkBody.find("SoftKvm::kVkF15") != std::string_view::npos);
+        assert(hkBody.find("SetSoftKvmBrightnessHotkeyMatcher") != std::string_view::npos);
+    }
+}
+
 } // namespace
 
 int main()
@@ -596,6 +769,7 @@ int main()
     TestTopologySwitchCapabilitiesAndCommands();
     TestStandaloneVsPeerOnlineCanOffProtection();
     TestHostCppStaticSourceContract();
+    TestWindowsAppLayerStaticSourceContracts();
     std::printf("test_wave5_switch_hud: ALL PASSED\n");
     return 0;
 }
