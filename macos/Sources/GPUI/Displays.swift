@@ -145,6 +145,9 @@ import Combine
     state.onOpenControlCenterPage = { page in host.openCenterPage(page) }
     state.onDismissQuickPanel = { host.outside() }
     state.onRequestGracefulQuit = { send(6) }
+    state.onNotifyUser = { [weak self] kind, title, detail, page in
+      self?.notify(kind, title, detail, page: page)
+    }
     state.clipboardSync.onOpenFilesPanel = { host.openCenterPage(6) }
     state.peerLink.isSynergyPageVisibleProvider = {
       (host.openWindowRoles & (1 << 2)) != 0 && host.activeCenterPage == 4
@@ -466,18 +469,70 @@ import Combine
     case "light" where c.value <= 100 && (!row.off || smart?.online == true) && row.light >= 0:
       let v = max(1, Int(c.value))
       level = nil
-      targetScreen = id
-      if state.showMonitorVolumeOsd && !row.off { presentLevel(row.name, v, false, false, id) }
       readback[c.key] = nil
-      if row.builtin {
-        state.setBuiltinDisplayBrightness(v, for: id)
-      } else if let smart, smart.online {
-        smart.setBacklight(v)
-      } else if let ext {
-        ext.setBrightness(v)
+      let sysDisp = state.systemDisplays.first(where: { $0.id == id })
+      let topoMon = sysDisp.flatMap { state.resolvedMonitor(forLocalDisplay: $0) }
+      if let topoMon, topoMon.merged && !topoMon.activeOnLocal {
+        // 画面当前归属对端：若本机直连已配对在线智能屏则本机写 BLE 并向对端发 0x17（本机不弹 HUD），否则发 0x16 给对端执行
+        let peerKey = state.peerDisplayKey(for: topoMon) ?? ""
+        let groupId = topoMon.groupId ?? topoMon.stableKey
+        if let smart, smart.online {
+          smart.setBacklight(v)
+          state.schedulePeerTopologyBrightnessSync()
+          if state.peerLink.isConnected {
+            _ = state.peerLink.sendDisplayBrightnessHud(PeerDisplayBrightnessHud(
+              senderHostId: state.peerLink.localHostId,
+              targetDisplayKey: peerKey,
+              physicalGroupId: groupId,
+              monitorName: row.name,
+              percent: v
+            ))
+          }
+        } else if state.peerLink.isConnected && !peerKey.isEmpty {
+          _ = state.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+            senderHostId: state.peerLink.localHostId,
+            direction: 0,
+            isRepeat: false,
+            released: false,
+            targetDisplayKey: peerKey,
+            physicalGroupId: groupId,
+            targetPercent: v,
+            relayExecutionOnly: false
+          ))
+          publish(c.request, "ok")
+          return
+        } else {
+          publish(c.request, "denied")
+          return
+        }
       } else {
-        publish(c.request, "denied")
-        return
+        targetScreen = id
+        if state.showScreenHudOverlay && !row.off { presentLevel(row.name, v, false, false, id) }
+        if row.builtin {
+          state.setBuiltinDisplayBrightness(v, for: id)
+        } else if let smart, smart.online {
+          smart.setBacklight(v)
+          state.schedulePeerTopologyBrightnessSync()
+        } else if let topoMon, let relay = state.peerSmartRelayTarget(for: topoMon) {
+          _ = state.peerLink.sendDisplayBrightnessStep(PeerDisplayBrightnessStep(
+            senderHostId: state.peerLink.localHostId,
+            direction: 0,
+            isRepeat: false,
+            released: false,
+            targetDisplayKey: relay.peerDisplayKey,
+            physicalGroupId: relay.groupId,
+            targetPercent: v,
+            relayExecutionOnly: true
+          ))
+          publish(c.request, "ok")
+          return
+        } else if let ext {
+          ext.setBrightness(v)
+          state.schedulePeerTopologyBrightnessSync()
+        } else {
+          publish(c.request, "denied")
+          return
+        }
       }
       jobs[c.key] = Task { [weak self] in
         try? await Task.sleep(nanoseconds: row.builtin ? 120_000_000 : 750_000_000)
@@ -553,6 +608,10 @@ import Combine
               }
             }
           } else if let ext, let reading = await ext.gpuiRead(UInt8(c.value >> 16)), self.valid(c) {
+            let opcode = UInt8(c.value >> 16)
+            if opcode == DdcVcpCode.inputSource && ext.display.isActive && reading.raw != 0 {
+              self.state.persistAnchoredVcp60IfNeeded(for: ext.display, inputCode: reading.raw)
+            }
             let observed = (c.value & 0xff0000) | UInt32(reading.raw)
             self.inputReads[c.key] = (observed, ext.currentInputSpec.map(self.code) ?? 0)
             if observed == c.value {

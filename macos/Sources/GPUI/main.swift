@@ -199,6 +199,7 @@ final class GPUIHost: NSObject {
     if win.isKeyWindow || win.frame.insetBy(dx: 38, dy: 38).contains(NSEvent.mouseLocation) {
       later(0.5) { [weak self] in self?.retireNotice(token) }
     } else {
+      MainActor.assumeIsolated { hardware?.banner = nil }
       send(17)
     }
   }
@@ -640,18 +641,35 @@ final class GPUIHost: NSObject {
       later(4.8) { [weak self] in self?.retireNotice(token) }
     case 3:
       MainActor.assumeIsolated {
-        if let id = hardware?.targetScreen, let screen = NSScreen.screens.first(where: {
-          ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
-        }) {
+        let matchedScreen: NSScreen? = hardware?.targetScreen.flatMap { id in
+          NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+          }
+        }
+        let fallbackScreen = NSScreen.screens.first {
+          NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
+        } ?? NSScreen.main ?? NSScreen.screens.first
+        if let screen = matchedScreen ?? fallbackScreen {
           let frame = screen.visibleFrame
-          win.setFrameOrigin(NSPoint(x: frame.midX - win.frame.width / 2, y: frame.minY + 108 - win.frame.height / 2))
+          win.setFrameOrigin(NSPoint(
+            x: round(frame.midX - win.frame.width / 2),
+            y: round(frame.minY + 108 - win.frame.height / 2)
+          ))
         }
       }
       hud = win
       win.ignoresMouseEvents = true
       hudToken += 1
       let token = hudToken
-      later(1.55) { [weak self] in if self?.hudToken == token { send(8) } }
+      later(1.55) { [weak self] in
+        if self?.hudToken == token {
+          MainActor.assumeIsolated {
+            hardware?.level = nil
+            hardware?.targetScreen = nil
+          }
+          send(8)
+        }
+      }
     case 4:
       if index == 0 { firstRuler = win }
       win.ignoresMouseEvents = automatic
@@ -856,15 +874,27 @@ final class GPUIHost: NSObject {
       case 5:
         removePanelOutsideMonitor()
         updateOpenWindowRoles(0)
+        MainActor.assumeIsolated {
+          hardware?.level = nil
+          hardware?.targetScreen = nil
+          hardware?.banner = nil
+        }
       case 7:
         removePanelOutsideMonitor()
         updateOpenWindowRoles(openWindowRoles & ~(1 << 1))
       case 8:
         updateOpenWindowRoles(openWindowRoles & ~(1 << 3))
+        MainActor.assumeIsolated {
+          hardware?.level = nil
+          hardware?.targetScreen = nil
+        }
       case 9:
         updateOpenWindowRoles(openWindowRoles & ~(1 << 4))
       case 17:
         updateOpenWindowRoles(openWindowRoles & ~(1 << 16))
+        MainActor.assumeIsolated {
+          hardware?.banner = nil
+        }
       default:
         break
       }

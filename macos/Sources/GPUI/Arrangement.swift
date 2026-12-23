@@ -33,6 +33,9 @@ extension DisplaySession {
     let off: Bool
     let offline: Bool
     let activeOnLocal: Bool
+    let hardwareSwitchKind: String
+    let needsSmartPairing: Bool
+    let remoteLight: Int32
     let suspectGroup: UInt32
     let suspectHint: String
     let ports: [TopoPort]
@@ -146,6 +149,9 @@ extension DisplaySession {
         off: mon.off,
         offline: mon.offline,
         activeOnLocal: mon.activeOnLocal,
+        hardwareSwitchKind: mon.hardwareSwitchKind.rawValue,
+        needsSmartPairing: mon.needsSmartPairing,
+        remoteLight: mon.remoteLight,
         suspectGroup: mon.suspectGroup,
         suspectHint: mon.suspectHint,
         ports: ports
@@ -353,22 +359,39 @@ extension DisplaySession {
       ) ? "ok" : "layoutDenied"
 
     case "layout.topo.activate":
-      guard c.value == 1, let ref = topoPortRefById[c.key] else { return "layoutDenied" }
+      guard (c.value == 1 || c.value == 2), let ref = topoPortRefById[c.key] else {
+        return "layoutDenied"
+      }
+      let manualMarkOnly = (c.value == 2)
       switch p.activatePhysicalTopologyPort(
         monitorKey: ref.monitorKey,
         portId: ref.portId,
-        activeLocalPhysicalCount: activeLocalPhysicalCount
+        activeLocalPhysicalCount: activeLocalPhysicalCount,
+        manualMarkOnly: manualMarkOnly
       ) {
-      case .applied:
+      case .applied, .protected:
         return "ok"
-      case .protected:
+      case .switchUnavailable(let needsSmartPairing):
+        let detail = needsSmartPairing
+          ? "需先配对智能显示器（BLE / 无线 ADB）以启用硬件切源"
+          : "显示器未开启 DDC/CI，请在显示器 OSD 开启后重试"
         later(0) { [weak self] in
-          self?.notify(2, "无法切换输入源", "仅剩此活跃屏幕，无法关闭最后一块显示", page: 1)
+          self?.notify(2, "无法切换输入源", detail, page: 1)
         }
-        return "protected"
+        return "switchUnavailable"
       case .denied:
         return "layoutDenied"
       }
+
+    case "layout.topo.light":
+      guard c.value <= 100, let monKey = topoMonitorKeyById[c.key] else {
+        return "layoutDenied"
+      }
+      let resolved = p.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+      guard let mon = resolved.monitors.first(where: { $0.stableKey == monKey }) else {
+        return "layoutDenied"
+      }
+      return state.applyTopologySliderBrightness(monitor: mon, percent: Int(c.value)) ? "ok" : "denied"
 
     case "layout.topo.portLabel":
       guard let ref = topoPortRefById[c.key] else { return "layoutDenied" }
