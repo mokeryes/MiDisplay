@@ -411,24 +411,43 @@ fn dial_value(x: f32, y: f32) -> Option<u32> {
     let angle = x.atan2(-y).to_degrees();
     Some(((angle + 140.) / 2.8).clamp(0., 100.).round() as u32)
 }
+
+pub(crate) fn dial_center_click_toggles_mute(
+    pressed_center: bool,
+    dragged_ring: bool,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    pressed_center && !dragged_ring && dial_value(dx, dy).is_none()
+}
+
 impl Kit {
     pub fn knob(&self, v: u32, label: &str) -> Button {
+        let endpoint = self.m.endpoint;
         let center = Rc::new(Cell::new(Point::<Pixels>::default()));
+        let pressed_center = Rc::new(Cell::new(false));
+        let dragged_ring = Rc::new(Cell::new(false));
         let c = center.clone();
-        let move_to = move |p: Point<Pixels>, w: &Window| {
-            let d = (p - center.get()) / crate::layout::scale(w);
-            if let Some(level) = dial_value(d.x.into(), d.y.into()) {
-                dispatch(Action::Gain(level))
-            }
-        };
-        let down = move_to.clone();
+        let down_center = center.clone();
+        let down_pressed = pressed_center.clone();
+        let down_dragged = dragged_ring.clone();
+        let move_center = center.clone();
+        let move_pressed = pressed_center.clone();
+        let move_dragged = dragged_ring.clone();
+        let up_center = center.clone();
+        let up_pressed = pressed_center.clone();
+        let up_dragged = dragged_ring.clone();
+        let out_pressed = pressed_center;
+        let out_dragged = dragged_ring;
         let mut ticks = String::new();
-        let muted = self.m.cut(self.m.endpoint + 2);
+        let muted = self.m.cut(endpoint + 2);
         for i in 0..=70 {
             let a = i * 4 - 140;
             let (len, weight) = if i % 5 == 0 { (11, 2.2) } else { (6, 1.4) };
             let alpha = if !muted && i * 10 <= v as i32 * 7 {
                 1.
+            } else if muted {
+                0.14
             } else {
                 0.22
             };
@@ -437,8 +456,9 @@ impl Kit {
             );
         }
         let a = -140. + 2.8 * v as f32;
+        let needle_alpha = if muted { 0.28 } else { 1.0 };
         let path = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="174" height="174" viewBox="0 0 174 174" stroke="white" stroke-linecap="round">{ticks}<path transform="rotate({a} 87 87)" stroke-width="3" d="M87 29v8"/></svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="174" height="174" viewBox="0 0 174 174" stroke="white" stroke-linecap="round">{ticks}<path transform="rotate({a} 87 87)" opacity="{needle_alpha}" stroke-width="3" d="M87 29v8"/></svg>"#
         );
         row()
             .id("gain-dial")
@@ -465,12 +485,18 @@ impl Kit {
                     .child(art(10).absolute().inset_0().size_full().rounded_full())
                     .items_center()
                     .justify_center()
-                    .child(
-                        row()
-                            .gap(ui(2.))
-                            .items_baseline()
-                            .child(bold(v.to_string(), 32.))
-                            .child(bold("%", 16.)),
+                    .when_else(
+                        muted,
+                        |d| d.child(bold("静音", 22.).text_color(rgb(0x18191d)).opacity(0.68)),
+                        |d| {
+                            d.child(
+                                row()
+                                    .gap(ui(2.))
+                                    .items_baseline()
+                                    .child(bold(v.to_string(), 32.))
+                                    .child(bold("%", 16.)),
+                            )
+                        },
                     )
                     .child(
                         txt(label.to_owned(), 12.)
@@ -486,11 +512,38 @@ impl Kit {
                     .absolute()
                     .size_full(),
             )
-            .on_mouse_down(MouseButton::Left, move |e, w, _| down(e.position, w))
+            .on_mouse_down(MouseButton::Left, move |e, w, _| {
+                let d = (e.position - down_center.get()) / crate::layout::scale(w);
+                if let Some(level) = dial_value(d.x.into(), d.y.into()) {
+                    down_pressed.set(false);
+                    down_dragged.set(true);
+                    dispatch(Action::Gain(level));
+                } else {
+                    down_pressed.set(true);
+                    down_dragged.set(false);
+                }
+            })
             .on_mouse_move(move |e, w, _| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    move_to(e.position, w)
+                    let d = (e.position - move_center.get()) / crate::layout::scale(w);
+                    if let Some(level) = dial_value(d.x.into(), d.y.into()) {
+                        move_pressed.set(false);
+                        move_dragged.set(true);
+                        dispatch(Action::Gain(level));
+                    }
                 }
+            })
+            .on_mouse_up(MouseButton::Left, move |e, w, _| {
+                let was_center = up_pressed.replace(false);
+                let was_ring = up_dragged.replace(false);
+                let d = (e.position - up_center.get()) / crate::layout::scale(w);
+                if dial_center_click_toggles_mute(was_center, was_ring, d.x.into(), d.y.into()) {
+                    dispatch(Action::ToggleGain(endpoint + 2));
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, _| {
+                out_pressed.set(false);
+                out_dragged.set(false);
             })
             .on_scroll(move |e, _, cx| {
                 let delta = e.delta.pixel_delta(px(10.)).y;
@@ -507,6 +560,7 @@ impl Kit {
                 match e.keystroke.key.as_str() {
                     "up" | "right" => dispatch(Action::Gain(v + 1)),
                     "down" | "left" => dispatch(Action::Gain(v.saturating_sub(1))),
+                    "space" | "enter" => dispatch(Action::ToggleGain(endpoint + 2)),
                     _ => return,
                 }
                 cx.stop_propagation()
