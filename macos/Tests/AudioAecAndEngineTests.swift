@@ -42,6 +42,7 @@ private final class MockCatalogReader: SystemAudioCatalogReading, @unchecked Sen
     var lastWrittenVolume: (deviceId: AudioDeviceID, volumePercent: Int)?
     var lastWrittenMute: (deviceId: AudioDeviceID, muted: Bool)?
     var writeHistory: [String] = []
+    var liveInputStateOverride: (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool, supportsHardwareMute: Bool)?
 
     init(endpoints: [LocalAudioEndpointSnapshot]) {
         self._endpoints = endpoints
@@ -99,6 +100,33 @@ private final class MockCatalogReader: SystemAudioCatalogReading, @unchecked Sen
         lock.lock()
         lastWrittenMute = (deviceId, muted)
         writeHistory.append("mute(\(deviceId),\(muted))")
+        lock.unlock()
+        return true
+    }
+
+    func readInputEndpointVolumeAndMute(deviceId: AudioDeviceID) -> (volumePercent: Int, isMuted: Bool, supportsHardwareVolume: Bool, supportsHardwareMute: Bool) {
+        lock.lock()
+        let overrideState = liveInputStateOverride
+        lock.unlock()
+        if let overrideState {
+            return overrideState
+        }
+        if let ep = endpoints.first(where: { $0.deviceId == deviceId && $0.isInput }) {
+            return (ep.inputVolumePercent, ep.isInputMuted, ep.supportsHardwareInputVolume, ep.supportsHardwareInputMute)
+        }
+        return (100, false, false, false)
+    }
+
+    func writeHardwareInputVolume(deviceId: AudioDeviceID, volumePercent: Int) -> Bool {
+        lock.lock()
+        writeHistory.append("inVol(\(deviceId),\(volumePercent))")
+        lock.unlock()
+        return true
+    }
+
+    func writeHardwareInputMute(deviceId: AudioDeviceID, muted: Bool) -> Bool {
+        lock.lock()
+        writeHistory.append("inMute(\(deviceId),\(muted))")
         lock.unlock()
         return true
     }
@@ -1699,6 +1727,98 @@ func runAudioAecAndEngineTests() {
         try aaeExpectEqual(map64[0], 0)
         try aaeExpectEqual(map64[1], 1)
         try aaeExpect(map64.dropFirst(2).allSatisfy { $0 == -1 }, "64ch ch2..ch63 must all be -1")
+    }
+
+    check("RC-3A: testOneWayHardwareInputUnmuteAndEchoGuardNeverSwallowsObservedMute") {
+        // 1. SelfWriteEchoGuard：写音量令牌 (targetMuted == nil) 绝不吞掉真实的 observedMuted == true 硬件静音告警
+        let guardObj = SelfWriteEchoGuard(windowMs: 250, tolerancePercent: 2)
+        guardObj.recordSelfWrite(deviceUid: "bt-mic", targetVolumePercent: 50, targetMuted: nil, nowMs: 1_000)
+        try aaeExpect(
+            guardObj.shouldSuppressNotification(deviceUid: "bt-mic", observedVolumePercent: 50, observedMuted: false, nowMs: 1_050),
+            "Matching volume with observedMuted=false must still be suppressed"
+        )
+        try aaeExpect(
+            guardObj.shouldSuppressNotification(deviceUid: "bt-mic", observedVolumePercent: 50, observedMuted: nil, nowMs: 1_050),
+            "Matching volume with observedMuted=nil must still be suppressed"
+        )
+        try aaeExpect(
+            !guardObj.shouldSuppressNotification(deviceUid: "bt-mic", observedVolumePercent: 50, observedMuted: true, nowMs: 1_050),
+            "Volume-only token (targetMuted==nil) MUST NEVER swallow observedMuted==true!"
+        )
+
+        // 2. AirPods 模型（supportsHardwareInputVolume == false, supportsHardwareInputMute == true, isInputMuted == true）
+        let airpodsMic = LocalAudioEndpointSnapshot(
+            deviceId: 77,
+            deviceUid: "AA-BB-CC-DD-EE-FF:input",
+            name: "AirPods Pro",
+            isInput: true,
+            isOutput: false,
+            transport: .bluetooth,
+            inputChannelCount: 1,
+            outputChannelCount: 0,
+            channelCount: 1,
+            supportsHardwareInputVolume: false,
+            supportsHardwareInputMute: true,
+            inputVolumePercent: 100,
+            isInputMuted: true
+        )
+        let mockCatalog = MockCatalogReader(endpoints: [airpodsMic])
+        let monitor = SystemAudioOutputMonitor(
+            reader: MockDefaultOutputReader(),
+            catalogReader: mockCatalog,
+            echoGuard: SelfWriteEchoGuard(),
+            attachCoreAudioCatalogListeners: false
+        )
+
+        // 单向解静音必须写入 inMute(77,false)，且绝不误写 inVol，同步清除缓存 isInputMuted=false
+        try aaeExpect(
+            monitor.setHardwareInputMute(deviceUid: airpodsMic.deviceUid, muted: false, restoreVolumePercent: 80, nowMs: 5_000),
+            "AirPods one-way hardware input unmute must succeed"
+        )
+        try aaeExpectEqual(mockCatalog.recordedWriteHistory(), ["inMute(77,false)"], "AirPods without input volume must only write hardware input mute=false")
+        try aaeExpectEqual(monitor.cachedAllEndpoints.first(where: { $0.deviceUid == airpodsMic.deviceUid })?.isInputMuted, false)
+
+        // 蓝牙 650ms 窗内自身解静音回声 (muted=false) 被抑制，但若 coreaudiod 立即把静音翻回 true 必须放行自愈
+        try aaeExpect(
+            !monitor.handleObservedHardwareInputVolumeChange(deviceUid: airpodsMic.deviceUid, observedVolumePercent: 100, observedMuted: false, nowMs: 5_400),
+            "Self unmute echo within 650ms BT window must be suppressed"
+        )
+        try aaeExpect(
+            monitor.handleObservedHardwareInputVolumeChange(deviceUid: airpodsMic.deviceUid, observedVolumePercent: 100, observedMuted: true, nowMs: 5_400),
+            "Observed hardware muted=true must NEVER be swallowed by unmute echo token"
+        )
+
+        // 3. 缓存未命中 + 缓存 supportsHardwareInputMute=false 实时重读回退：仍能单向清除硬件静音位
+        let hotReconnectCatalog = MockCatalogReader(endpoints: [])
+        let hotMonitor = SystemAudioOutputMonitor(
+            reader: MockDefaultOutputReader(),
+            catalogReader: hotReconnectCatalog,
+            echoGuard: SelfWriteEchoGuard(),
+            attachCoreAudioCatalogListeners: false
+        )
+        // 热重连后底层目录已有 AirPods，即使其快照 supportsHardwareInputMute=false，实时探测发现 isMuted=true 亦会触发单向解静音
+        let staleFlagAirPods = LocalAudioEndpointSnapshot(
+            deviceId: 88,
+            deviceUid: "11-22-33-44-55-66:input",
+            name: "AirPods 4",
+            isInput: true,
+            isOutput: false,
+            transport: .bluetooth,
+            inputChannelCount: 1,
+            outputChannelCount: 0,
+            channelCount: 1,
+            supportsHardwareInputVolume: false,
+            supportsHardwareInputMute: false,
+            inputVolumePercent: 100,
+            isInputMuted: true
+        )
+        hotReconnectCatalog.endpoints = [staleFlagAirPods]
+        hotReconnectCatalog.liveInputStateOverride = (100, true, false, true)
+        try aaeExpect(
+            hotMonitor.setHardwareInputMute(deviceUid: staleFlagAirPods.deviceUid, muted: false, restoreVolumePercent: 75, nowMs: 8_000),
+            "Cache-miss + live probe fallback must clear AirPods hardware input mute"
+        )
+        try aaeExpectEqual(hotReconnectCatalog.recordedWriteHistory(), ["inMute(88,false)"])
     }
 
     if failed > 0 {

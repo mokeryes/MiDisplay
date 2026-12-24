@@ -39,6 +39,10 @@ pub const MDC1_FRAME_LEN: usize = MDC1_FRAME_SIZE;
 /// Extra margin added to the local hardware latency when no sync group is active (Solo),
 /// covering macOS ProcessTap 5-10.67 ms aggregate callback + 5 ms pump thread + 512-frame output quantum.
 pub const SOLO_LOCAL_MARGIN_US: u32 = 26_000;
+/// Extra local loopback -> WASAPI shared-mode render safety margin on Windows (`48 ms`),
+/// covering 20-21.33 ms WASAPI render buffer (`padding + toRender`) + 10-10.67 ms loopback
+/// quantum + ~10 ms Level-3 virtual bus transfer + 2 ms pump poll + 4 ms scheduler jitter.
+pub const WINDOWS_WASAPI_LOCAL_MARGIN_US: u32 = 48_000;
 /// Maximum ring chunks drained per `pump_local_capture` call.
 const PUMP_MAX_CHUNKS: usize = 64;
 /// Maximum pump chunk frames popped per iteration.
@@ -357,16 +361,34 @@ fn active_stereo_capture_hw_us(inner: &RuntimeInner) -> u32 {
 }
 
 #[inline]
-fn local_pipeline_margin_us(capture_hw_us: u32, algo_delay_us: u32, is_wifi: bool) -> u32 {
+fn is_windows_os_tag(os_tag: &str) -> bool {
+    let trimmed = os_tag.trim();
+    trimmed.eq_ignore_ascii_case("windows")
+        || trimmed.eq_ignore_ascii_case("win")
+        || trimmed.eq_ignore_ascii_case("win32")
+}
+
+#[inline]
+fn local_pipeline_margin_us(
+    capture_hw_us: u32,
+    algo_delay_us: u32,
+    is_wifi: bool,
+    is_windows: bool,
+) -> u32 {
     let safety_margin = if is_wifi {
         MARGIN_WIFI_US
     } else {
         MARGIN_WIRED_US
     };
+    let base_margin = if is_windows {
+        WINDOWS_WASAPI_LOCAL_MARGIN_US
+    } else {
+        SOLO_LOCAL_MARGIN_US
+    };
     capture_hw_us
         .saturating_add(algo_delay_us)
         .saturating_add(safety_margin)
-        .max(SOLO_LOCAL_MARGIN_US.saturating_add(algo_delay_us))
+        .max(base_margin.saturating_add(algo_delay_us))
 }
 
 impl CoreRuntime {
@@ -774,7 +796,10 @@ impl CoreRuntime {
     /// Returns `true` if the snapshot fields changed.
     pub(crate) fn refresh_audio_snapshot_fields(inner: &mut RuntimeInner) -> bool {
         let mut worst = 0i32;
-        let mut any_group = false;
+        let mut any_group = matches!(
+            inner.audio.fsm.mode(),
+            SyncPlayoutMode::SyncGroupTransitioning | SyncPlayoutMode::SyncPlayoutLocked
+        );
         for ep in inner.endpoints.values().filter(|e| e.active && !e.is_input) {
             let e = ep.atomics.sync_error_us.load(Ordering::Relaxed);
             if e.unsigned_abs() > worst.unsigned_abs() {
@@ -795,9 +820,12 @@ impl CoreRuntime {
     /// Recomputes `D_group` / FSM mode and stores them into every active output endpoint's atomics.
     pub(crate) fn update_group_delay_locked(&self, inner: &mut RuntimeInner, now_us: i64) {
         let cfg = inner.audio.sync_cfg;
+        let is_windows = is_windows_os_tag(&inner.state.os_tag);
         let algo_delay_us = inner.audio.active_tx_algo_delay_us();
         let capture_hw_us = active_stereo_capture_hw_us(inner);
         let capture_latency_us = capture_hw_us.saturating_add(algo_delay_us);
+        let local_margin_us =
+            local_pipeline_margin_us(capture_hw_us, algo_delay_us, cfg.is_wifi, is_windows);
         let mut budgets: Vec<SyncEndpointBudget> = Vec::with_capacity(RT_SOURCE_SLOTS + 8);
         let mut first_local = true;
         let mut max_phase_err: u32 = 0;
@@ -881,6 +909,20 @@ impl CoreRuntime {
                 remote_count += 1;
             }
         }
+        // Align local endpoint (and local-only placeholder) capture budgets with `local_margin_us`
+        // minus the margin that `GroupDelayController::compute_raw_target` adds, so `raw_target`
+        // matches `floor_us` and the 5 s shrink timer never triggers sawtooth jitter.
+        let fsm_margin_us = if remote_count > 0 && cfg.is_wifi {
+            MARGIN_WIFI_US
+        } else {
+            MARGIN_WIRED_US
+        };
+        let local_capture_budget_us = local_margin_us.saturating_sub(fsm_margin_us);
+        for b in &mut budgets {
+            if b.is_local || !has_remote_budget {
+                b.capture_latency_us = local_capture_budget_us;
+            }
+        }
         let clock_sync = (self.clock_reader.snapshot().flags & ClockSnapshot::SYNCHRONIZED) != 0;
         let mut out = inner.audio.fsm.update(
             &budgets,
@@ -890,9 +932,8 @@ impl CoreRuntime {
             now_us,
         );
         if out.group_delay_us > 0 && has_active_local_out {
-            let local_margin = local_pipeline_margin_us(capture_hw_us, algo_delay_us, cfg.is_wifi);
             let floor_us = max_active_local_hw_us
-                .saturating_add(local_margin)
+                .saturating_add(local_margin_us)
                 .min(MAX_SYNC_GROUP_DELAY_US);
             out.group_delay_us = inner.audio.fsm.enforce_group_delay_floor_us(floor_us);
         }
@@ -1107,13 +1148,20 @@ impl CoreRuntime {
         }
         let clk_low8 = (clk.epoch_id & 0xFF) as u8;
         // Solo: floor the local acoustic target to `max_hw + max(capture_hw + algo + margin,
-        // SOLO_LOCAL_MARGIN_US + algo)` (capped at 350 ms).
+        // base_margin + algo)` (capped at 350 ms), where `base_margin` is
+        // `WINDOWS_WASAPI_LOCAL_MARGIN_US` (48 ms) on Windows and `SOLO_LOCAL_MARGIN_US` (26 ms)
+        // on macOS/other platforms.
         // SyncGroup: `update_group_delay_locked` already enforced `D_local_floor` on `d_group`, so
         // the local loopback slot and outgoing remote MDA2 packets share the exact same `d_group`.
         let capture_hw_us = active_stereo_capture_hw_us(&guard);
         let algo_delay_us = guard.audio.active_tx_algo_delay_us();
-        let local_margin_us =
-            local_pipeline_margin_us(capture_hw_us, algo_delay_us, guard.audio.sync_cfg.is_wifi);
+        let is_windows = is_windows_os_tag(&guard.state.os_tag);
+        let local_margin_us = local_pipeline_margin_us(
+            capture_hw_us,
+            algo_delay_us,
+            guard.audio.sync_cfg.is_wifi,
+            is_windows,
+        );
         let d_local = match max_local_hw_us {
             Some(max_hw) if d_group == 0 => max_hw
                 .saturating_add(local_margin_us)
@@ -1746,5 +1794,62 @@ impl CoreRuntime {
         inner.audio.calib.active = false;
         inner.audio.calib.result = Some(res);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_windows_os_tag_matches_case_insensitively() {
+        for tag in ["windows", "Windows", "WINDOWS", "win", "Win", "win32", "WIN32", " windows "] {
+            assert!(is_windows_os_tag(tag), "expected `{tag}` to match Windows");
+        }
+        for tag in ["macos", "linux", "ohos", "darwin", "", "win64", "windows11"] {
+            assert!(
+                !is_windows_os_tag(tag),
+                "expected `{tag}` not to match Windows"
+            );
+        }
+    }
+
+    #[test]
+    fn local_pipeline_margin_respects_platform_base_and_algo_delay() {
+        assert_eq!(SOLO_LOCAL_MARGIN_US, 26_000);
+        assert_eq!(WINDOWS_WASAPI_LOCAL_MARGIN_US, 48_000);
+
+        // macOS / non-Windows baseline remains 26 ms (+ algo delay).
+        assert_eq!(local_pipeline_margin_us(5_000, 0, false, false), 26_000);
+        assert_eq!(
+            local_pipeline_margin_us(5_000, OPUS_ALGO_DELAY_US, false, false),
+            26_000 + OPUS_ALGO_DELAY_US
+        );
+        // High capture hardware latency exceeds 26 ms floor.
+        assert_eq!(
+            local_pipeline_margin_us(32_000, 0, false, false),
+            32_000 + MARGIN_WIRED_US
+        );
+        assert_eq!(
+            local_pipeline_margin_us(32_000, 0, true, false),
+            32_000 + MARGIN_WIFI_US
+        );
+
+        // Windows WASAPI baseline is 48 ms (+ algo delay).
+        assert_eq!(local_pipeline_margin_us(5_000, 0, false, true), 48_000);
+        assert_eq!(local_pipeline_margin_us(10_000, 0, true, true), 48_000);
+        assert_eq!(
+            local_pipeline_margin_us(5_000, OPUS_ALGO_DELAY_US, false, true),
+            48_000 + OPUS_ALGO_DELAY_US
+        );
+        // Capture hardware latency exceeding 48 ms - margin lifts above 48 ms cleanly.
+        assert_eq!(
+            local_pipeline_margin_us(50_000, 0, false, true),
+            50_000 + MARGIN_WIRED_US
+        );
+        assert_eq!(
+            local_pipeline_margin_us(50_000, 0, true, true),
+            50_000 + MARGIN_WIFI_US
+        );
     }
 }

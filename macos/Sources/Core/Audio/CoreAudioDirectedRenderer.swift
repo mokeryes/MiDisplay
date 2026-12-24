@@ -1773,11 +1773,12 @@ private func micCaptureInputCallback(
 /// macOS `BTAudio` 对支持自动切换（TiPi）的 AirPods 首次 Input-Only `StartIO` 时，若尚未完成所有权接管（`owned == 0`），
 /// `HFPInputShimDevice::StartIO` 会提前返回（`StartIO without owning airpod, return`）而不建 eSCO、不分配共享内存、不递增 `activeIO`，
 /// 导致即使 15ms 后所有权切换为 `1`，当前 AUHAL 仍永远读出 IEEE-754 精确全零（`0.0`），且无法在外部录音软件停止后保活 eSCO。
-/// 当蓝牙输入设备未闭麦且连续出现精确全零原始帧达到退避阈值（默认 60 / 150 / 300 帧 ≈ 0.6s / 1.5s / 3.0s）时，
+/// 当蓝牙输入设备未闭麦且连续出现精确全零原始帧达到退避阈值（默认 150 / 250 / 400 帧 ≈ 1.5s / 2.5s / 4.0s，
+/// 彻底避开 macOS `bluetoothd` 500–1000ms Sniff 模式退出 + TiPi 所有权移交 + eSCO 建链窗口）时，
 /// 触发一次干净的 AUHAL Stop → 80ms → Start 重拉，在 `owned == 1` 下正式建立 eSCO 并持有 `activeIO` 引用；
 /// 一旦收到任意非零原始样本立即清零计数与重试预算（上限 3 次，杜绝无限循环）。
 public struct BluetoothHfpZeroStallDetector: Equatable, Sendable {
-    public static let defaultThresholdFrames: [Int] = [60, 150, 300]
+    public static let defaultThresholdFrames: [Int] = [150, 250, 400]
 
     public let thresholdFrames: [Int]
     public private(set) var consecutiveExactZeroFrames: Int = 0
@@ -2180,6 +2181,105 @@ public final class CoreAudioMicCaptureEngine {
         return true
     }
 
+    /// 启动 AUHAL 采集前单向清除 `kAudioDevicePropertyMute (ScopeInput)` 上的非零静音位（遵守 I-4：绝不写 1），
+    /// 并读回输入音量与静音位文本供诊断日志输出。
+    static func ensureHardwareInputUnmutedAndReadState(
+        deviceId: AudioDeviceID
+    ) -> (inVolText: String, inMutedText: String, clearedMute: Bool) {
+        guard deviceId != AudioDeviceID(kAudioObjectUnknown) else {
+            return ("n/a", "n/a", false)
+        }
+        let scope = kAudioDevicePropertyScopeInput
+        let elements: [AudioObjectPropertyElement] = [kAudioObjectPropertyElementMain, 1, 2]
+        var clearedMute = false
+
+        for element in elements {
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: scope,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceId, &muteAddr) else { continue }
+            var muteVal: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(deviceId, &muteAddr, 0, nil, &size, &muteVal) == noErr,
+                  muteVal != 0 else {
+                continue
+            }
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(deviceId, &muteAddr, &settable) == noErr,
+               settable.boolValue {
+                var zero: UInt32 = 0
+                if AudioObjectSetPropertyData(deviceId, &muteAddr, 0, nil, size, &zero) == noErr {
+                    clearedMute = true
+                }
+            }
+        }
+
+        return readHardwareInputStateForDiagnostics(deviceId: deviceId, clearedMute: clearedMute)
+    }
+
+    static func readHardwareInputStateForDiagnostics(
+        deviceId: AudioDeviceID,
+        clearedMute: Bool = false
+    ) -> (inVolText: String, inMutedText: String, clearedMute: Bool) {
+        guard deviceId != AudioDeviceID(kAudioObjectUnknown) else {
+            return ("n/a", "n/a", clearedMute)
+        }
+        let scope = kAudioDevicePropertyScopeInput
+        let elements: [AudioObjectPropertyElement] = [kAudioObjectPropertyElementMain, 1, 2]
+
+        var volScalar: Float32? = nil
+        var virtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceId, &virtAddr) {
+            var v: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(deviceId, &virtAddr, 0, nil, &size, &v) == noErr {
+                volScalar = v
+            }
+        }
+        if volScalar == nil {
+            for element in elements {
+                var scalarAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope: scope,
+                    mElement: element
+                )
+                guard AudioObjectHasProperty(deviceId, &scalarAddr) else { continue }
+                var v: Float32 = 0
+                var size = UInt32(MemoryLayout<Float32>.size)
+                if AudioObjectGetPropertyData(deviceId, &scalarAddr, 0, nil, &size, &v) == noErr {
+                    volScalar = v
+                    break
+                }
+            }
+        }
+
+        var observedMute: UInt32? = nil
+        for element in elements {
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: scope,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceId, &muteAddr) else { continue }
+            var m: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(deviceId, &muteAddr, 0, nil, &size, &m) == noErr {
+                observedMute = m
+                if m != 0 { break }
+            }
+        }
+
+        let inVolText = volScalar.map { String(format: "%.2f", max(0.0, min(1.0, $0))) } ?? "n/a"
+        let inMutedText = observedMute.map { $0 != 0 ? "1" : "0" } ?? "n/a"
+        return (inVolText, inMutedText, clearedMute)
+    }
+
     // MARK: Private AUHAL Input Setup & High-Priority DSP Consumer Thread
 
     private func startLocked(
@@ -2246,7 +2346,7 @@ public final class CoreAudioMicCaptureEngine {
                 throw CoreAudioDirectedRendererError.failedToConfigureAudioUnit("EnableIO(Output/0)", outStatus)
             }
 
-            // Bind selected physical input AudioDeviceID (never touch hardware mute/ADC gain)
+            // Bind selected physical input AudioDeviceID (never write hardware mute=1 / ADC gain; one-way unmute only)
             var targetDevice = deviceId
             let devStatus = AudioUnitSetProperty(
                 unit,
@@ -2259,6 +2359,8 @@ public final class CoreAudioMicCaptureEngine {
             guard devStatus == noErr else {
                 throw CoreAudioDirectedRendererError.failedToConfigureAudioUnit("CurrentDevice", devStatus)
             }
+
+            let hwState = Self.ensureHardwareInputUnmutedAndReadState(deviceId: deviceId)
 
             var maxFrames = UInt32(Self.maxFramesPerSlice)
             _ = AudioUnitSetProperty(
@@ -2397,8 +2499,9 @@ public final class CoreAudioMicCaptureEngine {
             stateLock.unlock()
 
             let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
+            let hwUnmutedTag = hwState.clearedMute ? " hwUnmuted=1" : ""
             AudioDiagnosticsLog.info(
-                "micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) hwRate=\(Int(hwRate.rounded())) capRate=\(Int(chosenRate.rounded())) ch=\(chosenCh) bt=\(isBluetoothInput ? 1 : 0) elapsed=\(ms)ms"
+                "micCapture start ok deviceID=\(deviceId) uid=\(resolvedUid) hwRate=\(Int(hwRate.rounded())) capRate=\(Int(chosenRate.rounded())) ch=\(chosenCh) bt=\(isBluetoothInput ? 1 : 0) inVol=\(hwState.inVolText) inMuted=\(hwState.inMutedText)\(hwUnmutedTag) elapsed=\(ms)ms"
             )
         } catch {
             ioContextPtr.pointee.active = 0
@@ -2560,8 +2663,9 @@ public final class CoreAudioMicCaptureEngine {
                                       self.activeDeviceId == deviceId else {
                                     return
                                 }
+                                let diag = Self.readHardwareInputStateForDiagnostics(deviceId: deviceId)
                                 AudioDiagnosticsLog.info(
-                                    "micCapture bluetooth HFP exact-zero stall -> re-arming eSCO (attempt=\(attempt)/\(maxAttempts)) deviceID=\(deviceId) uid=\(deviceUid)"
+                                    "micCapture bluetooth HFP exact-zero stall -> re-arming eSCO (attempt=\(attempt)/\(maxAttempts)) deviceID=\(deviceId) uid=\(deviceUid) inVol=\(diag.inVolText) inMuted=\(diag.inMutedText)"
                                 )
                                 self.stopLocked()
                                 usleep(80_000)

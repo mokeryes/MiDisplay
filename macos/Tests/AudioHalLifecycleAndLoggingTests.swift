@@ -671,8 +671,9 @@ func runAudioHalLifecycleAndLoggingTests() {
     testHdmiDpProactivePacked16BitPhysicalFormatNegotiation()
     testStereoLinearResamplerZeroAllocAccuracy()
     testDefaultInputTakeoverWalAndBluetoothTransitionGuard()
+    testOneWayHardwareInputUnmuteAndEchoGuardNeverSwallowsObservedMute()
 
-    print("✅ 全部 23 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    print("✅ 全部 24 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1665,7 +1666,11 @@ private func testBluetoothHfpMicFormatPriorityAndLinearResampling() {
 }
 
 private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
-    var detector = BluetoothHfpZeroStallDetector(thresholdFrames: [60, 150, 300])
+    halAssert(
+        BluetoothHfpZeroStallDetector.defaultThresholdFrames == [150, 250, 400],
+        "defaultThresholdFrames must be [150, 250, 400] (1.5s / 2.5s / 4.0s)"
+    )
+    var detector = BluetoothHfpZeroStallDetector()
 
     // 1. Muted user mic must NEVER trigger re-arm even on sustained exact zeros
     for _ in 0..<500 {
@@ -1673,23 +1678,24 @@ private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
     }
     halAssert(detector.attemptsUsed == 0 && detector.consecutiveExactZeroFrames == 0, "Muted frames must keep detector clean")
 
-    // 2. Unmuted AirPods stuck on virtual hnet (exact 0.0) triggers Attempt #1 at frame 60 (600ms)
-    for _ in 0..<59 {
-        halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must wait full 60 frames before attempt 1")
+    // 2. Unmuted AirPods during bluetoothd Sniff-exit / eSCO setup (60..149 frames = 600ms..1.49s) must NEVER falsely trigger re-arm;
+    //    Attempt #1 triggers strictly at frame 150 (1.5s).
+    for f in 1..<150 {
+        halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must wait full 150 frames before attempt 1 (failed at frame \(f))")
     }
-    halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Attempt #1 must trigger at frame 60")
+    halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Attempt #1 must trigger at frame 150")
     halAssert(detector.attemptsUsed == 1, "attemptsUsed must be 1")
 
-    // 3. Reconstructed detector preserving attempt=1 triggers Attempt #2 at 150 frames, Attempt #3 at 300 frames, then stops
-    var resumed = BluetoothHfpZeroStallDetector(thresholdFrames: [60, 150, 300], initialAttemptsUsed: 1)
-    for _ in 0..<149 {
-        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 2 threshold is 150 frames")
+    // 3. Reconstructed detector preserving attempt=1 triggers Attempt #2 at 250 frames, Attempt #3 at 400 frames, then stops
+    var resumed = BluetoothHfpZeroStallDetector(initialAttemptsUsed: 1)
+    for _ in 0..<249 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 2 threshold is 250 frames")
     }
-    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 2, "Attempt #2 must trigger at frame 150")
-    for _ in 0..<299 {
-        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 3 threshold is 300 frames")
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 2, "Attempt #2 must trigger at frame 250")
+    for _ in 0..<399 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 3 threshold is 400 frames")
     }
-    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 3, "Attempt #3 must trigger at frame 300")
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 3, "Attempt #3 must trigger at frame 400")
     for _ in 0..<1000 {
         halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must stop retrying after max 3 attempts")
     }
@@ -1697,12 +1703,12 @@ private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
     // 4. Any non-zero live HFP sample resets both zero counter and retry budget (handles later eSCO drop recovery)
     halAssert(resumed.observeRawFrame(maxAbsRaw: 1e-4, isGloballyMuted: false) == nil, "Non-zero frame must not trigger")
     halAssert(resumed.attemptsUsed == 0 && resumed.consecutiveExactZeroFrames == 0, "Live audio must reset retry budget to 0")
-    for _ in 0..<59 {
-        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Fresh cycle waits 60 frames")
+    for _ in 0..<149 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Fresh cycle waits 150 frames")
     }
     halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Fresh eSCO drop must recover at attempt #1")
 
-    print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、60/150/300 退避上限 3 次、有声自动重置）")
+    print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、150/250/400 退避上限 3 次、60~149 帧零误杀、有声自动重置）")
 }
 
 private func testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice() {
@@ -2401,4 +2407,72 @@ private func testDefaultInputTakeoverWalAndBluetoothTransitionGuard() {
     }
 
     print("  ✓ [M5-AudioMicSync] 远端麦接管/WAL 崩溃恢复/stop 还原 与 蓝牙 3.0s 切换保护窗单测通过")
+}
+
+private func testOneWayHardwareInputUnmuteAndEchoGuardNeverSwallowsObservedMute() {
+    let airpods = LocalAudioEndpointSnapshot(
+        deviceId: 701,
+        deviceUid: "BT-AirPods-HFP:input",
+        name: "AirPods Pro",
+        isInput: true,
+        isOutput: false,
+        transport: .bluetooth,
+        inputChannelCount: 1,
+        outputChannelCount: 0,
+        channelCount: 1,
+        supportsHardwareInputVolume: false,
+        supportsHardwareInputMute: true,
+        inputVolumePercent: 100,
+        isInputMuted: true
+    )
+    let reader = MockInputHardwareCatalogReader(endpoints: [airpods], allowNativeInputMute: true)
+    let monitor = SystemAudioOutputMonitor(
+        reader: MockOutputReaderForCache(defaultInfo: nil),
+        catalogReader: reader,
+        attachCoreAudioCatalogListeners: false
+    )
+
+    let reportedEvents = LockedBox<[(String, Int, Bool)]>([])
+    monitor.onExternalHardwareInputVolumeChange = { uid, vol, muted in
+        reportedEvents.withLock { $0.append((uid, vol, muted)) }
+    }
+
+    // 1. AirPods one-way unmute writes writeHardwareInputMute(701, false) without touching writeHardwareInputVolume
+    halAssert(
+        monitor.setHardwareInputMute(deviceUid: airpods.deviceUid, muted: false, restoreVolumePercent: 85, nowMs: 1_000),
+        "One-way hardware input unmute on AirPods must succeed"
+    )
+    halAssert(
+        reader.writtenInputMutes.count == 1 && reader.writtenInputMutes[0].0 == 701 && reader.writtenInputMutes[0].1 == false,
+        "Expected exactly one writeHardwareInputMute(701, false)"
+    )
+    halAssert(reader.writtenInputVolumes.isEmpty, "AirPods without input volume must not write hardware input volume")
+    halAssert(
+        monitor.cachedAllEndpoints.first(where: { $0.deviceUid == airpods.deviceUid })?.isInputMuted == false,
+        "Cached endpoint isInputMuted must be updated to false after one-way unmute"
+    )
+
+    // 2. SelfWriteEchoGuard volume-only token (targetMuted == nil) must NEVER swallow observedMuted == true
+    let echoGuard = SelfWriteEchoGuard(windowMs: 250, tolerancePercent: 2)
+    echoGuard.recordSelfWrite(deviceUid: airpods.deviceUid, targetVolumePercent: 50, targetMuted: nil, nowMs: 2_000)
+    halAssert(
+        !echoGuard.shouldSuppressNotification(deviceUid: airpods.deviceUid, observedVolumePercent: 50, observedMuted: true, nowMs: 2_040),
+        "Volume-only self-write token must NEVER swallow observedMuted == true"
+    )
+    halAssert(
+        echoGuard.shouldSuppressNotification(deviceUid: airpods.deviceUid, observedVolumePercent: 50, observedMuted: false, nowMs: 2_040),
+        "Volume-only self-write token must still suppress observedMuted == false within window"
+    )
+
+    // 3. Hardware input mute=true notification during unmute echo window must propagate for self-healing
+    let propagated = monitor.handleObservedHardwareInputVolumeChange(
+        deviceUid: airpods.deviceUid,
+        observedVolumePercent: 100,
+        observedMuted: true,
+        nowMs: 1_200
+    )
+    halAssert(propagated, "Observed hardware mute=true must propagate to coordinator self-heal")
+    halAssert(reportedEvents.withLock { $0.count == 1 && $0[0].2 == true }, "Expected muted=true callback")
+
+    print("  ✓ [RC-3A] AirPods 单向硬件输入解静音、缓存同步与 EchoGuard 绝不吞没 observedMuted=true 单测通过")
 }

@@ -453,6 +453,9 @@ public final class SelfWriteEchoGuard: @unchecked Sendable {
         if let expectedMute = token.targetMuted, let observedMuted, expectedMute != observedMuted {
             return false
         }
+        if token.targetMuted == nil, observedMuted == true {
+            return false
+        }
 
         let clampedObserved = max(0, min(100, observedVolumePercent))
         if let expectedVol = token.targetVolumePercent {
@@ -1643,7 +1646,48 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 主动写入指定输入设备的硬件音量，并预先注册独立 `inputEchoGuard` 250ms 回声抑制令牌。
+    private func updateCachedInputVolumeAndMute(
+        deviceUid: String,
+        inputVolumePercent: Int?,
+        isInputMuted: Bool?
+    ) {
+        lock.lock()
+        if let idx = _allEndpoints.firstIndex(where: { $0.deviceUid == deviceUid && $0.isInput }) {
+            let old = _allEndpoints[idx]
+            _allEndpoints[idx] = LocalAudioEndpointSnapshot(
+                deviceId: old.deviceId,
+                deviceUid: old.deviceUid,
+                name: old.name,
+                isInput: old.isInput,
+                isOutput: old.isOutput,
+                transport: old.transport,
+                dataSourceCode: old.dataSourceCode,
+                inputChannelCount: old.inputChannelCount,
+                outputChannelCount: old.outputChannelCount,
+                channelCount: old.channelCount,
+                nominalSampleRate: old.nominalSampleRate,
+                supportsHardwareVolume: old.supportsHardwareVolume,
+                volumePercent: old.volumePercent,
+                isMuted: old.isMuted,
+                isVirtualLoopback: old.isVirtualLoopback,
+                isPrivateAggregate: old.isPrivateAggregate,
+                supportsHardwareInputVolume: old.supportsHardwareInputVolume,
+                supportsHardwareInputMute: old.supportsHardwareInputMute,
+                inputVolumePercent: inputVolumePercent ?? old.inputVolumePercent,
+                isInputMuted: isInputMuted ?? old.isInputMuted
+            )
+        }
+        lock.unlock()
+    }
+
+    private func inputEchoGuardParams(for snapshot: LocalAudioEndpointSnapshot) -> (windowMs: Int64, tolerancePercent: Int) {
+        if snapshot.transport == .bluetooth {
+            return (SelfWriteEchoGuard.bluetoothWindowMs, SelfWriteEchoGuard.bluetoothTolerancePercent)
+        }
+        return (inputEchoGuard.windowMs, inputEchoGuard.tolerancePercent)
+    }
+
+    /// 主动写入指定输入设备的硬件音量，并预先注册独立 `inputEchoGuard` 回声抑制令牌（蓝牙 650ms / 8%，有线 250ms / 2%）。
     @discardableResult
     public func setHardwareInputVolume(
         deviceUid: String,
@@ -1651,7 +1695,12 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         nowMs: Int64? = nil
     ) -> Bool {
         let clamped = max(0, min(100, volumePercent))
-        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput else {
+        let endpoint: LocalAudioEndpointSnapshot
+        if let cached = endpointSnapshot(forUid: deviceUid), cached.isInput {
+            endpoint = cached
+        } else if let live = catalogReader.readAllEndpoints().first(where: { $0.deviceUid == deviceUid && $0.isInput }) {
+            endpoint = live
+        } else {
             return false
         }
         if clamped > 0 {
@@ -1659,12 +1708,26 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
             simulatedMutedInputUids.remove(deviceUid)
             lock.unlock()
         }
-        inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clamped, targetMuted: nil, nowMs: nowMs)
-        return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
+        let (winMs, tolPct) = inputEchoGuardParams(for: endpoint)
+        inputEchoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: clamped,
+            targetMuted: nil,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
+        let ok = catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
+        if ok {
+            updateCachedInputVolumeAndMute(deviceUid: deviceUid, inputVolumePercent: clamped, isInputMuted: nil)
+        }
+        return ok
     }
 
     /// 主动写入指定输入设备的硬件静音位；若设备（如 Apple Silicon 内置麦）不支持可写 `kAudioDevicePropertyMute`，
     /// 自动降级为静音时写 `VolumeScalar=0`、解静音时恢复 `restoreVolumePercent` 并在 `inputEchoGuard` 登记抑制令牌。
+    /// 当缓存未命中（热重连瞬态）时自动回退查询实时目录；当 `muted == false` 且缓存显示不支持硬件静音时亦会实时探测一次 HAL，
+    /// 确保 AirPods HFP 等仅有可写输入静音位而无输入音量属性的设备可被可靠单向解静音。
     @discardableResult
     public func setHardwareInputMute(
         deviceUid: String,
@@ -1672,47 +1735,126 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         restoreVolumePercent: Int = 100,
         nowMs: Int64? = nil
     ) -> Bool {
-        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput else {
+        let endpoint: LocalAudioEndpointSnapshot
+        if let cached = endpointSnapshot(forUid: deviceUid), cached.isInput {
+            endpoint = cached
+        } else if let live = catalogReader.readAllEndpoints().first(where: { $0.deviceUid == deviceUid && $0.isInput }) {
+            endpoint = live
+        } else {
             return false
         }
         let clampedRestore = max(0, min(100, restoreVolumePercent))
+        let (winMs, tolPct) = inputEchoGuardParams(for: endpoint)
 
-        if endpoint.supportsHardwareInputMute {
-            inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: nil, targetMuted: muted, nowMs: nowMs)
-            if catalogReader.writeHardwareInputMute(deviceId: endpoint.deviceId, muted: muted) {
-                var wasSimulated = false
-                lock.lock()
-                wasSimulated = (simulatedMutedInputUids.remove(deviceUid) != nil)
-                lock.unlock()
-                if !muted && wasSimulated {
+        if !muted {
+            var shouldTryNativeMute = endpoint.supportsHardwareInputMute
+            var liveSupportsVol = endpoint.supportsHardwareInputVolume
+            if !shouldTryNativeMute {
+                let liveState = catalogReader.readInputEndpointVolumeAndMute(deviceId: endpoint.deviceId)
+                liveSupportsVol = liveSupportsVol || liveState.supportsHardwareVolume
+                if liveState.supportsHardwareMute || liveState.isMuted {
+                    shouldTryNativeMute = true
+                }
+            }
+
+            var nativeUnmuteSucceeded = false
+            if shouldTryNativeMute {
+                inputEchoGuard.recordSelfWrite(
+                    deviceUid: deviceUid,
+                    targetVolumePercent: nil,
+                    targetMuted: false,
+                    windowMs: winMs,
+                    tolerancePercent: tolPct,
+                    nowMs: nowMs
+                )
+                if catalogReader.writeHardwareInputMute(deviceId: endpoint.deviceId, muted: false) {
+                    nativeUnmuteSucceeded = true
+                    updateCachedInputVolumeAndMute(
+                        deviceUid: deviceUid,
+                        inputVolumePercent: nil,
+                        isInputMuted: false
+                    )
+                } else {
+                    inputEchoGuard.clear(deviceUid: deviceUid)
+                }
+            }
+
+            lock.lock()
+            let wasSimulated = (simulatedMutedInputUids.remove(deviceUid) != nil)
+            lock.unlock()
+
+            if nativeUnmuteSucceeded {
+                if wasSimulated {
                     inputEchoGuard.recordSelfWrite(
                         deviceUid: deviceUid,
                         targetVolumePercent: clampedRestore,
                         targetMuted: false,
+                        windowMs: winMs,
+                        tolerancePercent: tolPct,
                         nowMs: nowMs
                     )
-                    _ = catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
+                    if catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore) {
+                        updateCachedInputVolumeAndMute(
+                            deviceUid: deviceUid,
+                            inputVolumePercent: clampedRestore,
+                            isInputMuted: false
+                        )
+                    }
                 }
                 return true
             }
-            // 原生静音写入失败时清理旧令牌并继续走 VolumeScalar 兜底
+
+            guard wasSimulated || endpoint.supportsHardwareInputVolume || liveSupportsVol else {
+                return false
+            }
+            inputEchoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: clampedRestore,
+                targetMuted: false,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                nowMs: nowMs
+            )
+            let volOk = catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
+            if volOk {
+                updateCachedInputVolumeAndMute(
+                    deviceUid: deviceUid,
+                    inputVolumePercent: clampedRestore,
+                    isInputMuted: false
+                )
+            }
+            return volOk
+        }
+
+        if endpoint.supportsHardwareInputMute {
+            inputEchoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: nil,
+                targetMuted: true,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                nowMs: nowMs
+            )
+            if catalogReader.writeHardwareInputMute(deviceId: endpoint.deviceId, muted: true) {
+                updateCachedInputVolumeAndMute(deviceUid: deviceUid, inputVolumePercent: nil, isInputMuted: true)
+                return true
+            }
             inputEchoGuard.clear(deviceUid: deviceUid)
         }
 
-        if muted {
-            lock.lock()
-            simulatedMutedInputUids.insert(deviceUid)
-            lock.unlock()
-            // 设备无原生 Mute 属性时 CoreAudio 回告为 (vol=0, muted=false)，需按 targetMuted=false 登记防回环
-            inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: 0, targetMuted: false, nowMs: nowMs)
-            return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: 0)
-        } else {
-            lock.lock()
-            simulatedMutedInputUids.remove(deviceUid)
-            lock.unlock()
-            inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clampedRestore, targetMuted: false, nowMs: nowMs)
-            return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
-        }
+        lock.lock()
+        simulatedMutedInputUids.insert(deviceUid)
+        lock.unlock()
+        // 设备无原生 Mute 属性时 CoreAudio 回告为 (vol=0, muted=false)，需按 targetMuted=false 登记防回环
+        inputEchoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: 0,
+            targetMuted: false,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
+        return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: 0)
     }
 
     /// 读取当前 macOS 系统默认输入设备 UID（`kAudioHardwarePropertyDefaultInputDevice`）。

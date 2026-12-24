@@ -3,6 +3,7 @@
 #include "Adb.h"
 #include "AppLogger.h"
 #include "AppState.h"
+#include "AudioMixerProtocol.h"
 #include "AudioOutputMonitor.h"
 #include "BleClient.h"
 #include "BleProtocol.h"
@@ -1975,12 +1976,17 @@ namespace
 
             int const hCount = (std::min)(snapshot.audioHostCount, MaxAudioHosts);
             std::vector<std::string> slotHostIds(static_cast<size_t>(hCount));
+            std::string localHostId;
             for (int i = 0; i < hCount; ++i)
             {
                 auto const& hs = snapshot.audioHosts[i];
                 AudioHostInput hi{};
                 hi.hostId = BoundedAsciiString(hs.hostId);
                 slotHostIds[static_cast<size_t>(i)] = hi.hostId;
+                if (hs.isLocal && localHostId.empty())
+                {
+                    localHostId = hi.hostId;
+                }
                 hi.name = BoundedAsciiString(hs.name);
                 hi.osLabel = BoundedAsciiString(hs.osLabel);
                 hi.isLocal = hs.isLocal;
@@ -1993,8 +1999,8 @@ namespace
 
             std::string const focusedOutId = BoundedAsciiString(snapshot.audioFocusedOutputId);
             int const oCount = (std::min)(snapshot.audioOutputCount, MaxAudioOutputs);
-            bool masterSet = false;
-            bool masterIsFocused = false;
+            std::vector<AudioMixer::CollapsedMasterOutputCandidate> masterCandidates;
+            masterCandidates.reserve(static_cast<size_t>((std::max)(oCount, 0)));
             for (int i = 0; i < oCount; ++i)
             {
                 auto const& os = snapshot.audioOutputs[i];
@@ -2022,26 +2028,26 @@ namespace
                     }
                 }
 
-                if (os.online)
-                {
-                    if (oi.focused)
-                    {
-                        audioIn.masterTitle = oi.displayName;
-                        audioIn.masterVolume = oi.volume;
-                        audioIn.masterMuted = oi.muted;
-                        masterSet = true;
-                        masterIsFocused = true;
-                    }
-                    else if (!masterIsFocused && (!masterSet || os.isDefaultSystemOutput))
-                    {
-                        audioIn.masterTitle = oi.displayName;
-                        audioIn.masterVolume = oi.volume;
-                        audioIn.masterMuted = oi.muted;
-                        masterSet = true;
-                    }
-                }
+                std::string const outHostId = BoundedAsciiString(os.hostId);
+                AudioMixer::CollapsedMasterOutputCandidate cand{};
+                cand.globalId = oi.globalId;
+                cand.displayName = oi.displayName;
+                cand.volume = oi.volume;
+                cand.muted = oi.muted;
+                cand.isOnline = oi.online;
+                cand.isSuspendedByDisconnect = oi.suspendedByDisconnect;
+                cand.hasEffectiveRoutes = !oi.routedHostIds.empty();
+                cand.isFocused = oi.focused;
+                cand.isDefaultSystemOutput = os.isDefaultSystemOutput;
+                cand.isLocal = (!localHostId.empty() && outHostId == localHostId);
+                masterCandidates.push_back(std::move(cand));
+
                 audioIn.outputs.push_back(std::move(oi));
             }
+            auto const masterSummary = AudioMixer::SummarizeCollapsedMasterOutputs(masterCandidates);
+            audioIn.masterTitle = masterSummary.title;
+            audioIn.masterVolume = masterSummary.volume;
+            audioIn.masterMuted = masterSummary.muted;
 
             int const mCount = (std::min)(snapshot.audioMicCount, MaxAudioMics);
             for (int i = 0; i < mCount; ++i)

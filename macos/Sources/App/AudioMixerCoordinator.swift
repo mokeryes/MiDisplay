@@ -1002,13 +1002,20 @@ final class AudioMixerCoordinator: ObservableObject {
         let mode: String
         if isDirectHardwareBypass {
             mode = "bypass"
-        } else if let pod, pod.header.audio_sync_group_active != 0 {
-            mode = "sync"
-        } else if audioBackend == .legacy
-            && outputs.filter({ $0.isOnline && !$0.muted && !$0.routedHostIds.isEmpty }).count >= 2 {
-            mode = "sync"
+        } else if audioBackend == .rustSyncV3 {
+            mode = ((pod?.header.audio_sync_group_active ?? 0) != 0) ? "sync" : "solo"
         } else {
-            mode = "solo"
+            var outputsPerSource: [String: Int] = [:]
+            for row in outputs where row.isOnline
+                && !row.isSuspendedByDisconnect
+                && !row.muted
+                && row.volume > 0
+                && !row.routedHostIds.isEmpty {
+                for hostId in row.routedHostIds {
+                    outputsPerSource[hostId, default: 0] += 1
+                }
+            }
+            mode = ((outputsPerSource.values.max() ?? 0) >= 2) ? "sync" : "solo"
         }
 
         let codec: String
@@ -1045,7 +1052,7 @@ final class AudioMixerCoordinator: ObservableObject {
             secure: udpEngine.hasActiveSecureMedia,
             clockSynced: clockSynced,
             clockOffsetUs: clockOffsetUs,
-            syncErrorUs: pod?.header.worst_audio_sync_err_us ?? 0,
+            syncErrorUs: !isDirectHardwareBypass ? (pod?.header.worst_audio_sync_err_us ?? 0) : 0,
             calibration: calibrationStatus,
             hint: syncHint
         )
@@ -1775,24 +1782,36 @@ final class AudioMixerCoordinator: ObservableObject {
 
     // MARK: Collapsed Router Read-Only Summaries & Master Volume Actions
 
+    private var collapsedMasterTargetSummary: AudioCollapsedMasterVolumeMath.MasterTargetSummary {
+        let candidates = outputs.map { row in
+            AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+                globalId: row.globalId,
+                displayName: row.displayName,
+                volume: row.volume,
+                muted: row.muted,
+                isOnline: row.isOnline,
+                isSuspendedByDisconnect: row.isSuspendedByDisconnect,
+                hasEffectiveRoutes: !row.routedHostIds.isEmpty,
+                isFocused: !focusedOutputId.isEmpty && row.globalId == focusedOutputId,
+                isDefaultSystemOutput: row.isDefaultSystemOutput,
+                isLocal: row.isLocal
+            )
+        }
+        return AudioCollapsedMasterVolumeMath.summarizeTarget(outputs: candidates)
+    }
+
     var collapsedMasterSummary: AudioCollapsedMasterVolumeMath.MasterVolumeSummary {
-        let routed = routedOnlineOutputRows.map { (volume: $0.volume, muted: $0.muted) }
-        let fallback = collapsedMasterFallbackOutputRow.map { (volume: $0.volume, muted: $0.muted) }
-        return AudioCollapsedMasterVolumeMath.summarize(
-            routedOnlineOutputs: routed,
-            fallbackOutput: fallback
+        let summary = collapsedMasterTargetSummary
+        return AudioCollapsedMasterVolumeMath.MasterVolumeSummary(
+            volume: summary.volume,
+            muted: summary.muted,
+            activeOutputCount: summary.hasActiveOutputs ? summary.targetIds.count : 0,
+            hasActiveOutputs: summary.hasActiveOutputs
         )
     }
 
     var collapsedMasterTargetTitle: String {
-        let routed = routedOnlineOutputRows
-        if routed.count == 1 {
-            return routed[0].displayName
-        }
-        if routed.count > 1 {
-            return "\(routed.count) 台输出联动"
-        }
-        return collapsedMasterFallbackOutputRow?.displayName ?? "音频输出"
+        collapsedMasterTargetSummary.title
     }
 
     func isMicActivelyCapturing(_ globalId: String) -> Bool {
@@ -2001,7 +2020,9 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private var routedOnlineOutputRows: [AudioMixerOutputRow] {
-        outputs.filter { $0.isOnline && !$0.isSuspendedByDisconnect && !$0.routedHostIds.isEmpty }
+        let allRouted = outputs.filter { $0.isOnline && !$0.isSuspendedByDisconnect && !$0.routedHostIds.isEmpty }
+        let liveRouted = allRouted.filter { !$0.muted }
+        return liveRouted.isEmpty ? allRouted : liveRouted
     }
 
     private var collapsedMasterFallbackOutputRow: AudioMixerOutputRow? {
@@ -2454,6 +2475,12 @@ final class AudioMixerCoordinator: ObservableObject {
         let externalControllers = externalControllersProvider()
         let systemDisplays = systemDisplaysProvider()
         let prevOutputGainModes = Dictionary(uniqueKeysWithValues: localOutputs.map { ($0.globalId, $0.gainMode) })
+        let previouslySuspendedHeadphoneIds = Set(
+            localOutputs
+                .filter { $0.kind.isPersonalHeadphoneOutput && $0.isSuspendedByDisconnect && !$0.isOnline }
+                .map(\.globalId)
+        )
+        var reconnectedHeadphoneMutations: [(globalId: String, state: VolumeMuteState)] = []
         var usedSmartControllerIds = Set<UUID>()
         var usedExternalDisplayKeys = Set<String>()
         var usedPhysicalDisplayKeys = Set<String>()
@@ -2471,7 +2498,14 @@ final class AudioMixerCoordinator: ObservableObject {
                     let initialMicVol = ep.supportsHardwareInputVolume
                         ? ep.inputVolumePercent
                         : AudioMixerStateReducer.micDefaultVolume
-                    let initialMicMuted = ep.isInputMuted || (ep.supportsHardwareInputVolume && initialMicVol == 0)
+                    let initialMicMuted: Bool
+                    if ep.transport == .bluetooth {
+                        // 蓝牙 HFP 设备在 macOS 建链时易被 coreaudiod 恢复为 isInputMuted=true；
+                        // 严禁毒化新发现蓝牙麦的逻辑初始态，固定播种 muted=false，待激活时单向刷回硬件非静音。
+                        initialMicMuted = false
+                    } else {
+                        initialMicMuted = ep.isInputMuted || (ep.supportsHardwareInputVolume && initialMicVol == 0)
+                    }
                     mixerState.micStates[mic.globalId] = VolumeMuteState(
                         volume: initialMicVol > 0 ? initialMicVol : AudioMixerStateReducer.micDefaultVolume,
                         preMuteVolume: initialMicVol > 0 ? initialMicVol : AudioMixerStateReducer.micDefaultVolume,
@@ -2891,11 +2925,26 @@ final class AudioMixerCoordinator: ObservableObject {
             )
             builtOutputs.append(descriptor)
 
-            // Seed initial output volume/mute state if unseen, or sync hardware volume when upgrading
-            // from .pureSoftwareDigital -> .smartMonitorBleAdb before any user mutation (stamp == .zero).
+            // Seed initial output volume/mute state if unseen, restore suspended personal headphones
+            // on physical reconnect (without ever auto-unmuting builtInSpeaker), or sync hardware volume
+            // when upgrading from .pureSoftwareDigital -> .smartMonitorBleAdb before any user mutation.
             // Per-Output Routing v2: 非默认输出不再强制置 muted=true，仅反映底层物理硬件真实静音态；
             // 未接入路由的设备依靠 outputRoutes == [] 天然静默，连线即可直接出声。
-            if mixerState.outputDevices[descriptor.globalId] == nil {
+            if previouslySuspendedHeadphoneIds.contains(descriptor.globalId) {
+                let stamp = nextStamp()
+                let restored = AudioMixerStateReducer.handlePersonalHeadphoneReconnected(
+                    state: &mixerState,
+                    globalId: descriptor.globalId,
+                    hardwareVolumePercent: ep.volumePercent,
+                    hardwareIsMuted: ep.isMuted,
+                    supportsHardwareVolume: ep.supportsHardwareVolume,
+                    nowStamp: stamp
+                )
+                reconnectedHeadphoneMutations.append((descriptor.globalId, restored))
+                AudioDiagnosticsLog.info(
+                    "personal headphone reconnected globalId=\(descriptor.globalId) vol=\(restored.volume) muted=\(restored.muted) hwVol=\(ep.volumePercent) hwMuted=\(ep.isMuted)"
+                )
+            } else if mixerState.outputDevices[descriptor.globalId] == nil {
                 let initialVol: Int
                 let initialMuted: Bool
                 switch resolvedGainMode {
@@ -3087,12 +3136,16 @@ final class AudioMixerCoordinator: ObservableObject {
                 applyOutputGainAndMute(globalId: item.globalId, state: st)
             }
         }
+        for item in reconnectedHeadphoneMutations {
+            _ = resetOutputBackoffIfNeeded(forGlobalId: item.globalId)
+            applyOutputGainAndMute(globalId: item.globalId, state: item.state)
+        }
         if activeMicClearedDueToOffline {
             applyLocalMicGainAndSoftwareMute()
             reconcileLocalDefaultInputDevice()
         }
         if hasCompletedInitialCatalogProbe {
-            reconcileAudioPipeline(forceHalReconcile: !pendingTransferMutations.isEmpty)
+            reconcileAudioPipeline(forceHalReconcile: !pendingTransferMutations.isEmpty || !reconnectedHeadphoneMutations.isEmpty)
         }
 
         if broadcastToPeer && peerLink?.isConnected == true {
@@ -3105,7 +3158,10 @@ final class AudioMixerCoordinator: ObservableObject {
                 stamp: item.stamp
             )
         }
-        if activeMicClearedDueToOffline && peerLink?.isConnected == true {
+        for item in reconnectedHeadphoneMutations {
+            sendTileMutationImmediately(entityKind: "output", entityId: item.globalId, state: item.state)
+        }
+        if (activeMicClearedDueToOffline || !reconnectedHeadphoneMutations.isEmpty) && peerLink?.isConnected == true {
             broadcastFullMixerState()
         }
     }
@@ -3565,13 +3621,13 @@ final class AudioMixerCoordinator: ObservableObject {
         return ep.supportsHardwareInputVolume
     }
 
-    /// 仅调整本机活跃物理麦克风的软件采集增益/软件闭麦及可选硬件输入音量，**彻底废除**向物理麦写 OS 硬件静音（遵守 I-4 绝不污染用户系统麦克风静音态）。
+    /// 调整本机活跃物理麦克风的软件采集增益/软件闭麦，并在非闭麦态执行单向硬件解静音保护与可选硬件输入音量同步；
+    /// **严守 I-4 红线**：当 `isMicMuted == true` 时绝不调用任何硬件静音或音量写 API（仅靠纯软件零帧门控闭麦）。
     private func applyLocalMicGainAndSoftwareMute() {
         guard let activeMicId = mixerState.activeMicGlobalId,
               let micDesc = allEndpointsCatalog.first(where: {
                   $0.globalId == activeMicId && $0.isInput && $0.hostId == localHostId && $0.isOnline
-              }),
-              let ep = localEndpointsRaw.first(where: { $0.deviceUid == micDesc.platformUid && $0.isInput }) else {
+              }) else {
             OSMemoryBarrier()
             if pumpBox.calibrationOnlyMicFlag.pointee == 0 {
                 micCaptureEngine.setSoftwareGain(volumePercent: 0, globalMuted: true)
@@ -3579,19 +3635,28 @@ final class AudioMixerCoordinator: ObservableObject {
             return
         }
 
+        let ep = localEndpointsRaw.first(where: { $0.deviceUid == micDesc.platformUid && $0.isInput })
+        let supportsHwInputVol = ep?.supportsHardwareInputVolume ?? false
         let st = mixerState.micStates[activeMicId]
         let isMicMuted = st?.muted ?? false
         let targetMicVolume = max(0, min(100, st?.volume ?? AudioMixerStateReducer.micDefaultVolume))
-        let effectiveSwGainPercent = ep.supportsHardwareInputVolume ? 100 : targetMicVolume
+        let effectiveSwGainPercent = supportsHwInputVol ? 100 : targetMicVolume
         micCaptureEngine.setSoftwareGain(volumePercent: effectiveSwGainPercent, globalMuted: isMicMuted)
 
-        guard !isMicMuted, ep.supportsHardwareInputVolume else { return }
+        guard !isMicMuted else { return }
         let monitor = audioOutputMonitor
-        let uid = ep.deviceUid
+        let uid = micDesc.platformUid
         let logBox = localMicHwLogBox
         hardwareControlQueue.async {
-            _ = monitor.setHardwareInputVolume(deviceUid: uid, volumePercent: targetMicVolume)
-            let summary = "localMic gain apply uid=\(uid) vol=\(targetMicVolume) (osHwMuteDisabled=true)"
+            let unmuteOk = monitor.setHardwareInputMute(
+                deviceUid: uid,
+                muted: false,
+                restoreVolumePercent: targetMicVolume
+            )
+            if supportsHwInputVol {
+                _ = monitor.setHardwareInputVolume(deviceUid: uid, volumePercent: targetMicVolume)
+            }
+            let summary = "localMic gain apply uid=\(uid) vol=\(targetMicVolume) hwVolSupported=\(supportsHwInputVol) unmutedHw=\(unmuteOk) (osHwMuteDisabled=true)"
             if logBox.lastSummary != summary {
                 logBox.lastSummary = summary
                 AudioDiagnosticsLog.info(summary)
@@ -3779,8 +3844,20 @@ final class AudioMixerCoordinator: ObservableObject {
         guard allEndpointsCatalog.contains(where: { $0.globalId == globalId && $0.isInput }) else {
             return
         }
-        let stamp = nextStamp()
         let existing = mixerState.micStates[globalId]
+        let isBluetoothInput = localEndpointsRaw.first(where: {
+            $0.deviceUid == deviceUid && $0.isInput
+        })?.transport == .bluetooth || deviceUid.lowercased().hasSuffix(":input")
+        let userHasActiveUnmutedMic = (mixerState.activeMicGlobalId == globalId)
+            && ((existing?.muted ?? false) == false)
+        if isMuted && isBluetoothInput && userHasActiveUnmutedMic {
+            AudioDiagnosticsLog.warn(
+                "active bluetooth mic observed external hardware mute=1 (coreaudiod HFP transient); keeping UI unmuted and re-applying one-way hw unmute uid=\(deviceUid)"
+            )
+            applyLocalMicGainAndSoftwareMute()
+            return
+        }
+        let stamp = nextStamp()
         let clampedVol = max(0, min(100, volumePercent))
         let resolvedPreMute = clampedVol > 0
             ? clampedVol
@@ -4316,8 +4393,7 @@ final class AudioMixerCoordinator: ObservableObject {
 
         updateRustSyncGroupBudget(
             activeAllOutputs: activeAllOutputs,
-            onlineHostIds: onlineHostIds,
-            hasRemoteSubscription: hasRemoteSubscribersToLocalSystemAudio || wantRemoteSystemAudio
+            onlineHostIds: onlineHostIds
         )
 
         var pumpThreadToDrain: Thread?
@@ -4961,6 +5037,23 @@ final class AudioMixerCoordinator: ObservableObject {
         scheduleBackoffRetryTimerIfNeeded(for: lastTrackedBackoffKeys)
     }
 
+    private func hasUncatalogedRemotePlaybackSubscriber(onlineHostIds: Set<String>) -> Bool {
+        for (peerHostId, sub) in peerSubscriptionByHostId {
+            guard onlineHostIds.contains(peerHostId),
+                  sub.wantSystemAudio,
+                  (sub.maxActiveHwLatencyUs ?? 0) > 0 else {
+                continue
+            }
+            let peerHasCatalogOutputs = allEndpointsCatalog.contains {
+                !$0.isInput && $0.hostId == peerHostId
+            }
+            if !peerHasCatalogOutputs {
+                return true
+            }
+        }
+        return false
+    }
+
     private func updateRustSyncGroupBudget(
         activeAllOutputs: [AudioEndpointDescriptor]? = nil,
         onlineHostIds: Set<String>? = nil,
@@ -4996,7 +5089,7 @@ final class AudioMixerCoordinator: ObservableObject {
             }
         }
         let resolvedHasRemoteSub = hasRemoteSubscription
-            ?? (peerSubscriptionByHostId.values.contains { $0.wantSystemAudio } || lastWantRemoteSystemAudio)
+            ?? hasUncatalogedRemotePlaybackSubscriber(onlineHostIds: resolvedOnlineHostIds)
         let isWifi = !(peerLink?.isWiredLink ?? true)
         let peerMaxActiveHwLatencyUs: UInt32 = peerSubscriptionByHostId.reduce(UInt32(0)) { currentMax, entry in
             guard resolvedOnlineHostIds.contains(entry.key) else { return currentMax }
@@ -6489,7 +6582,8 @@ final class AudioMixerCoordinator: ObservableObject {
         _ = peerLink?.sendAudioControlJSON(type: .audioMixerStateSync, value: packet)
     }
 
-    private func computeLocalMaxActiveHwLatencyUs() -> UInt32? {
+    private func computeLocalMaxActiveHwLatencyUs(routingSourceHostId peerId: String?) -> UInt32? {
+        guard let peerId, !peerId.isEmpty else { return nil }
         let hostId = localHostId
         let resolvedTopology = currentResolvedPhysicalTopology()
         let onlineSpeakerEps = PhysicalTopologyAudioResolver.onlineDisplaySpeakerCanonicalEndpoints(
@@ -6512,7 +6606,7 @@ final class AudioMixerCoordinator: ObservableObject {
                   !PhysicalTopologyAudioResolver.isEndpointInactive(desc, in: topologyIndex),
                   !degradedOutputGlobalIds.contains(desc.globalId),
                   mixerState.outputDevices[desc.globalId]?.muted == false,
-                  !effectiveRoutedHosts(for: desc.globalId).isEmpty else {
+                  effectiveRoutedHosts(for: desc.globalId).contains(peerId) else {
                 continue
             }
             foundActiveOutput = true
@@ -6556,7 +6650,7 @@ final class AudioMixerCoordinator: ObservableObject {
         )
         let wantRemoteMic = activeMicOnRemote && !micMuted && localReceivesMic && virtualMicStatus.isAvailable
 
-        let localMaxHwLatencyUs = computeLocalMaxActiveHwLatencyUs()
+        let localMaxHwLatencyUs = computeLocalMaxActiveHwLatencyUs(routingSourceHostId: peerId)
         let packet = AudioStreamSubscriptionPacket(
             subscriberHostId: localHostId,
             wantSystemAudio: wantRemoteSystemAudio,

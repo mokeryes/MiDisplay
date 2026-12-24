@@ -2033,6 +2033,8 @@ namespace AudioMixer
 
     inline constexpr uint32_t kBluetoothA2dpMinPostBufferLatencyUs = 120000u; // 120 ms 蓝牙 A2DP 保守传输基线下限
     inline constexpr uint32_t kBluetoothHfpMinPostBufferLatencyUs = 45000u;   // 45 ms 蓝牙 HFP 保守传输基线下限
+    inline constexpr uint32_t kWindowsDefaultPostBufferHwLatencyUs = 20000u;  // 20 ms Windows WASAPI 渲染槽冷启动初始硬件延迟估值
+    inline constexpr uint32_t kWindowsWasapiLocalSyncMarginUs = 48000u;       // 48 ms Windows WASAPI 本机回环->双缓冲渲染安全余量
 
     inline uint32_t ComputeStablePostBufferHwLatencyUs(
         uint32_t streamLatencyUs,
@@ -2748,6 +2750,19 @@ namespace AudioMixer
             && !isBlockedSharedDisplay;
     }
 
+    // 纯状态门控（RC-1A）：仅在非 Level-3 接管态且 Level-1 端点静音激活时拦截默认物理端点的队列硬件写请求
+    inline bool ShouldBlockHardwareVolumeWriteByLevel1Silence(
+        bool level3BusEngaged,
+        bool level1MuteEngaged,
+        std::string_view targetUid,
+        std::string_view defaultUid) noexcept
+    {
+        return !level3BusEngaged
+            && level1MuteEngaged
+            && !defaultUid.empty()
+            && (targetUid == defaultUid);
+    }
+
     inline PhysicalTopologyAudioProjection ResolvePhysicalTopologyAudioVisibility(
         std::vector<AudioEndpointDescriptor> const& catalog,
         PhysicalTopology::ResolvedPhysicalTopology const& topology)
@@ -3214,6 +3229,7 @@ namespace AudioMixer
         bool wantActiveMic{ false };
         uint16_t targetUdpPort{ PeerProtocol::kUdpAudioMediaPort };
         uint32_t maxActiveHwLatencyUs{ 0u };
+        bool forAecOnly{ false };
 
         bool operator==(AudioStreamSubscriptionPacket const&) const = default;
     };
@@ -3678,6 +3694,10 @@ namespace AudioMixer
         {
             obj["maxActiveHwLatencyUs"] = Value(static_cast<uint64_t>(pkt.maxActiveHwLatencyUs));
         }
+        if (pkt.forAecOnly)
+        {
+            obj["forAecOnly"] = Value(true);
+        }
         return Stringify(Value(std::move(obj)));
     }
 
@@ -3691,6 +3711,7 @@ namespace AudioMixer
         if (auto const* f = root->Get("wantSystemAudio")) pkt.wantSystemAudio = f->AsBool(false);
         if (auto const* f = root->Get("wantActiveMic")) pkt.wantActiveMic = f->AsBool(false);
         if (auto const* f = root->Get("targetUdpPort")) pkt.targetUdpPort = static_cast<uint16_t>(std::clamp<int64_t>(f->AsInt64(PeerProtocol::kUdpAudioMediaPort), 1, 65535));
+        if (auto const* f = root->Get("forAecOnly")) pkt.forAecOnly = f->AsBool(false);
         if (auto const* f = root->Get("maxActiveHwLatencyUs"); f && f->IsNumber())
         {
             int64_t raw = 0;
@@ -4493,6 +4514,41 @@ namespace AudioMixer
             return res;
         }
 
+        // 个人耳机重连恢复（RC-2A，与 macOS AudioMixerStateReducer.handlePersonalHeadphoneReconnected 100% 对称）：
+        // 仅恢复重连耳机自身的硬件非静音态与有效音量（带严格递增新 Lamport 戳），绝不触碰内置扬声器静音状态。
+        static VolumeMuteState HandlePersonalHeadphoneReconnected(
+            DistributedAudioMixerState& state,
+            std::string const& globalId,
+            int hardwareVolumePercent,
+            bool hardwareIsMuted,
+            bool supportsHardwareVolume,
+            EntityVersionStamp const& nowStamp)
+        {
+            int fallbackVol = kDefaultOutputRestoreVolume;
+            if (auto it = state.outputDevices.find(globalId); it != state.outputDevices.end())
+            {
+                if (it->second.preMuteVolume > 0)
+                {
+                    fallbackVol = it->second.preMuteVolume;
+                }
+                else if (it->second.volume > 0)
+                {
+                    fallbackVol = it->second.volume;
+                }
+            }
+            int const rawVol = (supportsHardwareVolume && hardwareVolumePercent > 0)
+                ? hardwareVolumePercent
+                : fallbackVol;
+            int const resolvedVol = std::clamp(rawVol, 1, 100);
+            VolumeMuteState updated{};
+            updated.volume = resolvedVol;
+            updated.preMuteVolume = resolvedVol;
+            updated.muted = hardwareIsMuted;
+            updated.stamp = nowStamp;
+            state.outputDevices[globalId] = updated;
+            return updated;
+        }
+
         // AEC3 智能启停判定（点对点独立路由版：要求外放非耳机扬声器存在至少 1 台已接入在线主机且 !hostMuted && hostVol > 0）
         static bool ShouldActivateAec3(
             DistributedAudioMixerState const& state,
@@ -4591,6 +4647,14 @@ namespace AudioMixer
             return false;
         }
 
+        struct RemoteSystemAudioSubscriptionDecision
+        {
+            bool wantSystemAudio{ false };
+            bool forAecOnly{ false };
+
+            bool operator==(RemoteSystemAudioSubscriptionDecision const&) const = default;
+        };
+
         // 0x45 远端系统音频订阅（wantSystemAudio）纯策略判定（与 macOS AudioStreamSubscriptionPolicy 严格对称）：
         // - 对端音源静音或音量为 0 时恒不订阅；
         // - 本机存在活跃输出路由对端时必须订阅；
@@ -4620,8 +4684,29 @@ namespace AudioMixer
                 && anyActiveRemoteLoudspeakerRoutesPeer;
         }
 
-        // 基于完整混音状态与端点目录的 0x45 wantSystemAudio 订阅决策（供 AppState 与单测共用）
-        static bool ShouldSubscribeRemoteSystemAudio(
+        static RemoteSystemAudioSubscriptionDecision EvaluateRemoteSystemAudioSubscription(
+            bool peerSourceUnmuted,
+            bool anyActiveLocalOutputRoutesPeer,
+            bool aecEnabled,
+            bool captureLocalMic,
+            bool anyPeerWantsMic,
+            bool anyActiveRemoteLoudspeakerRoutesPeer) noexcept
+        {
+            bool const wantSys = ShouldSubscribeRemoteSystemAudio(
+                peerSourceUnmuted,
+                anyActiveLocalOutputRoutesPeer,
+                aecEnabled,
+                captureLocalMic,
+                anyPeerWantsMic,
+                anyActiveRemoteLoudspeakerRoutesPeer);
+            return RemoteSystemAudioSubscriptionDecision{
+                wantSys,
+                wantSys && !anyActiveLocalOutputRoutesPeer
+            };
+        }
+
+        // 基于完整混音状态与端点目录的 0x45 远端系统音频订阅决策（区分真实远端播放与纯 AEC3 参考）
+        static RemoteSystemAudioSubscriptionDecision EvaluateRemoteSystemAudioSubscription(
             DistributedAudioMixerState const& state,
             std::vector<AudioEndpointDescriptor> const& catalog,
             std::vector<std::string> const& onlineHostIds,
@@ -4633,7 +4718,7 @@ namespace AudioMixer
         {
             if (localHostId.empty() || peerHostId.empty())
             {
-                return false;
+                return {};
             }
             auto const normalizedOnline = NormalizeRoutedHostIds(onlineHostIds);
             std::string const localHostStr(localHostId);
@@ -4643,7 +4728,7 @@ namespace AudioMixer
             };
             if (!isOnlineHost(peerHostStr))
             {
-                return false;
+                return {};
             }
 
             bool peerSourceUnmuted = true;
@@ -4653,7 +4738,7 @@ namespace AudioMixer
             }
             if (!peerSourceUnmuted)
             {
-                return false;
+                return {};
             }
 
             bool anyActiveLocalOutputRoutesPeer = false;
@@ -4718,13 +4803,47 @@ namespace AudioMixer
                 normalizedOnline,
                 autoSpeakerAecEnabled);
 
-            return ShouldSubscribeRemoteSystemAudio(
+            return EvaluateRemoteSystemAudioSubscription(
                 peerSourceUnmuted,
                 anyActiveLocalOutputRoutesPeer,
                 aecEnabled,
                 captureLocalMic,
                 anyPeerWantsMic,
                 anyActiveRemoteLoudspeakerRoutesPeer);
+        }
+
+        // 基于完整混音状态与端点目录的 0x45 wantSystemAudio 订阅决策（供 AppState 与单测共用）
+        static bool ShouldSubscribeRemoteSystemAudio(
+            DistributedAudioMixerState const& state,
+            std::vector<AudioEndpointDescriptor> const& catalog,
+            std::vector<std::string> const& onlineHostIds,
+            std::string_view localHostId,
+            std::string_view peerHostId,
+            bool anyPeerWantsMic,
+            bool localHasVirtualMicSink,
+            bool autoSpeakerAecEnabled)
+        {
+            return EvaluateRemoteSystemAudioSubscription(
+                state,
+                catalog,
+                onlineHostIds,
+                localHostId,
+                peerHostId,
+                anyPeerWantsMic,
+                localHasVirtualMicSink,
+                autoSpeakerAecEnabled).wantSystemAudio;
+        }
+
+        // 仅当对端 0x41 目录/路由尚未到达（冷握手瞬态）且对端明确上报了非零活跃播放硬件延迟、且非 forAecOnly 时，
+        // 才将其作为尚未入目录的远端播放端兜底 +1；纯 AEC3 参考订阅恒返回 false，绝不误抬 outputsPerSource / SyncGroup / Level-3。
+        static bool ShouldCountUncatalogedRemotePlaybackSubscriber(
+            AudioStreamSubscriptionPacket const& sub,
+            bool peerCatalogOrRoutesKnown) noexcept
+        {
+            return sub.wantSystemAudio
+                && !sub.forAecOnly
+                && (sub.maxActiveHwLatencyUs > 0u)
+                && !peerCatalogOrRoutesKnown;
         }
 
         // 单机离线 / 本机单路满幅直通快径判定（§3.3.3）
@@ -5986,4 +6105,155 @@ namespace AudioMixer
         uint32_t m_sleepFrames{ 0 };
         bool m_sleeping{ false };
     };
+
+    // =========================================================================
+    // 7. 侧栏折叠主控音频汇总（RC-2B，与 macOS AudioCollapsedMasterVolumeMath 100% 等价）
+    // =========================================================================
+
+    struct CollapsedMasterOutputCandidate
+    {
+        std::string globalId;
+        std::string displayName;
+        uint32_t volume{ 0u };
+        bool muted{ false };
+        bool isOnline{ false };
+        bool isSuspendedByDisconnect{ false };
+        bool hasEffectiveRoutes{ false };
+        bool isFocused{ false };
+        bool isDefaultSystemOutput{ false };
+        bool isLocal{ false };
+    };
+
+    struct CollapsedMasterOutputSummary
+    {
+        std::string title{ "\xE9\x9F\xB3\xE9\xA2\x91\xE8\xBE\x93\xE5\x87\xBA" }; // "音频输出"
+        uint32_t volume{ 0u };
+        bool muted{ true };
+        std::vector<std::string> targetGlobalIds;
+
+        bool operator==(CollapsedMasterOutputSummary const&) const = default;
+    };
+
+    inline CollapsedMasterOutputSummary SummarizeCollapsedMasterOutputs(
+        std::vector<CollapsedMasterOutputCandidate> const& outputs)
+    {
+        static constexpr char kDefaultOutputTitle[] = "\xE9\x9F\xB3\xE9\xA2\x91\xE8\xBE\x93\xE5\x87\xBA"; // "音频输出"
+        static constexpr char kLinkedSuffix[] = " \xE5\x8F\xB0\xE8\xBE\x93\xE5\x87\xBA\xE8\x81\x94\xE5\x8A\xA8"; // " 台输出联动"
+
+        CollapsedMasterOutputSummary summary{};
+
+        std::vector<CollapsedMasterOutputCandidate const*> validOnline;
+        std::vector<CollapsedMasterOutputCandidate const*> routedAll;
+        std::vector<CollapsedMasterOutputCandidate const*> routedLive;
+        validOnline.reserve(outputs.size());
+        routedAll.reserve(outputs.size());
+        routedLive.reserve(outputs.size());
+
+        for (auto const& o : outputs)
+        {
+            if (!o.isOnline || o.isSuspendedByDisconnect)
+            {
+                continue;
+            }
+            validOnline.push_back(&o);
+            if (o.hasEffectiveRoutes)
+            {
+                routedAll.push_back(&o);
+                if (!o.muted)
+                {
+                    routedLive.push_back(&o);
+                }
+            }
+        }
+
+        auto summarizeGroup = [&](std::vector<CollapsedMasterOutputCandidate const*> const& group, bool isMuted) {
+            summary.muted = isMuted;
+            summary.targetGlobalIds.clear();
+            summary.targetGlobalIds.reserve(group.size());
+            double volSum = 0.0;
+            for (auto const* item : group)
+            {
+                summary.targetGlobalIds.push_back(item->globalId);
+                uint32_t const clamped = std::clamp<uint32_t>(item->volume, 0u, 100u);
+                volSum += static_cast<double>(clamped);
+            }
+            double const avg = group.empty() ? 0.0 : (volSum / static_cast<double>(group.size()));
+            summary.volume = static_cast<uint32_t>(std::clamp<long long>(std::llround(avg), 0LL, 100LL));
+            if (group.size() == 1u)
+            {
+                summary.title = group[0]->displayName.empty()
+                    ? std::string(kDefaultOutputTitle)
+                    : group[0]->displayName;
+            }
+            else
+            {
+                summary.title = std::to_string(group.size()) + kLinkedSuffix;
+            }
+        };
+
+        if (!routedLive.empty())
+        {
+            summarizeGroup(routedLive, false);
+            return summary;
+        }
+
+        if (!routedAll.empty())
+        {
+            summarizeGroup(routedAll, true);
+            return summary;
+        }
+
+        CollapsedMasterOutputCandidate const* fallback = nullptr;
+        for (auto const* o : validOnline)
+        {
+            if (o->isFocused)
+            {
+                fallback = o;
+                break;
+            }
+        }
+        if (!fallback)
+        {
+            for (auto const* o : validOnline)
+            {
+                if (o->isDefaultSystemOutput)
+                {
+                    fallback = o;
+                    break;
+                }
+            }
+        }
+        if (!fallback)
+        {
+            for (auto const* o : validOnline)
+            {
+                if (o->isLocal)
+                {
+                    fallback = o;
+                    break;
+                }
+            }
+        }
+        if (!fallback && !validOnline.empty())
+        {
+            fallback = validOnline.front();
+        }
+
+        if (fallback)
+        {
+            summary.title = fallback->displayName.empty()
+                ? std::string(kDefaultOutputTitle)
+                : fallback->displayName;
+            summary.volume = std::clamp<uint32_t>(fallback->volume, 0u, 100u);
+            summary.muted = fallback->muted;
+            summary.targetGlobalIds.push_back(fallback->globalId);
+        }
+        else
+        {
+            summary.title = kDefaultOutputTitle;
+            summary.volume = 0u;
+            summary.muted = true;
+        }
+        return summary;
+    }
 } // namespace AudioMixer

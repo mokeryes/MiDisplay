@@ -4982,6 +4982,501 @@ namespace
         EXPECT_TRUE(!AudioMixer::ShouldPresentVolumeHudOnReceiver("", "win-1"));
         EXPECT_TRUE(!AudioMixer::ShouldPresentVolumeHudOnReceiver("   ", "win-1"));
     }
+
+    // 62. RC-1A：Level-1 切入 Level-3 解静音门控与脏写缓存失效防假阴性吞写
+    void TestLevel1ToLevel3SilenceTransitionAndPendingHwVolumeGate()
+    {
+        // 1) 纯状态门控真值表
+        EXPECT_TRUE(AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(false, true, "uid-realtek", "uid-realtek"));
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(false, true, "uid-hdmi", "uid-realtek"));
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(false, true, "uid-realtek", ""));
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(false, false, "uid-realtek", "uid-realtek"));
+        // Level-3 接管激活期间必须 100% 放行原物理默认端点的解静音与音量写请求
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(true, true, "uid-realtek", "uid-realtek"));
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(true, false, "uid-realtek", "uid-realtek"));
+
+        // 2) CoalescedRoutingCoordinator：Level-1 拦截跳过必须触发 InvalidateEndpoint，防止解除 Level-1 后同值写请求被脏写缓存吞掉
+        AudioMixer::CoalescedRoutingCoordinator coord;
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-realtek", 65, false));
+        auto drained1 = coord.TakePendingHardwareWrites();
+        EXPECT_EQ(drained1.size(), 1u);
+        for (auto const& [uid, req] : drained1)
+        {
+            (void)req;
+            if (AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(false, true, uid, "uid-realtek"))
+            {
+                coord.InvalidateEndpoint(uid);
+            }
+        }
+        // 退出 Level-1 后以完全相同的目标 {65, false} 再次入队，必须返回 true 绝不被假阴性吞掉
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-realtek", 65, false));
+        auto drained2 = coord.TakePendingHardwareWrites();
+        EXPECT_EQ(drained2.size(), 1u);
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(false, false, "uid-realtek", "uid-realtek"));
+        EXPECT_EQ(drained2["uid-realtek"].volume0To100, 65);
+        EXPECT_TRUE(!drained2["uid-realtek"].muted);
+
+        // 3) 切入 Level-3 时通过 SeedObservedHardwareState 对齐脏写缓存，后续新音量在 Level-3 期间 100% 放行
+        coord.SeedObservedHardwareState("uid-realtek", 100, false);
+        EXPECT_TRUE(!coord.EnqueueHardwareVolumeIfDirty("uid-realtek", 100, false));
+        EXPECT_TRUE(coord.EnqueueHardwareVolumeIfDirty("uid-realtek", 70, false));
+        auto drained3 = coord.TakePendingHardwareWrites();
+        EXPECT_EQ(drained3.size(), 1u);
+        EXPECT_TRUE(!AudioMixer::ShouldBlockHardwareVolumeWriteByLevel1Silence(true, false, "uid-realtek", "uid-realtek"));
+    }
+
+    // 63. RC-1B：Windows 本机多输出 Level-3 Rust D_group 与 150 周期 0 欠载端到端回归
+    void TestWindowsLocalMultiOutputRustDGroupAndZeroUnderrun()
+    {
+        EXPECT_EQ(AudioMixer::kWindowsDefaultPostBufferHwLatencyUs, 20000u);
+        EXPECT_EQ(AudioMixer::kWindowsWasapiLocalSyncMarginUs, 48000u);
+
+        AudioMixer::RustAudioSyncBridge bridge;
+        EXPECT_EQ(bridge.Create("11111111-2222-3333-4444-555555555555", "WinLevel3Host", "windows"), MD_OK);
+
+        const MdAudioCaptureRing* capRing = nullptr;
+        const MdAudioRenderContext* renderCtx1 = nullptr;
+        const MdAudioRenderContext* renderCtx2 = nullptr;
+        constexpr uint32_t kHwLatencyUs = 21332u;
+
+        EXPECT_EQ(bridge.RegisterLocalEndpoint(
+            0u, true, 48000u, 2u, 0u, "win::vbus-loopback", &capRing, nullptr), MD_OK);
+        EXPECT_TRUE(capRing != nullptr);
+        EXPECT_EQ(bridge.RegisterLocalEndpoint(
+            1u, false, 48000u, 2u, kHwLatencyUs, "win::realtek", nullptr, &renderCtx1), MD_OK);
+        EXPECT_TRUE(renderCtx1 != nullptr);
+        EXPECT_EQ(bridge.RegisterLocalEndpoint(
+            2u, false, 48000u, 2u, kHwLatencyUs, "win::hdmi", nullptr, &renderCtx2), MD_OK);
+        EXPECT_TRUE(renderCtx2 != nullptr);
+
+        EXPECT_EQ(bridge.SetSyncGroup(2u, 0u, false), MD_OK);
+
+        MdCoreSnapshotPod pod{};
+        EXPECT_EQ(bridge.ReadSnapshotPod(&pod), MD_OK);
+        EXPECT_EQ(pod.header.audio_sync_group_active, 1u);
+
+        std::vector<float> capPcm(480u * 2u, 0.5f);
+        std::vector<float> out1(512u * 2u, 0.0f);
+        std::vector<float> out2(512u * 2u, 0.0f);
+        std::vector<uint8_t> mda2Buf(16384u, 0u);
+        std::array<uint16_t, 32u> pktLens{};
+        uint32_t const fanoutMask = (1u << 1u) | (1u << 2u);
+
+        int64_t const t0 = AudioMixer::NowHostMonoUs();
+        int64_t nextCapIdx = 0;
+        float latePeak1 = 0.0f;
+        float latePeak2 = 0.0f;
+
+        for (int64_t cb = 0; cb < 150; ++cb)
+        {
+            int64_t const tRender = t0 + (cb * 512LL * 1000000LL) / 48000LL;
+            while (t0 + nextCapIdx * 10000LL + 12000LL <= tRender)
+            {
+                int64_t const capTs = t0 + nextCapIdx * 10000LL;
+                uint32_t const pushed = AudioMixer::RustAudioSyncBridge::PushSysCaptureRt(
+                    capRing, capPcm.data(), 480u, capTs);
+                EXPECT_EQ(pushed, 480u);
+
+                size_t pktCount = 0u;
+                size_t totalBytes = 0u;
+                EXPECT_EQ(bridge.PumpLocalCapturePacketsFanout(
+                    0u,
+                    fanoutMask,
+                    mda2Buf.data(),
+                    mda2Buf.size(),
+                    pktLens.data(),
+                    pktLens.size(),
+                    &pktCount,
+                    &totalBytes), MD_OK);
+                ++nextCapIdx;
+            }
+
+            int64_t const dacMonoUs = AudioMixer::ComputeDacOutputMonoUs(
+                tRender, 512u, 48000u, kHwLatencyUs);
+            MdRenderResult const rr1 = AudioMixer::RustAudioSyncBridge::RenderMixRt(
+                renderCtx1, 1u, out1.data(), 512u, dacMonoUs);
+            MdRenderResult const rr2 = AudioMixer::RustAudioSyncBridge::RenderMixRt(
+                renderCtx2, 2u, out2.data(), 512u, dacMonoUs);
+            EXPECT_EQ(rr1.frames_written, 512u);
+            EXPECT_EQ(rr2.frames_written, 512u);
+            EXPECT_EQ(rr1.underrun_occurred, 0u);
+            EXPECT_EQ(rr2.underrun_occurred, 0u);
+
+            if (cb >= 110)
+            {
+                for (float s : out1)
+                {
+                    float const a = std::fabs(s);
+                    if (a > latePeak1) latePeak1 = a;
+                }
+                for (float s : out2)
+                {
+                    float const a = std::fabs(s);
+                    if (a > latePeak2) latePeak2 = a;
+                }
+            }
+        }
+
+        MdAudioEndpointTelemetry tel1{};
+        MdAudioEndpointTelemetry tel2{};
+        EXPECT_EQ(bridge.ReadEndpointTelemetry(1u, tel1), MD_OK);
+        EXPECT_EQ(bridge.ReadEndpointTelemetry(2u, tel2), MD_OK);
+        EXPECT_EQ(tel1.underrun_callbacks, 0u);
+        EXPECT_EQ(tel2.underrun_callbacks, 0u);
+        EXPECT_TRUE(tel1.rendered_frames >= 150u * 512u);
+        EXPECT_TRUE(tel2.rendered_frames >= 150u * 512u);
+        EXPECT_TRUE(latePeak1 > 0.35f);
+        EXPECT_TRUE(latePeak2 > 0.35f);
+    }
+
+    // 64. RC-1C：纯 AEC3 参考订阅绝不误抬 outputsPerSource / 触发 Level-3 / 激活伪 SyncGroup
+    void TestPureAec3SubscriptionNeverInflatesFanoutOrTriggersLevel3OrSyncGroup()
+    {
+        // 1) 0x45 forAecOnly JSON 往返编解码与旧版向后兼容
+        AudioMixer::AudioStreamSubscriptionPacket plain{};
+        plain.subscriberHostId = "mac-host";
+        plain.wantSystemAudio = true;
+        plain.wantActiveMic = false;
+        plain.targetUdpPort = 49530u;
+        plain.maxActiveHwLatencyUs = 25000u;
+        plain.forAecOnly = false;
+        std::string const plainJson = AudioMixer::SerializeAudioStreamSubscription(plain);
+        EXPECT_TRUE(plainJson.find("forAecOnly") == std::string::npos);
+        auto parsedPlain = AudioMixer::ParseAudioStreamSubscription(plainJson);
+        EXPECT_TRUE(parsedPlain.has_value());
+        EXPECT_TRUE(!parsedPlain->forAecOnly);
+        EXPECT_EQ(parsedPlain->maxActiveHwLatencyUs, 25000u);
+
+        AudioMixer::AudioStreamSubscriptionPacket aecSub = plain;
+        aecSub.maxActiveHwLatencyUs = 0u;
+        aecSub.forAecOnly = true;
+        std::string const aecJson = AudioMixer::SerializeAudioStreamSubscription(aecSub);
+        EXPECT_TRUE(aecJson.find("\"forAecOnly\":true") != std::string::npos);
+        EXPECT_TRUE(aecJson.find("maxActiveHwLatencyUs") == std::string::npos);
+        auto parsedAec = AudioMixer::ParseAudioStreamSubscription(aecJson);
+        EXPECT_TRUE(parsedAec.has_value());
+        EXPECT_TRUE(parsedAec->forAecOnly);
+        EXPECT_EQ(parsedAec->maxActiveHwLatencyUs, 0u);
+
+        auto legacyParsed = AudioMixer::ParseAudioStreamSubscription(
+            R"({"subscriberHostId":"mac-host","wantSystemAudio":true,"wantActiveMic":false,"targetUdpPort":49530})");
+        EXPECT_TRUE(legacyParsed.has_value());
+        EXPECT_TRUE(!legacyParsed->forAecOnly);
+        EXPECT_EQ(legacyParsed->maxActiveHwLatencyUs, 0u);
+
+        // 2) EvaluateRemoteSystemAudioSubscription 精准区分纯 AEC3 参考与真实远端播放
+        auto const decAec = AudioMixer::StateReducer::EvaluateRemoteSystemAudioSubscription(
+            true, false, true, true, true, true);
+        EXPECT_TRUE(decAec.wantSystemAudio);
+        EXPECT_TRUE(decAec.forAecOnly);
+
+        auto const decPlayback = AudioMixer::StateReducer::EvaluateRemoteSystemAudioSubscription(
+            true, true, true, true, true, true);
+        EXPECT_TRUE(decPlayback.wantSystemAudio);
+        EXPECT_TRUE(!decPlayback.forAecOnly);
+
+        auto const decIdle = AudioMixer::StateReducer::EvaluateRemoteSystemAudioSubscription(
+            true, false, false, false, false, false);
+        EXPECT_TRUE(!decIdle.wantSystemAudio);
+        EXPECT_TRUE(!decIdle.forAecOnly);
+
+        // 3) ShouldCountUncatalogedRemotePlaybackSubscriber 三重护栏
+        // 3a) Mac 纯 AEC3（maxActiveHwLatencyUs == 0）恒不计入扇出
+        AudioMixer::AudioStreamSubscriptionPacket macAecNoFlag{};
+        macAecNoFlag.subscriberHostId = "mac-host";
+        macAecNoFlag.wantSystemAudio = true;
+        macAecNoFlag.maxActiveHwLatencyUs = 0u;
+        macAecNoFlag.forAecOnly = false;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldCountUncatalogedRemotePlaybackSubscriber(macAecNoFlag, false));
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldCountUncatalogedRemotePlaybackSubscriber(macAecNoFlag, true));
+
+        // 3b) 显式 forAecOnly == true 即使携带非零延迟亦恒返回 false
+        AudioMixer::AudioStreamSubscriptionPacket explicitAec = macAecNoFlag;
+        explicitAec.maxActiveHwLatencyUs = 25000u;
+        explicitAec.forAecOnly = true;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldCountUncatalogedRemotePlaybackSubscriber(explicitAec, false));
+
+        // 3c) Mac 自播耳机（maxActiveHwLatencyUs == 180000）但目录已同步无跨机路由 -> peerKnown == true -> 返回 false
+        AudioMixer::AudioStreamSubscriptionPacket macOwnHeadphone = macAecNoFlag;
+        macOwnHeadphone.maxActiveHwLatencyUs = 180000u;
+        macOwnHeadphone.forAecOnly = false;
+        EXPECT_TRUE(!AudioMixer::StateReducer::ShouldCountUncatalogedRemotePlaybackSubscriber(macOwnHeadphone, true));
+
+        // 3d) 冷握手目录未到前真实远端播放订阅（maxActiveHwLatencyUs == 25000, !forAecOnly, !peerKnown）-> 正常兜底计入
+        AudioMixer::AudioStreamSubscriptionPacket coldPlayback = macAecNoFlag;
+        coldPlayback.maxActiveHwLatencyUs = 25000u;
+        coldPlayback.forAecOnly = false;
+        EXPECT_TRUE(AudioMixer::StateReducer::ShouldCountUncatalogedRemotePlaybackSubscriber(coldPlayback, false));
+
+        // 4) 纯 AEC3 下：Windows 仍运行轻量 ProcessLoopback 推流给对端，但 localSourceFanout == 1 -> remoteBudget == 0、不触发 Level-3 接管
+        EXPECT_EQ(AudioMixer::ComputeRemoteSyncGroupBudgetUs(false, 1u, true, 0u), 0u);
+        auto const pol = AudioMixer::ResolveWindowsDefaultOutputPolicyWithRustTakeover(
+            /*bypass=*/false,
+            /*defaultOutputRoutedLocal=*/true,
+            /*defaultOutputHasActiveRemote=*/false,
+            /*otherLocalOutputsNeedLoopback=*/false,
+            /*remoteSubscribesLocalSys=*/true,
+            /*localHostEffectivelySilent=*/false,
+            /*wantAec=*/false,
+            /*defaultIsLoudspeaker=*/true,
+            /*rustLocalSyncTakeover=*/false,
+            /*level3BusReady=*/false);
+        EXPECT_TRUE(pol.needLoopback);
+        EXPECT_TRUE(!pol.needDefaultRenderSlot);
+        EXPECT_TRUE(!pol.shouldSilenceDefault);
+    }
+
+    // 65. RC-2A：个人耳机重连恢复硬件非静音态与有效音量，且绝不解静音内置扬声器
+    void TestPersonalHeadphoneReconnectRestoresUnmutedStateWithoutUnmutingSpeaker()
+    {
+        std::string const hostId = "win-host-1";
+        std::string const spkId = AudioMixer::MakeDeviceGlobalId(hostId, "uid-spk");
+        std::string const hpId = AudioMixer::MakeDeviceGlobalId(hostId, "uid-airpods");
+
+        AudioMixer::DistributedAudioMixerState state{};
+        state.hostSources[hostId] = AudioMixer::VolumeMuteState{ 100, 100, false, { 1u, hostId } };
+        state.outputDevices[spkId] = AudioMixer::VolumeMuteState{ 40, 40, true, { 2u, hostId } };
+        state.outputDevices[hpId] = AudioMixer::VolumeMuteState{ 68, 68, false, { 3u, hostId } };
+        state.outputRoutes[hpId] = { hostId };
+        state.outputRouteStamps[hpId] = { 3u, hostId };
+
+        AudioMixer::AudioEndpointDescriptor spk{};
+        spk.globalId = spkId;
+        spk.hostId = hostId;
+        spk.platformUid = "uid-spk";
+        spk.kind = AudioMixer::AudioEndpointKind::BuiltInSpeaker;
+        spk.isOnline = true;
+
+        AudioMixer::AudioEndpointDescriptor hp{};
+        hp.globalId = hpId;
+        hp.hostId = hostId;
+        hp.platformUid = "uid-airpods";
+        hp.kind = AudioMixer::AudioEndpointKind::Headphones;
+        hp.isOnline = true;
+
+        std::vector<AudioMixer::AudioEndpointDescriptor> catalog{ spk, hp };
+
+        // 1) 耳机断连：防社死将其置为 muted + suspended，内置扬声器保持静音
+        AudioMixer::EntityVersionStamp const discStamp{ 10u, hostId };
+        auto const discRes = AudioMixer::StateReducer::HandleOutputDisconnected(
+            state, catalog, hpId, discStamp, { hostId });
+        EXPECT_TRUE(discRes.wasPersonalHeadphone);
+        EXPECT_TRUE(discRes.shouldEngageLocalMuteGuard);
+        EXPECT_TRUE(state.outputDevices[hpId].muted);
+        EXPECT_EQ(state.outputDevices[hpId].preMuteVolume, 68);
+        EXPECT_TRUE(state.outputDevices[spkId].muted);
+        EXPECT_TRUE(!catalog[1].isOnline);
+        EXPECT_TRUE(catalog[1].isSuspendedByDisconnect);
+
+        // 2) 耳机重连上线（支持硬件音量 72%、未静音）：恢复耳机非静音态且 Lamport 戳严格递增，绝不解静音内置扬声器
+        AudioMixer::EntityVersionStamp const reconnStamp{ 11u, hostId };
+        auto const restored = AudioMixer::StateReducer::HandlePersonalHeadphoneReconnected(
+            state, hpId, 72, false, true, reconnStamp);
+        EXPECT_TRUE(!restored.muted);
+        EXPECT_EQ(restored.volume, 72);
+        EXPECT_EQ(restored.preMuteVolume, 72);
+        EXPECT_TRUE(restored.stamp.lamportSeq > discStamp.lamportSeq);
+        EXPECT_EQ(state.outputDevices[hpId], restored);
+        EXPECT_TRUE(state.outputDevices[spkId].muted);
+
+        // 3) 不支持硬件音量时回退保留 preMuteVolume（绝不落回 0）
+        state.outputDevices[hpId].muted = true;
+        state.outputDevices[hpId].preMuteVolume = 55;
+        state.outputDevices[hpId].volume = 0;
+        AudioMixer::EntityVersionStamp const reconnStamp2{ 12u, hostId };
+        auto const restoredFallback = AudioMixer::StateReducer::HandlePersonalHeadphoneReconnected(
+            state, hpId, 0, false, false, reconnStamp2);
+        EXPECT_TRUE(!restoredFallback.muted);
+        EXPECT_EQ(restoredFallback.volume, 55);
+        EXPECT_EQ(restoredFallback.preMuteVolume, 55);
+        EXPECT_TRUE(state.outputDevices[spkId].muted);
+    }
+
+    // 66. RC-2B + RC-2C：侧栏折叠主控音频双端等价汇总与音频引擎 ReadRustSnapshotPod 遥测验证
+    void TestCollapsedMasterOutputSummaryCrossPlatformParity()
+    {
+        std::string const kDefaultTitle = "\xE9\x9F\xB3\xE9\xA2\x91\xE8\xBE\x93\xE5\x87\xBA";
+        std::string const kTwoLinked = "2 \xE5\x8F\xB0\xE8\xBE\x93\xE5\x87\xBA\xE8\x81\x94\xE5\x8A\xA8";
+
+        // 1) 空列表 / 全离线 / 全断连挂起 -> ("音频输出", 0, true)
+        {
+            auto const emptySum = AudioMixer::SummarizeCollapsedMasterOutputs({});
+            EXPECT_EQ(emptySum.title, kDefaultTitle);
+            EXPECT_EQ(emptySum.volume, 0u);
+            EXPECT_TRUE(emptySum.muted);
+            EXPECT_TRUE(emptySum.targetGlobalIds.empty());
+
+            AudioMixer::CollapsedMasterOutputCandidate offlineHp{};
+            offlineHp.globalId = "win::hp";
+            offlineHp.displayName = "AirPods";
+            offlineHp.volume = 60u;
+            offlineHp.muted = false;
+            offlineHp.isOnline = true;
+            offlineHp.isSuspendedByDisconnect = true;
+            offlineHp.hasEffectiveRoutes = true;
+            auto const suspSum = AudioMixer::SummarizeCollapsedMasterOutputs({ offlineHp });
+            EXPECT_EQ(suspSum.title, kDefaultTitle);
+            EXPECT_EQ(suspSum.volume, 0u);
+            EXPECT_TRUE(suspSum.muted);
+        }
+
+        // 2) 0 路由回退优先级：isFocused -> isDefaultSystemOutput -> isLocal -> firstOnline
+        {
+            AudioMixer::CollapsedMasterOutputCandidate remoteFirst{};
+            remoteFirst.globalId = "mac::spk";
+            remoteFirst.displayName = "MacBook Speakers";
+            remoteFirst.volume = 42u;
+            remoteFirst.muted = false;
+            remoteFirst.isOnline = true;
+
+            AudioMixer::CollapsedMasterOutputCandidate localNonDef{};
+            localNonDef.globalId = "win::hdmi";
+            localNonDef.displayName = "HDMI Display";
+            localNonDef.volume = 55u;
+            localNonDef.muted = false;
+            localNonDef.isOnline = true;
+            localNonDef.isLocal = true;
+
+            AudioMixer::CollapsedMasterOutputCandidate localDef{};
+            localDef.globalId = "win::realtek";
+            localDef.displayName = "Realtek Speakers";
+            localDef.volume = 33u;
+            localDef.muted = false;
+            localDef.isOnline = true;
+            localDef.isLocal = true;
+            localDef.isDefaultSystemOutput = true;
+
+            AudioMixer::CollapsedMasterOutputCandidate focusedRemote = remoteFirst;
+            focusedRemote.isFocused = true;
+
+            // focused 最高优先
+            auto const sFocused = AudioMixer::SummarizeCollapsedMasterOutputs(
+                { remoteFirst, localNonDef, localDef, focusedRemote });
+            EXPECT_EQ(sFocused.title, "MacBook Speakers");
+            EXPECT_EQ(sFocused.volume, 42u);
+            EXPECT_TRUE(!sFocused.muted);
+
+            // 无 focused -> isDefaultSystemOutput
+            auto const sDef = AudioMixer::SummarizeCollapsedMasterOutputs(
+                { remoteFirst, localNonDef, localDef });
+            EXPECT_EQ(sDef.title, "Realtek Speakers");
+            EXPECT_EQ(sDef.volume, 33u);
+
+            // 无 focused & 无 default -> isLocal
+            auto const sLocal = AudioMixer::SummarizeCollapsedMasterOutputs(
+                { remoteFirst, localNonDef });
+            EXPECT_EQ(sLocal.title, "HDMI Display");
+            EXPECT_EQ(sLocal.volume, 55u);
+
+            // 无 focused/default/local -> 首台 validOnline
+            auto const sFirst = AudioMixer::SummarizeCollapsedMasterOutputs({ remoteFirst });
+            EXPECT_EQ(sFirst.title, "MacBook Speakers");
+            EXPECT_EQ(sFirst.volume, 42u);
+        }
+
+        // 3) 1 未静音（33%）+ 1 静音（50%）已路由 -> 必显单台未静音设备名 + 33%，绝不误显 "2 台输出联动"
+        {
+            AudioMixer::CollapsedMasterOutputCandidate macMuted{};
+            macMuted.globalId = "mac::spk";
+            macMuted.displayName = "MacBook Speakers";
+            macMuted.volume = 50u;
+            macMuted.muted = true;
+            macMuted.isOnline = true;
+            macMuted.hasEffectiveRoutes = true;
+
+            AudioMixer::CollapsedMasterOutputCandidate winLive{};
+            winLive.globalId = "win::realtek";
+            winLive.displayName = "Realtek Speakers";
+            winLive.volume = 33u;
+            winLive.muted = false;
+            winLive.isOnline = true;
+            winLive.isLocal = true;
+            winLive.hasEffectiveRoutes = true;
+
+            auto const sOneLive = AudioMixer::SummarizeCollapsedMasterOutputs({ macMuted, winLive });
+            EXPECT_EQ(sOneLive.title, "Realtek Speakers");
+            EXPECT_EQ(sOneLive.volume, 33u);
+            EXPECT_TRUE(!sOneLive.muted);
+            EXPECT_EQ(sOneLive.targetGlobalIds.size(), 1u);
+            EXPECT_EQ(sOneLive.targetGlobalIds[0], "win::realtek");
+        }
+
+        // 4) >=2 未静音已路由 -> "<N> 台输出联动" + 四舍五入均值
+        {
+            AudioMixer::CollapsedMasterOutputCandidate a{};
+            a.globalId = "win::realtek";
+            a.displayName = "Realtek";
+            a.volume = 33u;
+            a.muted = false;
+            a.isOnline = true;
+            a.hasEffectiveRoutes = true;
+
+            AudioMixer::CollapsedMasterOutputCandidate b{};
+            b.globalId = "win::hdmi";
+            b.displayName = "HDMI";
+            b.volume = 68u;
+            b.muted = false;
+            b.isOnline = true;
+            b.hasEffectiveRoutes = true;
+
+            auto const sTwoLive = AudioMixer::SummarizeCollapsedMasterOutputs({ a, b });
+            EXPECT_EQ(sTwoLive.title, kTwoLinked);
+            EXPECT_EQ(sTwoLive.volume, 51u); // llround((33 + 68) / 2.0) == 51
+            EXPECT_TRUE(!sTwoLive.muted);
+            EXPECT_EQ(sTwoLive.targetGlobalIds.size(), 2u);
+        }
+
+        // 5) 全静音已路由（1 台 / >=2 台）
+        {
+            AudioMixer::CollapsedMasterOutputCandidate a{};
+            a.globalId = "win::realtek";
+            a.displayName = "Realtek";
+            a.volume = 30u;
+            a.muted = true;
+            a.isOnline = true;
+            a.hasEffectiveRoutes = true;
+
+            auto const sOneMuted = AudioMixer::SummarizeCollapsedMasterOutputs({ a });
+            EXPECT_EQ(sOneMuted.title, "Realtek");
+            EXPECT_EQ(sOneMuted.volume, 30u);
+            EXPECT_TRUE(sOneMuted.muted);
+
+            AudioMixer::CollapsedMasterOutputCandidate b{};
+            b.globalId = "win::hdmi";
+            b.displayName = "HDMI";
+            b.volume = 60u;
+            b.muted = true;
+            b.isOnline = true;
+            b.hasEffectiveRoutes = true;
+
+            auto const sTwoMuted = AudioMixer::SummarizeCollapsedMasterOutputs({ a, b });
+            EXPECT_EQ(sTwoMuted.title, kTwoLinked);
+            EXPECT_EQ(sTwoMuted.volume, 45u);
+            EXPECT_TRUE(sTwoMuted.muted);
+            EXPECT_EQ(sTwoMuted.targetGlobalIds.size(), 2u);
+        }
+
+        // 6) RC-2C：AudioMixerEngine::ReadRustSnapshotPod 独立音频 Rust 实例只读访问（不依赖 KVM）
+        {
+            AudioMixer::AudioMixerEngine engine;
+            MdCoreSnapshotPod pod{};
+            // 未创建 Rust 桥接前返回 false 且 pod 清零
+            EXPECT_TRUE(!engine.ReadRustSnapshotPod(pod));
+            EXPECT_EQ(pod.header.audio_sync_group_active, 0u);
+
+            std::string const hostUuid = "22222222-3333-4444-5555-666666666666";
+            EXPECT_TRUE(engine.Start(hostUuid, "WinTelemetryTest", AudioMixer::EngineCallbacks{}));
+            // 触发音频 Rust 桥接懒初始化后 ReadRustSnapshotPod 返回 true
+            EXPECT_TRUE(engine.StartAcousticChirpCalibration(hostUuid + "::spk-01"));
+            EXPECT_TRUE(engine.ReadRustSnapshotPod(pod));
+            EXPECT_EQ(pod.header.audio_sync_group_active, 0u);
+
+            // Legacy 后端下 ReadRustSnapshotPod 必须返回 false
+            engine.SetAudioEngineBackend(AudioMixer::AudioEngineBackend::Legacy);
+            EXPECT_TRUE(!engine.ReadRustSnapshotPod(pod));
+            engine.Stop();
+        }
+    }
 } // namespace
 
 int main()
@@ -5048,6 +5543,11 @@ int main()
     RunTest("TargetedGlobalVolumeStepAndPhysicalTopologyFilter", TestTargetedGlobalVolumeStepAndPhysicalTopologyFilter);
     RunTest("AllMutedVolumeUpAutoUnmuteAndPerHostIsolation", TestAllMutedVolumeUpAutoUnmuteAndPerHostIsolation);
     RunTest("MinimalVolumeHudFormattingThrottleAndCrossHostGating", TestMinimalVolumeHudFormattingThrottleAndCrossHostGating);
+    RunTest("Level1ToLevel3SilenceTransitionAndPendingHwVolumeGate", TestLevel1ToLevel3SilenceTransitionAndPendingHwVolumeGate);
+    RunTest("WindowsLocalMultiOutputRustDGroupAndZeroUnderrun", TestWindowsLocalMultiOutputRustDGroupAndZeroUnderrun);
+    RunTest("PureAec3SubscriptionNeverInflatesFanoutOrTriggersLevel3OrSyncGroup", TestPureAec3SubscriptionNeverInflatesFanoutOrTriggersLevel3OrSyncGroup);
+    RunTest("PersonalHeadphoneReconnectRestoresUnmutedStateWithoutUnmutingSpeaker", TestPersonalHeadphoneReconnectRestoresUnmutedStateWithoutUnmutingSpeaker);
+    RunTest("CollapsedMasterOutputSummaryCrossPlatformParity", TestCollapsedMasterOutputSummaryCrossPlatformParity);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

@@ -1302,6 +1302,48 @@ func runRustAudioSyncTests() {
         }
     }
 
+    check("RC-2C: testRustSourceOnlySyncGroupPublishesActiveFlagInSnapshotPod") {
+        let clock = DeterministicTestClock(startUs: 50_000_000)
+        try withExtendedLifetime(clock) {
+            let clockPtr = Unmanaged.passUnretained(clock).toOpaque()
+            let sourceRuntime = try RustAudioSyncRuntime(
+                hostId: "src-only-mac-host",
+                hostName: "MacBook-SourceOnly",
+                osTag: "macos",
+                nowMonoUsOverride: rustTestClockOverride,
+                callbackUserData: clockPtr
+            )
+
+            // 仅注册本机系统音频立体声采集槽（0 台本地输出槽位）
+            _ = try sourceRuntime.registerLocalEndpoint(
+                slot: 0,
+                isInput: true,
+                sampleRate: 48_000,
+                channels: 2,
+                initialHwLatencyUs: 5_000,
+                globalId: "\(sourceRuntime.hostId)::sys-cap"
+            )
+
+            // 作为跨端双输出源端调用 setSyncGroup(2, 55_000, false) -> snapshot POD 必须发布 audio_sync_group_active == 1
+            try sourceRuntime.setSyncGroup(activeOutputCount: 2, maxRemoteBudgetUs: 55_000, isWifi: false)
+            let activePod = try sourceRuntime.readSnapshotPod()
+            try rustSyncExpectEqual(
+                activePod.header.audio_sync_group_active,
+                1,
+                "Source-only host in 2-output remote SyncGroup must publish audio_sync_group_active == 1"
+            )
+
+            // 退回单输出 Solo -> audio_sync_group_active 必须清回 0
+            try sourceRuntime.setSyncGroup(activeOutputCount: 1, maxRemoteBudgetUs: 0, isWifi: false)
+            let soloPod = try sourceRuntime.readSnapshotPod()
+            try rustSyncExpectEqual(
+                soloPod.header.audio_sync_group_active,
+                0,
+                "Returning to solo must clear audio_sync_group_active to 0"
+            )
+        }
+    }
+
     if failed == 0 {
         print("✅ 全部 \(total) 项 RustAudioSync 集成测试通过")
     } else {
