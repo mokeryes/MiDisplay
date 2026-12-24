@@ -4551,6 +4551,336 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(AudioVolumeHudDisplayGate.shouldPresentHudOnReceiver(packetTargetHostId: "  ", localHostId: localId), false)
     }
 
+    check("RC-1C: testPureAecSubscriptionAndSoloCrossHostNeverActivateFakeSyncGroup") {
+        let macOut = AudioEndpointDescriptor(
+            hostId: "mac",
+            hostShortName: "Mac",
+            platformUid: "spk",
+            displayName: "Mac Speakers",
+            isInput: false,
+            kind: .builtInSpeaker
+        )
+        let winOut = AudioEndpointDescriptor(
+            hostId: "win",
+            hostShortName: "Win",
+            platformUid: "realtek",
+            displayName: "Realtek Speakers",
+            isInput: false,
+            kind: .externalSpeaker
+        )
+        var state = DistributedAudioMixerState()
+        state.hostSources["mac"] = VolumeMuteState(volume: 100, muted: false)
+        state.hostSources["win"] = VolumeMuteState(volume: 100, muted: false)
+        state.outputDevices[macOut.globalId] = VolumeMuteState(volume: 80, muted: false)
+        state.outputDevices[winOut.globalId] = VolumeMuteState(volume: 60, muted: false)
+
+        // 1. 纯 AEC3 参考订阅（Mac 仅播本机、Win 仅播本机，hasRemoteSubscription == false）绝不激活伪 SyncGroup
+        state.outputRoutes[macOut.globalId] = ["mac"]
+        state.outputRoutes[winOut.globalId] = ["win"]
+        let pureAecEval = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut, winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: false,
+            isWifi: false,
+            peerMaxActiveHwLatencyUs: 25_000
+        )
+        try amsExpectEqual(pureAecEval.maxOutputsPerSource, 1)
+        try amsExpectEqual(pureAecEval.hasRemoteInSyncGroup, false)
+        try amsExpectEqual(pureAecEval.maxRemoteBudgetUs, 0)
+
+        // 2. 单路跨机 Solo（Mac 本地无输出，仅 Windows 一台扬声器播放 Mac 音源 -> maxOutputsPerSource == 1）绝不激活伪 SyncGroup
+        state.outputRoutes[macOut.globalId] = []
+        state.outputRoutes[winOut.globalId] = ["mac"]
+        let soloCrossHostEval = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: false,
+            isWifi: false,
+            peerMaxActiveHwLatencyUs: 25_000
+        )
+        try amsExpectEqual(soloCrossHostEval.maxOutputsPerSource, 1)
+        try amsExpectEqual(soloCrossHostEval.hasRemoteInSyncGroup, false)
+        try amsExpectEqual(soloCrossHostEval.maxRemoteBudgetUs, 0)
+
+        // 3. 冷握手尚未同步对端目录、对端带真实非零硬件延迟订阅但 Mac 本地 0 输出 -> 仍为单输出 Solo（budget == 0）
+        let uncatalogedSoloRemote = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: true,
+            isWifi: false,
+            peerMaxActiveHwLatencyUs: 25_000
+        )
+        try amsExpectEqual(uncatalogedSoloRemote.maxOutputsPerSource, 1)
+        try amsExpectEqual(uncatalogedSoloRemote.hasRemoteInSyncGroup, false)
+        try amsExpectEqual(uncatalogedSoloRemote.maxRemoteBudgetUs, 0)
+
+        // 4. 冷握手尚未同步对端目录、对端带真实非零硬件延迟订阅且 Mac 本地已有 1 输出播 Mac -> 凑齐 2 输出，给 >= 55ms 预算
+        state.outputRoutes[macOut.globalId] = ["mac"]
+        let uncatalogedMultiRemote = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: true,
+            isWifi: false,
+            peerMaxActiveHwLatencyUs: 25_000
+        )
+        try amsExpectEqual(uncatalogedMultiRemote.maxOutputsPerSource, 2)
+        try amsExpectEqual(uncatalogedMultiRemote.hasRemoteInSyncGroup, true)
+        try amsExpect(uncatalogedMultiRemote.maxRemoteBudgetUs >= 55_000, "expected >= 55_000 us, got \(uncatalogedMultiRemote.maxRemoteBudgetUs)")
+
+        // 5. 完整目录双端同步（Mac + Win 同播 Mac）-> maxOutputsPerSource == 2 && budget >= 55_000
+        state.outputRoutes[winOut.globalId] = ["mac"]
+        let realMultiSync = AudioSyncGroupPolicy.evaluate(
+            state: state,
+            activeOutputs: [macOut, winOut],
+            onlineHostIds: ["mac", "win"],
+            localHostId: "mac",
+            hasRemoteSubscription: false,
+            isWifi: false,
+            peerMaxActiveHwLatencyUs: 25_000
+        )
+        try amsExpectEqual(realMultiSync.maxOutputsPerSource, 2)
+        try amsExpectEqual(realMultiSync.hasRemoteInSyncGroup, true)
+        try amsExpect(realMultiSync.maxRemoteBudgetUs >= 55_000, "expected >= 55_000 us, got \(realMultiSync.maxRemoteBudgetUs)")
+    }
+
+    check("RC-2A: testPersonalHeadphoneReconnectAndEmptyActiveOutputsDirectBypass") {
+        let localId = "mac"
+        let speaker = AudioEndpointDescriptor(
+            hostId: localId,
+            hostShortName: "Mac",
+            platformUid: "BuiltInSpeaker",
+            displayName: "MacBook Pro Speakers",
+            isInput: false,
+            kind: .builtInSpeaker
+        )
+        let airpods = AudioEndpointDescriptor(
+            hostId: localId,
+            hostShortName: "Mac",
+            platformUid: "AirPods-Pro-2",
+            displayName: "AirPods Pro",
+            isInput: false,
+            kind: .headphones
+        )
+        var catalog = [speaker, airpods]
+        var state = DistributedAudioMixerState()
+        state.outputDevices[speaker.globalId] = VolumeMuteState(volume: 45, preMuteVolume: 45, muted: true, stamp: EntityVersionStamp(lamportSeq: 1, writerHostId: localId))
+        state.outputDevices[airpods.globalId] = VolumeMuteState(volume: 64, preMuteVolume: 64, muted: false, stamp: EntityVersionStamp(lamportSeq: 2, writerHostId: localId))
+        state.outputRoutes[speaker.globalId] = [localId, "mpc"]
+        state.outputRoutes[airpods.globalId] = [localId, "mpc"]
+
+        // 1. AirPods 断连：防社死强制置 muted=true & isSuspendedByDisconnect=true，内置扬声器保持静音
+        let discStamp = EntityVersionStamp(lamportSeq: 10, writerHostId: localId)
+        let discRes = AudioMixerStateReducer.handleEndpointDisconnected(
+            state: &state,
+            catalog: &catalog,
+            globalId: airpods.globalId,
+            localHostId: localId,
+            nowStamp: discStamp,
+            onlineHostIds: [localId, "mpc"]
+        )
+        try amsExpectEqual(discRes.wasPersonalHeadphone, true)
+        try amsExpectEqual(discRes.suspendedByDisconnect, true)
+        try amsExpectEqual(state.outputDevices[airpods.globalId]?.muted, true)
+        try amsExpectEqual(state.outputDevices[airpods.globalId]?.preMuteVolume, 64)
+        try amsExpectEqual(state.outputDevices[speaker.globalId]?.muted, true)
+
+        // 2. 断连期间无活跃本地输出，即使已静音默认扬声器保留历史双机路由 ["mac", "mpc"] 且本机源音量非 100%，仍须允许回退 DirectHardwareBypass
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: speaker.globalId,
+                localHostSourceVolume: 80,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: true,
+                hasTransientDegradedOutputs: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId, "mpc"],
+                shouldActivateAec3: false,
+                defaultOutputGainMode: .pureSoftwareDigital,
+                defaultOutputVolume: 50
+            ),
+            true,
+            "Empty active local outputs with HW-mutable default must fall back to DirectHardwareBypass even with stale multi-host routes"
+        )
+        // 若存在瞬态降级或默认设备不支持硬件静音，仍必须拒绝 DirectHardwareBypass 防漏音
+        try amsExpectEqual(
+            AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: [],
+                systemDefaultOutputGlobalId: speaker.globalId,
+                localHostSourceVolume: 80,
+                localHostSourceMuted: false,
+                defaultOutputSupportsHardwareMute: false,
+                hasTransientDegradedOutputs: false,
+                localHostId: localId,
+                defaultOutputEffectiveRoutedHosts: [localId, "mpc"],
+                shouldActivateAec3: false
+            ),
+            false
+        )
+
+        // 3. AirPods 物理重连上线（OS 底层非静音 58%）：恢复 AirPods 非静音状态、Lamport 戳严格递增，且绝不自动解静音内置扬声器
+        let reconnectStamp = EntityVersionStamp(lamportSeq: 11, writerHostId: localId)
+        let restored = AudioMixerStateReducer.handlePersonalHeadphoneReconnected(
+            state: &state,
+            globalId: airpods.globalId,
+            hardwareVolumePercent: 58,
+            hardwareIsMuted: false,
+            supportsHardwareVolume: true,
+            nowStamp: reconnectStamp
+        )
+        try amsExpectEqual(restored.muted, false)
+        try amsExpectEqual(restored.volume, 58)
+        try amsExpectEqual(restored.preMuteVolume, 58)
+        try amsExpect(restored.stamp.lamportSeq > discStamp.lamportSeq, "Reconnect stamp must advance strictly past disconnect stamp")
+        try amsExpectEqual(state.outputDevices[airpods.globalId], restored)
+        try amsExpectEqual(state.outputDevices[speaker.globalId]?.muted, true, "Built-in speaker MUST remain muted after headphone reconnect")
+
+        // 4. 若重连设备不支持硬件音量（或硬件读回 0），回退至断连前 preMuteVolume
+        let fallbackStamp = EntityVersionStamp(lamportSeq: 12, writerHostId: localId)
+        let restoredFallback = AudioMixerStateReducer.handlePersonalHeadphoneReconnected(
+            state: &state,
+            globalId: airpods.globalId,
+            hardwareVolumePercent: 0,
+            hardwareIsMuted: false,
+            supportsHardwareVolume: false,
+            nowStamp: fallbackStamp
+        )
+        try amsExpectEqual(restoredFallback.volume, 58)
+        try amsExpectEqual(restoredFallback.muted, false)
+    }
+
+    check("RC-2B: testCollapsedMasterSummaryPrioritizesUnmutedRoutedOutputs") {
+        let macSpkMuted = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "mac::spk",
+            displayName: "MacBook Pro Speakers",
+            volume: 50,
+            muted: true,
+            isOnline: true,
+            hasEffectiveRoutes: true,
+            isDefaultSystemOutput: true,
+            isLocal: true
+        )
+        let winRealtekLive = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "win::realtek",
+            displayName: "扬声器 (Realtek)",
+            volume: 33,
+            muted: false,
+            isOnline: true,
+            hasEffectiveRoutes: true,
+            isLocal: false
+        )
+        let winHdmiLive = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "win::hdmi",
+            displayName: "Mi Monitor HDMI",
+            volume: 67,
+            muted: false,
+            isOnline: true,
+            hasEffectiveRoutes: true,
+            isLocal: false
+        )
+        let suspendedAirPods = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "mac::airpods",
+            displayName: "AirPods Pro",
+            volume: 80,
+            muted: false,
+            isOnline: true,
+            isSuspendedByDisconnect: true,
+            hasEffectiveRoutes: true,
+            isLocal: true
+        )
+
+        // 1. 1 台未静音（33%）+ 1 台已静音（50%）已路由在线输出 + 1 台断连挂起耳机 -> 必显单台未静音设备名，绝不显 "2 台输出联动"
+        let singleLive = AudioCollapsedMasterVolumeMath.summarizeTarget(
+            outputs: [macSpkMuted, winRealtekLive, suspendedAirPods]
+        )
+        try amsExpectEqual(singleLive.title, "扬声器 (Realtek)")
+        try amsExpectEqual(singleLive.volume, 33)
+        try amsExpectEqual(singleLive.muted, false)
+        try amsExpectEqual(singleLive.targetIds, ["win::realtek"])
+        try amsExpectEqual(singleLive.hasActiveOutputs, true)
+
+        // 2. 2 台未静音（33%, 67%）+ 1 台已静音（50%）-> 仅聚合 2 台未静音输出，标题 "2 台输出联动"，均值 50
+        let dualLive = AudioCollapsedMasterVolumeMath.summarizeTarget(
+            outputs: [macSpkMuted, winRealtekLive, winHdmiLive]
+        )
+        try amsExpectEqual(dualLive.title, "2 台输出联动")
+        try amsExpectEqual(dualLive.volume, 50)
+        try amsExpectEqual(dualLive.muted, false)
+        try amsExpectEqual(dualLive.targetIds, ["win::realtek", "win::hdmi"])
+        try amsExpectEqual(dualLive.hasActiveOutputs, true)
+
+        // 3. 全部已路由在线输出均静音（2 台）-> 退化展示全部已路由静音集合
+        let winRealtekMuted = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "win::realtek",
+            displayName: "扬声器 (Realtek)",
+            volume: 30,
+            muted: true,
+            isOnline: true,
+            hasEffectiveRoutes: true
+        )
+        let allMutedTwo = AudioCollapsedMasterVolumeMath.summarizeTarget(outputs: [macSpkMuted, winRealtekMuted])
+        try amsExpectEqual(allMutedTwo.title, "2 台输出联动")
+        try amsExpectEqual(allMutedTwo.volume, 40)
+        try amsExpectEqual(allMutedTwo.muted, true)
+        try amsExpectEqual(allMutedTwo.targetIds, ["mac::spk", "win::realtek"])
+
+        // 4. 全部已路由在线输出均静音（仅 1 台）-> 显示单设备名 + muted=true
+        let allMutedOne = AudioCollapsedMasterVolumeMath.summarizeTarget(outputs: [macSpkMuted])
+        try amsExpectEqual(allMutedOne.title, "MacBook Pro Speakers")
+        try amsExpectEqual(allMutedOne.volume, 50)
+        try amsExpectEqual(allMutedOne.muted, true)
+        try amsExpectEqual(allMutedOne.targetIds, ["mac::spk"])
+
+        // 5. 无任何已路由在线输出 -> 严格按 focused -> default -> local -> firstOnline -> "音频输出" 回退
+        let unroutedFocused = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "win::focused",
+            displayName: "Focused Monitor",
+            volume: 72,
+            muted: false,
+            isOnline: true,
+            hasEffectiveRoutes: false,
+            isFocused: true
+        )
+        let unroutedDefault = AudioCollapsedMasterVolumeMath.MasterOutputCandidate(
+            globalId: "mac::def",
+            displayName: "Default Speaker",
+            volume: 45,
+            muted: true,
+            isOnline: true,
+            hasEffectiveRoutes: false,
+            isDefaultSystemOutput: true,
+            isLocal: true
+        )
+        let fbFocused = AudioCollapsedMasterVolumeMath.summarizeTarget(outputs: [unroutedDefault, unroutedFocused])
+        try amsExpectEqual(fbFocused.title, "Focused Monitor")
+        try amsExpectEqual(fbFocused.volume, 72)
+        try amsExpectEqual(fbFocused.muted, false)
+        try amsExpectEqual(fbFocused.hasActiveOutputs, false)
+
+        let fbDefault = AudioCollapsedMasterVolumeMath.summarizeTarget(outputs: [unroutedDefault])
+        try amsExpectEqual(fbDefault.title, "Default Speaker")
+        try amsExpectEqual(fbDefault.volume, 45)
+        try amsExpectEqual(fbDefault.muted, true)
+
+        let fbEmpty = AudioCollapsedMasterVolumeMath.summarizeTarget(outputs: [suspendedAirPods])
+        try amsExpectEqual(fbEmpty.title, "音频输出")
+        try amsExpectEqual(fbEmpty.volume, 0)
+        try amsExpectEqual(fbEmpty.muted, true)
+        try amsExpectEqual(fbEmpty.targetIds, [])
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

@@ -1658,6 +1658,35 @@ public enum AudioMixerStateReducer {
         )
     }
 
+    @discardableResult
+    public static func handlePersonalHeadphoneReconnected(
+        state: inout DistributedAudioMixerState,
+        globalId: String,
+        hardwareVolumePercent: Int,
+        hardwareIsMuted: Bool,
+        supportsHardwareVolume: Bool,
+        nowStamp: EntityVersionStamp
+    ) -> VolumeMuteState {
+        let existing = state.outputDevices[globalId]
+        let fallbackVol: Int = {
+            if let pre = existing?.preMuteVolume, pre > 0 { return pre }
+            if let cur = existing?.volume, cur > 0 { return cur }
+            return outputDefaultVolume
+        }()
+        let rawVol = (supportsHardwareVolume && hardwareVolumePercent > 0)
+            ? hardwareVolumePercent
+            : fallbackVol
+        let resolvedVol = min(100, max(1, rawVol))
+        let updated = VolumeMuteState(
+            volume: resolvedVol,
+            preMuteVolume: resolvedVol,
+            muted: hardwareIsMuted,
+            stamp: nowStamp
+        )
+        state.outputDevices[globalId] = updated
+        return updated
+    }
+
     private static func readVolumeState(
         from state: DistributedAudioMixerState,
         category: AudioEntityCategory,
@@ -1936,25 +1965,20 @@ public enum AudioBypassPolicy {
         guard !shouldActivateAec3 else {
             return false
         }
-        if defaultOutputGainMode == .pureSoftwareDigital && defaultOutputVolume < 100 {
-            return false
-        }
         guard !hasIncomingRemoteStreams && !hasRemoteSubscribersToLocalSystemAudio else {
-            return false
-        }
-        guard !localHostSourceMuted && localHostSourceVolume == 100 else {
             return false
         }
         if activeLocalOutputGlobalIds.isEmpty {
             if hasTransientDegradedOutputs || (!localHostSourceMuted && !defaultOutputSupportsHardwareMute) {
                 return false
             }
-            if let defaultRouted = defaultOutputEffectiveRoutedHosts,
-               let localId = localHostId,
-               !defaultRouted.isEmpty && defaultRouted != [localId] {
-                return false
-            }
             return true
+        }
+        if defaultOutputGainMode == .pureSoftwareDigital && defaultOutputVolume < 100 {
+            return false
+        }
+        guard !localHostSourceMuted && localHostSourceVolume == 100 else {
+            return false
         }
         guard activeLocalOutputGlobalIds.count == 1,
               activeLocalOutputGlobalIds[0] == systemDefaultOutputGlobalId else {
@@ -2015,7 +2039,6 @@ public enum AudioSyncGroupPolicy {
     ) -> AudioSyncGroupEvaluation {
         var maxOutputsPerSource: UInt32 = 0
         var hasRemoteInAnyMultiOutputSource = false
-        var hasCrossHostRoute = false
 
         for sourceHostId in onlineHostIds {
             let srcState = state.hostSources[sourceHostId]
@@ -2036,18 +2059,21 @@ public enum AudioSyncGroupPolicy {
                     crossesHost = true
                 }
             }
+            if sourceHostId == localHostId,
+               hasRemoteSubscription,
+               !crossesHost {
+                targetCount &+= 1
+                crossesHost = true
+            }
             if targetCount > maxOutputsPerSource {
                 maxOutputsPerSource = targetCount
             }
-            if crossesHost {
-                hasCrossHostRoute = true
-                if targetCount >= 2 {
-                    hasRemoteInAnyMultiOutputSource = true
-                }
+            if crossesHost && targetCount >= 2 {
+                hasRemoteInAnyMultiOutputSource = true
             }
         }
 
-        let needsRemoteBudget = hasRemoteInAnyMultiOutputSource || hasCrossHostRoute || hasRemoteSubscription
+        let needsRemoteBudget = (maxOutputsPerSource >= 2) && hasRemoteInAnyMultiOutputSource
         let remoteBudgetUs: UInt32
         if needsRemoteBudget {
             let base: UInt64 = UInt64(isWifi ? wifiRemoteBudgetUs : wiredRemoteBudgetUs)
@@ -2299,6 +2325,119 @@ public enum AudioCollapsedMasterVolumeMath {
             self.activeOutputCount = activeOutputCount
             self.hasActiveOutputs = hasActiveOutputs
         }
+    }
+
+    public struct MasterOutputCandidate: Equatable, Sendable {
+        public let globalId: String
+        public let displayName: String
+        public let volume: Int
+        public let muted: Bool
+        public let isOnline: Bool
+        public let isSuspendedByDisconnect: Bool
+        public let hasEffectiveRoutes: Bool
+        public let isFocused: Bool
+        public let isDefaultSystemOutput: Bool
+        public let isLocal: Bool
+
+        public init(
+            globalId: String,
+            displayName: String,
+            volume: Int,
+            muted: Bool,
+            isOnline: Bool,
+            isSuspendedByDisconnect: Bool = false,
+            hasEffectiveRoutes: Bool,
+            isFocused: Bool = false,
+            isDefaultSystemOutput: Bool = false,
+            isLocal: Bool = false
+        ) {
+            self.globalId = globalId
+            self.displayName = displayName
+            self.volume = volume
+            self.muted = muted
+            self.isOnline = isOnline
+            self.isSuspendedByDisconnect = isSuspendedByDisconnect
+            self.hasEffectiveRoutes = hasEffectiveRoutes
+            self.isFocused = isFocused
+            self.isDefaultSystemOutput = isDefaultSystemOutput
+            self.isLocal = isLocal
+        }
+    }
+
+    public struct MasterTargetSummary: Equatable, Sendable {
+        public let title: String
+        public let volume: Int
+        public let muted: Bool
+        public let targetIds: [String]
+        public let hasActiveOutputs: Bool
+
+        public init(
+            title: String,
+            volume: Int,
+            muted: Bool,
+            targetIds: [String],
+            hasActiveOutputs: Bool
+        ) {
+            self.title = title
+            self.volume = volume
+            self.muted = muted
+            self.targetIds = targetIds
+            self.hasActiveOutputs = hasActiveOutputs
+        }
+    }
+
+    public static func summarizeTarget(outputs: [MasterOutputCandidate]) -> MasterTargetSummary {
+        let validOnline = outputs.filter { $0.isOnline && !$0.isSuspendedByDisconnect }
+        let routedAll = validOnline.filter(\.hasEffectiveRoutes)
+        let routedLive = routedAll.filter { !$0.muted }
+
+        if !routedLive.isEmpty {
+            let title = routedLive.count == 1 ? routedLive[0].displayName : "\(routedLive.count) 台输出联动"
+            let sum = routedLive.reduce(0.0) { $0 + Double(clampVolume($1.volume)) }
+            let avg = Int((sum / Double(routedLive.count)).rounded())
+            return MasterTargetSummary(
+                title: title,
+                volume: avg,
+                muted: false,
+                targetIds: routedLive.map(\.globalId),
+                hasActiveOutputs: true
+            )
+        }
+
+        if !routedAll.isEmpty {
+            let title = routedAll.count == 1 ? routedAll[0].displayName : "\(routedAll.count) 台输出联动"
+            let sum = routedAll.reduce(0.0) { $0 + Double(clampVolume($1.volume)) }
+            let avg = Int((sum / Double(routedAll.count)).rounded())
+            return MasterTargetSummary(
+                title: title,
+                volume: avg,
+                muted: true,
+                targetIds: routedAll.map(\.globalId),
+                hasActiveOutputs: true
+            )
+        }
+
+        let fallback = validOnline.first(where: \.isFocused)
+            ?? validOnline.first(where: \.isDefaultSystemOutput)
+            ?? validOnline.first(where: \.isLocal)
+            ?? validOnline.first
+        if let fallback {
+            return MasterTargetSummary(
+                title: fallback.displayName,
+                volume: clampVolume(fallback.volume),
+                muted: fallback.muted,
+                targetIds: [fallback.globalId],
+                hasActiveOutputs: false
+            )
+        }
+
+        return MasterTargetSummary(
+            title: "音频输出",
+            volume: 0,
+            muted: true,
+            targetIds: [],
+            hasActiveOutputs: false
+        )
     }
 
     public static func summarize(
