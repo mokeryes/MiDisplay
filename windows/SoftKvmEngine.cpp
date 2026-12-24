@@ -4523,6 +4523,7 @@ namespace SoftKvm
                             g_cursorClippedByKvm.store(false, std::memory_order_release);
                             ::ClipCursor(nullptr);
                         }
+                        bool recordReturnWarpGate = true;
                         if (useService)
                         {
                             int64_t const warpLoopStartUs = PeerProtocol::MonotonicNowUs();
@@ -4606,6 +4607,16 @@ namespace SoftKvm
                                 flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
                             }
 
+                            if (!useService && lastRetryDec.reason == ReturnWarpRetryStopReason::Retry)
+                            {
+                                lastRetryDec.shouldRetry = false;
+                                lastRetryDec.reason = ReturnWarpRetryStopReason::ServiceOrSampleUnavailable;
+                            }
+                            if (lastRetryDec.reason == ReturnWarpRetryStopReason::EngineStoppingOrLeftState)
+                            {
+                                recordReturnWarpGate = false;
+                            }
+
                             if (warpRetriesDone > 0u
                                 || lastRetryDec.reason == ReturnWarpRetryStopReason::MaxRetriesReached
                                 || lastRetryDec.reason == ReturnWarpRetryStopReason::TotalBudgetExceeded)
@@ -4634,10 +4645,13 @@ namespace SoftKvm
                             InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
                         }
                         // 先 release 写入同域 QPC 完成时间，再 release 释放围栏，确保后续 worker 线程总能看见时间门控
-                        returnWarpGate.RecordWarpCompleted(
-                            op.returnWarpSeq,
-                            returnWarpFence.PendingSeq(),
-                            PeerProtocol::MonotonicNowUs());
+                        if (recordReturnWarpGate)
+                        {
+                            returnWarpGate.RecordWarpCompleted(
+                                op.returnWarpSeq,
+                                returnWarpFence.PendingSeq(),
+                                PeerProtocol::MonotonicNowUs());
+                        }
                         AckReturnWarpSeqFromInjectThread(op.returnWarpSeq);
                         injectHasEstCursor = true;
                         injectEstCursorX = static_cast<double>(warpSampleOk ? warpSamplePt.x : op.x);
@@ -5611,6 +5625,7 @@ namespace SoftKvm
         // 崩溃安全 4x4 隐形停泊盾窗 CursorParkingShieldHwnd（SYMMETRIC_KVM_SPEC §3.3.1）：
         // 进入 PooledRemoteFocus 时保存 preParkCursorPt，将 4x4 分层盾窗(Alpha=1, 无 WS_EX_TRANSPARENT, WM_SETCURSOR->nullptr)
         // 移至当前显示器工作区内区中心并用 0x4D494453ULL 标记 SendInput 停泊 + 1x1 ClipCursor；退出时按返屏围栏协调隐藏盾窗、解锁并按需恢复坐标。
+        // 线程与锁契约：仅在 workerThread 上调用，且调用方必须已持有 stateMutex。
         void ApplyCursorLockOnWorkerThread(
             bool lock,
             bool parkAtSafeCorner = false,
@@ -5728,6 +5743,7 @@ namespace SoftKvm
                 pendingParkSourceDisplay.reset();
                 parkSnapFilter.Reset();
                 parkWarpGate.Reset();
+                activeParkWarpEpoch = 0ULL;
                 hasLastRelayedCursor = false;
                 awaitingLocalParkWarpHook.store(false, std::memory_order_relaxed);
                 localParkWarpLandedPending.store(false, std::memory_order_relaxed);
@@ -8530,14 +8546,15 @@ namespace SoftKvm
                         self->relayedHookQueue.clear();
                         self->relayedHookPostPending = false;
                     }
-                    self->hasLastRelayedCursor = false;
 
                     OutboundNetworkBatch out{};
                     bool stateChanged = false;
                     KvmState nextState = KvmState::Locked;
                     {
                         std::lock_guard<std::mutex> lock(self->stateMutex);
+                        self->hasLastRelayedCursor = false;
                         self->returnWarpFence.Reset();
+                        self->returnWarpGate.Reset();
                         KvmState const prev = self->sm.State();
                         if (prev == KvmState::CrossedToPeer)
                         {
@@ -9248,14 +9265,24 @@ namespace SoftKvm
                 mouseHook = nullptr;
                 if (!useServiceRelay)
                 {
-                    ApplyCursorLockOnWorkerThread(false);
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    if (sm.State() != KvmState::PooledRemoteFocus)
+                    {
+                        ApplyCursorLockOnWorkerThread(false);
+                    }
                 }
             }
 
             hooksInstalled.store(kbHook != nullptr || mouseHook != nullptr);
             if (!enabled && !calActive)
             {
-                ApplyCursorLockOnWorkerThread(false);
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    if (!config.enabled && !calibrationActiveFlag)
+                    {
+                        ApplyCursorLockOnWorkerThread(false);
+                    }
+                }
                 overlay.HideImmediately();
             }
 
@@ -9526,14 +9553,21 @@ namespace SoftKvm
             if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
             hooksInstalled.store(false);
             // 钩子已卸载：残留的 sessionId == 0 粘键释放由 Engine::Stop 在 hookThread 退出后通知 injectThread 冲刷
-            returnWarpFence.Reset();
-            ApplyCursorLockOnWorkerThread(false);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                returnWarpFence.Reset();
+                returnWarpGate.Reset();
+                ApplyCursorLockOnWorkerThread(false);
+            }
             if (cursorShieldHwnd != nullptr)
             {
                 DestroyWindow(cursorShieldHwnd);
                 cursorShieldHwnd = nullptr;
             }
-            cursorShieldVisible = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                cursorShieldVisible = false;
+            }
             overlay.HideImmediately();
             overlay.HideNotificationImmediately();
 
@@ -9619,6 +9653,7 @@ namespace SoftKvm
             m_impl->pendingOutboundLeaseStartTsUs = 0;
             m_impl->localCursorLocked = false;
             m_impl->cursorShieldVisible = false;
+            m_impl->hasLastRelayedCursor = false;
             m_impl->pendingParkSourceDisplay.reset();
             m_impl->parkSnapFilter.Reset();
             m_impl->parkWarpGate.ResetAllForColdStart();
