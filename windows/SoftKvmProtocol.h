@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <compare>
 #include <cstddef>
@@ -461,20 +462,85 @@ namespace SoftKvm
         return BuildCanonicalCancelledItems(hasCrossing, hasCursorLock, hasHeldInputs, hasDrag);
     }
 
-    // 异步 Park Warp 完成前的相对位移守卫（零 Win32 依赖，防止 ms.pt - lockAnchorPt 注入大跳变）
+    struct ParkPointI32
+    {
+        int32_t x{ 0 };
+        int32_t y{ 0 };
+        bool operator==(ParkPointI32 const&) const = default;
+    };
+
+    // 计算远离显示器四边外边界的工作区内区中心安全停泊点：
+    // - 默认取 workRect 几何中心（天然避开底部/侧边任务栏与四角热区）；
+    // - 同时以 minBorderMarginPx（默认 256px，窄屏自动折半退让）向 monitorRect 内区钳制，
+    //   确保 1080p/2K/4K 下单帧 ±500px 级极速甩鼠绝不触碰虚拟桌面边界钳制。
+    inline constexpr ParkPointI32 ComputeSafeParkPointForMonitorRects(
+        int32_t workLeft, int32_t workTop, int32_t workRight, int32_t workBottom,
+        int32_t monLeft, int32_t monTop, int32_t monRight, int32_t monBottom,
+        int32_t minBorderMarginPx = 256) noexcept
+    {
+        int64_t const wL = workLeft;
+        int64_t const wT = workTop;
+        int64_t const wR = (workRight > workLeft) ? workRight : (wL + 1);
+        int64_t const wB = (workBottom > workTop) ? workBottom : (wT + 1);
+
+        int64_t const mL = (monRight > monLeft) ? monLeft : wL;
+        int64_t const mT = (monBottom > monTop) ? monTop : wT;
+        int64_t const mR = (monRight > monLeft) ? monRight : wR;
+        int64_t const mB = (monBottom > monTop) ? monBottom : wB;
+
+        int64_t const cx = wL + (wR - wL) / 2;
+        int64_t const cy = wT + (wB - wT) / 2;
+
+        int64_t const monW = (std::max<int64_t>)(1, mR - mL);
+        int64_t const monH = (std::max<int64_t>)(1, mB - mT);
+        int64_t const margin = (std::max<int64_t>)(1, minBorderMarginPx);
+        int64_t const effMarginX = (std::min<int64_t>)(margin, (std::max<int64_t>)(0, (monW - 1) / 2));
+        int64_t const effMarginY = (std::min<int64_t>)(margin, (std::max<int64_t>)(0, (monH - 1) / 2));
+
+        int64_t const minX = mL + effMarginX;
+        int64_t const maxX = (std::max<int64_t>)(minX, mR - 1 - effMarginX);
+        int64_t const minY = mT + effMarginY;
+        int64_t const maxY = (std::max<int64_t>)(minY, mB - 1 - effMarginY);
+
+        return ParkPointI32{
+            static_cast<int32_t>(std::clamp<int64_t>(cx, minX, maxX)),
+            static_cast<int32_t>(std::clamp<int64_t>(cy, minY, maxY))
+        };
+    }
+
+    // 异步 Park Warp 完成前的相对位移守卫（零 Win32 依赖，防止 ms.pt - lockAnchorPt 注入大跳变与减速反向倒跳）
     struct ParkSnapFilter
     {
+        static constexpr int32_t kDefaultMaxSnapDist = 256;
+        static constexpr int32_t kDefaultRearmDist = 800;
+
         bool awaitingParkSnap{ false };
         bool hasLastHookPt{ false };
         int32_t lastHookX{ 0 };
         int32_t lastHookY{ 0 };
+        bool hasInitialPt{ false };
+        int32_t initialX{ 0 };
+        int32_t initialY{ 0 };
 
-        void Arm(bool hasInitialPt, int32_t initialX, int32_t initialY) noexcept
+        void Arm(bool hasInitPt, int32_t initX, int32_t initY) noexcept
         {
             awaitingParkSnap = true;
-            hasLastHookPt = hasInitialPt;
-            lastHookX = hasInitialPt ? initialX : 0;
-            lastHookY = hasInitialPt ? initialY : 0;
+            hasLastHookPt = hasInitPt;
+            lastHookX = hasInitPt ? initX : 0;
+            lastHookY = hasInitPt ? initY : 0;
+            hasInitialPt = hasInitPt;
+            initialX = hasInitPt ? initX : 0;
+            initialY = hasInitPt ? initY : 0;
+        }
+
+        // 当本地 WH_MOUSE_LL 已观测到 0x4D494453 自注入 parkWarp 落位通过钩子链后调用：
+        // 此后 win32k gpsi->ptCursor 已 100% 锚定在 anchor，后续任意幅度高速甩鼠均直接按 pt - anchor 计算。
+        void MarkParked() noexcept
+        {
+            awaitingParkSnap = false;
+            hasLastHookPt = false;
+            lastHookX = 0;
+            lastHookY = 0;
         }
 
         void Reset() noexcept
@@ -483,20 +549,41 @@ namespace SoftKvm
             hasLastHookPt = false;
             lastHookX = 0;
             lastHookY = 0;
+            hasInitialPt = false;
+            initialX = 0;
+            initialY = 0;
         }
 
         std::pair<int32_t, int32_t> ComputeDelta(
             int32_t ptX, int32_t ptY,
             int32_t anchorX, int32_t anchorY,
-            int32_t maxSnapDist = 32,
-            int32_t rearmDist = 128) noexcept
+            int32_t maxSnapDist = kDefaultMaxSnapDist,
+            int32_t rearmDist = kDefaultRearmDist,
+            bool cursorStationary = false) noexcept
         {
             int64_t const distX = std::llabs(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX));
             int64_t const distY = std::llabs(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY));
             int64_t const maxDist = (std::max)(distX, distY);
+
+            int64_t effectiveSnapDist = static_cast<int64_t>(maxSnapDist);
+            if (hasInitialPt && maxSnapDist > 32)
+            {
+                int64_t const initDistX = std::llabs(static_cast<int64_t>(initialX) - static_cast<int64_t>(anchorX));
+                int64_t const initDistY = std::llabs(static_cast<int64_t>(initialY) - static_cast<int64_t>(anchorY));
+                int64_t const initMaxDist = (std::max)(initDistX, initDistY);
+                if (initMaxDist > 64)
+                {
+                    effectiveSnapDist = (std::min)(effectiveSnapDist, (std::max<int64_t>)(32, initMaxDist / 2));
+                }
+                else
+                {
+                    effectiveSnapDist = 32;
+                }
+            }
+
             if (awaitingParkSnap)
             {
-                if (maxDist > static_cast<int64_t>(maxSnapDist))
+                if (maxDist > effectiveSnapDist)
                 {
                     int32_t dx = 0;
                     int32_t dy = 0;
@@ -516,14 +603,22 @@ namespace SoftKvm
                         dx = static_cast<int32_t>(stepX);
                         dy = static_cast<int32_t>(stepY);
                     }
-                    lastHookX = ptX;
-                    lastHookY = ptY;
-                    hasLastHookPt = true;
+                    if (!cursorStationary || !hasLastHookPt)
+                    {
+                        lastHookX = ptX;
+                        lastHookY = ptY;
+                        hasLastHookPt = true;
+                    }
                     return { dx, dy };
                 }
             }
             else if (maxDist > static_cast<int64_t>(rearmDist))
             {
+                if (cursorStationary)
+                {
+                    // 已确认固定停泊锚点下的极端离群伪帧（>800px）：单帧静默丢弃，不重入 awaitingParkSnap 污染后续减速帧
+                    return { 0, 0 };
+                }
                 // 停泊后收到陈旧晚到帧或 ClipCursor 短暂失效导致远距离跳跃：重入守卫并丢弃瞬移帧
                 awaitingParkSnap = true;
                 hasLastHookPt = true;
@@ -531,12 +626,107 @@ namespace SoftKvm
                 lastHookY = ptY;
                 return { 0, 0 };
             }
-            Reset();
+            MarkParked();
             return {
                 static_cast<int32_t>(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX)),
                 static_cast<int32_t>(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY))
             };
         }
+    };
+
+    inline constexpr uint64_t kDefaultReturnWarpFenceTimeoutMs = 50ULL;
+
+    // 跨线程无锁返屏绝对落位围栏（零 Win32 依赖，支持 macOS clang++ / Windows MSVC C++20 直接单测）：
+    // - 严格单调递增 64 位序号（Reset 仅推进 ackedSeq 追平 pendingSeq，绝不清零回退 pendingSeq，免疫 ABA 与迟到旧 Ack）；
+    // - Arm 先以 release 写入 armedAtMs，再以 acq_rel 递增 pendingSeq，杜绝并发读取看到新序号配旧时间戳的伪超时；
+    // - ShouldBlockHardwareMove 在 >= timeoutMs 时通过 CAS max(ackedSeq, pending) 自动超时自愈，绝不永久吞鼠。
+    class ReturnWarpFence
+    {
+    public:
+        static constexpr uint64_t kDefaultTimeoutMs = kDefaultReturnWarpFenceTimeoutMs;
+
+        ReturnWarpFence() noexcept = default;
+        ReturnWarpFence(ReturnWarpFence const&) = delete;
+        ReturnWarpFence& operator=(ReturnWarpFence const&) = delete;
+
+        uint64_t Arm(uint64_t nowMs, uint64_t timeoutMs = kDefaultTimeoutMs) noexcept
+        {
+            uint64_t const effTimeout = (timeoutMs > 0ULL) ? timeoutMs : 1ULL;
+            m_timeoutMs.store(effTimeout, std::memory_order_relaxed);
+            m_armedAtMs.store(nowMs, std::memory_order_release);
+            return m_pendingSeq.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        }
+
+        void Ack(uint64_t seq) noexcept
+        {
+            if (seq == 0ULL)
+            {
+                return;
+            }
+            uint64_t cur = m_ackedSeq.load(std::memory_order_relaxed);
+            while (seq > cur
+                && !m_ackedSeq.compare_exchange_weak(
+                    cur, seq, std::memory_order_release, std::memory_order_relaxed))
+            {
+            }
+        }
+
+        void Reset() noexcept
+        {
+            uint64_t const pending = m_pendingSeq.load(std::memory_order_acquire);
+            Ack(pending);
+        }
+
+        // 仅在 Engine::Start 冷启动无并发线程时调用，完整归零计数器
+        void ResetAllForColdStart() noexcept
+        {
+            m_pendingSeq.store(0ULL, std::memory_order_relaxed);
+            m_ackedSeq.store(0ULL, std::memory_order_relaxed);
+            m_armedAtMs.store(0ULL, std::memory_order_relaxed);
+            m_timeoutMs.store(kDefaultTimeoutMs, std::memory_order_relaxed);
+        }
+
+        bool IsPending() const noexcept
+        {
+            uint64_t const pending = m_pendingSeq.load(std::memory_order_acquire);
+            uint64_t const acked = m_ackedSeq.load(std::memory_order_acquire);
+            return acked < pending;
+        }
+
+        bool ShouldBlockHardwareMove(uint64_t nowMs, bool* outAutoHealedTimeout = nullptr) noexcept
+        {
+            if (outAutoHealedTimeout != nullptr)
+            {
+                *outAutoHealedTimeout = false;
+            }
+            uint64_t const pending = m_pendingSeq.load(std::memory_order_acquire);
+            uint64_t const acked = m_ackedSeq.load(std::memory_order_acquire);
+            if (acked >= pending)
+            {
+                return false;
+            }
+            uint64_t const armedAt = m_armedAtMs.load(std::memory_order_acquire);
+            uint64_t const timeout = m_timeoutMs.load(std::memory_order_relaxed);
+            if (nowMs >= armedAt && (nowMs - armedAt) >= timeout)
+            {
+                Ack(pending);
+                if (outAutoHealedTimeout != nullptr)
+                {
+                    *outAutoHealedTimeout = true;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        uint64_t PendingSeq() const noexcept { return m_pendingSeq.load(std::memory_order_acquire); }
+        uint64_t AckedSeq() const noexcept { return m_ackedSeq.load(std::memory_order_acquire); }
+
+    private:
+        std::atomic<uint64_t> m_pendingSeq{ 0ULL };
+        std::atomic<uint64_t> m_ackedSeq{ 0ULL };
+        std::atomic<uint64_t> m_armedAtMs{ 0ULL };
+        std::atomic<uint64_t> m_timeoutMs{ kDefaultTimeoutMs };
     };
 
     inline KvmControlSyncMessage MakeEmergencyReclaimMessage(
@@ -1976,6 +2166,7 @@ namespace SoftKvm
         int32_t x{ 0 };
         int32_t y{ 0 };
         uint64_t enqueueUs{ 0 }; // 入队单调时间戳（µs）；0 = 未打标
+        uint64_t returnWarpSeq{ 0 }; // >0 表示完成后须调用 ReturnWarpFence::Ack(returnWarpSeq)
 
         bool operator==(PendingInjectOp const&) const = default;
     };
@@ -1985,21 +2176,32 @@ namespace SoftKvm
     public:
         void Enqueue(PendingInjectOp const& op)
         {
-            if (op.kind == PendingInjectKind::WarpAbsolute && !m_ops.empty())
+            PendingInjectOp effectiveOp = op;
+            if (effectiveOp.kind == PendingInjectKind::WarpAbsolute && !m_ops.empty())
             {
-                // 新绝对定位（含入站落点 Warp 或最新停泊/恢复 Warp）取代队列中尚未消费的旧停泊 WarpAbsolute (sessionId == 0)，
+                // 新绝对定位（含入站落点 Warp 或最新停泊/恢复 Warp）取代队列中尚未消费的旧 WarpAbsolute
+                // （包括 sessionId == 0 或同会话被新 Warp 覆盖），继承被移除旧项中的最大 returnWarpSeq，
                 // 严格保留所有 sessionId == 0 的安全释放操作（MouseButton LeftUp / KeyHid Up 等）。
-                auto it = std::remove_if(m_ops.begin(), m_ops.end(), [](PendingInjectOp const& prev) {
-                    return prev.kind == PendingInjectKind::WarpAbsolute && prev.sessionId == 0;
+                uint64_t maxRemovedReturnWarpSeq = 0ULL;
+                auto it = std::remove_if(m_ops.begin(), m_ops.end(), [&](PendingInjectOp const& prev) {
+                    bool const removeIt = (prev.kind == PendingInjectKind::WarpAbsolute)
+                        && (prev.sessionId == 0
+                            || (effectiveOp.sessionId != 0 && prev.sessionId == effectiveOp.sessionId));
+                    if (removeIt && prev.returnWarpSeq > maxRemovedReturnWarpSeq)
+                    {
+                        maxRemovedReturnWarpSeq = prev.returnWarpSeq;
+                    }
+                    return removeIt;
                 });
                 m_ops.erase(it, m_ops.end());
+                effectiveOp.returnWarpSeq = (std::max)(effectiveOp.returnWarpSeq, maxRemovedReturnWarpSeq);
             }
-            if (op.kind == PendingInjectKind::MouseMoveRelative)
+            if (effectiveOp.kind == PendingInjectKind::MouseMoveRelative)
             {
                 ++m_enqueuedMoveOps;
                 ++m_pendingEnqueuedMoves;
             }
-            if ((op.kind == PendingInjectKind::MouseMoveRelative || op.kind == PendingInjectKind::MouseWheel)
+            if ((effectiveOp.kind == PendingInjectKind::MouseMoveRelative || effectiveOp.kind == PendingInjectKind::MouseWheel)
                 && !m_ops.empty())
             {
                 // MouseMoveRelative 与 MouseWheel 在未跨越 WarpAbsolute / MouseButton / KeyHid 栅栏时可交换合并：
@@ -2008,7 +2210,7 @@ namespace SoftKvm
                 for (size_t idx = m_ops.size(); idx > 0; --idx)
                 {
                     auto& prev = m_ops[idx - 1];
-                    if (prev.sessionId != op.sessionId)
+                    if (prev.sessionId != effectiveOp.sessionId)
                     {
                         break;
                     }
@@ -2017,22 +2219,22 @@ namespace SoftKvm
                     {
                         break; // 遇到按键/点击/Warp 顺序栅栏，停止向前合并
                     }
-                    if (prev.kind == op.kind)
+                    if (prev.kind == effectiveOp.kind)
                     {
-                        int64_t sumX = static_cast<int64_t>(prev.x) + static_cast<int64_t>(op.x);
-                        int64_t sumY = static_cast<int64_t>(prev.y) + static_cast<int64_t>(op.y);
+                        int64_t sumX = static_cast<int64_t>(prev.x) + static_cast<int64_t>(effectiveOp.x);
+                        int64_t sumY = static_cast<int64_t>(prev.y) + static_cast<int64_t>(effectiveOp.y);
                         prev.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
                         prev.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
-                        prev.checkReturnSeam = prev.checkReturnSeam || op.checkReturnSeam;
-                        if (op.enqueueUs != 0 && (prev.enqueueUs == 0 || op.enqueueUs < prev.enqueueUs))
+                        prev.checkReturnSeam = prev.checkReturnSeam || effectiveOp.checkReturnSeam;
+                        if (effectiveOp.enqueueUs != 0 && (prev.enqueueUs == 0 || effectiveOp.enqueueUs < prev.enqueueUs))
                         {
-                            prev.enqueueUs = op.enqueueUs;
+                            prev.enqueueUs = effectiveOp.enqueueUs;
                         }
                         return;
                     }
                 }
             }
-            m_ops.push_back(op);
+            m_ops.push_back(effectiveOp);
         }
 
         struct StallRecoverySummary
@@ -2116,20 +2318,32 @@ namespace SoftKvm
         // 退出或切换受控会话时调用：立即清除旧会话残留移动/按键包；
         // 切入新会话（activeControlledSessionId != 0）时同时清除残留未消费的停泊 WarpAbsolute (sessionId == 0)，
         // 严格保留所有无条件粘键/左键释放操作（MouseButton / KeyHid 且 sessionId == 0）。
-        void PurgeStaleSessionOps(uint32_t activeControlledSessionId)
+        // 返回本次被清除元素中的最大 returnWarpSeq（无则返回 0），防止挂起的 ReturnWarpFence 漏 Ack。
+        uint64_t PurgeStaleSessionOps(uint32_t activeControlledSessionId) noexcept
         {
-            auto it = std::remove_if(m_ops.begin(), m_ops.end(), [activeControlledSessionId](PendingInjectOp const& op) {
+            uint64_t maxPurgedReturnWarpSeq = 0ULL;
+            auto it = std::remove_if(m_ops.begin(), m_ops.end(), [activeControlledSessionId, &maxPurgedReturnWarpSeq](PendingInjectOp const& op) {
+                bool removeIt = false;
                 if (op.sessionId != 0)
                 {
-                    return op.sessionId != activeControlledSessionId;
+                    removeIt = (op.sessionId != activeControlledSessionId);
                 }
-                return activeControlledSessionId != 0 && op.kind == PendingInjectKind::WarpAbsolute;
+                else
+                {
+                    removeIt = (activeControlledSessionId != 0 && op.kind == PendingInjectKind::WarpAbsolute);
+                }
+                if (removeIt && op.returnWarpSeq > maxPurgedReturnWarpSeq)
+                {
+                    maxPurgedReturnWarpSeq = op.returnWarpSeq;
+                }
+                return removeIt;
             });
             m_ops.erase(it, m_ops.end());
             if (m_ops.empty())
             {
                 m_pendingEnqueuedMoves = 0;
             }
+            return maxPurgedReturnWarpSeq;
         }
 
         std::vector<PendingInjectOp> DrainAll(uint64_t* outEnqueuedMoves = nullptr) noexcept
