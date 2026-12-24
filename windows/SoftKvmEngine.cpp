@@ -824,6 +824,7 @@ namespace SoftKvm
         bool remoteDragThresholdMet{ false };
         uint64_t remoteDragGestureId{ 0 };
         bool reverseSourceCursorParked{ false };
+        std::atomic<bool> atomicReverseSourceCursorParked{ false };
         POINT reverseSourceParkedPt{ 0, 0 };
         SuspendedReverseSourceDragCoordinator reverseSourceCoordinator;
 
@@ -871,21 +872,25 @@ namespace SoftKvm
         bool cachedUipiOrLocked{ false };
         double controlledLocalMoveAccumPx{ 0.0 };
 
-        // 异步 return Warp 消息栅栏：防三明治多屏在 SetCursorPos 完成前出现伪线段重跨（受 stateMutex 保护）
+        // 异步 return Warp 跨线程无锁围栏：防返屏绝对落位完成前放行停泊点原生移动或伪线段重跨
         struct PendingWarpItem
         {
             int x{ 0 };
             int y{ 0 };
             uint64_t seq{ 0 };
         };
-        uint64_t pendingReturnWarpSeq{ 0 };
-        uint64_t ackedReturnWarpSeq{ 0 };
+        mutable ReturnWarpFence returnWarpFence{};
+        uint64_t lastReturnWarpTimeoutLogMs{ 0 };
         std::vector<PendingWarpItem> pendingWarpQueue;
 
         bool localCursorLocked{ false };
         POINT lockAnchorPt{ 0, 0 };
         std::optional<PeerProtocol::PeerDisplayDescriptor> pendingParkSourceDisplay;
         ParkSnapFilter parkSnapFilter{};
+        std::atomic<int32_t> atomicParkAnchorX{ 0 };
+        std::atomic<int32_t> atomicParkAnchorY{ 0 };
+        std::atomic<bool> awaitingLocalParkWarpHook{ false };
+        std::atomic<bool> localParkWarpLandedPending{ false };
         uint64_t lastParkSpikeLogMs{ 0 };
         uint64_t lastParkFilteredLogMs{ 0 };
         bool hasPreParkCursorPt{ false };
@@ -1050,6 +1055,7 @@ namespace SoftKvm
         DWORD workerThreadId{ 0 };
         HWND workerHwnd{ nullptr };
         HWND cursorShieldHwnd{ nullptr };      // 仅在 workerThread 创建/定位/隐藏/销毁的 4x4 崩溃安全隐鼠停泊盾窗（§3.3.1）
+        bool cursorShieldVisible{ false };     // 仅在 workerThread 访问：盾窗当前是否处于可见态
         HANDLE coalesceTimerHandle{ nullptr }; // 仅在 workerThread 创建、武装、等待与销毁的高精尾包定时器
         bool coalesceTimerArmed{ false };      // 仅在 workerThread 访问
         HANDLE keyMergeTimerHandle{ nullptr }; // 仅在 workerThread 创建、武装、等待与销毁的 1ms 双盘定序出队定时器
@@ -1751,7 +1757,8 @@ namespace SoftKvm
                 int64_t const nowQpcUs = PeerProtocol::MonotonicNowUs();
                 if (IsLocalFocusReceivableState(sm.State()))
                 {
-                    if (motionLease.IsHeldByOther(localHostId, nowQpcUs))
+                    if (motionLease.IsHeldByOther(localHostId, nowQpcUs)
+                        || returnWarpFence.ShouldBlockHardwareMove(MonotonicNowMs()))
                     {
                         policyFlags |= kPolicyFlagSwallowLocalMouseForPeerLease;
                     }
@@ -2320,7 +2327,7 @@ namespace SoftKvm
             int64_t const maxAbs = (std::max)(
                 std::llabs(static_cast<int64_t>(dx)),
                 std::llabs(static_cast<int64_t>(dy)));
-            if (maxAbs < 150) return;
+            if (maxAbs < ParkSnapFilter::kDefaultRearmDist) return;
             if (lastParkSpikeLogMs != 0 && nowMs >= lastParkSpikeLogMs && (nowMs - lastParkSpikeLogMs) < 200ULL)
             {
                 return;
@@ -2462,8 +2469,44 @@ namespace SoftKvm
             mi.cbSize = sizeof(mi);
             if (mon && GetMonitorInfoW(mon, &mi) != FALSE)
             {
-                safePt.x = (std::max)(mi.rcWork.left + 1, mi.rcWork.right - 2);
-                safePt.y = (std::min)(mi.rcWork.bottom - 2, mi.rcWork.top + 1);
+                ParkPointI32 const pt = ComputeSafeParkPointForMonitorRects(
+                    static_cast<int32_t>(mi.rcWork.left),
+                    static_cast<int32_t>(mi.rcWork.top),
+                    static_cast<int32_t>(mi.rcWork.right),
+                    static_cast<int32_t>(mi.rcWork.bottom),
+                    static_cast<int32_t>(mi.rcMonitor.left),
+                    static_cast<int32_t>(mi.rcMonitor.top),
+                    static_cast<int32_t>(mi.rcMonitor.right),
+                    static_cast<int32_t>(mi.rcMonitor.bottom));
+                safePt.x = static_cast<LONG>(pt.x);
+                safePt.y = static_cast<LONG>(pt.y);
+            }
+            else if (sourceDisplayRect.has_value()
+                && sourceDisplayRect->boundsW > 0.0
+                && sourceDisplayRect->boundsH > 0.0)
+            {
+                int32_t const l = static_cast<int32_t>(std::lround(sourceDisplayRect->boundsX));
+                int32_t const t = static_cast<int32_t>(std::lround(sourceDisplayRect->boundsY));
+                int32_t const r = static_cast<int32_t>(std::lround(sourceDisplayRect->boundsX + sourceDisplayRect->boundsW));
+                int32_t const b = static_cast<int32_t>(std::lround(sourceDisplayRect->boundsY + sourceDisplayRect->boundsH));
+                ParkPointI32 const pt = ComputeSafeParkPointForMonitorRects(l, t, r, b, l, t, r, b);
+                safePt.x = static_cast<LONG>(pt.x);
+                safePt.y = static_cast<LONG>(pt.y);
+            }
+            else
+            {
+                int32_t const vsL = static_cast<int32_t>(GetSystemMetrics(SM_XVIRTUALSCREEN));
+                int32_t const vsT = static_cast<int32_t>(GetSystemMetrics(SM_YVIRTUALSCREEN));
+                int32_t const vsW = static_cast<int32_t>(GetSystemMetrics(SM_CXVIRTUALSCREEN));
+                int32_t const vsH = static_cast<int32_t>(GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                if (vsW > 0 && vsH > 0)
+                {
+                    ParkPointI32 const pt = ComputeSafeParkPointForMonitorRects(
+                        vsL, vsT, vsL + vsW, vsT + vsH,
+                        vsL, vsT, vsL + vsW, vsT + vsH);
+                    safePt.x = static_cast<LONG>(pt.x);
+                    safePt.y = static_cast<LONG>(pt.y);
+                }
             }
             return safePt;
         }
@@ -2716,6 +2759,7 @@ namespace SoftKvm
         {
             POINT const safePt = ComputeSafeParkCornerForPoint(curPt);
             reverseSourceCursorParked = true;
+            atomicReverseSourceCursorParked.store(true, std::memory_order_release);
             reverseSourceParkedPt = safePt;
             if (safePt.x != curPt.x || safePt.y != curPt.y)
             {
@@ -2737,6 +2781,7 @@ namespace SoftKvm
         {
             if (!reverseSourceCursorParked) return;
             reverseSourceCursorParked = false;
+            atomicReverseSourceCursorParked.store(false, std::memory_order_release);
             if (!localCursorLocked)
             {
                 g_cursorClippedByKvm.store(false, std::memory_order_release);
@@ -3233,10 +3278,32 @@ namespace SoftKvm
             injectCv.notify_one();
         }
 
+        void AckReturnWarpSeqFromInjectThread(uint64_t seq) noexcept
+        {
+            if (seq == 0ULL) return;
+            returnWarpFence.Ack(seq);
+            HWND target = postTargetHwnd.load(std::memory_order_acquire);
+            if (target != nullptr)
+            {
+                PostMessageW(target, kMsgApplyCursorLock, 0, 0);
+                if (atomicServiceConnected.load(std::memory_order_acquire))
+                {
+                    PostMessageW(target, kMsgSyncServicePolicy, 0, 0);
+                }
+            }
+        }
+
         void PurgeStaleInjectOps(uint32_t activeControlledSessionId)
         {
-            std::lock_guard<std::mutex> lk(injectMutex);
-            pendingRemoteInjectQueue.PurgeStaleSessionOps(activeControlledSessionId);
+            uint64_t purgedSeq = 0ULL;
+            {
+                std::lock_guard<std::mutex> lk(injectMutex);
+                purgedSeq = pendingRemoteInjectQueue.PurgeStaleSessionOps(activeControlledSessionId);
+            }
+            if (purgedSeq != 0ULL)
+            {
+                AckReturnWarpSeqFromInjectThread(purgedSeq);
+            }
         }
 
         bool PostHaloMoveToHookThread(int x, int y) noexcept
@@ -3560,7 +3627,7 @@ namespace SoftKvm
             SyncEffectivePollingHzLocked(/*forceBroadcast=*/cur == KvmState::PooledRemoteFocus, /*enqueueBroadcast=*/true);
             if (prev == KvmState::ArmedLocal && cur != KvmState::ArmedLocal)
             {
-                ackedReturnWarpSeq = pendingReturnWarpSeq;
+                returnWarpFence.Reset();
                 if (cur != KvmState::CrossedToPeer && reverseInboundCoordinator.IsActive())
                 {
                     AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
@@ -3699,24 +3766,33 @@ namespace SoftKvm
             std::optional<bool> effectiveLock = fx.hideAndParkLocalCursor.has_value()
                 ? fx.hideAndParkLocalCursor
                 : fx.setLocalCursorLocked;
+            uint64_t armedReturnWarpSeq = 0ULL;
+            if (fx.warpLocalCursor.has_value())
+            {
+                armedReturnWarpSeq = returnWarpFence.Arm(MonotonicNowMs(), kDefaultReturnWarpFenceTimeoutMs);
+                hasLastRelayedCursor = false;
+            }
             if (effectiveLock.has_value())
             {
                 if (*effectiveLock)
                 {
                     pendingParkSourceDisplay = fx.parkSourceDisplay;
+                    returnWarpFence.Reset();
                 }
                 else
                 {
                     pendingParkSourceDisplay.reset();
                 }
                 pendingLockState.store(*effectiveLock, std::memory_order_release);
-                if (!(*effectiveLock) && !reverseSourceCursorParked)
+                if (!(*effectiveLock) && !fx.warpLocalCursor.has_value())
                 {
-                    // 入站解锁同步前置：在 EnqueueRemoteInject(warpOp) 之前立即解除 1x1 停泊 ClipCursor，
-                    // 彻底消除 injectThread 的 WarpAbsolute 被旧停泊矩形钳死在安全角的竞态；
-                    // kMsgApplyCursorLock 仍照常投递给 workerThread 负责隐藏 cursorShieldHwnd 与恢复坐标。
-                    g_cursorClippedByKvm.store(false, std::memory_order_release);
-                    ::ClipCursor(nullptr);
+                    // 不带 warpLocalCursor 的纯解锁（3xEsc / Toggle OFF / 异常收敛）：立即清围栏并解除 ClipCursor
+                    returnWarpFence.Reset();
+                    if (!reverseSourceCursorParked)
+                    {
+                        g_cursorClippedByKvm.store(false, std::memory_order_release);
+                        ::ClipCursor(nullptr);
+                    }
                 }
                 if (workerHwnd)
                 {
@@ -3739,6 +3815,7 @@ namespace SoftKvm
                     warpOp.x = static_cast<int32_t>(pendingWarpPt.x);
                     warpOp.y = static_cast<int32_t>(pendingWarpPt.y);
                     warpOp.enqueueUs = MonotonicNowUs();
+                    warpOp.returnWarpSeq = armedReturnWarpSeq;
                     EnqueueRemoteInject(warpOp);
                     if (workerHwnd)
                     {
@@ -3751,13 +3828,27 @@ namespace SoftKvm
                 {
                     int const tx = static_cast<int>(pendingWarpPt.x);
                     int const ty = static_cast<int>(pendingWarpPt.y);
-                    ackedReturnWarpSeq = pendingReturnWarpSeq;
-                    pendingWarpQueue.push_back(PendingWarpItem{ tx, ty, 0 });
+                    pendingWarpQueue.push_back(PendingWarpItem{ tx, ty, armedReturnWarpSeq });
                     if (PostMessageW(workerHwnd, kMsgWarpCursor,
                             static_cast<WPARAM>(tx),
                             static_cast<LPARAM>(ty)) == FALSE)
                     {
                         pendingWarpQueue.pop_back();
+                        returnWarpFence.Ack(armedReturnWarpSeq);
+                        if (!reverseSourceCursorParked)
+                        {
+                            g_cursorClippedByKvm.store(false, std::memory_order_release);
+                            ::ClipCursor(nullptr);
+                        }
+                    }
+                }
+                else
+                {
+                    returnWarpFence.Ack(armedReturnWarpSeq);
+                    if (!reverseSourceCursorParked)
+                    {
+                        g_cursorClippedByKvm.store(false, std::memory_order_release);
+                        ::ClipCursor(nullptr);
                     }
                 }
             }
@@ -3930,6 +4021,7 @@ namespace SoftKvm
             AbortActiveCrossedDragLocked(deferNetworkSend);
             AbortSuspendedReverseSourceDragLocked("3x_esc", deferNetworkSend);
             AbortReverseInboundDragLocked(deferNetworkSend);
+            returnWarpFence.Reset();
             bool const sweptHeld = RunLocalKeyUpSweepLocked();
             auto fx = sm.OnEmergencyReclaim(
                 WallClockNowMs(),
@@ -3942,7 +4034,11 @@ namespace SoftKvm
             {
                 ApplyCursorLockOnWorkerThread(false, false, /*restorePrePark=*/true);
             }
-            else if (sm.State() != KvmState::PooledLocalFocus)
+            else if (cursorShieldVisible && !localCursorLocked)
+            {
+                CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/false, MonotonicNowMs());
+            }
+            if (prev != KvmState::PooledRemoteFocus && sm.State() != KvmState::PooledLocalFocus)
             {
                 controllerLastGlowVisible = false;
                 controllerLastGlowQuantAlpha = 0;
@@ -4230,6 +4326,10 @@ namespace SoftKvm
                     if (!IsLocalFocusReceivableState(static_cast<KvmState>(atomicState.load(std::memory_order_acquire)))
                         || op.sessionId != activeControlledSid)
                     {
+                        if (op.returnWarpSeq != 0ULL)
+                        {
+                            AckReturnWarpSeqFromInjectThread(op.returnWarpSeq);
+                        }
                         continue;
                     }
                 }
@@ -4244,6 +4344,12 @@ namespace SoftKvm
                 case PendingInjectKind::WarpAbsolute:
                 {
                     ++stats.warpOps;
+                    if (op.returnWarpSeq != 0ULL
+                        && !atomicReverseSourceCursorParked.load(std::memory_order_acquire))
+                    {
+                        g_cursorClippedByKvm.store(false, std::memory_order_release);
+                        ::ClipCursor(nullptr);
+                    }
                     if (useService)
                     {
                         MiDisplay::InputService::InjectOp iop{};
@@ -4251,11 +4357,19 @@ namespace SoftKvm
                         iop.param1 = op.x;
                         iop.param2 = op.y;
                         enqueueServiceOp(iop, op);
+                        if (op.returnWarpSeq != 0ULL)
+                        {
+                            flushServiceOrLocal(/*requestCursorSample=*/false, nullptr, nullptr);
+                        }
                     }
                     else
                     {
                         flushMouseBatch();
                         InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
+                    }
+                    if (op.returnWarpSeq != 0ULL)
+                    {
+                        AckReturnWarpSeqFromInjectThread(op.returnWarpSeq);
                     }
                     injectHasEstCursor = true;
                     injectEstCursorX = static_cast<double>(op.x);
@@ -5173,19 +5287,53 @@ namespace SoftKvm
             }
         }
 
+        // 仅在 workerThread（持 stateMutex）调用：收尾解除 ClipCursor、隐藏 4x4 停泊盾窗，
+        // 若系统输入服务在线则同步策略以清除服务侧 kPolicyFlagSwallowLocalMouseForPeerLease，并在超时自愈时打限频告警日志。
+        void CompleteDeferredCursorUnlockOnWorkerThread(bool timedOut, uint64_t nowMs)
+        {
+            if (cursorShieldHwnd != nullptr)
+            {
+                ShowWindow(cursorShieldHwnd, SW_HIDE);
+                cursorShieldVisible = false;
+            }
+            if (!localCursorLocked && !reverseSourceCursorParked)
+            {
+                g_cursorClippedByKvm.store(false, std::memory_order_release);
+                ClipCursor(nullptr);
+            }
+            if (atomicServiceConnected.load(std::memory_order_acquire))
+            {
+                PostSyncServicePolicy();
+            }
+            if (timedOut)
+            {
+                if (lastReturnWarpTimeoutLogMs == 0ULL
+                    || (nowMs >= lastReturnWarpTimeoutLogMs && (nowMs - lastReturnWarpTimeoutLogMs) >= 1000ULL))
+                {
+                    lastReturnWarpTimeoutLogMs = nowMs;
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Warn,
+                        "[KVM-RETURN-FENCE] return warp fence timed out (>="
+                        + std::to_string(kDefaultReturnWarpFenceTimeoutMs)
+                        + "ms), auto-healed cursor unlock, shield hide, and service policy sync");
+                }
+            }
+        }
+
         // 崩溃安全 4x4 隐形停泊盾窗 CursorParkingShieldHwnd（SYMMETRIC_KVM_SPEC §3.3.1）：
         // 进入 PooledRemoteFocus 时保存 preParkCursorPt，将 4x4 分层盾窗(Alpha=1, 无 WS_EX_TRANSPARENT, WM_SETCURSOR->nullptr)
-        // 移至当前显示器工作区右上安全角并用 0x4D494453ULL 标记 SendInput 停泊 + 1x1 ClipCursor；退出时隐藏盾窗、解锁并按需恢复坐标。
+        // 移至当前显示器工作区内区中心并用 0x4D494453ULL 标记 SendInput 停泊 + 1x1 ClipCursor；退出时按返屏围栏协调隐藏盾窗、解锁并按需恢复坐标。
         void ApplyCursorLockOnWorkerThread(
             bool lock,
             bool parkAtSafeCorner = false,
             bool restorePrePark = false,
             POINT const* initialHookPt = nullptr,
-            std::optional<PeerProtocol::PeerDisplayDescriptor> const& sourceDisplayRect = std::nullopt) noexcept
+            std::optional<PeerProtocol::PeerDisplayDescriptor> const& sourceDisplayRect = std::nullopt)
         {
             (void)parkAtSafeCorner;
             if (lock)
             {
+                returnWarpFence.Reset();
                 if (localCursorLocked)
                 {
                     if (cursorShieldHwnd != nullptr)
@@ -5198,6 +5346,7 @@ namespace SoftKvm
                             4,
                             4,
                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        cursorShieldVisible = true;
                     }
                     RECT clipRect{ lockAnchorPt.x, lockAnchorPt.y, lockAnchorPt.x + 1, lockAnchorPt.y + 1 };
                     ClipCursor(&clipRect);
@@ -5213,14 +5362,23 @@ namespace SoftKvm
                     hasPreParkCursorPt = true;
                 }
 
-                bool const hasInitPt = (initialHookPt != nullptr) || hasCur;
-                POINT const initPt = (initialHookPt != nullptr) ? *initialHookPt : cur;
-                POINT const parkBasisPt = initPt;
+                POINT const parkBasisPt = (initialHookPt != nullptr) ? *initialHookPt : cur;
+                // 跨出帧由 WH_MOUSE_LL 返回 1 吞噬，内核真实光标停留在 GetCursorPos(&cur) 而非被吞掉的 ms.pt，
+                // 因此静止基线优先采用真实内核光标 cur，仅在 GetCursorPos 失败时回退至 initialHookPt。
+                bool const hasFilterInitPt = hasCur || (initialHookPt != nullptr);
+                POINT const filterInitPt = hasCur ? cur : parkBasisPt;
                 std::optional<PeerProtocol::PeerDisplayDescriptor> const& effectiveSourceDisplay =
                     sourceDisplayRect.has_value() ? sourceDisplayRect : pendingParkSourceDisplay;
                 POINT const parkPt = ComputeSafeParkCornerForPoint(parkBasisPt, effectiveSourceDisplay);
                 lockAnchorPt = parkPt;
-                parkSnapFilter.Arm(hasInitPt, static_cast<int32_t>(initPt.x), static_cast<int32_t>(initPt.y));
+                parkSnapFilter.Arm(
+                    hasFilterInitPt,
+                    static_cast<int32_t>(filterInitPt.x),
+                    static_cast<int32_t>(filterInitPt.y));
+                atomicParkAnchorX.store(static_cast<int32_t>(parkPt.x), std::memory_order_relaxed);
+                atomicParkAnchorY.store(static_cast<int32_t>(parkPt.y), std::memory_order_relaxed);
+                localParkWarpLandedPending.store(false, std::memory_order_relaxed);
+                awaitingLocalParkWarpHook.store(true, std::memory_order_relaxed);
 
                 if (cursorShieldHwnd != nullptr)
                 {
@@ -5232,6 +5390,7 @@ namespace SoftKvm
                         4,
                         4,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    cursorShieldVisible = true;
                 }
 
                 // 通过带 0x4D494453ULL 标记的 SendInput 绝对定位停泊 + 1x1 ClipCursor（彻底零 SetCursorPos）
@@ -5254,15 +5413,14 @@ namespace SoftKvm
                 localCursorLocked = false;
                 pendingParkSourceDisplay.reset();
                 parkSnapFilter.Reset();
+                awaitingLocalParkWarpHook.store(false, std::memory_order_relaxed);
+                localParkWarpLandedPending.store(false, std::memory_order_relaxed);
                 DisarmCoalesceTimerOnWorkerThread();
-                if (cursorShieldHwnd != nullptr)
+                uint64_t const nowMs = MonotonicNowMs();
+                bool fenceTimedOut = false;
+                if (!returnWarpFence.ShouldBlockHardwareMove(nowMs, &fenceTimedOut))
                 {
-                    ShowWindow(cursorShieldHwnd, SW_HIDE);
-                }
-                if (!reverseSourceCursorParked)
-                {
-                    g_cursorClippedByKvm.store(false, std::memory_order_release);
-                    ClipCursor(nullptr);
+                    CompleteDeferredCursorUnlockOnWorkerThread(fenceTimedOut, nowMs);
                 }
                 if (restorePrePark && hasPreParkCursorPt)
                 {
@@ -5897,6 +6055,18 @@ namespace SoftKvm
                 // 真值表行 1（§3.3.2）：0x4D494453ULL ("MIDS") 自注入零锁放行
                 if (static_cast<uint64_t>(ms.dwExtraInfo) == kSelfInjectedExtraInfo)
                 {
+                    if (wParam == WM_MOUSEMOVE
+                        && self->awaitingLocalParkWarpHook.load(std::memory_order_relaxed))
+                    {
+                        int32_t const ax = self->atomicParkAnchorX.load(std::memory_order_relaxed);
+                        int32_t const ay = self->atomicParkAnchorY.load(std::memory_order_relaxed);
+                        if (std::llabs(static_cast<int64_t>(ms.pt.x) - static_cast<int64_t>(ax)) <= 4
+                            && std::llabs(static_cast<int64_t>(ms.pt.y) - static_cast<int64_t>(ay)) <= 4)
+                        {
+                            self->awaitingLocalParkWarpHook.store(false, std::memory_order_relaxed);
+                            self->localParkWarpLandedPending.store(true, std::memory_order_relaxed);
+                        }
+                    }
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
                 // 防残留 SetCursorPos (LLMHF_INJECTED != 0 && dwExtraInfo == 0 && WM_MOUSEMOVE) 误触发租约/状态跳变
@@ -6122,10 +6292,33 @@ namespace SoftKvm
                         }
                     }
 
+                    // 1a-fence. 跨线程返屏落位围栏（位于 MotionLease 与拖拽采样之前）：
+                    //           返屏 WarpAbsolute 尚未在 injectThread 完成前，拦截停泊点硬件 WM_MOUSEMOVE，
+                    //           防止污染 sm.m_lastCursor、误抢 MotionLease 或触发本地拖拽/光环/辉光；按键抬起 100% 放行。
+                    bool blockedByReturnWarpFence = false;
+                    if (!calibrationHandled && curState != KvmState::PooledRemoteFocus)
+                    {
+                        bool fenceTimedOut = false;
+                        bool const blockMove = self->returnWarpFence.ShouldBlockHardwareMove(nowMs, &fenceTimedOut);
+                        if (fenceTimedOut)
+                        {
+                            self->CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/true, nowMs);
+                        }
+                        if (blockMove)
+                        {
+                            blockedByReturnWarpFence = true;
+                            if (wParam == WM_MOUSEMOVE)
+                            {
+                                consume = true;
+                            }
+                        }
+                    }
+
                     // 1b. 真值表行 2 / 行 3（§3.3.2）：PooledLocalFocus 下通过 MotionLeaseArbiter 裁决双鼠互斥
                     bool swallowedByPeerMouseLease = false;
                     int64_t eventUnifiedTsUs = 0;
-                    if (!calibrationHandled && !calActive && IsLocalFocusReceivableState(curState))
+                    if (!calibrationHandled && !calActive && !(blockedByReturnWarpFence && wParam == WM_MOUSEMOVE)
+                        && IsLocalFocusReceivableState(curState))
                     {
                         POINT curPtForLease{};
                         bool const gotCurPt = (wParam == WM_MOUSEMOVE) && (GetCursorPos(&curPtForLease) != FALSE);
@@ -6191,6 +6384,7 @@ namespace SoftKvm
                     // 1c. 本地态（Locked / PooledLocalFocus / BlockedNoPeerDisplay）<5µs 纯内存拖拽手势跟踪
                     //     以及反向入站拖拽 Path C 处理（WM_LBUTTONUP 吞掉并落点拉流）
                     if (!calibrationHandled && !swallowedByPeerMouseLease
+                        && !(blockedByReturnWarpFence && wParam == WM_MOUSEMOVE)
                         && (curState == KvmState::Locked
                             || curState == KvmState::PooledLocalFocus
                             || curState == KvmState::BlockedNoPeerDisplay))
@@ -6218,7 +6412,7 @@ namespace SoftKvm
                             self->dragCache.Invalidate();
                             self->dragMonitor.CancelAndInvalidateGesture();
                             self->mouseLeftPassedToLocalOs = true;
-                            self->dragStartPt = ms.pt;
+                            self->dragStartPt = blockedByReturnWarpFence ? self->pendingWarpPt : ms.pt;
                             self->dragStartMs = nowMs;
                             self->localDragThresholdMet = false;
                             self->activeDragGestureId = ++self->nextDragGestureId;
@@ -6254,16 +6448,11 @@ namespace SoftKvm
 
                     // 2. PooledLocalFocus 状态下：移动光标光环，并检测是否推过或线段穿越重叠边缝
                     if (!calibrationHandled && !swallowedByPeerMouseLease && !inDonePillRect
+                        && !blockedByReturnWarpFence
                         && (curState == KvmState::PooledLocalFocus || curState == KvmState::BlockedNoPeerDisplay))
                     {
                         if (wParam == WM_MOUSEMOVE)
                         {
-                            if (curState == KvmState::PooledLocalFocus
-                                && self->pendingReturnWarpSeq != self->ackedReturnWarpSeq)
-                            {
-                                // 异步 return Warp 尚未完成锚点同步，跳过本次 OnLocalCursorAt 防伪线段重跨
-                            }
-                            else
                             {
                                 self->overlay.MoveHaloToCursor(ms.pt.x, ms.pt.y);
                                 if (curState == KvmState::PooledLocalFocus)
@@ -6410,19 +6599,26 @@ namespace SoftKvm
                         int32_t moveDy = 0;
                         if (wParam == WM_MOUSEMOVE)
                         {
+                            if (self->localParkWarpLandedPending.exchange(false, std::memory_order_relaxed))
+                            {
+                                self->parkSnapFilter.MarkParked();
+                            }
                             bool const wasAwaitingPark = self->parkSnapFilter.awaitingParkSnap;
                             auto const delta = self->parkSnapFilter.ComputeDelta(
                                 static_cast<int32_t>(ms.pt.x),
                                 static_cast<int32_t>(ms.pt.y),
                                 static_cast<int32_t>(self->lockAnchorPt.x),
-                                static_cast<int32_t>(self->lockAnchorPt.y));
+                                static_cast<int32_t>(self->lockAnchorPt.y),
+                                ParkSnapFilter::kDefaultMaxSnapDist,
+                                ParkSnapFilter::kDefaultRearmDist,
+                                /*cursorStationary=*/true);
                             moveDx = delta.first;
                             moveDy = delta.second;
                             int64_t const maxAbsDelta = (std::max)(
                                 std::llabs(static_cast<int64_t>(moveDx)),
                                 std::llabs(static_cast<int64_t>(moveDy)));
                             bool const suppressParkSpike = (wasAwaitingPark || self->parkSnapFilter.awaitingParkSnap)
-                                && maxAbsDelta >= 150;
+                                && maxAbsDelta >= ParkSnapFilter::kDefaultRearmDist;
                             self->MaybeLogParkSpikeLocked(
                                 "hook",
                                 ms.pt,
@@ -6952,6 +7148,21 @@ namespace SoftKvm
                         NoteLocalPhysicalInputAtomic();
                         POINT const pt{ static_cast<LONG>(ev.x), static_cast<LONG>(ev.y) };
                         KvmState const curState = sm.State();
+                        if (curState != KvmState::PooledRemoteFocus)
+                        {
+                            bool fenceTimedOut = false;
+                            bool const blockMove = returnWarpFence.ShouldBlockHardwareMove(nowMs, &fenceTimedOut);
+                            if (fenceTimedOut)
+                            {
+                                CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/true, nowMs);
+                                policyMayHaveChanged = true;
+                            }
+                            if (blockMove)
+                            {
+                                // 返屏绝对落位未完成：直接丢弃服务中继的停泊点硬件移动，绝不污染 lastRelayedCursorX/Y
+                                break;
+                            }
+                        }
                         bool calibrationHandled = false;
                         bool inDonePillRect = false;
 
@@ -7027,8 +7238,7 @@ namespace SoftKvm
                         if (!calibrationHandled && !inDonePillRect
                             && (curState == KvmState::PooledLocalFocus || curState == KvmState::BlockedNoPeerDisplay))
                         {
-                            if (curState == KvmState::PooledLocalFocus
-                                && pendingReturnWarpSeq == ackedReturnWarpSeq)
+                            if (curState == KvmState::PooledLocalFocus)
                             {
                                 int32_t dx = ev.dx;
                                 int32_t dy = ev.dy;
@@ -7166,20 +7376,24 @@ namespace SoftKvm
                             // 无论是 MouseMoveAbs 还是 MouseMoveRel，统一交由 parkSnapFilter 基于 pt 与 lockAnchorPt 计算安全增量。
                             int32_t const rawDx = ev.dx;
                             int32_t const rawDy = ev.dy;
-                            char const* const kindStr = (ev.kind == HookEventKind::MouseMoveRel) ? "rel" : "abs";
+                            bool const isStationaryRel = (ev.kind == HookEventKind::MouseMoveRel);
+                            char const* const kindStr = isStationaryRel ? "rel" : "abs";
                             bool const wasAwaitingPark = parkSnapFilter.awaitingParkSnap;
                             auto const delta = parkSnapFilter.ComputeDelta(
                                 static_cast<int32_t>(pt.x),
                                 static_cast<int32_t>(pt.y),
                                 static_cast<int32_t>(lockAnchorPt.x),
-                                static_cast<int32_t>(lockAnchorPt.y));
+                                static_cast<int32_t>(lockAnchorPt.y),
+                                ParkSnapFilter::kDefaultMaxSnapDist,
+                                ParkSnapFilter::kDefaultRearmDist,
+                                /*cursorStationary=*/isStationaryRel);
                             int32_t dx = delta.first;
                             int32_t dy = delta.second;
                             int64_t const maxAbsDelta = (std::max)(
                                 std::llabs(static_cast<int64_t>(dx)),
                                 std::llabs(static_cast<int64_t>(dy)));
                             bool const suppressParkSpike = (wasAwaitingPark || parkSnapFilter.awaitingParkSnap)
-                                && maxAbsDelta >= 150;
+                                && maxAbsDelta >= ParkSnapFilter::kDefaultRearmDist;
                             if (ev.kind == HookEventKind::MouseMoveRel)
                             {
                                 MaybeLogParkFilteredLocked(
@@ -7401,7 +7615,7 @@ namespace SoftKvm
                                 dragCache.Invalidate();
                                 dragMonitor.CancelAndInvalidateGesture();
                                 mouseLeftPassedToLocalOs = true;
-                                dragStartPt = pt;
+                                dragStartPt = returnWarpFence.IsPending() ? pendingWarpPt : pt;
                                 dragStartMs = nowMs;
                                 localDragThresholdMet = false;
                                 activeDragGestureId = ++nextDragGestureId;
@@ -7731,9 +7945,14 @@ namespace SoftKvm
             case kMsgApplyCursorLock:
             {
                 std::lock_guard lock(self->stateMutex);
-                bool wantLock = (wParam == 1 || wParam == 2)
-                    && self->pendingLockState.load(std::memory_order_acquire)
+                bool const stateWantsLock = self->pendingLockState.load(std::memory_order_acquire)
                     && (self->sm.State() == KvmState::PooledRemoteFocus);
+                if ((wParam == 0 || wParam == 3) && stateWantsLock)
+                {
+                    // 迟到的旧解锁/围栏收尾消息遇上已重新进入 PooledRemoteFocus：忽略旧解锁，绝不破坏当前远端停泊锁
+                    return 0;
+                }
+                bool wantLock = (wParam == 1 || wParam == 2) && stateWantsLock;
                 bool parkSafe = (wParam == 2) || self->dragCoordinator.IsCrossedDragActive();
                 bool restorePrePark = (!wantLock) && (wParam == 3);
                 self->ApplyCursorLockOnWorkerThread(wantLock, parkSafe, restorePrePark, nullptr, self->pendingParkSourceDisplay);
@@ -7815,7 +8034,16 @@ namespace SoftKvm
                     std::lock_guard lock(self->stateMutex);
                     if (!self->pendingWarpQueue.empty())
                     {
+                        uint64_t maxQueuedSeq = 0ULL;
+                        for (auto const& queued : self->pendingWarpQueue)
+                        {
+                            if (queued.seq > maxQueuedSeq)
+                            {
+                                maxQueuedSeq = queued.seq;
+                            }
+                        }
                         item = self->pendingWarpQueue.back();
+                        item.seq = (std::max)(item.seq, maxQueuedSeq);
                         self->pendingWarpQueue.clear();
                         hasItem = true;
                     }
@@ -7836,10 +8064,6 @@ namespace SoftKvm
                 }
                 {
                     std::lock_guard lock(self->stateMutex);
-                    if (item.seq > self->ackedReturnWarpSeq)
-                    {
-                        self->ackedReturnWarpSeq = item.seq;
-                    }
                     if (IsLocalFocusReceivableState(self->sm.State()))
                     {
                         self->sm.SyncCursorAnchor(static_cast<double>(item.x), static_cast<double>(item.y));
@@ -7851,6 +8075,7 @@ namespace SoftKvm
                 warpOp.x = static_cast<int32_t>(item.x);
                 warpOp.y = static_cast<int32_t>(item.y);
                 warpOp.enqueueUs = MonotonicNowUs();
+                warpOp.returnWarpSeq = item.seq;
                 self->EnqueueRemoteInject(warpOp);
                 return 0;
             }
@@ -7915,6 +8140,7 @@ namespace SoftKvm
                     KvmState nextState = KvmState::Locked;
                     {
                         std::lock_guard<std::mutex> lock(self->stateMutex);
+                        self->returnWarpFence.Reset();
                         KvmState const prev = self->sm.State();
                         if (prev == KvmState::CrossedToPeer)
                         {
@@ -7931,6 +8157,10 @@ namespace SoftKvm
                             out = self->CollectOutboundPayloadsLocked(false);
                             stateChanged = (prev != self->sm.State());
                             nextState = self->sm.State();
+                        }
+                        else if (self->cursorShieldVisible && !self->localCursorLocked)
+                        {
+                            self->CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/false, MonotonicNowMs());
                         }
                     }
                     if (!out.Empty())
@@ -7984,6 +8214,14 @@ namespace SoftKvm
                     else if (wParam == kTimerKeepalive)
                     {
                         uint64_t nowMs = MonotonicNowMs();
+                        if ((self->cursorShieldVisible || self->returnWarpFence.IsPending()) && !self->localCursorLocked)
+                        {
+                            bool fenceTimedOut = false;
+                            if (!self->returnWarpFence.ShouldBlockHardwareMove(nowMs, &fenceTimedOut))
+                            {
+                                self->CompleteDeferredCursorUnlockOnWorkerThread(fenceTimedOut, nowMs);
+                            }
+                        }
                         int64_t const nowQpcUs = PeerProtocol::MonotonicNowUs();
                         self->DrainKeyMergeQueueLocked(nowQpcUs, mergeInjectOps);
                         self->SyncMotionLeaseAndMergeAtomicsLocked(nowQpcUs);
@@ -8061,17 +8299,22 @@ namespace SoftKvm
                         {
                             uint32_t expiredSid = self->sm.ActiveSessionId();
                             auto fx = self->sm.TickWatchdog(nowMonoMs);
-                            self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                             if (prev != self->sm.State())
                             {
+                                self->returnWarpFence.Reset();
                                 self->QueueAsyncLogLocked(
                                     MiDisplay::LogLevel::Warn,
                                     "Soft KVM 会话看门狗超时 (#" + std::to_string(expiredSid)
                                     + " > " + std::to_string(kWatchdogTimeoutMs) + "ms)，已释放粘键并回发 emergency_reclaim 解锁对端");
                             }
+                            self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                             self->OnSessionTransitionLocked(prev, self->sm.State());
                             if (prev != self->sm.State())
                             {
+                                if (self->cursorShieldVisible && !self->localCursorLocked)
+                                {
+                                    self->CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/false, nowMonoMs);
+                                }
                                 stateChanged = true;
                                 nextState = self->sm.State();
                             }
@@ -8102,6 +8345,7 @@ namespace SoftKvm
                                             nowMonoMs))
                                     {
                                         KvmState const prevEsc = self->sm.State();
+                                        self->returnWarpFence.Reset();
                                         self->AbortSuspendedReverseSourceDragLocked("secure_desktop_uac", /*deferNetworkSend=*/true);
                                         auto escFx = self->sm.OnControlledDesktopInaccessible(
                                             static_cast<uint64_t>(WallClockNowMs()),
@@ -8112,6 +8356,10 @@ namespace SoftKvm
                                             "[KVM] 看门狗检测到受控端 UAC/Winlogon 安全桌面不可达，自动弹回控制权至主控机");
                                         self->ExecuteEffectsLocked(escFx, /*deferNetworkSend=*/true);
                                         self->OnSessionTransitionLocked(prevEsc, self->sm.State());
+                                        if (self->cursorShieldVisible && !self->localCursorLocked)
+                                        {
+                                            self->CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/false, nowMonoMs);
+                                        }
                                         if (prevEsc != self->sm.State())
                                         {
                                             stateChanged = true;
@@ -8185,6 +8433,7 @@ namespace SoftKvm
                     OutboundNetworkBatch out{};
                     {
                         std::lock_guard lock(self->stateMutex);
+                        self->returnWarpFence.Reset();
                         self->SyncSessionSecurityStateToSmLocked();
                         prevState = self->sm.State();
                         auto const lockAction = MiDisplay::InputService::DesktopSwitchPolicy::EvaluateSessionLock(
@@ -8297,6 +8546,7 @@ namespace SoftKvm
                     OutboundNetworkBatch out{};
                     {
                         std::lock_guard lock(self->stateMutex);
+                        self->returnWarpFence.Reset();
                         if (self->calibrationActiveFlag)
                         {
                             self->localSeamDrag = {};
@@ -8343,6 +8593,7 @@ namespace SoftKvm
                     OutboundNetworkBatch out{};
                     {
                         std::lock_guard lock(self->stateMutex);
+                        self->returnWarpFence.Reset();
                         if (self->calibrationActiveFlag)
                         {
                             self->localSeamDrag = {};
@@ -8514,6 +8765,7 @@ namespace SoftKvm
             if (!config.enabled)
             {
                 KvmState prev = sm.State();
+                returnWarpFence.Reset();
                 AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
                 AbortSuspendedReverseSourceDragLocked("disabled", /*deferNetworkSend=*/true);
                 AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
@@ -8877,12 +9129,14 @@ namespace SoftKvm
             if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
             hooksInstalled.store(false);
             // 钩子已卸载：残留的 sessionId == 0 粘键释放由 Engine::Stop 在 hookThread 退出后通知 injectThread 冲刷
+            returnWarpFence.Reset();
             ApplyCursorLockOnWorkerThread(false);
             if (cursorShieldHwnd != nullptr)
             {
                 DestroyWindow(cursorShieldHwnd);
                 cursorShieldHwnd = nullptr;
             }
+            cursorShieldVisible = false;
             overlay.HideImmediately();
             overlay.HideNotificationImmediately();
 
@@ -8946,9 +9200,11 @@ namespace SoftKvm
             m_impl->ClearAllHeldAndDragInputsLocked();
             m_impl->watchdogSecureDesktopDetector.Reset();
             m_impl->injectSecureDesktopDetector.Reset();
-            m_impl->pendingReturnWarpSeq = 0;
-            m_impl->ackedReturnWarpSeq = 0;
+            m_impl->returnWarpFence.ResetAllForColdStart();
+            m_impl->lastReturnWarpTimeoutLogMs = 0;
             m_impl->pendingWarpQueue.clear();
+            m_impl->reverseSourceCursorParked = false;
+            m_impl->atomicReverseSourceCursorParked.store(false, std::memory_order_release);
             m_impl->controlledLocalMoveAccumPx = 0.0;
             m_impl->motionLease.Reset();
             m_impl->keyMergeQueue.Reset();
@@ -8965,8 +9221,13 @@ namespace SoftKvm
             m_impl->pendingOutboundLeaseClaim = false;
             m_impl->pendingOutboundLeaseStartTsUs = 0;
             m_impl->localCursorLocked = false;
+            m_impl->cursorShieldVisible = false;
             m_impl->pendingParkSourceDisplay.reset();
             m_impl->parkSnapFilter.Reset();
+            m_impl->atomicParkAnchorX.store(0, std::memory_order_relaxed);
+            m_impl->atomicParkAnchorY.store(0, std::memory_order_relaxed);
+            m_impl->awaitingLocalParkWarpHook.store(false, std::memory_order_relaxed);
+            m_impl->localParkWarpLandedPending.store(false, std::memory_order_relaxed);
             m_impl->lastParkSpikeLogMs = 0;
             m_impl->lastParkFilteredLogMs = 0;
             m_impl->hasPreParkCursorPt = false;
@@ -9125,6 +9386,7 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             KvmState prev = m_impl->sm.State();
+            m_impl->returnWarpFence.Reset();
             m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
             m_impl->AbortSuspendedReverseSourceDragLocked("shutdown", /*deferNetworkSend=*/false);
             m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
@@ -9197,6 +9459,7 @@ namespace SoftKvm
         EmergencyUnlockCursorAtomic();
         {
             std::lock_guard lock(m_impl->stateMutex);
+            m_impl->returnWarpFence.Reset();
             m_impl->calibrationEscInterceptor.Reset();
             m_impl->atomicCalibrationEscPendingUp.store(false, std::memory_order_release);
             m_impl->remoteVolumeTracker.Reset();
@@ -9480,6 +9743,11 @@ namespace SoftKvm
                     || m_impl->reverseInboundCoordinator.HasPendingOrActive();
                 m_impl->AbortSuspendedReverseSourceDragLocked("disconnect", /*deferNetworkSend=*/false);
                 m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
+                m_impl->returnWarpFence.Reset();
+                if (m_impl->workerHwnd)
+                {
+                    PostMessageW(m_impl->workerHwnd, kMsgApplyCursorLock, 0, 0);
+                }
                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal
                     || m_impl->sm.HasResidualCrossingSyncState())
                 {
@@ -9545,6 +9813,11 @@ namespace SoftKvm
                     || m_impl->reverseInboundCoordinator.HasPendingOrActive();
                 m_impl->AbortSuspendedReverseSourceDragLocked("disconnect", /*deferNetworkSend=*/false);
                 m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
+                m_impl->returnWarpFence.Reset();
+                if (m_impl->workerHwnd)
+                {
+                    PostMessageW(m_impl->workerHwnd, kMsgApplyCursorLock, 0, 0);
+                }
                 if (prev == KvmState::CrossedToPeer || prev == KvmState::ControlledByPeer || prev == KvmState::ArmedLocal
                     || m_impl->sm.HasResidualCrossingSyncState())
                 {
@@ -10095,10 +10368,15 @@ namespace SoftKvm
                         bool sweptHeld = false;
                         if (isUserEmergency && m_impl->sm.ShouldAcceptEmergencyReclaim(*msg))
                         {
+                            m_impl->returnWarpFence.Reset();
                             m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
                             m_impl->AbortSuspendedReverseSourceDragLocked("emergency_reclaim", /*deferNetworkSend=*/true);
                             m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
                             sweptHeld = m_impl->RunLocalKeyUpSweepLocked();
+                            if (m_impl->workerHwnd)
+                            {
+                                PostMessageW(m_impl->workerHwnd, kMsgApplyCursorLock, 0, 0);
+                            }
                         }
                         auto fx = m_impl->sm.OnRemoteControlSync(*msg, nowMs, sweptHeld, hadDrag);
                         m_impl->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
@@ -10353,6 +10631,7 @@ namespace SoftKvm
         {
             std::lock_guard lock(m_impl->stateMutex);
             prev = m_impl->sm.State();
+            m_impl->returnWarpFence.Reset();
             m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/false);
             m_impl->AbortSuspendedReverseSourceDragLocked("system_suspend", /*deferNetworkSend=*/false);
             m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/false);
@@ -10362,6 +10641,10 @@ namespace SoftKvm
             auto fx = m_impl->sm.OnAbortOrDisconnect("system_suspend");
             m_impl->ExecuteEffectsLocked(fx);
             m_impl->OnSessionTransitionLocked(prev, m_impl->sm.State());
+            if (m_impl->workerHwnd)
+            {
+                PostMessageW(m_impl->workerHwnd, kMsgApplyCursorLock, 0, 0);
+            }
             out = m_impl->CollectOutboundPayloadsLocked(false);
             cur = m_impl->sm.State();
         }
@@ -10504,6 +10787,7 @@ namespace SoftKvm
                 || m_impl->reverseInboundCoordinator.HasPendingOrActive()))
             {
                 KvmState beforeAbort = m_impl->sm.State();
+                m_impl->returnWarpFence.Reset();
                 m_impl->AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
                 m_impl->AbortSuspendedReverseSourceDragLocked("calibration_end", /*deferNetworkSend=*/true);
                 m_impl->AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
