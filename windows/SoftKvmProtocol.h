@@ -508,11 +508,39 @@ namespace SoftKvm
         };
     }
 
-    // 异步 Park Warp 完成前的相对位移守卫（零 Win32 依赖，防止 ms.pt - lockAnchorPt 注入大跳变与减速反向倒跳）
+    enum class ParkSnapFilterReason : uint8_t
+    {
+        None = 0,
+        AbsBaselineInit = 1,        // cursorStationary==false 首帧无基线：建立 lastHookPt 并返回 (0,0)
+        AbsWarpJumpSuppressed = 2,  // cursorStationary==false 瞬移大跳（含 parkWarp 落锚跳变）：同步 lastHookPt=pt 并返回 (0,0)
+        StationaryPreParkInit = 3,  // cursorStationary==true && awaitingParkSnap && !hasLastHookPt：建立静止基线返回 (0,0)
+        StationaryPreParkSpike = 4, // cursorStationary==true && awaitingParkSnap && maxStep > rearmDist：丢弃尖峰且不污染 lastHookPt
+        StationaryParkedOutlier = 5 // cursorStationary==true && !awaitingParkSnap && maxDist > rearmDist：单帧丢弃离群伪帧
+    };
+
+    inline constexpr char const* ParkSnapFilterReasonLabel(ParkSnapFilterReason r) noexcept
+    {
+        switch (r)
+        {
+        case ParkSnapFilterReason::None:                    return "none";
+        case ParkSnapFilterReason::AbsBaselineInit:         return "abs_baseline_init";
+        case ParkSnapFilterReason::AbsWarpJumpSuppressed:   return "abs_warp_jump";
+        case ParkSnapFilterReason::StationaryPreParkInit:   return "rel_prepark_init";
+        case ParkSnapFilterReason::StationaryPreParkSpike:  return "rel_prepark_spike";
+        case ParkSnapFilterReason::StationaryParkedOutlier: return "rel_parked_outlier";
+        }
+        return "none";
+    }
+
+    // 异步 Park Warp 完成前的相对位移守卫（零 Win32 依赖，防止 ms.pt - lockAnchorPt 注入大跳变、abs 二次方爆炸与减速反向倒跳）
     struct ParkSnapFilter
     {
         static constexpr int32_t kDefaultMaxSnapDist = 256;
         static constexpr int32_t kDefaultRearmDist = 800;
+        static constexpr int32_t kDefaultAbsWarpJumpDist = 256;
+        static constexpr int32_t kAbsAnchorSnapRadiusPx = 32;
+        static constexpr int32_t kAbsAnchorSnapJumpPx = 64;
+        static constexpr int32_t kParkSpikeDiagThresholdPx = 150;
 
         bool awaitingParkSnap{ false };
         bool hasLastHookPt{ false };
@@ -521,6 +549,7 @@ namespace SoftKvm
         bool hasInitialPt{ false };
         int32_t initialX{ 0 };
         int32_t initialY{ 0 };
+        ParkSnapFilterReason lastFilterReason{ ParkSnapFilterReason::None };
 
         void Arm(bool hasInitPt, int32_t initX, int32_t initY) noexcept
         {
@@ -531,9 +560,11 @@ namespace SoftKvm
             hasInitialPt = hasInitPt;
             initialX = hasInitPt ? initX : 0;
             initialY = hasInitPt ? initY : 0;
+            lastFilterReason = ParkSnapFilterReason::None;
         }
 
-        // 当本地 WH_MOUSE_LL 已观测到 0x4D494453 自注入 parkWarp 落位通过钩子链后调用：
+        // 当本地 WH_MOUSE_LL 已观测到 0x4D494453 自注入 parkWarp 落位通过钩子链，
+        // 或服务模式通过 InjectAck 采样确认 parkWarp 落位后调用：
         // 此后 win32k gpsi->ptCursor 已 100% 锚定在 anchor，后续任意幅度高速甩鼠均直接按 pt - anchor 计算。
         void MarkParked() noexcept
         {
@@ -541,6 +572,7 @@ namespace SoftKvm
             hasLastHookPt = false;
             lastHookX = 0;
             lastHookY = 0;
+            lastFilterReason = ParkSnapFilterReason::None;
         }
 
         void Reset() noexcept
@@ -552,6 +584,7 @@ namespace SoftKvm
             hasInitialPt = false;
             initialX = 0;
             initialY = 0;
+            lastFilterReason = ParkSnapFilterReason::None;
         }
 
         std::pair<int32_t, int32_t> ComputeDelta(
@@ -561,9 +594,49 @@ namespace SoftKvm
             int32_t rearmDist = kDefaultRearmDist,
             bool cursorStationary = false) noexcept
         {
+            lastFilterReason = ParkSnapFilterReason::None;
             int64_t const distX = std::llabs(static_cast<int64_t>(ptX) - static_cast<int64_t>(anchorX));
             int64_t const distY = std::llabs(static_cast<int64_t>(ptY) - static_cast<int64_t>(anchorY));
             int64_t const maxDist = (std::max)(distX, distY);
+
+            if (!cursorStationary)
+            {
+                // 铁律：未裁剪的 MouseMoveAbs 累积坐标流绝不允许调用 MarkParked() 或进入 pt - anchor 静止解算，
+                // 避免自由移动光标在 anchor 附近触发 d1, d1+d2, d1+d2+d3 二次方位移爆炸。
+                if (!awaitingParkSnap)
+                {
+                    awaitingParkSnap = true;
+                }
+                if (!hasLastHookPt)
+                {
+                    lastHookX = ptX;
+                    lastHookY = ptY;
+                    hasLastHookPt = true;
+                    lastFilterReason = ParkSnapFilterReason::AbsBaselineInit;
+                    return { 0, 0 };
+                }
+                int64_t const stepX = static_cast<int64_t>(ptX) - static_cast<int64_t>(lastHookX);
+                int64_t const stepY = static_cast<int64_t>(ptY) - static_cast<int64_t>(lastHookY);
+                int64_t const maxStep = (std::max)(std::llabs(stepX), std::llabs(stepY));
+                int64_t const absJumpLimit = (std::min)(
+                    static_cast<int64_t>(kDefaultAbsWarpJumpDist),
+                    static_cast<int64_t>(rearmDist));
+                if (maxStep > absJumpLimit
+                    || (maxDist <= static_cast<int64_t>(kAbsAnchorSnapRadiusPx)
+                        && maxStep >= static_cast<int64_t>(kAbsAnchorSnapJumpPx)))
+                {
+                    // 同步基线并吞掉 parkWarp / 跨屏瞬移大跳
+                    lastHookX = ptX;
+                    lastHookY = ptY;
+                    hasLastHookPt = true;
+                    lastFilterReason = ParkSnapFilterReason::AbsWarpJumpSuppressed;
+                    return { 0, 0 };
+                }
+                lastHookX = ptX;
+                lastHookY = ptY;
+                hasLastHookPt = true;
+                return { static_cast<int32_t>(stepX), static_cast<int32_t>(stepY) };
+            }
 
             int64_t effectiveSnapDist = static_cast<int64_t>(maxSnapDist);
             if (hasInitialPt && maxSnapDist > 32)
@@ -585,45 +658,30 @@ namespace SoftKvm
             {
                 if (maxDist > effectiveSnapDist)
                 {
-                    int32_t dx = 0;
-                    int32_t dy = 0;
-                    if (hasLastHookPt)
-                    {
-                        int64_t const stepX = static_cast<int64_t>(ptX) - static_cast<int64_t>(lastHookX);
-                        int64_t const stepY = static_cast<int64_t>(ptY) - static_cast<int64_t>(lastHookY);
-                        int64_t const maxStep = (std::max)(std::llabs(stepX), std::llabs(stepY));
-                        if (maxStep > static_cast<int64_t>(rearmDist))
-                        {
-                            // 等待停泊期间出现跨屏/陈旧帧巨幅跳变：重新对齐基线并吞掉瞬移帧
-                            lastHookX = ptX;
-                            lastHookY = ptY;
-                            hasLastHookPt = true;
-                            return { 0, 0 };
-                        }
-                        dx = static_cast<int32_t>(stepX);
-                        dy = static_cast<int32_t>(stepY);
-                    }
-                    if (!cursorStationary || !hasLastHookPt)
+                    if (!hasLastHookPt)
                     {
                         lastHookX = ptX;
                         lastHookY = ptY;
                         hasLastHookPt = true;
+                        lastFilterReason = ParkSnapFilterReason::StationaryPreParkInit;
+                        return { 0, 0 };
                     }
-                    return { dx, dy };
+                    int64_t const stepX = static_cast<int64_t>(ptX) - static_cast<int64_t>(lastHookX);
+                    int64_t const stepY = static_cast<int64_t>(ptY) - static_cast<int64_t>(lastHookY);
+                    int64_t const maxStep = (std::max)(std::llabs(stepX), std::llabs(stepY));
+                    if (maxStep > static_cast<int64_t>(rearmDist))
+                    {
+                        // 静止态内核光标并未移动：丢弃超限尖峰且绝不覆写 lastHookX/Y，避免污染后续帧基线
+                        lastFilterReason = ParkSnapFilterReason::StationaryPreParkSpike;
+                        return { 0, 0 };
+                    }
+                    return { static_cast<int32_t>(stepX), static_cast<int32_t>(stepY) };
                 }
             }
             else if (maxDist > static_cast<int64_t>(rearmDist))
             {
-                if (cursorStationary)
-                {
-                    // 已确认固定停泊锚点下的极端离群伪帧（>800px）：单帧静默丢弃，不重入 awaitingParkSnap 污染后续减速帧
-                    return { 0, 0 };
-                }
-                // 停泊后收到陈旧晚到帧或 ClipCursor 短暂失效导致远距离跳跃：重入守卫并丢弃瞬移帧
-                awaitingParkSnap = true;
-                hasLastHookPt = true;
-                lastHookX = ptX;
-                lastHookY = ptY;
+                // 已确认固定停泊锚点下的极端离群伪帧（>rearmDist）：单帧静默丢弃，不重入 awaitingParkSnap 污染后续减速帧
+                lastFilterReason = ParkSnapFilterReason::StationaryParkedOutlier;
                 return { 0, 0 };
             }
             MarkParked();
@@ -727,6 +785,520 @@ namespace SoftKvm
         std::atomic<uint64_t> m_ackedSeq{ 0ULL };
         std::atomic<uint64_t> m_armedAtMs{ 0ULL };
         std::atomic<uint64_t> m_timeoutMs{ kDefaultTimeoutMs };
+    };
+
+    // 服务模式跨出停泊落位无锁代际确认门控（零 Win32 依赖）：
+    // - m_activeEpoch 仅由 workerThread（持 stateMutex）单调递增，避免旧跨出迟到 InjectAck 误确认新跨出；
+    // - m_confirmedMonoUs / m_confirmedEpoch 仅由 injectThread 写入，先 relaxed 写时间再 release 发布代际。
+    class ParkWarpConfirmationGate
+    {
+    public:
+        static constexpr int32_t kDefaultTolerancePx = 4;
+
+        struct AckEvaluation
+        {
+            bool epochMatched{ false };
+            bool accepted{ false };
+            int32_t maxErrorPx{ 0 };
+        };
+
+        ParkWarpConfirmationGate() noexcept = default;
+        ParkWarpConfirmationGate(ParkWarpConfirmationGate const&) = delete;
+        ParkWarpConfirmationGate& operator=(ParkWarpConfirmationGate const&) = delete;
+
+        uint64_t BeginNewPark() noexcept
+        {
+            return m_activeEpoch.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        }
+
+        void Reset() noexcept
+        {
+            m_activeEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
+
+        void ResetAllForColdStart() noexcept
+        {
+            m_activeEpoch.store(0ULL, std::memory_order_relaxed);
+            m_confirmedEpoch.store(0ULL, std::memory_order_relaxed);
+            m_confirmedMonoUs.store(0LL, std::memory_order_relaxed);
+        }
+
+        uint64_t ActiveEpoch() const noexcept
+        {
+            return m_activeEpoch.load(std::memory_order_acquire);
+        }
+
+        AckEvaluation TryConfirmFromAck(
+            uint64_t warpEpoch,
+            bool cursorOk,
+            int32_t cursorX,
+            int32_t cursorY,
+            int32_t targetX,
+            int32_t targetY,
+            int64_t ackMonoUs,
+            int32_t tolerancePx = kDefaultTolerancePx) noexcept
+        {
+            AckEvaluation eval{};
+            if (warpEpoch == 0ULL || warpEpoch != m_activeEpoch.load(std::memory_order_acquire))
+            {
+                return eval;
+            }
+            eval.epochMatched = true;
+            if (!cursorOk || ackMonoUs <= 0LL)
+            {
+                return eval;
+            }
+            int64_t const errX = std::llabs(static_cast<int64_t>(cursorX) - static_cast<int64_t>(targetX));
+            int64_t const errY = std::llabs(static_cast<int64_t>(cursorY) - static_cast<int64_t>(targetY));
+            int64_t const maxErr = (std::max)(errX, errY);
+            eval.maxErrorPx = static_cast<int32_t>((std::min<int64_t>)(maxErr, INT32_MAX));
+            int64_t const effTol = (tolerancePx >= 0) ? static_cast<int64_t>(tolerancePx) : 0LL;
+            if (maxErr > effTol)
+            {
+                return eval;
+            }
+            m_confirmedMonoUs.store(ackMonoUs, std::memory_order_relaxed);
+            m_confirmedEpoch.store(warpEpoch, std::memory_order_release);
+            eval.accepted = true;
+            return eval;
+        }
+
+        bool ShouldMarkParkedOnRelMove(
+            uint64_t expectedEpoch,
+            bool microsecondTimestamps,
+            uint64_t eventTimestampUs) const noexcept
+        {
+            if (!microsecondTimestamps || expectedEpoch == 0ULL)
+            {
+                return false;
+            }
+            if (m_confirmedEpoch.load(std::memory_order_acquire) != expectedEpoch)
+            {
+                return false;
+            }
+            int64_t const confirmedUs = m_confirmedMonoUs.load(std::memory_order_relaxed);
+            if (confirmedUs <= 0LL)
+            {
+                return false;
+            }
+            return eventTimestampUs >= static_cast<uint64_t>(confirmedUs);
+        }
+
+    private:
+        std::atomic<uint64_t> m_activeEpoch{ 0ULL };
+        std::atomic<uint64_t> m_confirmedEpoch{ 0ULL };
+        std::atomic<int64_t> m_confirmedMonoUs{ 0LL };
+    };
+
+    // 返屏绝对落位完成后的同域 QPC 微秒时标门控：拦截仍在管道中的落位前陈旧 MouseMoveAbs，
+    // 收到首帧 >= completedMonoUs 事件或超过 50ms / 遇时钟回退立即 CAS 清零，绝不误吞新帧。
+    class ReturnWarpTimestampGate
+    {
+    public:
+        static constexpr int64_t kMaxGateDurationUs = 50'000LL;
+
+        ReturnWarpTimestampGate() noexcept = default;
+        ReturnWarpTimestampGate(ReturnWarpTimestampGate const&) = delete;
+        ReturnWarpTimestampGate& operator=(ReturnWarpTimestampGate const&) = delete;
+
+        void Reset() noexcept
+        {
+            m_completedMonoUs.store(0LL, std::memory_order_release);
+        }
+
+        void RecordWarpCompleted(
+            uint64_t completedSeq,
+            uint64_t latestPendingSeq,
+            int64_t completedMonoUs) noexcept
+        {
+            if (completedSeq == 0ULL || completedSeq < latestPendingSeq || completedMonoUs <= 0LL)
+            {
+                return;
+            }
+            int64_t cur = m_completedMonoUs.load(std::memory_order_relaxed);
+            while (completedMonoUs > cur
+                && !m_completedMonoUs.compare_exchange_weak(
+                    cur, completedMonoUs, std::memory_order_release, std::memory_order_relaxed))
+            {
+            }
+        }
+
+        bool ShouldDropStalePreWarpAbsMove(
+            bool microsecondTimestamps,
+            uint64_t eventTimestampUs,
+            int64_t nowMonoUs) noexcept
+        {
+            int64_t cutoff = m_completedMonoUs.load(std::memory_order_acquire);
+            if (cutoff <= 0LL)
+            {
+                return false;
+            }
+            if (nowMonoUs < cutoff || (nowMonoUs - cutoff) >= kMaxGateDurationUs)
+            {
+                (void)m_completedMonoUs.compare_exchange_strong(
+                    cutoff, 0LL, std::memory_order_acq_rel, std::memory_order_relaxed);
+                return false;
+            }
+            if (!microsecondTimestamps)
+            {
+                return false;
+            }
+            if (eventTimestampUs >= static_cast<uint64_t>(cutoff))
+            {
+                (void)m_completedMonoUs.compare_exchange_strong(
+                    cutoff, 0LL, std::memory_order_acq_rel, std::memory_order_relaxed);
+                return false;
+            }
+            return true;
+        }
+
+        int64_t CutoffMonoUs() const noexcept
+        {
+            return m_completedMonoUs.load(std::memory_order_acquire);
+        }
+
+    private:
+        std::atomic<int64_t> m_completedMonoUs{ 0LL };
+    };
+
+    enum class RelayedLocalMoveGateDecision : uint8_t
+    {
+        Allow = 0,
+        DropStaleRelInLocalState = 1,
+        DropPendingReturnWarpFence = 2,
+        DropPreReturnWarpTimestamp = 3,
+    };
+
+    inline RelayedLocalMoveGateDecision EvaluateRelayedLocalMoveGate(
+        bool inPooledRemoteFocus,
+        bool isRelMove,
+        bool microsecondTimestamps,
+        uint64_t eventTimestampUs,
+        uint64_t nowMs,
+        int64_t nowMonoUs,
+        ReturnWarpFence& fence,
+        ReturnWarpTimestampGate& tsGate,
+        bool* outFenceTimedOut = nullptr) noexcept
+    {
+        if (outFenceTimedOut != nullptr)
+        {
+            *outFenceTimedOut = false;
+        }
+        if (inPooledRemoteFocus)
+        {
+            return RelayedLocalMoveGateDecision::Allow;
+        }
+        if (isRelMove)
+        {
+            return RelayedLocalMoveGateDecision::DropStaleRelInLocalState;
+        }
+        if (fence.ShouldBlockHardwareMove(nowMs, outFenceTimedOut))
+        {
+            return RelayedLocalMoveGateDecision::DropPendingReturnWarpFence;
+        }
+        if (tsGate.ShouldDropStalePreWarpAbsMove(microsecondTimestamps, eventTimestampUs, nowMonoUs))
+        {
+            return RelayedLocalMoveGateDecision::DropPreReturnWarpTimestamp;
+        }
+        return RelayedLocalMoveGateDecision::Allow;
+    }
+
+    // 返屏绝对落位自愈重试与 OS 合法边界钳位豁免纯决策器（零 Win32 依赖）
+    struct ScreenClampBoundsI32
+    {
+        bool hasVirtualScreen{ false };
+        int32_t virtLeft{ 0 };
+        int32_t virtTop{ 0 };
+        int32_t virtRight{ 0 };
+        int32_t virtBottom{ 0 };
+        bool pointInAnyMonitor{ true };
+        bool hasNearestMonitor{ false };
+        int32_t monLeft{ 0 };
+        int32_t monTop{ 0 };
+        int32_t monRight{ 0 };
+        int32_t monBottom{ 0 };
+    };
+
+    inline std::pair<int32_t, int32_t> ComputeExpectedOsClampedWarpTarget(
+        int32_t targetX,
+        int32_t targetY,
+        ScreenClampBoundsI32 const& bounds) noexcept
+    {
+        int32_t clampedX = targetX;
+        int32_t clampedY = targetY;
+        if (bounds.hasVirtualScreen && bounds.virtRight > bounds.virtLeft && bounds.virtBottom > bounds.virtTop)
+        {
+            clampedX = std::clamp<int32_t>(clampedX, bounds.virtLeft, bounds.virtRight - 1);
+            clampedY = std::clamp<int32_t>(clampedY, bounds.virtTop, bounds.virtBottom - 1);
+        }
+        if (!bounds.pointInAnyMonitor
+            && bounds.hasNearestMonitor
+            && bounds.monRight > bounds.monLeft
+            && bounds.monBottom > bounds.monTop)
+        {
+            clampedX = std::clamp<int32_t>(clampedX, bounds.monLeft, bounds.monRight - 1);
+            clampedY = std::clamp<int32_t>(clampedY, bounds.monTop, bounds.monBottom - 1);
+        }
+        return { clampedX, clampedY };
+    }
+
+    struct ReturnWarpRetryConfig
+    {
+        int32_t tolerancePx{ 8 };
+        uint32_t maxRetries{ 2u };
+        uint64_t retryBackoffUs{ 2'000ULL };
+        uint64_t maxTotalElapsedUs{ 12'000ULL };
+    };
+
+    enum class ReturnWarpRetryStopReason : uint8_t
+    {
+        Retry = 0,
+        EngineStoppingOrLeftState = 1,
+        ServiceOrSampleUnavailable = 2,
+        LandedWithinTolerance = 3,
+        LandedAtOsClampBound = 4,
+        MaxRetriesReached = 5,
+        TotalBudgetExceeded = 6,
+    };
+
+    inline constexpr char const* ReturnWarpRetryStopReasonLabel(ReturnWarpRetryStopReason r) noexcept
+    {
+        switch (r)
+        {
+        case ReturnWarpRetryStopReason::Retry:                      return "retry";
+        case ReturnWarpRetryStopReason::EngineStoppingOrLeftState:  return "stopping_or_left_state";
+        case ReturnWarpRetryStopReason::ServiceOrSampleUnavailable: return "sample_unavailable";
+        case ReturnWarpRetryStopReason::LandedWithinTolerance:      return "landed_within_tol";
+        case ReturnWarpRetryStopReason::LandedAtOsClampBound:       return "landed_at_os_clamp";
+        case ReturnWarpRetryStopReason::MaxRetriesReached:          return "max_retries";
+        case ReturnWarpRetryStopReason::TotalBudgetExceeded:        return "budget_exceeded";
+        }
+        return "unknown";
+    }
+
+    struct ReturnWarpRetryDecision
+    {
+        bool shouldRetry{ false };
+        ReturnWarpRetryStopReason reason{ ReturnWarpRetryStopReason::LandedWithinTolerance };
+        int32_t targetErrorPx{ 0 };
+        int32_t clampedErrorPx{ 0 };
+        int32_t expectedClampedX{ 0 };
+        int32_t expectedClampedY{ 0 };
+    };
+
+    inline ReturnWarpRetryDecision EvaluateReturnWarpRetry(
+        bool engineStopping,
+        bool stillInReceivableLocalFocus,
+        bool serviceUsedAndAcked,
+        bool cursorOk,
+        int32_t targetX,
+        int32_t targetY,
+        int32_t actualX,
+        int32_t actualY,
+        uint32_t retriesDoneSoFar,
+        uint64_t elapsedUsSoFar,
+        ScreenClampBoundsI32 const& bounds = ScreenClampBoundsI32{},
+        ReturnWarpRetryConfig const& cfg = ReturnWarpRetryConfig{}) noexcept
+    {
+        ReturnWarpRetryDecision dec{};
+        dec.expectedClampedX = targetX;
+        dec.expectedClampedY = targetY;
+
+        if (engineStopping || !stillInReceivableLocalFocus)
+        {
+            dec.shouldRetry = false;
+            dec.reason = ReturnWarpRetryStopReason::EngineStoppingOrLeftState;
+            return dec;
+        }
+        if (!serviceUsedAndAcked || !cursorOk)
+        {
+            dec.shouldRetry = false;
+            dec.reason = ReturnWarpRetryStopReason::ServiceOrSampleUnavailable;
+            return dec;
+        }
+
+        int64_t const tol = (cfg.tolerancePx >= 0) ? static_cast<int64_t>(cfg.tolerancePx) : 0LL;
+        int64_t const tErrX = std::llabs(static_cast<int64_t>(actualX) - static_cast<int64_t>(targetX));
+        int64_t const tErrY = std::llabs(static_cast<int64_t>(actualY) - static_cast<int64_t>(targetY));
+        int64_t const tMaxErr = (std::max)(tErrX, tErrY);
+        dec.targetErrorPx = static_cast<int32_t>((std::min<int64_t>)(tMaxErr, INT32_MAX));
+        dec.clampedErrorPx = dec.targetErrorPx;
+
+        if (tMaxErr <= tol)
+        {
+            dec.shouldRetry = false;
+            dec.reason = ReturnWarpRetryStopReason::LandedWithinTolerance;
+            return dec;
+        }
+
+        auto const clamped = ComputeExpectedOsClampedWarpTarget(targetX, targetY, bounds);
+        dec.expectedClampedX = clamped.first;
+        dec.expectedClampedY = clamped.second;
+        int64_t const cErrX = std::llabs(static_cast<int64_t>(actualX) - static_cast<int64_t>(clamped.first));
+        int64_t const cErrY = std::llabs(static_cast<int64_t>(actualY) - static_cast<int64_t>(clamped.second));
+        int64_t const cMaxErr = (std::max)(cErrX, cErrY);
+        dec.clampedErrorPx = static_cast<int32_t>((std::min<int64_t>)(cMaxErr, INT32_MAX));
+
+        if ((clamped.first != targetX || clamped.second != targetY) && cMaxErr <= tol)
+        {
+            dec.shouldRetry = false;
+            dec.reason = ReturnWarpRetryStopReason::LandedAtOsClampBound;
+            return dec;
+        }
+
+        if (retriesDoneSoFar >= cfg.maxRetries)
+        {
+            dec.shouldRetry = false;
+            dec.reason = ReturnWarpRetryStopReason::MaxRetriesReached;
+            return dec;
+        }
+        if (elapsedUsSoFar > cfg.maxTotalElapsedUs
+            || (cfg.maxTotalElapsedUs - elapsedUsSoFar) < cfg.retryBackoffUs)
+        {
+            dec.shouldRetry = false;
+            dec.reason = ReturnWarpRetryStopReason::TotalBudgetExceeded;
+            return dec;
+        }
+
+        dec.shouldRetry = true;
+        dec.reason = ReturnWarpRetryStopReason::Retry;
+        return dec;
+    }
+
+    // 跨出首 8 帧诊断记录器（热路径 0 堆分配，第 8 帧满或提前离开 PooledRemoteFocus 时一次性格式化）
+    struct CrossOutFrameSample
+    {
+        bool isRel{ false };
+        int32_t ptX{ 0 };
+        int32_t ptY{ 0 };
+        int32_t anchorX{ 0 };
+        int32_t anchorY{ 0 };
+        int32_t dx{ 0 };
+        int32_t dy{ 0 };
+        bool awaitingBefore{ false };
+        bool awaitingAfter{ false };
+        uint32_t dtMs{ 0u };
+    };
+
+    struct CrossOutFrameRecorder
+    {
+        static constexpr size_t kMaxFrames = 8u;
+
+        bool active{ false };
+        bool flushed{ false };
+        uint32_t sessionId{ 0u };
+        uint64_t armedAtMs{ 0ULL };
+        size_t count{ 0u };
+        std::array<CrossOutFrameSample, kMaxFrames> frames{};
+
+        void Reset() noexcept
+        {
+            active = false;
+            flushed = false;
+            sessionId = 0u;
+            armedAtMs = 0ULL;
+            count = 0u;
+        }
+
+        void Arm(uint32_t sid, uint64_t nowMs) noexcept
+        {
+            active = true;
+            flushed = false;
+            sessionId = sid;
+            armedAtMs = nowMs;
+            count = 0u;
+        }
+
+        bool HasUnflushedSamples() const noexcept
+        {
+            return count > 0u && !flushed;
+        }
+
+        bool RecordFrame(
+            bool isRel,
+            int32_t ptX,
+            int32_t ptY,
+            int32_t anchorX,
+            int32_t anchorY,
+            int32_t dx,
+            int32_t dy,
+            bool awaitingBefore,
+            bool awaitingAfter,
+            uint64_t nowMs) noexcept
+        {
+            if (!active)
+            {
+                return false;
+            }
+            if (count >= kMaxFrames)
+            {
+                active = false;
+                return false;
+            }
+            uint64_t const rawDt = (nowMs >= armedAtMs) ? (nowMs - armedAtMs) : 0ULL;
+            CrossOutFrameSample& s = frames[count++];
+            s.isRel = isRel;
+            s.ptX = ptX;
+            s.ptY = ptY;
+            s.anchorX = anchorX;
+            s.anchorY = anchorY;
+            s.dx = dx;
+            s.dy = dy;
+            s.awaitingBefore = awaitingBefore;
+            s.awaitingAfter = awaitingAfter;
+            s.dtMs = static_cast<uint32_t>((std::min<uint64_t>)(rawDt, UINT32_MAX));
+            if (count >= kMaxFrames)
+            {
+                active = false;
+                return true;
+            }
+            return false;
+        }
+
+        std::string FormatAndMarkFlushed(char const* src)
+        {
+            active = false;
+            flushed = true;
+            if (count == 0u)
+            {
+                return {};
+            }
+            std::string out;
+            out.reserve(96u + count * 96u);
+            out += "[KVM-CROSS-OUT-FRAMES] sid=#";
+            out += std::to_string(sessionId);
+            out += " src=";
+            out += (src != nullptr ? src : "unknown");
+            out += " n=";
+            out += std::to_string(count);
+            for (size_t i = 0u; i < count; ++i)
+            {
+                CrossOutFrameSample const& s = frames[i];
+                out += " | #";
+                out += std::to_string(i);
+                out += " kind=";
+                out += (s.isRel ? "rel" : "abs");
+                out += " pt=(";
+                out += std::to_string(s.ptX);
+                out += ",";
+                out += std::to_string(s.ptY);
+                out += ") anchor=(";
+                out += std::to_string(s.anchorX);
+                out += ",";
+                out += std::to_string(s.anchorY);
+                out += ") dx=";
+                out += std::to_string(s.dx);
+                out += " dy=";
+                out += std::to_string(s.dy);
+                out += " awaiting=";
+                out += (s.awaitingBefore ? "1" : "0");
+                out += "->";
+                out += (s.awaitingAfter ? "1" : "0");
+                out += " dtMs=";
+                out += std::to_string(s.dtMs);
+            }
+            return out;
+        }
     };
 
     inline KvmControlSyncMessage MakeEmergencyReclaimMessage(
@@ -2167,6 +2739,7 @@ namespace SoftKvm
         int32_t y{ 0 };
         uint64_t enqueueUs{ 0 }; // 入队单调时间戳（µs）；0 = 未打标
         uint64_t returnWarpSeq{ 0 }; // >0 表示完成后须调用 ReturnWarpFence::Ack(returnWarpSeq)
+        uint64_t parkWarpEpoch{ 0 }; // >0 表示跨出停泊 parkWarp 的代际号，完成后需采样确认 ParkWarpConfirmationGate
 
         bool operator==(PendingInjectOp const&) const = default;
     };
@@ -2181,20 +2754,33 @@ namespace SoftKvm
             {
                 // 新绝对定位（含入站落点 Warp 或最新停泊/恢复 Warp）取代队列中尚未消费的旧 WarpAbsolute
                 // （包括 sessionId == 0 或同会话被新 Warp 覆盖），继承被移除旧项中的最大 returnWarpSeq，
+                // 并仅当新项自身为 parkWarp (parkWarpEpoch > 0) 时继承最大 parkWarpEpoch（否则清零旧停泊代际），
                 // 严格保留所有 sessionId == 0 的安全释放操作（MouseButton LeftUp / KeyHid Up 等）。
                 uint64_t maxRemovedReturnWarpSeq = 0ULL;
+                uint64_t maxRemovedParkWarpEpoch = 0ULL;
                 auto it = std::remove_if(m_ops.begin(), m_ops.end(), [&](PendingInjectOp const& prev) {
                     bool const removeIt = (prev.kind == PendingInjectKind::WarpAbsolute)
                         && (prev.sessionId == 0
                             || (effectiveOp.sessionId != 0 && prev.sessionId == effectiveOp.sessionId));
-                    if (removeIt && prev.returnWarpSeq > maxRemovedReturnWarpSeq)
+                    if (removeIt)
                     {
-                        maxRemovedReturnWarpSeq = prev.returnWarpSeq;
+                        if (prev.returnWarpSeq > maxRemovedReturnWarpSeq)
+                        {
+                            maxRemovedReturnWarpSeq = prev.returnWarpSeq;
+                        }
+                        if (prev.parkWarpEpoch > maxRemovedParkWarpEpoch)
+                        {
+                            maxRemovedParkWarpEpoch = prev.parkWarpEpoch;
+                        }
                     }
                     return removeIt;
                 });
                 m_ops.erase(it, m_ops.end());
                 effectiveOp.returnWarpSeq = (std::max)(effectiveOp.returnWarpSeq, maxRemovedReturnWarpSeq);
+                if (effectiveOp.parkWarpEpoch > 0ULL)
+                {
+                    effectiveOp.parkWarpEpoch = (std::max)(effectiveOp.parkWarpEpoch, maxRemovedParkWarpEpoch);
+                }
             }
             if (effectiveOp.kind == PendingInjectKind::MouseMoveRelative)
             {

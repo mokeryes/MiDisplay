@@ -291,6 +291,46 @@ namespace SoftKvm
         std::atomic<uint64_t> g_lastSendInputFailWarnMs{ 0 };
         std::atomic<uint64_t> g_lastSlowInjectWarnMs{ 0 };
         std::atomic<uint64_t> g_lastUipiHintLogMs{ 0 };
+        std::atomic<uint64_t> g_lastParkWarpWarnMs{ 0 };
+        std::atomic<uint64_t> g_lastReturnWarpRetryLogMs{ 0 };
+
+        ScreenClampBoundsI32 QueryScreenClampBoundsForPoint(int32_t x, int32_t y) noexcept
+        {
+            ScreenClampBoundsI32 bounds{};
+            int const virtW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int const virtH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if (virtW > 0 && virtH > 0)
+            {
+                int const virtL = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                int const virtT = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                bounds.hasVirtualScreen = true;
+                bounds.virtLeft = static_cast<int32_t>(virtL);
+                bounds.virtTop = static_cast<int32_t>(virtT);
+                bounds.virtRight = static_cast<int32_t>(virtL + virtW);
+                bounds.virtBottom = static_cast<int32_t>(virtT + virtH);
+            }
+            POINT const queryPt{ static_cast<LONG>(x), static_cast<LONG>(y) };
+            HMONITOR const directMon = MonitorFromPoint(queryPt, MONITOR_DEFAULTTONULL);
+            bounds.pointInAnyMonitor = (directMon != nullptr);
+            if (!bounds.pointInAnyMonitor)
+            {
+                HMONITOR const nearestMon = MonitorFromPoint(queryPt, MONITOR_DEFAULTTONEAREST);
+                if (nearestMon != nullptr)
+                {
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(nearestMon, &mi) != FALSE)
+                    {
+                        bounds.hasNearestMonitor = true;
+                        bounds.monLeft = static_cast<int32_t>(mi.rcMonitor.left);
+                        bounds.monTop = static_cast<int32_t>(mi.rcMonitor.top);
+                        bounds.monRight = static_cast<int32_t>(mi.rcMonitor.right);
+                        bounds.monBottom = static_cast<int32_t>(mi.rcMonitor.bottom);
+                    }
+                }
+            }
+            return bounds;
+        }
 
         std::string FormatKvmStateLabel(KvmState state, uint32_t sessionId)
         {
@@ -887,6 +927,10 @@ namespace SoftKvm
         POINT lockAnchorPt{ 0, 0 };
         std::optional<PeerProtocol::PeerDisplayDescriptor> pendingParkSourceDisplay;
         ParkSnapFilter parkSnapFilter{};
+        ParkWarpConfirmationGate parkWarpGate{};
+        uint64_t activeParkWarpEpoch{ 0ULL }; // 受 stateMutex 保护
+        ReturnWarpTimestampGate returnWarpGate{};
+        CrossOutFrameRecorder crossOutRecorder{}; // 受 stateMutex 保护
         std::atomic<int32_t> atomicParkAnchorX{ 0 };
         std::atomic<int32_t> atomicParkAnchorY{ 0 };
         std::atomic<bool> awaitingLocalParkWarpHook{ false };
@@ -1845,17 +1889,13 @@ namespace SoftKvm
             return { policy, policyFlags };
         }
 
-        // 严禁在持有 stateMutex 时调用！
-        void SyncCapturePolicyToService(bool force = false)
+        // 调用方已持有 stateMutex；锁序严格单向 stateMutex -> policySendMutex -> InputServiceClient::writeMutex
+        // （全纯叶子锁，零同步 I/O、零回调、零 HWND 访问）。
+        void EnqueueCapturePolicyToServiceLocked(bool force = false)
         {
-            MiDisplay::InputService::UpdateCapturePolicyPayload policy{};
-            uint16_t policyFlags = 0u;
-            {
-                std::lock_guard<std::mutex> lk(stateMutex);
-                auto built = BuildCapturePolicyLocked();
-                policy = built.first;
-                policyFlags = built.second;
-            }
+            auto built = BuildCapturePolicyLocked();
+            MiDisplay::InputService::UpdateCapturePolicyPayload const& policy = built.first;
+            uint16_t const policyFlags = built.second;
             atomicServiceHookRelayActive.store(policy.hookRelayEnabled, std::memory_order_release);
             if (!atomicServiceConnected.load(std::memory_order_acquire))
             {
@@ -1877,6 +1917,13 @@ namespace SoftKvm
             {
                 (void)inputServiceClient.SendCapturePolicy(policy, policyFlags);
             }
+        }
+
+        // 严禁在持有 stateMutex 时调用！
+        void SyncCapturePolicyToService(bool force = false)
+        {
+            std::lock_guard<std::mutex> lk(stateMutex);
+            EnqueueCapturePolicyToServiceLocked(force);
         }
 
         // 由 InputServiceClient IO 线程调用（严禁获取 stateMutex，避免锁序反转）
@@ -2327,7 +2374,7 @@ namespace SoftKvm
             int64_t const maxAbs = (std::max)(
                 std::llabs(static_cast<int64_t>(dx)),
                 std::llabs(static_cast<int64_t>(dy)));
-            if (maxAbs < ParkSnapFilter::kDefaultRearmDist) return;
+            if (maxAbs < ParkSnapFilter::kParkSpikeDiagThresholdPx) return;
             if (lastParkSpikeLogMs != 0 && nowMs >= lastParkSpikeLogMs && (nowMs - lastParkSpikeLogMs) < 200ULL)
             {
                 return;
@@ -2356,11 +2403,16 @@ namespace SoftKvm
             int32_t filteredDy,
             bool awaitingBefore,
             bool awaitingAfter,
-            uint64_t nowMs)
+            uint64_t nowMs,
+            ParkSnapFilterReason reason = ParkSnapFilterReason::None,
+            bool suppressed = false)
         {
             int64_t const diffX = std::llabs(static_cast<int64_t>(rawDx) - static_cast<int64_t>(filteredDx));
             int64_t const diffY = std::llabs(static_cast<int64_t>(rawDy) - static_cast<int64_t>(filteredDy));
-            if ((std::max)(diffX, diffY) < 64) return;
+            if (reason == ParkSnapFilterReason::None && !suppressed && (std::max)(diffX, diffY) < 64)
+            {
+                return;
+            }
             if (lastParkFilteredLogMs != 0 && nowMs >= lastParkFilteredLogMs && (nowMs - lastParkFilteredLogMs) < 200ULL)
             {
                 return;
@@ -2370,6 +2422,7 @@ namespace SoftKvm
                 MiDisplay::LogLevel::Info,
                 std::string("[KVM-PARK-FILTERED] src=") + src
                 + " kind=" + (kind ? kind : "rel")
+                + " reason=" + ParkSnapFilterReasonLabel(reason)
                 + " pt=(" + std::to_string(pt.x) + "," + std::to_string(pt.y) + ")"
                 + " anchor=(" + std::to_string(anchor.x) + "," + std::to_string(anchor.y) + ")"
                 + " raw=(" + std::to_string(rawDx) + "," + std::to_string(rawDy) + ")"
@@ -3502,6 +3555,27 @@ namespace SoftKvm
                 "Soft KVM 状态切换: " + FormatKvmStateLabel(prev, prevSid) + " -> " + FormatKvmStateLabel(cur, curSid)
                 + " polling=" + std::string(pollingController.ActiveTierLabel()));
 
+            if (prev == KvmState::PooledRemoteFocus && cur != KvmState::PooledRemoteFocus)
+            {
+                if (crossOutRecorder.HasUnflushedSamples())
+                {
+                    char const* const srcLabel = atomicServiceHookRelayActive.load(std::memory_order_acquire)
+                        ? "input_service"
+                        : "hook";
+                    std::string summary = crossOutRecorder.FormatAndMarkFlushed(srcLabel);
+                    if (!summary.empty())
+                    {
+                        QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(summary));
+                    }
+                }
+                crossOutRecorder.Reset();
+                hasLastRelayedCursor = false;
+            }
+            else if (cur == KvmState::PooledRemoteFocus)
+            {
+                hasLastRelayedCursor = false;
+            }
+
             if (IsLocalFocusReceivableState(prev) && !IsLocalFocusReceivableState(cur))
             {
                 if (!reverseSourceCoordinator.IsActive())
@@ -3769,6 +3843,7 @@ namespace SoftKvm
             uint64_t armedReturnWarpSeq = 0ULL;
             if (fx.warpLocalCursor.has_value())
             {
+                returnWarpGate.Reset();
                 armedReturnWarpSeq = returnWarpFence.Arm(MonotonicNowMs(), kDefaultReturnWarpFenceTimeoutMs);
                 hasLastRelayedCursor = false;
             }
@@ -3778,16 +3853,22 @@ namespace SoftKvm
                 {
                     pendingParkSourceDisplay = fx.parkSourceDisplay;
                     returnWarpFence.Reset();
+                    returnWarpGate.Reset();
                 }
                 else
                 {
                     pendingParkSourceDisplay.reset();
+                    parkWarpGate.Reset();
+                    activeParkWarpEpoch = 0ULL;
+                    localCursorLocked = false;
+                    hasLastRelayedCursor = false;
                 }
                 pendingLockState.store(*effectiveLock, std::memory_order_release);
                 if (!(*effectiveLock) && !fx.warpLocalCursor.has_value())
                 {
                     // 不带 warpLocalCursor 的纯解锁（3xEsc / Toggle OFF / 异常收敛）：立即清围栏并解除 ClipCursor
                     returnWarpFence.Reset();
+                    returnWarpGate.Reset();
                     if (!reverseSourceCursorParked)
                     {
                         g_cursorClippedByKvm.store(false, std::memory_order_release);
@@ -3801,6 +3882,12 @@ namespace SoftKvm
                         : (fx.warpLocalCursor.has_value() ? 0u : 3u); // 3 = 解锁并恢复 preParkCursorPt（Toggle OFF / 3xEsc）
                     PostMessageW(workerHwnd, kMsgApplyCursorLock, lockParam, 0);
                 }
+            }
+            if ((effectiveLock.has_value() && !(*effectiveLock)) || fx.warpLocalCursor.has_value())
+            {
+                // 返屏/解锁策略先行直入服务写队列：严格早于下方 EnqueueRemoteInject(warpOp) / kMsgWarpCursor，
+                // 砍掉原先 kMsgApplyCursorLock -> kMsgSyncServicePolicy 的两次 PostMessageW 绕路。
+                EnqueueCapturePolicyToServiceLocked();
             }
             if (fx.warpLocalCursor.has_value())
             {
@@ -4344,36 +4431,237 @@ namespace SoftKvm
                 case PendingInjectKind::WarpAbsolute:
                 {
                     ++stats.warpOps;
-                    if (op.returnWarpSeq != 0ULL
-                        && !atomicReverseSourceCursorParked.load(std::memory_order_acquire))
+                    POINT warpSamplePt{ static_cast<LONG>(op.x), static_cast<LONG>(op.y) };
+                    bool warpSampleOk = false;
+                    if (op.parkWarpEpoch != 0ULL)
                     {
-                        g_cursorClippedByKvm.store(false, std::memory_order_release);
-                        ::ClipCursor(nullptr);
-                    }
-                    if (useService)
-                    {
-                        MiDisplay::InputService::InjectOp iop{};
-                        iop.kind = MiDisplay::InputService::InjectOpKind::MoveAbsoluteWarp;
-                        iop.param1 = op.x;
-                        iop.param2 = op.y;
-                        enqueueServiceOp(iop, op);
+                        // 隐患 5C 闭合：若新跨出 parkWarp 合并继承了旧未消费 returnWarpSeq，仅静默 Ack 防围栏悬挂，
+                        // 绝不解锁 ClipCursor、绝不投递解锁消息、绝不写入 returnWarpGate。
                         if (op.returnWarpSeq != 0ULL)
                         {
-                            flushServiceOrLocal(/*requestCursorSample=*/false, nullptr, nullptr);
+                            returnWarpFence.Ack(op.returnWarpSeq);
                         }
+                        if (useService)
+                        {
+                            MiDisplay::InputService::InjectOp iop{};
+                            iop.kind = MiDisplay::InputService::InjectOpKind::MoveAbsoluteWarp;
+                            iop.param1 = op.x;
+                            iop.param2 = op.y;
+                            enqueueServiceOp(iop, op);
+                            flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
+                            if (useService)
+                            {
+                                int64_t const ackQpcUs = PeerProtocol::MonotonicNowUs();
+                                auto eval = parkWarpGate.TryConfirmFromAck(
+                                    op.parkWarpEpoch,
+                                    warpSampleOk,
+                                    static_cast<int32_t>(warpSamplePt.x),
+                                    static_cast<int32_t>(warpSamplePt.y),
+                                    op.x,
+                                    op.y,
+                                    ackQpcUs);
+                                if (eval.epochMatched && !eval.accepted && !injectStop.load(std::memory_order_acquire))
+                                {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                                    if (!injectStop.load(std::memory_order_acquire)
+                                        && parkWarpGate.ActiveEpoch() == op.parkWarpEpoch)
+                                    {
+                                        MiDisplay::InputService::InjectOp retryIop{};
+                                        retryIop.kind = MiDisplay::InputService::InjectOpKind::MoveAbsoluteWarp;
+                                        retryIop.param1 = op.x;
+                                        retryIop.param2 = op.y;
+                                        enqueueServiceOp(retryIop, op);
+                                        warpSampleOk = false;
+                                        flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
+                                        if (useService)
+                                        {
+                                            eval = parkWarpGate.TryConfirmFromAck(
+                                                op.parkWarpEpoch,
+                                                warpSampleOk,
+                                                static_cast<int32_t>(warpSamplePt.x),
+                                                static_cast<int32_t>(warpSamplePt.y),
+                                                op.x,
+                                                op.y,
+                                                PeerProtocol::MonotonicNowUs());
+                                        }
+                                    }
+                                    if (eval.epochMatched && !eval.accepted)
+                                    {
+                                        uint64_t const warnNowMs = MonotonicNowMs();
+                                        uint64_t prevWarnMs = g_lastParkWarpWarnMs.load(std::memory_order_relaxed);
+                                        if (prevWarnMs == 0ULL
+                                            || (warnNowMs >= prevWarnMs && (warnNowMs - prevWarnMs) >= 1000ULL))
+                                        {
+                                            if (g_lastParkWarpWarnMs.compare_exchange_strong(
+                                                    prevWarnMs, warnNowMs, std::memory_order_relaxed))
+                                            {
+                                                MiDisplay::AppLogger::Shared().Warn(
+                                                    std::string("[KVM-PARK-WARP] epoch=") + std::to_string(op.parkWarpEpoch)
+                                                    + " target=(" + std::to_string(op.x) + "," + std::to_string(op.y) + ")"
+                                                    + " actual=(" + std::to_string(warpSamplePt.x) + "," + std::to_string(warpSamplePt.y) + ")"
+                                                    + " cursorOk=" + (warpSampleOk ? "1" : "0")
+                                                    + " errPx=" + std::to_string(eval.maxErrorPx));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            flushMouseBatch();
+                            InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
+                        }
+                        injectHasEstCursor = true;
+                        injectEstCursorX = static_cast<double>(op.x);
+                        injectEstCursorY = static_cast<double>(op.y);
+                    }
+                    else if (op.returnWarpSeq != 0ULL)
+                    {
+                        if (!atomicReverseSourceCursorParked.load(std::memory_order_acquire))
+                        {
+                            g_cursorClippedByKvm.store(false, std::memory_order_release);
+                            ::ClipCursor(nullptr);
+                        }
+                        if (useService)
+                        {
+                            int64_t const warpLoopStartUs = PeerProtocol::MonotonicNowUs();
+                            uint32_t warpRetriesDone = 0u;
+                            ReturnWarpRetryConfig const retryCfg{};
+                            ReturnWarpRetryDecision lastRetryDec{};
+                            bool clampBoundsQueried = false;
+                            ScreenClampBoundsI32 clampBounds{};
+
+                            MiDisplay::InputService::InjectOp iop{};
+                            iop.kind = MiDisplay::InputService::InjectOpKind::MoveAbsoluteWarp;
+                            iop.param1 = op.x;
+                            iop.param2 = op.y;
+                            enqueueServiceOp(iop, op);
+                            flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
+
+                            while (useService)
+                            {
+                                KvmState const curStateNow = static_cast<KvmState>(atomicState.load(std::memory_order_acquire));
+                                uint32_t const curSidNow = atomicControlledSid.load(std::memory_order_acquire);
+                                bool const stillInTargetState = (op.sessionId != 0u)
+                                    ? (IsLocalFocusReceivableState(curStateNow) && curSidNow == op.sessionId)
+                                    : (curStateNow != KvmState::PooledRemoteFocus);
+                                int64_t const nowLoopUs = PeerProtocol::MonotonicNowUs();
+                                uint64_t const elapsedLoopUs = (nowLoopUs >= warpLoopStartUs)
+                                    ? static_cast<uint64_t>(nowLoopUs - warpLoopStartUs)
+                                    : 0ULL;
+
+                                if (!clampBoundsQueried && warpSampleOk)
+                                {
+                                    int64_t const rawErr = (std::max)(
+                                        std::llabs(static_cast<int64_t>(warpSamplePt.x) - static_cast<int64_t>(op.x)),
+                                        std::llabs(static_cast<int64_t>(warpSamplePt.y) - static_cast<int64_t>(op.y)));
+                                    if (rawErr > static_cast<int64_t>(retryCfg.tolerancePx))
+                                    {
+                                        clampBounds = QueryScreenClampBoundsForPoint(op.x, op.y);
+                                        clampBoundsQueried = true;
+                                    }
+                                }
+
+                                lastRetryDec = EvaluateReturnWarpRetry(
+                                    injectStop.load(std::memory_order_acquire),
+                                    stillInTargetState,
+                                    useService,
+                                    warpSampleOk,
+                                    op.x,
+                                    op.y,
+                                    static_cast<int32_t>(warpSamplePt.x),
+                                    static_cast<int32_t>(warpSamplePt.y),
+                                    warpRetriesDone,
+                                    elapsedLoopUs,
+                                    clampBounds,
+                                    retryCfg);
+
+                                if (!lastRetryDec.shouldRetry)
+                                {
+                                    break;
+                                }
+
+                                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+                                KvmState const postSleepState = static_cast<KvmState>(atomicState.load(std::memory_order_acquire));
+                                uint32_t const postSleepSid = atomicControlledSid.load(std::memory_order_acquire);
+                                bool const postSleepStillValid = (op.sessionId != 0u)
+                                    ? (IsLocalFocusReceivableState(postSleepState) && postSleepSid == op.sessionId)
+                                    : (postSleepState != KvmState::PooledRemoteFocus);
+                                if (injectStop.load(std::memory_order_acquire) || !postSleepStillValid)
+                                {
+                                    lastRetryDec.shouldRetry = false;
+                                    lastRetryDec.reason = ReturnWarpRetryStopReason::EngineStoppingOrLeftState;
+                                    break;
+                                }
+
+                                ++warpRetriesDone;
+                                MiDisplay::InputService::InjectOp retryIop{};
+                                retryIop.kind = MiDisplay::InputService::InjectOpKind::MoveAbsoluteWarp;
+                                retryIop.param1 = op.x;
+                                retryIop.param2 = op.y;
+                                enqueueServiceOp(retryIop, op);
+                                warpSampleOk = false;
+                                flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
+                            }
+
+                            if (warpRetriesDone > 0u
+                                || lastRetryDec.reason == ReturnWarpRetryStopReason::MaxRetriesReached
+                                || lastRetryDec.reason == ReturnWarpRetryStopReason::TotalBudgetExceeded)
+                            {
+                                uint64_t const logNowMs = MonotonicNowMs();
+                                uint64_t prevLogMs = g_lastReturnWarpRetryLogMs.load(std::memory_order_relaxed);
+                                if (prevLogMs == 0ULL
+                                    || (logNowMs >= prevLogMs && (logNowMs - prevLogMs) >= 200ULL))
+                                {
+                                    if (g_lastReturnWarpRetryLogMs.compare_exchange_strong(
+                                            prevLogMs, logNowMs, std::memory_order_relaxed))
+                                    {
+                                        MiDisplay::AppLogger::Shared().Info(
+                                            std::string("[KVM-RETURN-WARP] seq=") + std::to_string(op.returnWarpSeq)
+                                            + " target=(" + std::to_string(op.x) + "," + std::to_string(op.y) + ")"
+                                            + " actual=(" + std::to_string(warpSamplePt.x) + "," + std::to_string(warpSamplePt.y) + ")"
+                                            + " retries=" + std::to_string(warpRetriesDone)
+                                            + " stop=" + ReturnWarpRetryStopReasonLabel(lastRetryDec.reason));
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            flushMouseBatch();
+                            InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
+                        }
+                        // 先 release 写入同域 QPC 完成时间，再 release 释放围栏，确保后续 worker 线程总能看见时间门控
+                        returnWarpGate.RecordWarpCompleted(
+                            op.returnWarpSeq,
+                            returnWarpFence.PendingSeq(),
+                            PeerProtocol::MonotonicNowUs());
+                        AckReturnWarpSeqFromInjectThread(op.returnWarpSeq);
+                        injectHasEstCursor = true;
+                        injectEstCursorX = static_cast<double>(warpSampleOk ? warpSamplePt.x : op.x);
+                        injectEstCursorY = static_cast<double>(warpSampleOk ? warpSamplePt.y : op.y);
                     }
                     else
                     {
-                        flushMouseBatch();
-                        InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
+                        if (useService)
+                        {
+                            MiDisplay::InputService::InjectOp iop{};
+                            iop.kind = MiDisplay::InputService::InjectOpKind::MoveAbsoluteWarp;
+                            iop.param1 = op.x;
+                            iop.param2 = op.y;
+                            enqueueServiceOp(iop, op);
+                        }
+                        else
+                        {
+                            flushMouseBatch();
+                            InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
+                        }
+                        injectHasEstCursor = true;
+                        injectEstCursorX = static_cast<double>(op.x);
+                        injectEstCursorY = static_cast<double>(op.y);
                     }
-                    if (op.returnWarpSeq != 0ULL)
-                    {
-                        AckReturnWarpSeqFromInjectThread(op.returnWarpSeq);
-                    }
-                    injectHasEstCursor = true;
-                    injectEstCursorX = static_cast<double>(op.x);
-                    injectEstCursorY = static_cast<double>(op.y);
                     injectFastPathFrames = 0;
                     injectFastPathAccumDist = 0.0;
                     if (PostHaloMoveToHookThread(op.x, op.y))
@@ -5334,6 +5622,8 @@ namespace SoftKvm
             if (lock)
             {
                 returnWarpFence.Reset();
+                returnWarpGate.Reset();
+                hasLastRelayedCursor = false;
                 if (localCursorLocked)
                 {
                     if (cursorShieldHwnd != nullptr)
@@ -5351,6 +5641,7 @@ namespace SoftKvm
                     RECT clipRect{ lockAnchorPt.x, lockAnchorPt.y, lockAnchorPt.x + 1, lockAnchorPt.y + 1 };
                     ClipCursor(&clipRect);
                     g_cursorClippedByKvm.store(true, std::memory_order_release);
+                    EnqueueCapturePolicyToServiceLocked();
                     return;
                 }
 
@@ -5363,18 +5654,38 @@ namespace SoftKvm
                 }
 
                 POINT const parkBasisPt = (initialHookPt != nullptr) ? *initialHookPt : cur;
-                // 跨出帧由 WH_MOUSE_LL 返回 1 吞噬，内核真实光标停留在 GetCursorPos(&cur) 而非被吞掉的 ms.pt，
-                // 因此静止基线优先采用真实内核光标 cur，仅在 GetCursorPos 失败时回退至 initialHookPt。
-                bool const hasFilterInitPt = hasCur || (initialHookPt != nullptr);
-                POINT const filterInitPt = hasCur ? cur : parkBasisPt;
+                // 隐患 5A 闭合：在 src=input_service 下，CrossingArmed 放行了跨出帧及后续队列帧，
+                // GetCursorPos(&cur) 已超前反映未来帧坐标；故服务中继模式下优先以当前中继事件坐标 *initialHookPt
+                // 作为滤波基线，本地 WH_MOUSE_LL 模式保持真实静止内核光标 cur。
+                bool const useServiceInitialPt = atomicServiceHookRelayActive.load(std::memory_order_acquire)
+                    && (initialHookPt != nullptr);
+                bool const hasFilterInitPt = useServiceInitialPt || hasCur || (initialHookPt != nullptr);
+                POINT const filterInitPt = useServiceInitialPt
+                    ? *initialHookPt
+                    : (hasCur ? cur : parkBasisPt);
                 std::optional<PeerProtocol::PeerDisplayDescriptor> const& effectiveSourceDisplay =
                     sourceDisplayRect.has_value() ? sourceDisplayRect : pendingParkSourceDisplay;
                 POINT const parkPt = ComputeSafeParkCornerForPoint(parkBasisPt, effectiveSourceDisplay);
                 lockAnchorPt = parkPt;
+                localCursorLocked = true;
                 parkSnapFilter.Arm(
                     hasFilterInitPt,
                     static_cast<int32_t>(filterInitPt.x),
                     static_cast<int32_t>(filterInitPt.y));
+                activeParkWarpEpoch = parkWarpGate.BeginNewPark();
+                if (crossOutRecorder.HasUnflushedSamples())
+                {
+                    char const* const prevSrcLabel = atomicServiceHookRelayActive.load(std::memory_order_acquire)
+                        ? "input_service"
+                        : "hook";
+                    std::string prevSummary = crossOutRecorder.FormatAndMarkFlushed(prevSrcLabel);
+                    if (!prevSummary.empty())
+                    {
+                        QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(prevSummary));
+                    }
+                }
+                crossOutRecorder.Arm(sm.ActiveSessionId(), MonotonicNowMs());
+                lastParkFilteredLogMs = 0;
                 atomicParkAnchorX.store(static_cast<int32_t>(parkPt.x), std::memory_order_relaxed);
                 atomicParkAnchorY.store(static_cast<int32_t>(parkPt.y), std::memory_order_relaxed);
                 localParkWarpLandedPending.store(false, std::memory_order_relaxed);
@@ -5393,26 +5704,31 @@ namespace SoftKvm
                     cursorShieldVisible = true;
                 }
 
-                // 通过带 0x4D494453ULL 标记的 SendInput 绝对定位停泊 + 1x1 ClipCursor（彻底零 SetCursorPos）
+                RECT clipRect{ parkPt.x, parkPt.y, parkPt.x + 1, parkPt.y + 1 };
+                ClipCursor(&clipRect);
+                g_cursorClippedByKvm.store(true, std::memory_order_release);
+
+                // 第一步（策略先行）：将 UpdateCapturePolicy(CrossedToPeer, clip={parkPt}) 立即推入服务写队列，
+                // 严格早于 parkWarp 唤醒 injectThread 与后续阻塞 TCP/UI 回调。
+                EnqueueCapturePolicyToServiceLocked();
+
+                // 第二步（再排 parkWarp）：通过带 0x4D494453ULL 标记的 SendInput 绝对定位停泊（彻底零 SetCursorPos）
                 PendingInjectOp parkWarp{};
                 parkWarp.kind = PendingInjectKind::WarpAbsolute;
                 parkWarp.sessionId = 0;
                 parkWarp.x = static_cast<int32_t>(parkPt.x);
                 parkWarp.y = static_cast<int32_t>(parkPt.y);
                 parkWarp.enqueueUs = MonotonicNowUs();
+                parkWarp.parkWarpEpoch = activeParkWarpEpoch;
                 EnqueueRemoteInject(parkWarp);
-
-                RECT clipRect{ parkPt.x, parkPt.y, parkPt.x + 1, parkPt.y + 1 };
-                ClipCursor(&clipRect);
-                g_cursorClippedByKvm.store(true, std::memory_order_release);
-                localCursorLocked = true;
-                PostSyncServicePolicy();
             }
             else
             {
                 localCursorLocked = false;
                 pendingParkSourceDisplay.reset();
                 parkSnapFilter.Reset();
+                parkWarpGate.Reset();
+                hasLastRelayedCursor = false;
                 awaitingLocalParkWarpHook.store(false, std::memory_order_relaxed);
                 localParkWarpLandedPending.store(false, std::memory_order_relaxed);
                 DisarmCoalesceTimerOnWorkerThread();
@@ -6612,6 +6928,7 @@ namespace SoftKvm
                                 ParkSnapFilter::kDefaultMaxSnapDist,
                                 ParkSnapFilter::kDefaultRearmDist,
                                 /*cursorStationary=*/true);
+                            ParkSnapFilterReason const filterReason = self->parkSnapFilter.lastFilterReason;
                             moveDx = delta.first;
                             moveDy = delta.second;
                             int64_t const maxAbsDelta = (std::max)(
@@ -6619,6 +6936,20 @@ namespace SoftKvm
                                 std::llabs(static_cast<int64_t>(moveDy)));
                             bool const suppressParkSpike = (wasAwaitingPark || self->parkSnapFilter.awaitingParkSnap)
                                 && maxAbsDelta >= ParkSnapFilter::kDefaultRearmDist;
+                            self->MaybeLogParkFilteredLocked(
+                                "hook",
+                                "abs",
+                                ms.pt,
+                                self->lockAnchorPt,
+                                moveDx,
+                                moveDy,
+                                suppressParkSpike ? 0 : moveDx,
+                                suppressParkSpike ? 0 : moveDy,
+                                wasAwaitingPark,
+                                self->parkSnapFilter.awaitingParkSnap,
+                                nowMs,
+                                filterReason,
+                                suppressParkSpike);
                             self->MaybeLogParkSpikeLocked(
                                 "hook",
                                 ms.pt,
@@ -6636,6 +6967,24 @@ namespace SoftKvm
                             {
                                 moveDx = 0;
                                 moveDy = 0;
+                            }
+                            if (self->crossOutRecorder.RecordFrame(
+                                    /*isRel=*/false,
+                                    static_cast<int32_t>(ms.pt.x),
+                                    static_cast<int32_t>(ms.pt.y),
+                                    static_cast<int32_t>(self->lockAnchorPt.x),
+                                    static_cast<int32_t>(self->lockAnchorPt.y),
+                                    moveDx,
+                                    moveDy,
+                                    wasAwaitingPark,
+                                    self->parkSnapFilter.awaitingParkSnap,
+                                    nowMs))
+                            {
+                                std::string crossOutSummary = self->crossOutRecorder.FormatAndMarkFlushed("hook");
+                                if (!crossOutSummary.empty())
+                                {
+                                    self->QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(crossOutSummary));
+                                }
                             }
                         }
                         bool const isPhysicalAction = (moveDx != 0 || moveDy != 0)
@@ -7145,24 +7494,36 @@ namespace SoftKvm
                     case HookEventKind::MouseMoveAbs:
                     case HookEventKind::MouseMoveRel:
                     {
-                        NoteLocalPhysicalInputAtomic();
-                        POINT const pt{ static_cast<LONG>(ev.x), static_cast<LONG>(ev.y) };
                         KvmState const curState = sm.State();
+                        bool const isRelMoveEvent = (ev.kind == HookEventKind::MouseMoveRel);
                         if (curState != KvmState::PooledRemoteFocus)
                         {
                             bool fenceTimedOut = false;
-                            bool const blockMove = returnWarpFence.ShouldBlockHardwareMove(nowMs, &fenceTimedOut);
+                            int64_t const nowQpcUs = PeerProtocol::MonotonicNowUs();
+                            auto const moveGateDec = EvaluateRelayedLocalMoveGate(
+                                /*inPooledRemoteFocus=*/false,
+                                isRelMoveEvent,
+                                entry.microsecondTimestamps,
+                                ev.timestampMs,
+                                nowMs,
+                                nowQpcUs,
+                                returnWarpFence,
+                                returnWarpGate,
+                                &fenceTimedOut);
                             if (fenceTimedOut)
                             {
                                 CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/true, nowMs);
                                 policyMayHaveChanged = true;
                             }
-                            if (blockMove)
+                            if (moveGateDec != RelayedLocalMoveGateDecision::Allow)
                             {
-                                // 返屏绝对落位未完成：直接丢弃服务中继的停泊点硬件移动，绝不污染 lastRelayedCursorX/Y
+                                // 拦截非远端焦点态在途 MouseMoveRel、返屏围栏阻断帧与返屏落位前陈旧 MouseMoveAbs，
+                                // 绝不触碰 NoteLocalPhysicalInputAtomic、BounceGuard、sm.OnLocalCursorAt 或 lastRelayedCursorX/Y。
                                 break;
                             }
                         }
+                        NoteLocalPhysicalInputAtomic();
+                        POINT const pt{ static_cast<LONG>(ev.x), static_cast<LONG>(ev.y) };
                         bool calibrationHandled = false;
                         bool inDonePillRect = false;
 
@@ -7379,6 +7740,15 @@ namespace SoftKvm
                             bool const isStationaryRel = (ev.kind == HookEventKind::MouseMoveRel);
                             char const* const kindStr = isStationaryRel ? "rel" : "abs";
                             bool const wasAwaitingPark = parkSnapFilter.awaitingParkSnap;
+                            if (isStationaryRel
+                                && parkSnapFilter.awaitingParkSnap
+                                && parkWarpGate.ShouldMarkParkedOnRelMove(
+                                    activeParkWarpEpoch,
+                                    entry.microsecondTimestamps,
+                                    ev.timestampMs))
+                            {
+                                parkSnapFilter.MarkParked();
+                            }
                             auto const delta = parkSnapFilter.ComputeDelta(
                                 static_cast<int32_t>(pt.x),
                                 static_cast<int32_t>(pt.y),
@@ -7387,6 +7757,7 @@ namespace SoftKvm
                                 ParkSnapFilter::kDefaultMaxSnapDist,
                                 ParkSnapFilter::kDefaultRearmDist,
                                 /*cursorStationary=*/isStationaryRel);
+                            ParkSnapFilterReason const filterReason = parkSnapFilter.lastFilterReason;
                             int32_t dx = delta.first;
                             int32_t dy = delta.second;
                             int64_t const maxAbsDelta = (std::max)(
@@ -7394,21 +7765,20 @@ namespace SoftKvm
                                 std::llabs(static_cast<int64_t>(dy)));
                             bool const suppressParkSpike = (wasAwaitingPark || parkSnapFilter.awaitingParkSnap)
                                 && maxAbsDelta >= ParkSnapFilter::kDefaultRearmDist;
-                            if (ev.kind == HookEventKind::MouseMoveRel)
-                            {
-                                MaybeLogParkFilteredLocked(
-                                    "input_service",
-                                    kindStr,
-                                    pt,
-                                    lockAnchorPt,
-                                    rawDx,
-                                    rawDy,
-                                    suppressParkSpike ? 0 : dx,
-                                    suppressParkSpike ? 0 : dy,
-                                    wasAwaitingPark,
-                                    parkSnapFilter.awaitingParkSnap,
-                                    nowMs);
-                            }
+                            MaybeLogParkFilteredLocked(
+                                "input_service",
+                                kindStr,
+                                pt,
+                                lockAnchorPt,
+                                isStationaryRel ? rawDx : dx,
+                                isStationaryRel ? rawDy : dy,
+                                suppressParkSpike ? 0 : dx,
+                                suppressParkSpike ? 0 : dy,
+                                wasAwaitingPark,
+                                parkSnapFilter.awaitingParkSnap,
+                                nowMs,
+                                filterReason,
+                                suppressParkSpike);
                             MaybeLogParkSpikeLocked(
                                 "input_service",
                                 pt,
@@ -7426,6 +7796,24 @@ namespace SoftKvm
                             {
                                 dx = 0;
                                 dy = 0;
+                            }
+                            if (crossOutRecorder.RecordFrame(
+                                    isStationaryRel,
+                                    static_cast<int32_t>(pt.x),
+                                    static_cast<int32_t>(pt.y),
+                                    static_cast<int32_t>(lockAnchorPt.x),
+                                    static_cast<int32_t>(lockAnchorPt.y),
+                                    dx,
+                                    dy,
+                                    wasAwaitingPark,
+                                    parkSnapFilter.awaitingParkSnap,
+                                    nowMs))
+                            {
+                                std::string crossOutSummary = crossOutRecorder.FormatAndMarkFlushed("input_service");
+                                if (!crossOutSummary.empty())
+                                {
+                                    QueueAsyncLogLocked(MiDisplay::LogLevel::Info, std::move(crossOutSummary));
+                                }
                             }
                             if (dx != 0 || dy != 0)
                             {
@@ -7466,9 +7854,18 @@ namespace SoftKvm
                             }
                         }
 
-                        hasLastRelayedCursor = true;
-                        lastRelayedCursorX = ev.x;
-                        lastRelayedCursorY = ev.y;
+                        // 隐患 5B 闭合：仅在非 PooledRemoteFocus 下记录 lastRelayedCursorX/Y，
+                        // 防止停泊坐标污染导致经非 warpLocalCursor 路径返屏时合成千像素假推力。
+                        if (sm.State() != KvmState::PooledRemoteFocus)
+                        {
+                            hasLastRelayedCursor = true;
+                            lastRelayedCursorX = ev.x;
+                            lastRelayedCursorY = ev.y;
+                        }
+                        else
+                        {
+                            hasLastRelayedCursor = false;
+                        }
                         break;
                     }
                     case HookEventKind::MouseButton:
@@ -9224,6 +9621,10 @@ namespace SoftKvm
             m_impl->cursorShieldVisible = false;
             m_impl->pendingParkSourceDisplay.reset();
             m_impl->parkSnapFilter.Reset();
+            m_impl->parkWarpGate.ResetAllForColdStart();
+            m_impl->activeParkWarpEpoch = 0ULL;
+            m_impl->returnWarpGate.Reset();
+            m_impl->crossOutRecorder.Reset();
             m_impl->atomicParkAnchorX.store(0, std::memory_order_relaxed);
             m_impl->atomicParkAnchorY.store(0, std::memory_order_relaxed);
             m_impl->awaitingLocalParkWarpHook.store(false, std::memory_order_relaxed);
