@@ -1976,16 +1976,16 @@ namespace
 
             int const hCount = (std::min)(snapshot.audioHostCount, MaxAudioHosts);
             std::vector<std::string> slotHostIds(static_cast<size_t>(hCount));
-            std::string localHostId;
+            std::string audioLocalHostId;
             for (int i = 0; i < hCount; ++i)
             {
                 auto const& hs = snapshot.audioHosts[i];
                 AudioHostInput hi{};
                 hi.hostId = BoundedAsciiString(hs.hostId);
                 slotHostIds[static_cast<size_t>(i)] = hi.hostId;
-                if (hs.isLocal && localHostId.empty())
+                if (hs.isLocal && audioLocalHostId.empty())
                 {
-                    localHostId = hi.hostId;
+                    audioLocalHostId = hi.hostId;
                 }
                 hi.name = BoundedAsciiString(hs.name);
                 hi.osLabel = BoundedAsciiString(hs.osLabel);
@@ -2039,7 +2039,7 @@ namespace
                 cand.hasEffectiveRoutes = !oi.routedHostIds.empty();
                 cand.isFocused = oi.focused;
                 cand.isDefaultSystemOutput = os.isDefaultSystemOutput;
-                cand.isLocal = (!localHostId.empty() && outHostId == localHostId);
+                cand.isLocal = (!audioLocalHostId.empty() && outHostId == audioLocalHostId);
                 masterCandidates.push_back(std::move(cand));
 
                 audioIn.outputs.push_back(std::move(oi));
