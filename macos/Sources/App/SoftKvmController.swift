@@ -445,7 +445,8 @@ final class SoftKvmController: ObservableObject {
     private var lastObservedCrossedCursorLocation: CGPoint?
     private var nonDragDriftReassertCount: Int = 0
     private var droppedPostWarpFrameCount: Int = 0
-    private var loggedPostEnterSpikeDropInSession: Bool = false
+    private var hadPriorPeerLeaseDissociationInSession: Bool = false
+    private var loggedPostEnterSpikeDropCountInSession: Int = 0
 
     // 本地物理输入追踪（Toggle 快捷键主键吞并 + 防粘键记账）
     private var localModifierFlags: CGEventFlags = []
@@ -2906,21 +2907,17 @@ final class SoftKvmController: ObservableObject {
             }
             if postWarpDeltaFilter.shouldDrop(dx: dx, dy: dy, eventTimestampNs: eventNs) {
                 droppedPostWarpFrameCount += 1
-                if !loggedPostEnterSpikeDropInSession {
-                    loggedPostEnterSpikeDropInSession = true
+                if loggedPostEnterSpikeDropCountInSession < 2 {
+                    loggedPostEnterSpikeDropCountInSession += 1
+                    let dropIdx = loggedPostEnterSpikeDropCountInSession
+                    let priorDissoc = hadPriorPeerLeaseDissociationInSession
                     let dtMs: Double = (enterWarpTimestampNs > 0 && eventNs >= enterWarpTimestampNs)
                         ? Double(eventNs - enterWarpTimestampNs) / 1_000_000.0
                         : 0.0
                     let sid = stateMachine.activeSessionId ?? 0
                     DispatchQueue.main.async {
                         AppLogger.shared.info(
-                            String(
-                                format: "Soft KVM 熔断丢弃跨入首帧伪跳变 (session=#%u, dt=+%.1fms, d=(%d,%d))",
-                                sid,
-                                dtMs,
-                                dx,
-                                dy
-                            ),
+                            "Soft KVM 熔断丢弃跨入伪跳变帧 (session=#\(sid), dropIdx=\(dropIdx), dt=+\(String(format: "%.1f", dtMs))ms, d=(\(dx),\(dy)), priorPeerDissoc=\(priorDissoc))",
                             category: .peer
                         )
                     }
@@ -3389,6 +3386,7 @@ final class SoftKvmController: ObservableObject {
         CGWarpMouseCursorPosition(handoffPos)
         let warpNs = DispatchTime.now().uptimeNanoseconds
         postWarpDeltaFilter.arm(from: origin, to: handoffPos, warpTimestampNs: warpNs)
+        postWarpDeltaFilter.disarmPostEnterSpikeGuard()
         returnWarpTimestampNs = warpNs
         CGAssociateMouseAndMouseCursorPosition(1)
         isMouseDissociated = false
@@ -5255,7 +5253,7 @@ final class SoftKvmController: ObservableObject {
         postWarpDeltaFilter.reset()
         nonDragDriftReassertCount = 0
         droppedPostWarpFrameCount = 0
-        loggedPostEnterSpikeDropInSession = false
+        loggedPostEnterSpikeDropCountInSession = 0
         cursorDriftGuard.markCaptured(atUptime: ProcessInfo.processInfo.systemUptime)
         lastCursorDriftLogUptime = 0
         lastPooledAxCheckUptime = ProcessInfo.processInfo.systemUptime
@@ -5263,6 +5261,7 @@ final class SoftKvmController: ObservableObject {
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
+        hadPriorPeerLeaseDissociationInSession = isLocalCursorDissociatedForPeerLease || isMouseDissociated
         lastAssociateErrorRaw = CGAssociateMouseAndMouseCursorPosition(0).rawValue
         isMouseDissociated = true
         isLocalCursorDissociatedForPeerLease = false
@@ -5360,7 +5359,8 @@ final class SoftKvmController: ObservableObject {
         postWarpDeltaFilter.reset()
         lastObservedCrossedCursorLocation = nil
         nonDragDriftReassertCount = 0
-        loggedPostEnterSpikeDropInSession = false
+        hadPriorPeerLeaseDissociationInSession = false
+        loggedPostEnterSpikeDropCountInSession = 0
 
         mouseCoalescer.reset()
         wheelCoalescer.reset()

@@ -6479,12 +6479,28 @@ func runSoftKvmTests() {
                 "normal physical swipe (\(dx),\(dy)) must pass without delay"
             )
         }
+        // 未观测过任何非零帧时，超过 600ms 窗口的首帧巨幅尖峰 (400, 0) 仍须拦截
+        var delayedFirstFilter = KvmPostWarpDeltaFilter()
+        delayedFirstFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+        try kvmExpectEqual(
+            delayedFirstFilter.shouldDrop(dx: 400, dy: 0, eventTimestampNs: tEnter + 650_000_000),
+            true,
+            "delayed first non-zero spike after 600ms with observedNonZeroFrames == 0 must be dropped"
+        )
+        try kvmExpect(delayedFirstFilter.isPostEnterSpikeGuardArmed)
+
+        // 已观测至少 1 帧正常非零帧后，超过 600ms 窗口的大幅甩鼠 (400, 0) 必须放行并撤防
         var expiredFilter = KvmPostWarpDeltaFilter()
         expiredFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
         try kvmExpectEqual(
+            expiredFilter.shouldDrop(dx: -12, dy: 3, eventTimestampNs: tEnter + 20_000_000),
+            false,
+            "initial normal non-zero frame must pass"
+        )
+        try kvmExpectEqual(
             expiredFilter.shouldDrop(dx: 400, dy: 0, eventTimestampNs: tEnter + 650_000_000),
             false,
-            "post-enter spike guard must auto-expire after 600ms window"
+            "post-enter spike guard must auto-expire after 600ms once at least one non-zero frame was observed"
         )
         try kvmExpect(!expiredFilter.isPostEnterSpikeGuardArmed)
 
@@ -7183,6 +7199,127 @@ func runSoftKvmTests() {
         let staleFx = sm.handleIncomingControlSync(stalePeerSync, context: ctx, nowMs: 20_050, preferredReturnPoint: nil, localCursor: nil)
         try kvmExpect(staleFx.isEmpty, "stale epoch < advanced watermark must be ignored")
         try kvmExpect(sm.state.isPooledLocalFocus, "local focus must stay intact after stale sync")
+    }
+
+    // M5 Fix: PendingPostEnterSpikeGuard 首帧解绑尖峰跨时保护（Case M1 / M2 / M3 / M4）
+    test("Case M1: >600ms（1751.7ms / 30s / 300s，含零位移帧）延迟首帧解绑尖峰精准拦截并随后立即撤防") {
+        let tEnter: UInt64 = 50_000_000_000
+        let cases: [(delayNs: UInt64, dx: Int32, dy: Int32, label: String)] = [
+            (1_751_700_000, -282, -13, "1751.7ms"),
+            (30_000_000_000, -530, 205, "30s"),
+            (300_000_000_000, -921, 1051, "300s"),
+        ]
+        for c in cases {
+            var filter = KvmPostWarpDeltaFilter()
+            filter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+            try kvmExpectEqual(filter.shouldDrop(dx: 0, dy: 0, eventTimestampNs: tEnter + 500_000_000), false, "\(c.label) zero frame at 500ms")
+            try kvmExpectEqual(filter.shouldDrop(dx: 0, dy: 0, eventTimestampNs: tEnter + c.delayNs - 2_000_000), false, "\(c.label) zero frame before spike")
+            try kvmExpect(filter.isPostEnterSpikeGuardArmed, "\(c.label) zero frames must not disarm guard")
+
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: c.dx, dy: c.dy, eventTimestampNs: tEnter + c.delayNs),
+                true,
+                "\(c.label) delayed first spike (\(c.dx), \(c.dy)) must be dropped"
+            )
+            try kvmExpect(filter.isPostEnterSpikeGuardArmed, "\(c.label) tail window must remain armed after first delayed spike")
+
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: -1, dy: -1, eventTimestampNs: tEnter + c.delayNs + 4_000_000),
+                false,
+                "\(c.label) normal frame (-1, -1) at +4ms must pass"
+            )
+            try kvmExpect(!filter.isPostEnterSpikeGuardArmed, "\(c.label) normal frame after delayed spike must immediately disarm guard")
+
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: -360, dy: 45, eventTimestampNs: tEnter + c.delayNs + 12_000_000),
+                false,
+                "\(c.label) fast flick (-360, 45) at +12ms must pass without false drop"
+            )
+        }
+    }
+
+    test("Case M2: >600ms（2s / 5s）首帧即为正常小位移立即放行并当场撤防，紧接甩鼠零误杀") {
+        let tEnter: UInt64 = 60_000_000_000
+        for delayNs: UInt64 in [2_000_000_000, 5_000_000_000] {
+            var filter = KvmPostWarpDeltaFilter()
+            filter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+            try kvmExpectEqual(filter.shouldDrop(dx: 0, dy: 0, eventTimestampNs: tEnter + 1_000_000_000), false)
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: -8, dy: 3, eventTimestampNs: tEnter + delayNs),
+                false,
+                "first normal frame (-8, 3) must pass"
+            )
+            try kvmExpect(!filter.isPostEnterSpikeGuardArmed, "first normal frame past 600ms must immediately disarm guard")
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: 320, dy: -40, eventTimestampNs: tEnter + delayNs + 8_000_000),
+                false,
+                "fast flick (320, -40) at +8ms must pass"
+            )
+        }
+    }
+
+    test("Case M3: >600ms 首帧尖峰后 80ms 内第 2 帧回弹尖峰被吞并达上限撤防，超 80ms 尾窗自动到期") {
+        let tEnter: UInt64 = 70_000_000_000
+        // 1) 80ms 尾窗内第 2 帧连续尖峰被吞，达到 maxConsecutivePostWindowSpikes=2 后自动撤防
+        var reboundFilter = KvmPostWarpDeltaFilter()
+        reboundFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+        try kvmExpectEqual(
+            reboundFilter.shouldDrop(dx: -921, dy: 1051, eventTimestampNs: tEnter + 1_800_000_000),
+            true,
+            "first delayed spike must be dropped"
+        )
+        try kvmExpect(reboundFilter.isPostEnterSpikeGuardArmed)
+        try kvmExpectEqual(
+            reboundFilter.shouldDrop(dx: 410, dy: -330, eventTimestampNs: tEnter + 1_806_000_000),
+            true,
+            "second rebound spike within 80ms tail window must be dropped"
+        )
+        try kvmExpect(!reboundFilter.isPostEnterSpikeGuardArmed, "guard must disarm after 2 consecutive post-window spikes")
+        try kvmExpectEqual(
+            reboundFilter.shouldDrop(dx: 500, dy: 0, eventTimestampNs: tEnter + 1_812_000_000),
+            false,
+            "third frame after hitting consecutive cap must pass"
+        )
+
+        // 2) 首帧尖峰后超过 80ms（100ms）尾窗自动到期撤防
+        var expiredTailFilter = KvmPostWarpDeltaFilter()
+        expiredTailFilter.armPostEnterSpikeGuard(enterTimestampNs: tEnter)
+        try kvmExpectEqual(
+            expiredTailFilter.shouldDrop(dx: -921, dy: 1051, eventTimestampNs: tEnter + 1_800_000_000),
+            true
+        )
+        try kvmExpect(expiredTailFilter.isPostEnterSpikeGuardArmed)
+        try kvmExpectEqual(
+            expiredTailFilter.shouldDrop(dx: 410, dy: -330, eventTimestampNs: tEnter + 1_900_000_000),
+            false,
+            "spike arriving 100ms (> 80ms tail window) after first delayed spike must pass"
+        )
+        try kvmExpect(!expiredTailFilter.isPostEnterSpikeGuardArmed, "tail window must auto-expire after 80ms")
+    }
+
+    test("Case M4: arm 与 armPostEnterSpikeGuard 互不覆盖，disarmPostEnterSpikeGuard 仅卸除跨入尖峰守卫") {
+        let t0: UInt64 = 80_000_000_000
+        var filter = KvmPostWarpDeltaFilter()
+        filter.arm(from: CGPoint(x: 1000, y: 500), to: CGPoint(x: 2, y: 0), warpTimestampNs: t0)
+        filter.armPostEnterSpikeGuard(enterTimestampNs: t0)
+        try kvmExpect(filter.isArmed, "armPostEnterSpikeGuard must not clear pendingWarp")
+        try kvmExpect(filter.isPostEnterSpikeGuardArmed, "post-enter spike guard must remain armed")
+
+        // 模拟漂移重申再次调用 arm(...)
+        filter.arm(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 2, y: 0), warpTimestampNs: t0 + 100_000_000)
+        try kvmExpect(filter.isArmed)
+        try kvmExpect(filter.isPostEnterSpikeGuardArmed, "arm must not clear pendingPostEnterSpike")
+        try kvmExpectEqual(filter.pendingPostEnterSpike?.enterTimestampNs, t0)
+
+        filter.disarmPostEnterSpikeGuard()
+        try kvmExpect(!filter.isPostEnterSpikeGuardArmed, "disarmPostEnterSpikeGuard must clear pendingPostEnterSpike")
+        try kvmExpect(filter.isArmed, "disarmPostEnterSpikeGuard must not clear pendingWarp")
+        try kvmExpectEqual(
+            filter.shouldDrop(dx: -98, dy: -100, eventTimestampNs: t0 + 102_000_000),
+            true,
+            "pendingWarp must still drop its expected warp jump after disarmPostEnterSpikeGuard"
+        )
+        try kvmExpect(!filter.isArmed)
     }
 
     if failed > 0 {
