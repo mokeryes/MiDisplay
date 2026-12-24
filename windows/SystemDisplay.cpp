@@ -37,6 +37,12 @@ namespace SystemDisplay
             int rotationDegrees{ 0 };
             int sourceWidth{ 0 };
             int sourceHeight{ 0 };
+            uint64_t adapterLuid{ 0 };
+            uint32_t vidpnTargetId{ 0 };
+            bool hasVidpnTargetId{ false };
+            uint32_t connectorInstance{ 0 };
+            uint16_t edidManufactureId{ 0 };
+            uint16_t edidProductCodeId{ 0 };
         };
 
         bool IsBuiltinOutputTechnology(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech) noexcept
@@ -1206,6 +1212,11 @@ namespace SystemDisplay
                 meta.isBuiltin = IsBuiltinOutputTechnology(path.targetInfo.outputTechnology);
                 meta.transportFamily = TransportFamilyFromCcd(path.targetInfo.outputTechnology);
                 meta.rotationDegrees = RotationFromCcd(path.targetInfo.rotation);
+                meta.adapterLuid = PackAdapterLuid(
+                    static_cast<uint32_t>(path.targetInfo.adapterId.LowPart),
+                    static_cast<int32_t>(path.targetInfo.adapterId.HighPart));
+                meta.vidpnTargetId = static_cast<uint32_t>(path.targetInfo.id);
+                meta.hasVidpnTargetId = true;
 
                 if (path.targetInfo.refreshRate.Denominator != 0 && path.targetInfo.refreshRate.Numerator != 0)
                 {
@@ -1251,6 +1262,12 @@ namespace SystemDisplay
                     {
                         meta.transportFamily = TransportFamilyFromCcd(targetName.outputTechnology);
                     }
+                    meta.connectorInstance = static_cast<uint32_t>(targetName.connectorInstance);
+                    if (targetName.flags.edidIdsValid != 0)
+                    {
+                        meta.edidManufactureId = static_cast<uint16_t>(targetName.edidManufactureId);
+                        meta.edidProductCodeId = static_cast<uint16_t>(targetName.edidProductCodeId);
+                    }
                 }
 
                 // 同一 GDI 名称若存在克隆多目标，优先保留带 EDID 名称或外接信息的条目
@@ -1269,6 +1286,12 @@ namespace SystemDisplay
                     if (existing.monitorDevicePath.empty() && !meta.monitorDevicePath.empty())
                     {
                         existing.monitorDevicePath = std::move(meta.monitorDevicePath);
+                        existing.adapterLuid = meta.adapterLuid;
+                        existing.vidpnTargetId = meta.vidpnTargetId;
+                        existing.hasVidpnTargetId = meta.hasVidpnTargetId;
+                        existing.connectorInstance = meta.connectorInstance;
+                        existing.edidManufactureId = meta.edidManufactureId;
+                        existing.edidProductCodeId = meta.edidProductCodeId;
                     }
                     if (existing.transportFamily == DisplayTransportFamily::Unknown
                         && meta.transportFamily != DisplayTransportFamily::Unknown)
@@ -1430,6 +1453,12 @@ namespace SystemDisplay
                     info.stableKey = meta.monitorDevicePath;
                     info.refreshRateHz = meta.refreshRateHz;
                     info.rotationDegrees = meta.rotationDegrees;
+                    info.adapterLuid = meta.adapterLuid;
+                    info.vidpnTargetId = meta.vidpnTargetId;
+                    info.hasVidpnTargetId = meta.hasVidpnTargetId;
+                    info.connectorInstance = meta.connectorInstance;
+                    info.edidManufactureId = meta.edidManufactureId;
+                    info.edidProductCodeId = meta.edidProductCodeId;
                     if (meta.sourceWidth > 0 && meta.sourceHeight > 0)
                     {
                         info.pixelWidth = meta.sourceWidth;
@@ -1488,6 +1517,27 @@ namespace SystemDisplay
             info.edidSerialNumber = edidMeta.serialNumber;
             info.manufactureWeek = edidMeta.manufactureWeek;
             info.manufactureYear = edidMeta.manufactureYear;
+            if (info.edidManufactureId == 0u || info.edidProductCodeId == 0u)
+            {
+                if (edidMeta.edidManufactureId != 0u && edidMeta.edidProductCodeId != 0u)
+                {
+                    info.edidManufactureId = edidMeta.edidManufactureId;
+                    info.edidProductCodeId = edidMeta.edidProductCodeId;
+                }
+            }
+            if (info.edidManufactureId == 0u || info.edidProductCodeId == 0u)
+            {
+                uint16_t encManuf = 0u;
+                uint16_t encProd = 0u;
+                if (TryEncodeEdidHardwareIdToRawIds(
+                        SmartMonitorCatalog::ExtractEdidHardwareId(info.stableKey),
+                        encManuf,
+                        encProd))
+                {
+                    info.edidManufactureId = encManuf;
+                    info.edidProductCodeId = encProd;
+                }
+            }
             info.containerId = ReadDisplayContainerIdFromRegistry(info.stableKey);
             double rawW = edidMeta.widthMm;
             double rawH = edidMeta.heightMm;
@@ -1683,10 +1733,42 @@ namespace SystemDisplay
             }
             item.isSmartMonitor = !item.isBuiltin && SmartMonitorCatalog::IsSupportedSmartMonitor(item.stableKey);
             item.activeInDatabase = dbActiveNormKeys.contains(normKey);
+            item.adapterLuid = PackAdapterLuid(
+                static_cast<uint32_t>(path.targetInfo.adapterId.LowPart),
+                static_cast<int32_t>(path.targetInfo.adapterId.HighPart));
+            item.vidpnTargetId = static_cast<uint32_t>(path.targetInfo.id);
+            item.hasVidpnTargetId = true;
+            item.connectorInstance = static_cast<uint32_t>(targetName.connectorInstance);
+            if (targetName.flags.edidIdsValid != 0)
+            {
+                item.edidManufactureId = static_cast<uint16_t>(targetName.edidManufactureId);
+                item.edidProductCodeId = static_cast<uint16_t>(targetName.edidProductCodeId);
+            }
             auto const edidMeta = ReadEdidPhysicalInfoFromRegistry(item.stableKey);
             item.edidSerialNumber = edidMeta.serialNumber;
             item.manufactureWeek = edidMeta.manufactureWeek;
             item.manufactureYear = edidMeta.manufactureYear;
+            if (item.edidManufactureId == 0u || item.edidProductCodeId == 0u)
+            {
+                if (edidMeta.edidManufactureId != 0u && edidMeta.edidProductCodeId != 0u)
+                {
+                    item.edidManufactureId = edidMeta.edidManufactureId;
+                    item.edidProductCodeId = edidMeta.edidProductCodeId;
+                }
+            }
+            if (item.edidManufactureId == 0u || item.edidProductCodeId == 0u)
+            {
+                uint16_t encManuf = 0u;
+                uint16_t encProd = 0u;
+                if (TryEncodeEdidHardwareIdToRawIds(
+                        SmartMonitorCatalog::ExtractEdidHardwareId(item.stableKey),
+                        encManuf,
+                        encProd))
+                {
+                    item.edidManufactureId = encManuf;
+                    item.edidProductCodeId = encProd;
+                }
+            }
             item.widthMm = edidMeta.widthMm;
             item.heightMm = edidMeta.heightMm;
             item.containerId = ReadDisplayContainerIdFromRegistry(item.stableKey);

@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -2106,7 +2107,128 @@ namespace AudioMixer
             }
             out.push_back(ch);
         }
-        return hasNonZero ? out : std::string{};
+        if (!hasNonZero || out == "00000000-0000-0000-ffff-ffffffffffff")
+        {
+            return {};
+        }
+        return out;
+    }
+
+    inline constexpr uint16_t ByteSwap16(uint16_t v) noexcept
+    {
+        return static_cast<uint16_t>((v >> 8) | (v << 8));
+    }
+
+    inline constexpr bool AreEdidIdsCompatible(
+        uint16_t epManuf,
+        uint16_t epProd,
+        uint16_t targetManuf,
+        uint16_t targetProd) noexcept
+    {
+        if (epManuf == 0u || epProd == 0u || targetManuf == 0u || targetProd == 0u)
+        {
+            return false;
+        }
+        if (epProd != targetProd)
+        {
+            return false;
+        }
+        return (epManuf == targetManuf) || (ByteSwap16(epManuf) == targetManuf);
+    }
+
+    class AudioTopoDiagDeduper
+    {
+    public:
+        bool ShouldEmitAndRecord(std::string_view nextSig)
+        {
+            if (m_hasEmitted && m_lastSig == nextSig)
+            {
+                return false;
+            }
+            m_lastSig.assign(nextSig);
+            m_hasEmitted = true;
+            return true;
+        }
+
+        void Reset() noexcept
+        {
+            m_lastSig.clear();
+            m_hasEmitted = false;
+        }
+
+        bool HasEmitted() const noexcept { return m_hasEmitted; }
+        std::string const& LastSignature() const noexcept { return m_lastSig; }
+
+    private:
+        std::string m_lastSig;
+        bool m_hasEmitted{ false };
+    };
+
+    inline std::string FormatPackedLuidDiag(uint64_t packedLuid)
+    {
+        if (packedLuid == 0u)
+        {
+            return "-";
+        }
+        int32_t const highPart = static_cast<int32_t>(static_cast<uint32_t>(packedLuid >> 32));
+        uint32_t const lowPart = static_cast<uint32_t>(packedLuid & 0xFFFFFFFFULL);
+        char buf[40]{};
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "%d:0x%08x",
+            static_cast<int>(highPart),
+            static_cast<unsigned int>(lowPart));
+        return std::string(buf);
+    }
+
+    inline std::string FormatEdidIdsDiag(uint16_t manufId, uint16_t prodId)
+    {
+        if (manufId == 0u && prodId == 0u)
+        {
+            return "-";
+        }
+        auto tryDecode3Letters = [](uint16_t beVal, char (&letters)[4]) noexcept -> bool {
+            if ((beVal & 0x8000u) != 0u)
+            {
+                return false;
+            }
+            uint16_t const c0 = static_cast<uint16_t>((beVal >> 10) & 0x1Fu);
+            uint16_t const c1 = static_cast<uint16_t>((beVal >> 5) & 0x1Fu);
+            uint16_t const c2 = static_cast<uint16_t>(beVal & 0x1Fu);
+            if (c0 < 1u || c0 > 26u || c1 < 1u || c1 > 26u || c2 < 1u || c2 > 26u)
+            {
+                return false;
+            }
+            letters[0] = static_cast<char>('A' + (c0 - 1u));
+            letters[1] = static_cast<char>('A' + (c1 - 1u));
+            letters[2] = static_cast<char>('A' + (c2 - 1u));
+            letters[3] = '\0';
+            return true;
+        };
+
+        char buf[48]{};
+        char letters[4]{};
+        if (manufId != 0u && prodId != 0u
+            && (tryDecode3Letters(ByteSwap16(manufId), letters) || tryDecode3Letters(manufId, letters)))
+        {
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "%s%04X(0x%04x:0x%04x)",
+                letters,
+                static_cast<unsigned int>(prodId),
+                static_cast<unsigned int>(manufId),
+                static_cast<unsigned int>(prodId));
+            return std::string(buf);
+        }
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "0x%04x:0x%04x",
+            static_cast<unsigned int>(manufId),
+            static_cast<unsigned int>(prodId));
+        return std::string(buf);
     }
 
     inline std::string NormalizeAudioTransportFamily(std::string_view raw)
@@ -2134,8 +2256,18 @@ namespace AudioMixer
     struct LocalSpeakerHardwareHint
     {
         std::string containerId;
-        std::string transportFamily; // "hdmi" | "dp" | "usbc" | ""
+        std::string transportFamily;      // "hdmi" | "dp" | "usbc" | ""
         std::string deviceDesc;
+        std::string jackConnType;         // IKsJackSinkInformation 原始值: "hdmi" | "dp" | ""
+        std::string sinkDescription;      // KSJACK_SINK_INFORMATION::SinkDescription（独立字段）
+        std::string adapterFriendlyName;  // PKEY_DeviceInterface_FriendlyName（仅诊断）
+        std::string pnpInstanceId;        // KS 连接设备 ID 或 PKEY_Device_InstanceId（仅诊断）
+        uint64_t sinkPortLuid{ 0 };       // KSJACK_SINK_INFORMATION::PortId (HighPart<<32 | LowPart)
+        uint16_t edidManufacturerId{ 0 }; // KSJACK_SINK_INFORMATION::ManufacturerId
+        uint16_t edidProductCodeId{ 0 };  // KSJACK_SINK_INFORMATION::ProductId
+        uint32_t jackConnectionType{ 0 }; // KSJACK_DESCRIPTION::ConnectionType（仅诊断）
+        uint32_t jackGeoLocation{ 0 };    // KSJACK_DESCRIPTION::GeoLocation（仅诊断）
+        bool hasJackSinkInfo{ false };
 
         bool operator==(LocalSpeakerHardwareHint const&) const = default;
     };
@@ -2151,6 +2283,13 @@ namespace AudioMixer
         std::string transportFamily;    // "hdmi" | "dp" | "usbc" | ""
         std::string physicalDisplayKey; // 规范物理拓扑 displayKey（\\?\DISPLAY#...）
         bool isInactive{ false };       // 软断开非活跃物理屏目标（用于保留 physicalDisplayKey 供拓扑过滤）
+        uint64_t adapterLuid{ 0 };
+        uint32_t vidpnTargetId{ 0 };
+        bool hasVidpnTargetId{ false };
+        uint32_t connectorInstance{ 0 };
+        uint16_t edidManufacturerId{ 0 };
+        uint16_t edidProductCodeId{ 0 };
+        uint32_t edidSerialNumber{ 0 };
     };
 
     namespace CatalogMatchDetail
@@ -2171,6 +2310,102 @@ namespace AudioMixer
                 }
             }
             return out;
+        }
+
+        inline std::string ToAsciiUpper(std::string_view input)
+        {
+            std::string out;
+            out.reserve(input.size());
+            for (unsigned char ch : input)
+            {
+                if (ch >= 'a' && ch <= 'z')
+                {
+                    out.push_back(static_cast<char>(ch - 'a' + 'A'));
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(ch));
+                }
+            }
+            return out;
+        }
+
+        // 从 Windows PnP physicalDisplayKey（如 \\?\DISPLAY#XMI27B3#...）提取规范化 7 位 EDID 硬件 ID
+        inline std::string ExtractEdidHardwareIdUtf8(std::string_view stableKey)
+        {
+            static constexpr std::string_view kDisplay = "DISPLAY";
+            std::string const upper = ToAsciiUpper(stableKey);
+            size_t const n = upper.size();
+            for (size_t i = 0u; i + kDisplay.size() + 2u <= n; ++i)
+            {
+                if (i > 0u)
+                {
+                    char const prev = upper[i - 1u];
+                    if (prev != '\\' && prev != '/' && prev != '?' && prev != '#') continue;
+                }
+                if (upper.compare(i, kDisplay.size(), kDisplay) != 0) continue;
+                char const sep = upper[i + kDisplay.size()];
+                if (sep != '#' && sep != '\\') continue;
+
+                size_t const hwStart = i + kDisplay.size() + 1u;
+                size_t hwEnd = hwStart;
+                while (hwEnd < n && upper[hwEnd] != '#' && upper[hwEnd] != '\\') ++hwEnd;
+                if (hwEnd - hwStart != 7u) continue;
+
+                bool valid = true;
+                for (size_t k = 0u; k < 3u; ++k)
+                {
+                    char const ch = upper[hwStart + k];
+                    if (ch < 'A' || ch > 'Z') { valid = false; break; }
+                }
+                for (size_t k = 3u; valid && k < 7u; ++k)
+                {
+                    char const ch = upper[hwStart + k];
+                    if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F')))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid)
+                {
+                    return upper.substr(hwStart, 7u);
+                }
+            }
+            return {};
+        }
+
+        inline bool TryEncodeEdidHardwareIdUtf8(
+            std::string_view hwId,
+            uint16_t& outManufId,
+            uint16_t& outProdId) noexcept
+        {
+            outManufId = 0u;
+            outProdId = 0u;
+            if (hwId.size() != 7u) return false;
+            uint16_t c[3]{};
+            for (size_t i = 0u; i < 3u; ++i)
+            {
+                char ch = hwId[i];
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                if (ch < 'A' || ch > 'Z') return false;
+                c[i] = static_cast<uint16_t>(ch - 'A' + 1);
+            }
+            uint16_t prod = 0u;
+            for (size_t i = 3u; i < 7u; ++i)
+            {
+                char const ch = hwId[i];
+                uint16_t nibble = 0u;
+                if (ch >= '0' && ch <= '9') nibble = static_cast<uint16_t>(ch - '0');
+                else if (ch >= 'A' && ch <= 'F') nibble = static_cast<uint16_t>(ch - 'A' + 10);
+                else if (ch >= 'a' && ch <= 'f') nibble = static_cast<uint16_t>(ch - 'a' + 10);
+                else return false;
+                prod = static_cast<uint16_t>((prod << 4) | nibble);
+            }
+            uint16_t const manufBe = static_cast<uint16_t>((c[0] << 10) | (c[1] << 5) | c[2]);
+            outManufId = ByteSwap16(manufBe);
+            outProdId = prod;
+            return true;
         }
 
         inline bool ContainsRedmiKeyword(std::string_view lowerName) noexcept
@@ -2265,7 +2500,15 @@ namespace AudioMixer
                         }
                         if (hIt != hardwareHintsByUid.end())
                         {
-                            tag = InterfaceTagFromTransportFamily(hIt->second.transportFamily);
+                            tag = InterfaceTagFromTransportFamily(hIt->second.jackConnType);
+                            if (tag.empty())
+                            {
+                                tag = InterfaceTagFromTransportFamily(hIt->second.transportFamily);
+                            }
+                            if (tag.empty())
+                            {
+                                tag = ExtractDisplayInterfaceTag(hIt->second.sinkDescription);
+                            }
                             if (tag.empty())
                             {
                                 tag = ExtractDisplayInterfaceTag(hIt->second.deviceDesc);
@@ -2357,17 +2600,47 @@ namespace AudioMixer
         std::vector<std::string> lowerDisplayNames;
         std::vector<std::string> targetContainerIds;
         std::vector<std::string> targetTransports;
+        std::vector<std::string> targetPnpIds;
+        std::vector<uint16_t> targetManufIds;
+        std::vector<uint16_t> targetProdIds;
+        std::unordered_set<uint64_t> distinctTargetAdapterLuids;
         lowerDisplayNames.reserve(onlineDisplays.size());
         targetContainerIds.reserve(onlineDisplays.size());
         targetTransports.reserve(onlineDisplays.size());
+        targetPnpIds.reserve(onlineDisplays.size());
+        targetManufIds.reserve(onlineDisplays.size());
+        targetProdIds.reserve(onlineDisplays.size());
         for (size_t i = 0u; i < onlineDisplays.size(); ++i)
         {
-            lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(onlineDisplays[i].friendlyName));
-            targetContainerIds.push_back(NormalizeContainerIdUtf8(onlineDisplays[i].containerId));
-            targetTransports.push_back(NormalizeAudioTransportFamily(onlineDisplays[i].transportFamily));
-            if (onlineDisplays[i].hasPhysicalDisplay)
+            auto const& disp = onlineDisplays[i];
+            lowerDisplayNames.push_back(CatalogMatchDetail::ToAsciiLower(disp.friendlyName));
+            targetContainerIds.push_back(NormalizeContainerIdUtf8(disp.containerId));
+            targetTransports.push_back(NormalizeAudioTransportFamily(disp.transportFamily));
+
+            std::string pnpId = CatalogMatchDetail::ExtractEdidHardwareIdUtf8(disp.physicalDisplayKey);
+            uint16_t manufId = disp.edidManufacturerId;
+            uint16_t prodId = disp.edidProductCodeId;
+            if ((manufId == 0u || prodId == 0u) && !pnpId.empty())
+            {
+                uint16_t encManuf = 0u;
+                uint16_t encProd = 0u;
+                if (CatalogMatchDetail::TryEncodeEdidHardwareIdUtf8(pnpId, encManuf, encProd))
+                {
+                    manufId = encManuf;
+                    prodId = encProd;
+                }
+            }
+            targetPnpIds.push_back(std::move(pnpId));
+            targetManufIds.push_back(manufId);
+            targetProdIds.push_back(prodId);
+
+            if (disp.hasPhysicalDisplay)
             {
                 ++totalPhysicalCount;
+                if (disp.adapterLuid != 0u)
+                {
+                    distinctTargetAdapterLuids.insert(disp.adapterLuid);
+                }
             }
         }
         if (totalPhysicalCount == 0u)
@@ -2376,6 +2649,7 @@ namespace AudioMixer
                 localOutputs, originalNames, hardwareHintsByUid);
             return 0u;
         }
+        bool const multiGpuAvailable = (distinctTargetAdapterLuids.size() >= 2u);
 
         auto findHintFor = [&](AudioEndpointDescriptor const& ep) -> LocalSpeakerHardwareHint const* {
             if (auto it = hardwareHintsByUid.find(ep.platformUid); it != hardwareHintsByUid.end())
@@ -2395,7 +2669,11 @@ namespace AudioMixer
             std::string epLower;
             std::string epContainerId;
             std::string epDescLower;
+            std::string epSinkLower;
             std::string epTransport;
+            uint64_t epPortLuid{ 0 };
+            uint16_t epManufId{ 0 };
+            uint16_t epProdId{ 0 };
             bool epHasRedmi{ false };
             std::optional<size_t> matchedTargetIdx;
         };
@@ -2419,29 +2697,116 @@ namespace AudioMixer
             info.epLower = CatalogMatchDetail::ToAsciiLower(ep.displayName);
             info.epContainerId = hint ? NormalizeContainerIdUtf8(hint->containerId) : std::string{};
             info.epDescLower = hint ? CatalogMatchDetail::ToAsciiLower(hint->deviceDesc) : std::string{};
-            info.epTransport = hint ? NormalizeAudioTransportFamily(hint->transportFamily) : std::string{};
+            info.epSinkLower = hint ? CatalogMatchDetail::ToAsciiLower(hint->sinkDescription) : std::string{};
+            if (hint != nullptr)
+            {
+                info.epPortLuid = hint->sinkPortLuid;
+                info.epManufId = hint->edidManufacturerId;
+                info.epProdId = hint->edidProductCodeId;
+                info.epTransport = NormalizeAudioTransportFamily(hint->jackConnType);
+                if (info.epTransport.empty())
+                {
+                    info.epTransport = NormalizeAudioTransportFamily(hint->transportFamily);
+                }
+            }
             if (info.epTransport.empty())
             {
                 info.epTransport = NormalizeAudioTransportFamily(
                     CatalogMatchDetail::ExtractDisplayInterfaceTag(ep.displayName));
             }
-            if (info.epTransport.empty() && hint != nullptr)
+            if (info.epTransport.empty() && hint != nullptr && !hint->sinkDescription.empty())
+            {
+                info.epTransport = NormalizeAudioTransportFamily(
+                    CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->sinkDescription));
+            }
+            if (info.epTransport.empty() && hint != nullptr && !hint->deviceDesc.empty())
             {
                 info.epTransport = NormalizeAudioTransportFamily(
                     CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->deviceDesc));
             }
             info.epHasRedmi = CatalogMatchDetail::ContainsRedmiKeyword(info.epLower)
+                || CatalogMatchDetail::ContainsRedmiKeyword(info.epSinkLower)
                 || CatalogMatchDetail::ContainsRedmiKeyword(info.epDescLower);
             epInfos.push_back(std::move(info));
         }
 
+        bool anyEpMatchesTargetAdapterLuid = false;
+        if (multiGpuAvailable)
+        {
+            for (auto const& epInfo : epInfos)
+            {
+                if (epInfo.epPortLuid != 0u && distinctTargetAdapterLuids.contains(epInfo.epPortLuid))
+                {
+                    anyEpMatchesTargetAdapterLuid = true;
+                    break;
+                }
+            }
+        }
+
+        // 全局（跨 active + inactive）统计 ContainerID 出现次数，识别经证实的 1:1 跨子系统物理容器锁
+        auto hasExplicitTransportConflict = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) noexcept -> bool {
+            return !info.epTransport.empty()
+                && !targetTransports[targetIdx].empty()
+                && info.epTransport != targetTransports[targetIdx];
+        };
+
+        std::unordered_map<std::string, size_t> epCidCounts;
+        std::unordered_map<std::string, size_t> epCidUniqueIndex;
+        for (size_t ei = 0u; ei < epInfos.size(); ++ei)
+        {
+            std::string const& cid = epInfos[ei].epContainerId;
+            if (!cid.empty())
+            {
+                ++epCidCounts[cid];
+                epCidUniqueIndex[cid] = ei;
+            }
+        }
+        std::unordered_map<std::string, size_t> targetCidCounts;
+        std::unordered_map<std::string, size_t> targetCidUniqueIndex;
+        for (size_t ti = 0u; ti < onlineDisplays.size(); ++ti)
+        {
+            if (!onlineDisplays[ti].hasPhysicalDisplay) continue;
+            std::string const& cid = targetContainerIds[ti];
+            if (!cid.empty())
+            {
+                ++targetCidCounts[cid];
+                targetCidUniqueIndex[cid] = ti;
+            }
+        }
+
+        std::unordered_set<std::string> validUniquePairedCids;
+        for (auto const& [cid, epCnt] : epCidCounts)
+        {
+            if (epCnt != 1u) continue;
+            auto tIt = targetCidCounts.find(cid);
+            if (tIt == targetCidCounts.end() || tIt->second != 1u) continue;
+            size_t const ei = epCidUniqueIndex[cid];
+            size_t const ti = targetCidUniqueIndex[cid];
+            if (!hasExplicitTransportConflict(epInfos[ei], ti))
+            {
+                validUniquePairedCids.insert(cid);
+            }
+        }
+
         std::vector<bool> displayBound(onlineDisplays.size(), false);
+
+        auto sinkNameMatches = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) -> bool {
+            std::string const& dn = lowerDisplayNames[targetIdx];
+            if (dn.empty() || info.epSinkLower.empty()) return false;
+            return info.epSinkLower.find(dn) != std::string::npos
+                || dn.find(info.epSinkLower) != std::string::npos;
+        };
 
         auto nameMatches = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) -> bool {
             std::string const& dn = lowerDisplayNames[targetIdx];
             if (dn.empty()) return false;
             if (!info.epLower.empty()
                 && (info.epLower.find(dn) != std::string::npos || dn.find(info.epLower) != std::string::npos))
+            {
+                return true;
+            }
+            if (!info.epSinkLower.empty()
+                && (info.epSinkLower.find(dn) != std::string::npos || dn.find(info.epSinkLower) != std::string::npos))
             {
                 return true;
             }
@@ -2453,20 +2818,117 @@ namespace AudioMixer
             return false;
         };
 
+        auto adapterLuidMatches = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) noexcept -> bool {
+            return multiGpuAvailable
+                && info.epPortLuid != 0u
+                && distinctTargetAdapterLuids.contains(info.epPortLuid)
+                && onlineDisplays[targetIdx].adapterLuid == info.epPortLuid;
+        };
+
         auto hasExplicitHardwareConflict = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) -> bool {
+            // 1. 显式传输协议族硬冲突（如 hdmi vs dp / usbc）：全 Pass 绝对禁止跨口错绑
+            if (hasExplicitTransportConflict(info, targetIdx))
+            {
+                return true;
+            }
+            // 2. 经全局证实的 1:1 配对 ContainerID 排他锁：
+            //    绝不错杀未配对的孤立 GPU/Dock ContainerID 或共享非唯一 ContainerID
             if (!info.epContainerId.empty()
-                && !targetContainerIds[targetIdx].empty()
+                && validUniquePairedCids.contains(info.epContainerId)
+                && targetContainerIds[targetIdx] != info.epContainerId)
+            {
+                return true;
+            }
+            if (!targetContainerIds[targetIdx].empty()
+                && validUniquePairedCids.contains(targetContainerIds[targetIdx])
                 && info.epContainerId != targetContainerIds[targetIdx])
             {
                 return true;
             }
-            if (!info.epTransport.empty()
-                && !targetTransports[targetIdx].empty()
-                && info.epTransport != targetTransports[targetIdx])
+            // 3. 多显卡精确归属 GPU 亲和门禁：仅当本机存在 >=2 张显卡且该端点 PortId 精确命中本机显卡 LUID 集合时，
+            //    禁止跨显卡错绑到另一张已知不同 adapterLuid 的显示器（epPortLuid==0 或私有编码 100% 零误杀）
+            if (multiGpuAvailable
+                && info.epPortLuid != 0u
+                && distinctTargetAdapterLuids.contains(info.epPortLuid)
+                && onlineDisplays[targetIdx].adapterLuid != 0u
+                && onlineDisplays[targetIdx].adapterLuid != info.epPortLuid)
             {
                 return true;
             }
             return false;
+        };
+
+        // 判断两块物理显示器是否为硬件不可区分的同质孪生屏（防跨 Phase 盲绑导致误隐藏）
+        auto areDisplayTwins = [&](size_t a, size_t b) -> bool {
+            if (a == b) return false;
+            if (!onlineDisplays[a].hasPhysicalDisplay || !onlineDisplays[b].hasPhysicalDisplay) return false;
+            if (!targetContainerIds[a].empty() && validUniquePairedCids.contains(targetContainerIds[a])) return false;
+            if (!targetContainerIds[b].empty() && validUniquePairedCids.contains(targetContainerIds[b])) return false;
+
+            bool const transportCompatible = targetTransports[a].empty()
+                || targetTransports[b].empty()
+                || (targetTransports[a] == targetTransports[b]);
+            if (!transportCompatible) return false;
+
+            if (multiGpuAvailable
+                && anyEpMatchesTargetAdapterLuid
+                && onlineDisplays[a].adapterLuid != 0u
+                && onlineDisplays[b].adapterLuid != 0u
+                && onlineDisplays[a].adapterLuid != onlineDisplays[b].adapterLuid)
+            {
+                return false;
+            }
+
+            bool const bothHaveEdid = (targetManufIds[a] != 0u && targetProdIds[a] != 0u
+                && targetManufIds[b] != 0u && targetProdIds[b] != 0u);
+            if (bothHaveEdid)
+            {
+                return AreEdidIdsCompatible(
+                    targetManufIds[a], targetProdIds[a], targetManufIds[b], targetProdIds[b]);
+            }
+            if (!targetPnpIds[a].empty() && !targetPnpIds[b].empty())
+            {
+                return targetPnpIds[a] == targetPnpIds[b];
+            }
+            return !lowerDisplayNames[a].empty() && lowerDisplayNames[a] == lowerDisplayNames[b];
+        };
+
+        auto hasCrossPhaseTwinAmbiguity = [&](size_t targetIdx, bool matchInactive) -> bool {
+            if (!matchInactive)
+            {
+                // Phase 1：若存在未绑定的非活跃孪生屏且当前与 targetIdx 无冲突的未绑定端点数 >= 2，则存在跨阶段盲猜风险
+                bool hasUnboundInactiveTwin = false;
+                for (size_t j = 0u; j < onlineDisplays.size(); ++j)
+                {
+                    if (onlineDisplays[j].isInactive && !displayBound[j] && areDisplayTwins(targetIdx, j))
+                    {
+                        hasUnboundInactiveTwin = true;
+                        break;
+                    }
+                }
+                if (!hasUnboundInactiveTwin) return false;
+                size_t compatibleUnboundEps = 0u;
+                for (auto const& epInfo : epInfos)
+                {
+                    if (!epInfo.matchedTargetIdx.has_value() && !hasExplicitHardwareConflict(epInfo, targetIdx))
+                    {
+                        ++compatibleUnboundEps;
+                    }
+                }
+                return compatibleUnboundEps >= 2u;
+            }
+            else
+            {
+                // Phase 2：若存在仍未绑定的活跃孪生屏，严禁单边绑定到非活跃屏导致误隐藏
+                for (size_t j = 0u; j < onlineDisplays.size(); ++j)
+                {
+                    if (!onlineDisplays[j].isInactive && !displayBound[j] && areDisplayTwins(targetIdx, j))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
         };
 
         auto runTieredPhase = [&](bool matchInactive) {
@@ -2475,144 +2937,153 @@ namespace AudioMixer
                     && !displayBound[i]
                     && (onlineDisplays[i].isInactive == matchInactive);
             };
-            auto bindPair = [&](DisplaySpeakerEpInfo& epInfo, size_t targetIdx) {
-                epInfo.matchedTargetIdx = targetIdx;
+            auto bindPair = [&](size_t epIdx, size_t targetIdx) {
+                epInfos[epIdx].matchedTargetIdx = targetIdx;
                 displayBound[targetIdx] = true;
             };
 
-            // Pass A (Tier 1 — Exact ContainerID)
-            for (auto& epInfo : epInfos)
+            // 通用严格双侧 1:1 唯一匹配执行器：批处理提交（枚举顺序无关）+ 迭代确定性消元
+            auto runUniquePass = [&](auto&& predicate, bool isContainerIdPass) {
+                bool progressed = true;
+                while (progressed)
+                {
+                    progressed = false;
+                    std::vector<std::vector<size_t>> candTargetsByEp(epInfos.size());
+                    std::vector<std::vector<size_t>> candEpsByTarget(onlineDisplays.size());
+
+                    for (size_t ei = 0u; ei < epInfos.size(); ++ei)
+                    {
+                        if (epInfos[ei].matchedTargetIdx.has_value()) continue;
+                        for (size_t ti = 0u; ti < onlineDisplays.size(); ++ti)
+                        {
+                            if (!isCandidate(ti)) continue;
+                            if (hasExplicitHardwareConflict(epInfos[ei], ti)) continue;
+                            if (!predicate(epInfos[ei], ti)) continue;
+                            candTargetsByEp[ei].push_back(ti);
+                            candEpsByTarget[ti].push_back(ei);
+                        }
+                    }
+
+                    std::vector<std::pair<size_t, size_t>> toCommit;
+                    for (size_t ei = 0u; ei < epInfos.size(); ++ei)
+                    {
+                        if (candTargetsByEp[ei].size() != 1u) continue;
+                        size_t const ti = candTargetsByEp[ei][0];
+                        if (candEpsByTarget[ti].size() != 1u) continue;
+                        if (!isContainerIdPass && hasCrossPhaseTwinAmbiguity(ti, matchInactive))
+                        {
+                            continue;
+                        }
+                        toCommit.emplace_back(ei, ti);
+                    }
+
+                    for (auto const& [ei, ti] : toCommit)
+                    {
+                        if (!epInfos[ei].matchedTargetIdx.has_value() && !displayBound[ti])
+                        {
+                            bindPair(ei, ti);
+                            progressed = true;
+                        }
+                    }
+                }
+            };
+
+            // Pass A (Tier 1a — 全局双侧 1:1 唯一 ContainerID 精确匹配)
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return !info.epContainerId.empty()
+                    && validUniquePairedCids.contains(info.epContainerId)
+                    && targetContainerIds[i] == info.epContainerId;
+            }, true);
+
+            // Pass A2 (Tier 1b — 硬件线索 1:1 精确锁定：EDID / SinkDescription / 多显卡 AdapterLuid)
+            // A2-1: 同 transportFamily + EDID 兼容 +（多显卡且端点报告有效 GPU LUID 时约束同 GPU）
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                if (info.epTransport.empty() || targetTransports[i] != info.epTransport) return false;
+                if (!AreEdidIdsCompatible(info.epManufId, info.epProdId, targetManufIds[i], targetProdIds[i]))
+                {
+                    return false;
+                }
+                if (multiGpuAvailable
+                    && info.epPortLuid != 0u
+                    && distinctTargetAdapterLuids.contains(info.epPortLuid))
+                {
+                    return onlineDisplays[i].adapterLuid == info.epPortLuid;
+                }
+                return true;
+            }, false);
+
+            // A2-2: 同 transportFamily + ELD SinkDescription 名称匹配
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return !info.epTransport.empty()
+                    && targetTransports[i] == info.epTransport
+                    && sinkNameMatches(info, i);
+            }, false);
+
+            // A2-3: EDID 厂商+产品 ID 1:1 唯一匹配
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return AreEdidIdsCompatible(info.epManufId, info.epProdId, targetManufIds[i], targetProdIds[i]);
+            }, false);
+
+            // A2-4: 多显卡 AdapterLuid 1:1 唯一匹配
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return adapterLuidMatches(info, i);
+            }, false);
+
+            // Pass B (Tier 2a — 明确 transportFamily + 型号名称 / Redmi 关键字 1:1 唯一匹配)
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                if (info.epTransport.empty() || targetTransports[i] != info.epTransport) return false;
+                return nameMatches(info, i)
+                    || (info.epHasRedmi && CatalogMatchDetail::ContainsRedmiKeyword(lowerDisplayNames[i]));
+            }, false);
+
+            // Pass C (Tier 2b — 唯一未绑定同明确 transportFamily)
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return !info.epTransport.empty() && targetTransports[i] == info.epTransport;
+            }, false);
+
+            // Pass D (Tier 3a — 型号名称 1:1 唯一匹配，严守无硬件冲突)
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return nameMatches(info, i);
+            }, false);
+
+            // Pass E (Tier 3b — Redmi / Xiaomi 关键字 1:1 唯一匹配，严守无硬件冲突)
+            bool const isOnlyPhysicalTarget = (totalPhysicalCount == 1u);
+            runUniquePass([&](DisplaySpeakerEpInfo const& info, size_t i) -> bool {
+                return info.epHasRedmi
+                    && (CatalogMatchDetail::ContainsRedmiKeyword(lowerDisplayNames[i]) || isOnlyPhysicalTarget);
+            }, false);
+
+            // Pass F (Tier 3c — 唯一剩余无冲突目标与唯一剩余无冲突端点 1:1 兜底，严禁越过硬件冲突)
+            runUniquePass([&](DisplaySpeakerEpInfo const&, size_t) -> bool {
+                return true;
+            }, false);
+
+            // 全机仅 1 台物理屏且仍有多个无冲突未绑定端点（如单屏双音频流）时，允许绑定首个无冲突端点
+            if (totalPhysicalCount == 1u)
             {
-                if (epInfo.matchedTargetIdx.has_value() || epInfo.epContainerId.empty()) continue;
+                std::optional<size_t> onlyTargetIdx;
+                size_t unboundTargets = 0u;
                 for (size_t i = 0u; i < onlineDisplays.size(); ++i)
                 {
-                    if (!isCandidate(i)) continue;
-                    if (!targetContainerIds[i].empty() && targetContainerIds[i] == epInfo.epContainerId)
+                    if (isCandidate(i))
                     {
-                        bindPair(epInfo, i);
-                        break;
+                        onlyTargetIdx = i;
+                        ++unboundTargets;
                     }
                 }
-            }
-
-            // Pass B (Tier 2a — TransportFamily + Model/Name/Redmi，BLE/ADB 优先)
-            for (int blePass = 0; blePass < 2; ++blePass)
-            {
-                bool const requireBle = (blePass == 0);
-                for (auto& epInfo : epInfos)
+                if (unboundTargets == 1u
+                    && onlyTargetIdx.has_value()
+                    && !hasCrossPhaseTwinAmbiguity(*onlyTargetIdx, matchInactive))
                 {
-                    if (epInfo.matchedTargetIdx.has_value() || epInfo.epTransport.empty()) continue;
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
+                    for (size_t ei = 0u; ei < epInfos.size(); ++ei)
                     {
-                        if (!isCandidate(i)) continue;
-                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
-                        if (targetTransports[i] != epInfo.epTransport) continue;
-                        bool const modelMatch = nameMatches(epInfo, i)
-                            || (epInfo.epHasRedmi && CatalogMatchDetail::ContainsRedmiKeyword(lowerDisplayNames[i]));
-                        if (modelMatch)
+                        if (epInfos[ei].matchedTargetIdx.has_value()) continue;
+                        if (!hasExplicitHardwareConflict(epInfos[ei], *onlyTargetIdx))
                         {
-                            bindPair(epInfo, i);
+                            bindPair(ei, *onlyTargetIdx);
                             break;
                         }
                     }
-                }
-            }
-
-            // Pass C (Tier 2b — 唯一未绑定同 TransportFamily)
-            for (auto& epInfo : epInfos)
-            {
-                if (epInfo.matchedTargetIdx.has_value() || epInfo.epTransport.empty()) continue;
-                std::optional<size_t> uniqueIdx;
-                size_t matchCount = 0u;
-                for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                {
-                    if (!isCandidate(i)) continue;
-                    if (targetTransports[i] == epInfo.epTransport)
-                    {
-                        uniqueIdx = i;
-                        ++matchCount;
-                    }
-                }
-                if (matchCount == 1u && uniqueIdx.has_value())
-                {
-                    bindPair(epInfo, *uniqueIdx);
-                }
-            }
-
-            // Pass D (Tier 3a — 名称精确/包含匹配，BLE/ADB 优先)
-            for (int blePass = 0; blePass < 2; ++blePass)
-            {
-                bool const requireBle = (blePass == 0);
-                for (auto& epInfo : epInfos)
-                {
-                    if (epInfo.matchedTargetIdx.has_value()) continue;
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                    {
-                        if (!isCandidate(i)) continue;
-                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
-                        if (nameMatches(epInfo, i))
-                        {
-                            bindPair(epInfo, i);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Pass E (Tier 3b — Redmi / Xiaomi 关键字匹配，BLE/ADB 优先，再匹配候选池内任意未绑定目标)
-            for (int blePass = 0; blePass < 2; ++blePass)
-            {
-                bool const requireBle = (blePass == 0);
-                for (auto& epInfo : epInfos)
-                {
-                    if (epInfo.matchedTargetIdx.has_value() || !epInfo.epHasRedmi) continue;
-                    for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-                    {
-                        if (!isCandidate(i)) continue;
-                        if (requireBle && !onlineDisplays[i].supportsBleOrAdb) continue;
-                        bindPair(epInfo, i);
-                        break;
-                    }
-                }
-            }
-
-            // Pass F (Tier 3c — 唯一剩余未绑定目标兜底)
-            size_t unboundTargets = 0u;
-            size_t onlyTargetIdx = 0u;
-            for (size_t i = 0u; i < onlineDisplays.size(); ++i)
-            {
-                if (isCandidate(i))
-                {
-                    ++unboundTargets;
-                    onlyTargetIdx = i;
-                }
-            }
-            if (unboundTargets == 1u)
-            {
-                DisplaySpeakerEpInfo* chosen = nullptr;
-                for (auto& epInfo : epInfos)
-                {
-                    if (epInfo.matchedTargetIdx.has_value()) continue;
-                    if (!hasExplicitHardwareConflict(epInfo, onlyTargetIdx))
-                    {
-                        chosen = &epInfo;
-                        break;
-                    }
-                }
-                if (chosen == nullptr)
-                {
-                    for (auto& epInfo : epInfos)
-                    {
-                        if (!epInfo.matchedTargetIdx.has_value())
-                        {
-                            chosen = &epInfo;
-                            break;
-                        }
-                    }
-                }
-                if (chosen != nullptr)
-                {
-                    bindPair(*chosen, onlyTargetIdx);
                 }
             }
         };
@@ -2631,6 +3102,66 @@ namespace AudioMixer
         if (hasUnboundEndpoint)
         {
             runTieredPhase(true);
+        }
+
+        // Legacy 非物理拓扑合成目标兼容兜底：
+        // 仅当全部剩余未绑定物理目标均无 physicalDisplayKey 且为活跃目标时执行（无任何 PhysicalTopology 隐藏风险），
+        // 且依然 100% 严守 !hasExplicitHardwareConflict。
+        bool hasUnboundAfterPhases = false;
+        for (auto const& epInfo : epInfos)
+        {
+            if (!epInfo.matchedTargetIdx.has_value())
+            {
+                hasUnboundAfterPhases = true;
+                break;
+            }
+        }
+        if (hasUnboundAfterPhases)
+        {
+            bool hasLegacyTargets = false;
+            bool allRemainingAreLegacySynthetic = true;
+            for (size_t ti = 0u; ti < onlineDisplays.size(); ++ti)
+            {
+                if (!onlineDisplays[ti].hasPhysicalDisplay || displayBound[ti]) continue;
+                if (!onlineDisplays[ti].physicalDisplayKey.empty() || onlineDisplays[ti].isInactive)
+                {
+                    allRemainingAreLegacySynthetic = false;
+                    break;
+                }
+                hasLegacyTargets = true;
+            }
+            if (hasLegacyTargets && allRemainingAreLegacySynthetic)
+            {
+                // 第一轮：优先名称匹配
+                for (size_t ei = 0u; ei < epInfos.size(); ++ei)
+                {
+                    if (epInfos[ei].matchedTargetIdx.has_value()) continue;
+                    for (size_t ti = 0u; ti < onlineDisplays.size(); ++ti)
+                    {
+                        if (!onlineDisplays[ti].hasPhysicalDisplay || displayBound[ti]) continue;
+                        if (hasExplicitHardwareConflict(epInfos[ei], ti)) continue;
+                        if (nameMatches(epInfos[ei], ti))
+                        {
+                            epInfos[ei].matchedTargetIdx = ti;
+                            displayBound[ti] = true;
+                            break;
+                        }
+                    }
+                }
+                // 第二轮：顺序兜底无冲突合成目标
+                for (size_t ei = 0u; ei < epInfos.size(); ++ei)
+                {
+                    if (epInfos[ei].matchedTargetIdx.has_value()) continue;
+                    for (size_t ti = 0u; ti < onlineDisplays.size(); ++ti)
+                    {
+                        if (!onlineDisplays[ti].hasPhysicalDisplay || displayBound[ti]) continue;
+                        if (hasExplicitHardwareConflict(epInfos[ei], ti)) continue;
+                        epInfos[ei].matchedTargetIdx = ti;
+                        displayBound[ti] = true;
+                        break;
+                    }
+                }
+            }
         }
 
         size_t boundCount = 0u;

@@ -2,9 +2,11 @@
 #include "AudioMixerEngine.h"
 #include "AudioMixerProtocol.h"
 #include "Config.h"
+#include "DiagnosticReportBuilder.h"
 #include "PeerProtocol.h"
 #include "RustAudioSyncBridge.h"
 #include "RustSynergyBridge.h"
+#include "SystemDisplay.h"
 #include "TrayProtocol.h"
 
 #include <cmath>
@@ -3267,16 +3269,17 @@ namespace
         EXPECT_EQ(mgr.PendingCount(), 0u);
     }
 
-    // 46. M5 Bug A & B: 两阶段全局分层匹配（LSPCON/ContainerID 碰撞不误绑软断开屏、零抢占、陈旧绑定清理）+ 端到端规范编号稳定
+    // 46. M5 Bug A & B: 两阶段全局分层匹配（显式接口冲突硬拦截 + 无接口提示优先活跃屏 + 零抢占 + 陈旧绑定清理）+ 端到端规范编号稳定
     void TestTwoPhaseDisplaySpeakerBindingAndEndToEndTopologyNaming()
     {
-        // 场景 1a: Bug A 核心复现 — 1 活跃 HDMI (UID4354) + 1 软断开 DP (UID4352) + WASAPI 上报 dp (LSPCON/DP++)
+        // 场景 1a: 1 活跃 HDMI (UID4354) + 1 软断开 DP (UID4352)
+        //   1a-i: 当端点明确上报 "dp" 时，Phase 1 (activeHdmi) 必须因显式传输冲突拒绝错绑，转而在 Phase 2 精确绑定同接口 inactiveDp
         {
             std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
             AudioMixer::AudioEndpointDescriptor ep{};
-            ep.globalId = "win::uid-lspcon";
+            ep.globalId = "win::uid-explicit-dp";
             ep.hostId = "win";
-            ep.platformUid = "uid-lspcon";
+            ep.platformUid = "uid-explicit-dp";
             ep.displayName = "Mi Monitor (NVIDIA High Definition Audio)";
             ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
             outputs.push_back(ep);
@@ -3303,31 +3306,31 @@ namespace
             targets.push_back(activeHdmi);
 
             std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
-            hints["uid-lspcon"] = AudioMixer::LocalSpeakerHardwareHint{ "", "dp", "Mi Monitor" };
+            hints["uid-explicit-dp"] = AudioMixer::LocalSpeakerHardwareHint{ "", "dp", "Mi Monitor" };
 
             size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints);
             EXPECT_EQ(bound, 1u);
-            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
-            EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-hdmi-on"));
-            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4352)"));
+            EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-dp-off"));
+            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::PureSoftwareDigital);
         }
 
-        // 场景 1b: Bug A — epContainerId 与软断开屏碰撞、活跃屏无 ContainerID，仍必须绑定活跃 UID4354
+        //   1a-ii: 当端点未上报明确接口（transportFamily == ""）时，Phase 1 优先绑定活跃屏 activeHdmi，软断开屏绝不抢占活跃屏
         {
             std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
             AudioMixer::AudioEndpointDescriptor ep{};
-            ep.globalId = "win::uid-cid-collide";
+            ep.globalId = "win::uid-unknown-tr";
             ep.hostId = "win";
-            ep.platformUid = "uid-cid-collide";
-            ep.displayName = "NVIDIA High Definition Audio";
+            ep.platformUid = "uid-unknown-tr";
+            ep.displayName = "Mi Monitor (NVIDIA High Definition Audio)";
             ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
             outputs.push_back(ep);
 
             AudioMixer::OnlineDisplaySpeakerTarget inactiveDp{};
             inactiveDp.displayId = "mon-dp-off";
             inactiveDp.friendlyName = "Mi Monitor";
+            inactiveDp.supportsDdc = false;
             inactiveDp.hasPhysicalDisplay = true;
-            inactiveDp.containerId = "{11111111-2222-3333-4444-555555555555}";
             inactiveDp.transportFamily = "dp";
             inactiveDp.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
             inactiveDp.isInactive = true;
@@ -3337,21 +3340,65 @@ namespace
             activeHdmi.friendlyName = "Mi Monitor";
             activeHdmi.supportsDdc = true;
             activeHdmi.hasPhysicalDisplay = true;
-            activeHdmi.containerId = "";
             activeHdmi.transportFamily = "hdmi";
             activeHdmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
             activeHdmi.isInactive = false;
 
             std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
-            hints["uid-cid-collide"] = AudioMixer::LocalSpeakerHardwareHint{
-                "11111111-2222-3333-4444-555555555555", "dp", "NVIDIA High Definition Audio"
-            };
+            hints["uid-unknown-tr"] = AudioMixer::LocalSpeakerHardwareHint{ "", "", "Mi Monitor" };
 
             size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { inactiveDp, activeHdmi }, hints);
             EXPECT_EQ(bound, 1u);
             EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
             EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-hdmi-on"));
             EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+        }
+
+        // 场景 1b: 端点为 hdmi 且携带与软断开 DP 屏碰撞的非配对/基类 ContainerID、活跃 HDMI 屏无 ContainerID -> 精准绑定活跃 UID4354
+        {
+            for (std::string const& epCid : std::vector<std::string>{
+                     "11111111-2222-3333-4444-555555555555",
+                     "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}" })
+            {
+                std::vector<AudioMixer::AudioEndpointDescriptor> outputs;
+                AudioMixer::AudioEndpointDescriptor ep{};
+                ep.globalId = "win::uid-cid-collide";
+                ep.hostId = "win";
+                ep.platformUid = "uid-cid-collide";
+                ep.displayName = "NVIDIA High Definition Audio";
+                ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+                outputs.push_back(ep);
+
+                AudioMixer::OnlineDisplaySpeakerTarget inactiveDp{};
+                inactiveDp.displayId = "mon-dp-off";
+                inactiveDp.friendlyName = "Mi Monitor";
+                inactiveDp.hasPhysicalDisplay = true;
+                inactiveDp.containerId = epCid;
+                inactiveDp.transportFamily = "dp";
+                inactiveDp.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+                inactiveDp.isInactive = true;
+
+                AudioMixer::OnlineDisplaySpeakerTarget activeHdmi{};
+                activeHdmi.displayId = "mon-hdmi-on";
+                activeHdmi.friendlyName = "Mi Monitor";
+                activeHdmi.supportsDdc = true;
+                activeHdmi.hasPhysicalDisplay = true;
+                activeHdmi.containerId = "";
+                activeHdmi.transportFamily = "hdmi";
+                activeHdmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+                activeHdmi.isInactive = false;
+
+                std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+                hints["uid-cid-collide"] = AudioMixer::LocalSpeakerHardwareHint{
+                    epCid, "hdmi", "NVIDIA High Definition Audio"
+                };
+
+                size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { inactiveDp, activeHdmi }, hints);
+                EXPECT_EQ(bound, 1u);
+                EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+                EXPECT_EQ(outputs[0].linkedDisplayKey, std::optional<std::string>("mon-hdmi-on"));
+                EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::DdcHardwareVcp62);
+            }
         }
 
         // 场景 2: 2 活跃屏 + 2 端点全局分层不抢占（第 1 端点无 ContainerID，第 2 端点精确 ContainerID 命中第 1 块屏）
@@ -5477,6 +5524,839 @@ namespace
             engine.Stop();
         }
     }
+
+    // 67. [必测 1] 双端 ContainerID 基类过滤（SystemDisplay::NormalizeContainerId & AudioMixer::NormalizeContainerIdUtf8）
+    void TestContainerIdBaseFilteringCrossSubsystem()
+    {
+        // SystemDisplay::NormalizeContainerId (wide)
+        EXPECT_EQ(SystemDisplay::NormalizeContainerId(L"00000000-0000-0000-ffff-ffffffffffff"), std::wstring{});
+        EXPECT_EQ(SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-FFFF-FFFFFFFFFFFF}"), std::wstring{});
+        EXPECT_EQ(SystemDisplay::NormalizeContainerId(L" \t{ 00000000-0000-0000-FfFf-FfFfFfFfFfFf }\r\n "), std::wstring{});
+        EXPECT_EQ(SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-0000-000000000000}"), std::wstring{});
+        EXPECT_EQ(
+            SystemDisplay::NormalizeContainerId(L" {A1B2C3D4-E5F6-1234-5678-90ABCDEF1234} "),
+            std::wstring(L"a1b2c3d4-e5f6-1234-5678-90abcdef1234"));
+
+        // AudioMixer::NormalizeContainerIdUtf8 (UTF-8)
+        EXPECT_EQ(AudioMixer::NormalizeContainerIdUtf8("00000000-0000-0000-ffff-ffffffffffff"), std::string{});
+        EXPECT_EQ(AudioMixer::NormalizeContainerIdUtf8("{00000000-0000-0000-FFFF-FFFFFFFFFFFF}"), std::string{});
+        EXPECT_EQ(AudioMixer::NormalizeContainerIdUtf8(" \t{ 00000000-0000-0000-FfFf-FfFfFfFfFfFf }\r\n "), std::string{});
+        EXPECT_EQ(AudioMixer::NormalizeContainerIdUtf8("{00000000-0000-0000-0000-000000000000}"), std::string{});
+        EXPECT_EQ(
+            AudioMixer::NormalizeContainerIdUtf8(" {A1B2C3D4-E5F6-1234-5678-90ABCDEF1234} "),
+            std::string("a1b2c3d4-e5f6-1234-5678-90abcdef1234"));
+    }
+
+    // 68. [必测 2] 实机复刻：双零序列号 XMI27B3（UID4354 HDMI 活跃 Windows + UID4352 DP 异机/非活跃 Mac）3 容器变体 × 4 排列 × 2 状态防反绑
+    void TestDualZeroSerialXmi27b3NoSwapAcrossVariantsAndPermutations()
+    {
+        auto buildTopo = []() {
+            PhysicalTopology::ResolvedPhysicalTopology topo{};
+            PhysicalTopology::ResolvedPhysicalMonitor monWin{};
+            monWin.stableKey = "grp:uid4354";
+            monWin.groupId = "uid4354";
+            monWin.name = "Redmi G Pro 27U (竖屏)";
+            monWin.merged = true;
+            monWin.endpointKeys = { R"(win|\\?\DISPLAY#XMI27B3#UID4354)", "mac|CG-4354" };
+            monWin.ports = {
+                PhysicalTopology::ResolvedPhysicalPort{ "p-win-4354", "grp:uid4354", "HDMI", "hdmi", 0, std::string("win"), std::string(R"(win|\\?\DISPLAY#XMI27B3#UID4354)"), true, true, true, true },
+                PhysicalTopology::ResolvedPhysicalPort{ "p-mac-4354", "grp:uid4354", "DP", "dp", 1, std::string("mac"), std::string("mac|CG-4354"), true, false, true, true },
+            };
+            topo.monitors.push_back(monWin);
+
+            PhysicalTopology::ResolvedPhysicalMonitor monMac{};
+            monMac.stableKey = "grp:uid4352";
+            monMac.groupId = "uid4352";
+            monMac.name = "Redmi G Pro 27U (横屏)";
+            monMac.merged = true;
+            monMac.endpointKeys = { R"(win|\\?\DISPLAY#XMI27B3#UID4352)", "mac|CG-4352" };
+            monMac.ports = {
+                PhysicalTopology::ResolvedPhysicalPort{ "p-win-4352", "grp:uid4352", "DP", "dp", 0, std::string("win"), std::string(R"(win|\\?\DISPLAY#XMI27B3#UID4352)"), true, false, true, true },
+                PhysicalTopology::ResolvedPhysicalPort{ "p-mac-4352", "grp:uid4352", "HDMI", "hdmi", 1, std::string("mac"), std::string("mac|CG-4352"), true, true, true, true },
+            };
+            topo.monitors.push_back(monMac);
+            return topo;
+        };
+
+        auto const topo = buildTopo();
+
+        struct ContainerVariant
+        {
+            std::string epDpCid;
+            std::string epHdmiCid;
+            std::string tgt4354Cid;
+            std::string tgt4352Cid;
+        };
+        std::vector<ContainerVariant> const variants = {
+            // 变体 1：全员携带 GUID_CONTAINER_ID_BASE
+            { "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}", "00000000-0000-0000-ffff-ffffffffffff",
+              "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}", "00000000-0000-0000-ffff-ffffffffffff" },
+            // 变体 2：零序列号驱动 Bug 共享同一个非基类非全零 ContainerID C_shared
+            { "55555555-6666-7777-8888-999999999999", "55555555-6666-7777-8888-999999999999",
+              "55555555-6666-7777-8888-999999999999", "55555555-6666-7777-8888-999999999999" },
+            // 变体 3：音频端点携带扩展坞/GPU 容器 C_dock，而显示器携带各自独立容器 C_mon1 / C_mon2（绝不错杀！）
+            { "dddddddd-0000-0000-0000-000000000001", "dddddddd-0000-0000-0000-000000000001",
+              "aaaaaaaa-1111-1111-1111-111111111111", "bbbbbbbb-2222-2222-2222-222222222222" },
+        };
+
+        for (auto const& v : variants)
+        {
+            for (int uid4352Inactive = 0; uid4352Inactive < 2; ++uid4352Inactive)
+            {
+                for (int epOrder = 0; epOrder < 2; ++epOrder)
+                {
+                    for (int tgtOrder = 0; tgtOrder < 2; ++tgtOrder)
+                    {
+                        AudioMixer::AudioEndpointDescriptor epDp{};
+                        epDp.globalId = "win::{75576524-dp}";
+                        epDp.hostId = "win";
+                        epDp.platformUid = "{75576524-dp}";
+                        epDp.displayName = "Redmi G Pro 27U (NVIDIA High Definition Audio)";
+                        epDp.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+                        epDp.isOnline = true;
+
+                        AudioMixer::AudioEndpointDescriptor epHdmi{};
+                        epHdmi.globalId = "win::{37e6c98f-hdmi}";
+                        epHdmi.hostId = "win";
+                        epHdmi.platformUid = "{37e6c98f-hdmi}";
+                        epHdmi.displayName = "Redmi G Pro 27U (NVIDIA High Definition Audio)";
+                        epHdmi.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+                        epHdmi.isOnline = true;
+
+                        std::vector<AudioMixer::AudioEndpointDescriptor> outputs = (epOrder == 0)
+                            ? std::vector<AudioMixer::AudioEndpointDescriptor>{ epDp, epHdmi }
+                            : std::vector<AudioMixer::AudioEndpointDescriptor>{ epHdmi, epDp };
+
+                        AudioMixer::OnlineDisplaySpeakerTarget t4354{};
+                        t4354.displayId = "mon-4354";
+                        t4354.friendlyName = "Redmi G Pro 27U";
+                        t4354.supportsBleOrAdb = true;
+                        t4354.hasPhysicalDisplay = true;
+                        t4354.containerId = v.tgt4354Cid;
+                        t4354.transportFamily = "hdmi";
+                        t4354.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+                        t4354.isInactive = false;
+                        t4354.edidManufacturerId = 0xA961u;
+                        t4354.edidProductCodeId = 0x27B3u;
+
+                        AudioMixer::OnlineDisplaySpeakerTarget t4352{};
+                        t4352.displayId = "mon-4352";
+                        t4352.friendlyName = "Redmi G Pro 27U";
+                        t4352.supportsBleOrAdb = true;
+                        t4352.hasPhysicalDisplay = true;
+                        t4352.containerId = v.tgt4352Cid;
+                        t4352.transportFamily = "dp";
+                        t4352.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4352)";
+                        t4352.isInactive = (uid4352Inactive != 0);
+                        t4352.edidManufacturerId = 0xA961u;
+                        t4352.edidProductCodeId = 0x27B3u;
+
+                        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets = (tgtOrder == 0)
+                            ? std::vector<AudioMixer::OnlineDisplaySpeakerTarget>{ t4352, t4354 }
+                            : std::vector<AudioMixer::OnlineDisplaySpeakerTarget>{ t4354, t4352 };
+
+                        std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+                        AudioMixer::LocalSpeakerHardwareHint hDp{};
+                        hDp.containerId = v.epDpCid;
+                        hDp.transportFamily = "dp";
+                        hDp.jackConnType = "dp";
+                        hDp.sinkDescription = "Redmi G Pro 27U";
+                        hDp.edidManufacturerId = 0xA961u;
+                        hDp.edidProductCodeId = 0x27B3u;
+                        hDp.hasJackSinkInfo = true;
+                        hints["{75576524-dp}"] = hDp;
+
+                        AudioMixer::LocalSpeakerHardwareHint hHdmi{};
+                        hHdmi.containerId = v.epHdmiCid;
+                        hHdmi.transportFamily = "hdmi";
+                        hHdmi.jackConnType = "hdmi";
+                        hHdmi.sinkDescription = "Redmi G Pro 27U";
+                        hHdmi.edidManufacturerId = 0xA961u;
+                        hHdmi.edidProductCodeId = 0x27B3u;
+                        hHdmi.hasJackSinkInfo = true;
+                        hints["{37e6c98f-hdmi}"] = hHdmi;
+
+                        size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints);
+                        EXPECT_EQ(bound, 2u);
+
+                        AudioMixer::AudioEndpointDescriptor const* outHdmi = nullptr;
+                        AudioMixer::AudioEndpointDescriptor const* outDp = nullptr;
+                        for (auto const& o : outputs)
+                        {
+                            if (o.platformUid == "{37e6c98f-hdmi}") outHdmi = &o;
+                            if (o.platformUid == "{75576524-dp}") outDp = &o;
+                        }
+                        EXPECT_TRUE(outHdmi != nullptr && outDp != nullptr);
+                        EXPECT_EQ(outHdmi->physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+                        EXPECT_EQ(outDp->physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4352)"));
+
+                        auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(outputs, topo);
+                        EXPECT_TRUE(proj.IsEndpointVisible(outHdmi->globalId));
+                        EXPECT_TRUE(!proj.IsEndpointVisible(outDp->globalId));
+                        EXPECT_TRUE(proj.ShouldBlockDisplayHardwareMute(outDp->globalId));
+                    }
+                }
+            }
+        }
+    }
+
+    // 69. [必测 3] Pass A–F 全链路显式传输冲突硬拦截（DP 端点绝不得强绑 HDMI 目标）
+    void TestExplicitTransportConflictBlockedAcrossAllPasses()
+    {
+        auto runSingleConflictCase = [](
+            AudioMixer::AudioEndpointDescriptor ep,
+            AudioMixer::OnlineDisplaySpeakerTarget target,
+            AudioMixer::LocalSpeakerHardwareHint hint) -> size_t {
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs{ std::move(ep) };
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints;
+            hints[outputs[0].platformUid] = std::move(hint);
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { std::move(target) }, hints);
+            if (bound != 0u || outputs[0].physicalDisplayKey.has_value() || outputs[0].linkedDisplayKey.has_value())
+            {
+                return 999u;
+            }
+            return bound;
+        };
+
+        auto makeBaseEp = [](std::string name) {
+            AudioMixer::AudioEndpointDescriptor ep{};
+            ep.globalId = "win::uid-dp";
+            ep.hostId = "win";
+            ep.platformUid = "uid-dp";
+            ep.displayName = std::move(name);
+            ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            return ep;
+        };
+        auto makeBaseHdmiTarget = [](std::string name) {
+            AudioMixer::OnlineDisplaySpeakerTarget t{};
+            t.displayId = "mon-hdmi";
+            t.friendlyName = std::move(name);
+            t.supportsBleOrAdb = true;
+            t.hasPhysicalDisplay = true;
+            t.transportFamily = "hdmi";
+            t.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID4354)";
+            return t;
+        };
+
+        // Pass A: 相同唯一 ContainerID 但 ep=dp vs target=hdmi
+        {
+            auto t = makeBaseHdmiTarget("Generic Display");
+            t.containerId = "12345678-1234-1234-1234-1234567890ab";
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.containerId = "12345678-1234-1234-1234-1234567890ab";
+            h.transportFamily = "dp";
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("NVIDIA High Definition Audio"), t, h), 0u);
+        }
+
+        // Tier 1b (Pass A2): 相同 EDID XMI27B3 + 相同 SinkDescription 但 ep=dp vs target=hdmi
+        {
+            auto t = makeBaseHdmiTarget("Redmi G Pro 27U");
+            t.edidManufacturerId = 0xA961u;
+            t.edidProductCodeId = 0x27B3u;
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "dp";
+            h.jackConnType = "dp";
+            h.sinkDescription = "Redmi G Pro 27U";
+            h.edidManufacturerId = 0xA961u;
+            h.edidProductCodeId = 0x27B3u;
+            h.hasJackSinkInfo = true;
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("Redmi G Pro 27U"), t, h), 0u);
+        }
+
+        // Pass B: 名称完全匹配但 ep=dp vs target=hdmi
+        {
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "dp";
+            h.deviceDesc = "Studio Monitor";
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("Studio Monitor (DP)"), makeBaseHdmiTarget("Studio Monitor"), h), 0u);
+        }
+
+        // Pass C: 仅接口字段不同（ep=dp vs target=hdmi）
+        {
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "dp";
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("Display Audio"), makeBaseHdmiTarget("Other Screen"), h), 0u);
+        }
+
+        // Pass D: hint 传入 epTransport="dp"，名称匹配 HDMI 屏
+        {
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "dp";
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("DELL U2723QE"), makeBaseHdmiTarget("DELL U2723QE"), h), 0u);
+        }
+
+        // Pass E: Redmi 关键字匹配但 ep=dp vs target=hdmi
+        {
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "dp";
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("Redmi 27U"), makeBaseHdmiTarget("Xiaomi Monitor"), h), 0u);
+        }
+
+        // Pass F: 全场唯一活跃 HDMI 屏 + 唯一 DP 端点（即使名称毫无关联也不得强绑）
+        {
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "dp";
+            EXPECT_EQ(runSingleConflictCase(makeBaseEp("NVIDIA High Definition Audio"), makeBaseHdmiTarget("LG UltraFine"), h), 0u);
+        }
+    }
+
+    // 70. [必测 4] 同型号 + 同接口（双 XMI27B3 同走 HDMI）歧义双屏防误隐藏兜底（4a/4b/4c/4d）
+    void TestSameModelSamePortAmbiguousDisplaysAntiFalseHide()
+    {
+        auto buildDualHdmiTopo = []() {
+            PhysicalTopology::ResolvedPhysicalTopology topo{};
+            PhysicalTopology::ResolvedPhysicalMonitor monWin{};
+            monWin.stableKey = "grp:4354";
+            monWin.groupId = "4354";
+            monWin.name = "Redmi G Pro 27U (1)";
+            monWin.merged = true;
+            monWin.endpointKeys = { R"(win|\\?\DISPLAY#XMI27B3#UID4354)", "mac|CG-4354" };
+            monWin.ports = {
+                PhysicalTopology::ResolvedPhysicalPort{ "p-w1", "grp:4354", "HDMI", "hdmi", 0, std::string("win"), std::string(R"(win|\\?\DISPLAY#XMI27B3#UID4354)"), true, true, true, true },
+                PhysicalTopology::ResolvedPhysicalPort{ "p-m1", "grp:4354", "DP", "dp", 1, std::string("mac"), std::string("mac|CG-4354"), true, false, true, true },
+            };
+            topo.monitors.push_back(monWin);
+
+            PhysicalTopology::ResolvedPhysicalMonitor monMac{};
+            monMac.stableKey = "grp:4352";
+            monMac.groupId = "4352";
+            monMac.name = "Redmi G Pro 27U (2)";
+            monMac.merged = true;
+            monMac.endpointKeys = { R"(win|\\?\DISPLAY#XMI27B3#UID4352)", "mac|CG-4352" };
+            monMac.ports = {
+                PhysicalTopology::ResolvedPhysicalPort{ "p-w2", "grp:4352", "HDMI", "hdmi", 0, std::string("win"), std::string(R"(win|\\?\DISPLAY#XMI27B3#UID4352)"), true, false, true, true },
+                PhysicalTopology::ResolvedPhysicalPort{ "p-m2", "grp:4352", "DP", "dp", 1, std::string("mac"), std::string("mac|CG-4352"), true, true, true, true },
+            };
+            topo.monitors.push_back(monMac);
+            return topo;
+        };
+
+        auto makeHdmiTarget = [](std::string id, std::string key, bool isInactive, bool ble) {
+            AudioMixer::OnlineDisplaySpeakerTarget t{};
+            t.displayId = std::move(id);
+            t.friendlyName = "Redmi G Pro 27U";
+            t.supportsBleOrAdb = ble;
+            t.hasPhysicalDisplay = true;
+            t.transportFamily = "hdmi";
+            t.physicalDisplayKey = std::move(key);
+            t.isInactive = isInactive;
+            t.edidManufacturerId = 0xA961u;
+            t.edidProductCodeId = 0x27B3u;
+            return t;
+        };
+
+        auto makeHdmiEp = [](std::string uid) {
+            AudioMixer::AudioEndpointDescriptor ep{};
+            ep.globalId = "win::" + uid;
+            ep.hostId = "win";
+            ep.platformUid = std::move(uid);
+            ep.displayName = "Redmi G Pro 27U";
+            ep.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+            ep.gainMode = AudioMixer::OutputGainControlMode::OsEndpointHardware;
+            ep.isOnline = true;
+            return ep;
+        };
+
+        auto makeHdmiHint = []() {
+            AudioMixer::LocalSpeakerHardwareHint h{};
+            h.transportFamily = "hdmi";
+            h.jackConnType = "hdmi";
+            h.sinkDescription = "Redmi G Pro 27U";
+            h.edidManufacturerId = 0xA961u;
+            h.edidProductCodeId = 0x27B3u;
+            h.hasJackSinkInfo = true;
+            return h;
+        };
+
+        auto const topo = buildDualHdmiTopo();
+
+        // 子场景 4a（同 Phase 歧义）：2 个及 1 个 HDMI 端点均保持未绑定，全部 visible == true，2 端点稳定去重为 #1 / #2
+        {
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets = {
+                makeHdmiTarget("mon-4354", R"(\\?\DISPLAY#XMI27B3#UID4354)", false, true),
+                makeHdmiTarget("mon-4352", R"(\\?\DISPLAY#XMI27B3#UID4352)", false, true),
+            };
+            // 2 个 HDMI 端点
+            {
+                std::vector<AudioMixer::AudioEndpointDescriptor> outputs = {
+                    makeHdmiEp("uid-hdmi-b"),
+                    makeHdmiEp("uid-hdmi-a"),
+                };
+                std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                    { "uid-hdmi-b", makeHdmiHint() },
+                    { "uid-hdmi-a", makeHdmiHint() },
+                };
+                EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints), 0u);
+                EXPECT_TRUE(!outputs[0].physicalDisplayKey.has_value());
+                EXPECT_TRUE(!outputs[1].physicalDisplayKey.has_value());
+                EXPECT_EQ(outputs[1].displayName, "Redmi G Pro 27U #1");
+                EXPECT_EQ(outputs[0].displayName, "Redmi G Pro 27U #2");
+                auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(outputs, topo);
+                EXPECT_TRUE(proj.IsEndpointVisible(outputs[0].globalId));
+                EXPECT_TRUE(proj.IsEndpointVisible(outputs[1].globalId));
+            }
+            // 1 个 HDMI 端点
+            {
+                std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { makeHdmiEp("uid-hdmi-only") };
+                std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                    { "uid-hdmi-only", makeHdmiHint() },
+                };
+                EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints), 0u);
+                EXPECT_TRUE(!outputs[0].physicalDisplayKey.has_value());
+                auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(outputs, topo);
+                EXPECT_TRUE(proj.IsEndpointVisible(outputs[0].globalId));
+            }
+        }
+
+        // 子场景 4b（跨 Phase 孪生歧义）：1 active HDMI + 1 inactive HDMI + 2 个仍在线的 HDMI 端点 -> Phase 1 & Phase 2 均不盲绑
+        {
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets = {
+                makeHdmiTarget("mon-4354", R"(\\?\DISPLAY#XMI27B3#UID4354)", false, true),
+                makeHdmiTarget("mon-4352", R"(\\?\DISPLAY#XMI27B3#UID4352)", true, true),
+            };
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = {
+                makeHdmiEp("uid-hdmi-1"),
+                makeHdmiEp("uid-hdmi-2"),
+            };
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-hdmi-1", makeHdmiHint() },
+                { "uid-hdmi-2", makeHdmiHint() },
+            };
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints), 0u);
+            EXPECT_TRUE(!outputs[0].physicalDisplayKey.has_value());
+            EXPECT_TRUE(!outputs[1].physicalDisplayKey.has_value());
+            auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(outputs, topo);
+            EXPECT_TRUE(proj.IsEndpointVisible(outputs[0].globalId));
+            EXPECT_TRUE(proj.IsEndpointVisible(outputs[1].globalId));
+        }
+
+        // 子场景 4c（软断开后仅剩单活跃端点）：1 active HDMI + 1 inactive HDMI + 仅 1 个在线 HDMI 端点 -> 正常绑定唯一活跃屏 UID4354
+        {
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets = {
+                makeHdmiTarget("mon-4354", R"(\\?\DISPLAY#XMI27B3#UID4354)", false, true),
+                makeHdmiTarget("mon-4352", R"(\\?\DISPLAY#XMI27B3#UID4352)", true, false),
+            };
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { makeHdmiEp("uid-hdmi-alive") };
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-hdmi-alive", makeHdmiHint() },
+            };
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints), 1u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID4354)"));
+            EXPECT_EQ(outputs[0].gainMode, AudioMixer::OutputGainControlMode::SmartMonitorBleAdb);
+            auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(outputs, topo);
+            EXPECT_TRUE(proj.IsEndpointVisible(outputs[0].globalId));
+        }
+
+        // 子场景 4d（部分配对 BLE 不得制造伪唯一）：双同型同口 HDMI 屏仅 1 台 supportsBleOrAdb=true -> 仍保持未绑定
+        {
+            std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets = {
+                makeHdmiTarget("mon-4354", R"(\\?\DISPLAY#XMI27B3#UID4354)", false, true),
+                makeHdmiTarget("mon-4352", R"(\\?\DISPLAY#XMI27B3#UID4352)", false, false),
+            };
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = {
+                makeHdmiEp("uid-hdmi-1"),
+                makeHdmiEp("uid-hdmi-2"),
+            };
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-hdmi-1", makeHdmiHint() },
+                { "uid-hdmi-2", makeHdmiHint() },
+            };
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, targets, hints), 0u);
+            EXPECT_TRUE(!outputs[0].physicalDisplayKey.has_value());
+            EXPECT_TRUE(!outputs[1].physicalDisplayKey.has_value());
+        }
+    }
+
+    // 71. [必测 5] Tier 1b 硬件线索精确消歧（EDID 大小端兼容 + SinkDescription + 双显卡 AdapterLuid）
+    void TestTier1bEdidEndiannessSinkDescAndMultiGpuLuidDisambiguation()
+    {
+        // 5a: 双 HDMI 不同型号（XMI27B3 vs DELA1B2），同时验证 ManufacturerId 小端 (0xA961/0xAC10) 与大端 (0x61A9/0x10AC) 驱动字节序
+        for (int bigEndianDriver = 0; bigEndianDriver < 2; ++bigEndianDriver)
+        {
+            AudioMixer::AudioEndpointDescriptor epDel{};
+            epDel.globalId = "win::uid-del";
+            epDel.hostId = "win";
+            epDel.platformUid = "uid-del";
+            epDel.displayName = "NVIDIA High Definition Audio";
+            epDel.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor epXmi{};
+            epXmi.globalId = "win::uid-xmi";
+            epXmi.hostId = "win";
+            epXmi.platformUid = "uid-xmi";
+            epXmi.displayName = "NVIDIA High Definition Audio";
+            epXmi.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { epDel, epXmi };
+
+            // 目标侧仅提供 physicalDisplayKey（测试自动从 7 位 PnP ID 反解 EDID IDs）
+            AudioMixer::OnlineDisplaySpeakerTarget tXmi{};
+            tXmi.displayId = "mon-xmi";
+            tXmi.friendlyName = "Display A";
+            tXmi.supportsBleOrAdb = true;
+            tXmi.hasPhysicalDisplay = true;
+            tXmi.transportFamily = "hdmi";
+            tXmi.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#UID1)";
+
+            AudioMixer::OnlineDisplaySpeakerTarget tDel{};
+            tDel.displayId = "mon-del";
+            tDel.friendlyName = "Display B";
+            tDel.supportsDdc = true;
+            tDel.hasPhysicalDisplay = true;
+            tDel.transportFamily = "hdmi";
+            tDel.physicalDisplayKey = R"(\\?\DISPLAY#DELA1B2#UID2)";
+
+            AudioMixer::LocalSpeakerHardwareHint hDel{};
+            hDel.transportFamily = "hdmi";
+            hDel.jackConnType = "hdmi";
+            hDel.edidManufacturerId = (bigEndianDriver != 0) ? uint16_t(0x10ACu) : uint16_t(0xAC10u);
+            hDel.edidProductCodeId = 0xA1B2u;
+            hDel.hasJackSinkInfo = true;
+
+            AudioMixer::LocalSpeakerHardwareHint hXmi{};
+            hXmi.transportFamily = "hdmi";
+            hXmi.jackConnType = "hdmi";
+            hXmi.edidManufacturerId = (bigEndianDriver != 0) ? uint16_t(0x61A9u) : uint16_t(0xA961u);
+            hXmi.edidProductCodeId = 0x27B3u;
+            hXmi.hasJackSinkInfo = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-del", hDel },
+                { "uid-xmi", hXmi },
+            };
+
+            size_t const bound = AudioMixer::BindDisplaySpeakersInPlace(outputs, { tXmi, tDel }, hints);
+            EXPECT_EQ(bound, 2u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#DELA1B2#UID2)"));
+            EXPECT_EQ(outputs[1].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#UID1)"));
+        }
+
+        // 5b: 双 HDMI 通过独立 ELD SinkDescription 精确消歧（即使 deviceDesc 均为通用驱动名）
+        {
+            AudioMixer::AudioEndpointDescriptor ep1{};
+            ep1.globalId = "win::uid-s1";
+            ep1.hostId = "win";
+            ep1.platformUid = "uid-s1";
+            ep1.displayName = "NVIDIA High Definition Audio";
+            ep1.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor ep2{};
+            ep2.globalId = "win::uid-s2";
+            ep2.hostId = "win";
+            ep2.platformUid = "uid-s2";
+            ep2.displayName = "NVIDIA High Definition Audio";
+            ep2.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { ep1, ep2 };
+
+            AudioMixer::OnlineDisplaySpeakerTarget t1{};
+            t1.displayId = "mon-1";
+            t1.friendlyName = "Studio Pro 32";
+            t1.hasPhysicalDisplay = true;
+            t1.transportFamily = "hdmi";
+            t1.physicalDisplayKey = R"(\\?\DISPLAY#ABC1111#UID1)";
+
+            AudioMixer::OnlineDisplaySpeakerTarget t2{};
+            t2.displayId = "mon-2";
+            t2.friendlyName = "Creator OLED 27";
+            t2.hasPhysicalDisplay = true;
+            t2.transportFamily = "hdmi";
+            t2.physicalDisplayKey = R"(\\?\DISPLAY#DEF2222#UID2)";
+
+            AudioMixer::LocalSpeakerHardwareHint h1{};
+            h1.transportFamily = "hdmi";
+            h1.deviceDesc = "NVIDIA High Definition Audio";
+            h1.sinkDescription = "Creator OLED 27";
+
+            AudioMixer::LocalSpeakerHardwareHint h2{};
+            h2.transportFamily = "hdmi";
+            h2.deviceDesc = "NVIDIA High Definition Audio";
+            h2.sinkDescription = "Studio Pro 32";
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-s1", h1 },
+                { "uid-s2", h2 },
+            };
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, { t1, t2 }, hints), 2u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#DEF2222#UID2)"));
+            EXPECT_EQ(outputs[1].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#ABC1111#UID1)"));
+        }
+
+        // 5c: 双同型号 XMI27B3 均走 HDMI，分别接核显 (L1) 与独显 (L2)，通过多显卡 sinkPortLuid == adapterLuid 精确 1:1 绑定
+        {
+            uint64_t const luidIgpu = SystemDisplay::PackAdapterLuid(0x00014a10u, 0);
+            uint64_t const luidDgpu = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+
+            AudioMixer::AudioEndpointDescriptor epDgpu{};
+            epDgpu.globalId = "win::uid-dgpu";
+            epDgpu.hostId = "win";
+            epDgpu.platformUid = "uid-dgpu";
+            epDgpu.displayName = "Redmi G Pro 27U";
+            epDgpu.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor epIgpu{};
+            epIgpu.globalId = "win::uid-igpu";
+            epIgpu.hostId = "win";
+            epIgpu.platformUid = "uid-igpu";
+            epIgpu.displayName = "Redmi G Pro 27U";
+            epIgpu.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { epDgpu, epIgpu };
+
+            AudioMixer::OnlineDisplaySpeakerTarget tIgpu{};
+            tIgpu.displayId = "mon-igpu";
+            tIgpu.friendlyName = "Redmi G Pro 27U";
+            tIgpu.hasPhysicalDisplay = true;
+            tIgpu.transportFamily = "hdmi";
+            tIgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#IGPU_1)";
+            tIgpu.adapterLuid = luidIgpu;
+            tIgpu.edidManufacturerId = 0xA961u;
+            tIgpu.edidProductCodeId = 0x27B3u;
+
+            AudioMixer::OnlineDisplaySpeakerTarget tDgpu{};
+            tDgpu.displayId = "mon-dgpu";
+            tDgpu.friendlyName = "Redmi G Pro 27U";
+            tDgpu.hasPhysicalDisplay = true;
+            tDgpu.transportFamily = "hdmi";
+            tDgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DGPU_2)";
+            tDgpu.adapterLuid = luidDgpu;
+            tDgpu.edidManufacturerId = 0xA961u;
+            tDgpu.edidProductCodeId = 0x27B3u;
+
+            AudioMixer::LocalSpeakerHardwareHint hDgpu{};
+            hDgpu.transportFamily = "hdmi";
+            hDgpu.jackConnType = "hdmi";
+            hDgpu.sinkPortLuid = luidDgpu;
+            hDgpu.edidManufacturerId = 0xA961u;
+            hDgpu.edidProductCodeId = 0x27B3u;
+            hDgpu.hasJackSinkInfo = true;
+
+            AudioMixer::LocalSpeakerHardwareHint hIgpu{};
+            hIgpu.transportFamily = "hdmi";
+            hIgpu.jackConnType = "hdmi";
+            hIgpu.sinkPortLuid = luidIgpu;
+            hIgpu.edidManufacturerId = 0xA961u;
+            hIgpu.edidProductCodeId = 0x27B3u;
+            hIgpu.hasJackSinkInfo = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-dgpu", hDgpu },
+                { "uid-igpu", hIgpu },
+            };
+
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, { tIgpu, tDgpu }, hints), 2u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#DGPU_2)"));
+            EXPECT_EQ(outputs[1].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#IGPU_1)"));
+        }
+
+        // 5d: 多显卡（核显活跃 + 独显非活跃，双同型号 HDMI）但音频驱动均未填 ELD PortId (sinkPortLuid == 0)：
+        //     跨阶段孪生守卫必须依然生效，严禁 Phase 1 盲猜错绑
+        {
+            uint64_t const luidIgpu = SystemDisplay::PackAdapterLuid(0x00014a10u, 0);
+            uint64_t const luidDgpu = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+
+            AudioMixer::AudioEndpointDescriptor ep1{};
+            ep1.globalId = "win::uid-zero-1";
+            ep1.hostId = "win";
+            ep1.platformUid = "uid-zero-1";
+            ep1.displayName = "Redmi G Pro 27U";
+            ep1.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor ep2{};
+            ep2.globalId = "win::uid-zero-2";
+            ep2.hostId = "win";
+            ep2.platformUid = "uid-zero-2";
+            ep2.displayName = "Redmi G Pro 27U";
+            ep2.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { ep1, ep2 };
+
+            AudioMixer::OnlineDisplaySpeakerTarget tIgpu{};
+            tIgpu.displayId = "mon-igpu";
+            tIgpu.friendlyName = "Redmi G Pro 27U";
+            tIgpu.hasPhysicalDisplay = true;
+            tIgpu.transportFamily = "hdmi";
+            tIgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#IGPU_ACT)";
+            tIgpu.adapterLuid = luidIgpu;
+            tIgpu.edidManufacturerId = 0xA961u;
+            tIgpu.edidProductCodeId = 0x27B3u;
+            tIgpu.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget tDgpu{};
+            tDgpu.displayId = "mon-dgpu";
+            tDgpu.friendlyName = "Redmi G Pro 27U";
+            tDgpu.hasPhysicalDisplay = true;
+            tDgpu.transportFamily = "hdmi";
+            tDgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DGPU_INACT)";
+            tDgpu.adapterLuid = luidDgpu;
+            tDgpu.edidManufacturerId = 0xA961u;
+            tDgpu.edidProductCodeId = 0x27B3u;
+            tDgpu.isInactive = true;
+
+            AudioMixer::LocalSpeakerHardwareHint hNoPort{};
+            hNoPort.transportFamily = "hdmi";
+            hNoPort.jackConnType = "hdmi";
+            hNoPort.sinkPortLuid = 0u;
+            hNoPort.edidManufacturerId = 0xA961u;
+            hNoPort.edidProductCodeId = 0x27B3u;
+            hNoPort.hasJackSinkInfo = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-zero-1", hNoPort },
+                { "uid-zero-2", hNoPort },
+            };
+
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, { tIgpu, tDgpu }, hints), 0u);
+            EXPECT_TRUE(!outputs[0].physicalDisplayKey.has_value());
+            EXPECT_TRUE(!outputs[1].physicalDisplayKey.has_value());
+        }
+
+        // 5e: 多显卡（核显活跃无端点 + 独显非活跃有明确 sinkPortLuid == luidDgpu 端点）：
+        //     严禁跨 GPU 错绑到核显活跃屏，而是在 Phase 2 精确绑定到独显屏
+        {
+            uint64_t const luidIgpu = SystemDisplay::PackAdapterLuid(0x00014a10u, 0);
+            uint64_t const luidDgpu = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+
+            AudioMixer::AudioEndpointDescriptor epDgpu{};
+            epDgpu.globalId = "win::uid-only-dgpu";
+            epDgpu.hostId = "win";
+            epDgpu.platformUid = "uid-only-dgpu";
+            epDgpu.displayName = "Redmi G Pro 27U";
+            epDgpu.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { epDgpu };
+
+            AudioMixer::OnlineDisplaySpeakerTarget tIgpu{};
+            tIgpu.displayId = "mon-igpu";
+            tIgpu.friendlyName = "Redmi G Pro 27U";
+            tIgpu.hasPhysicalDisplay = true;
+            tIgpu.transportFamily = "hdmi";
+            tIgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#IGPU_ACT)";
+            tIgpu.adapterLuid = luidIgpu;
+            tIgpu.edidManufacturerId = 0xA961u;
+            tIgpu.edidProductCodeId = 0x27B3u;
+            tIgpu.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget tDgpu{};
+            tDgpu.displayId = "mon-dgpu";
+            tDgpu.friendlyName = "Redmi G Pro 27U";
+            tDgpu.hasPhysicalDisplay = true;
+            tDgpu.transportFamily = "hdmi";
+            tDgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DGPU_INACT)";
+            tDgpu.adapterLuid = luidDgpu;
+            tDgpu.edidManufacturerId = 0xA961u;
+            tDgpu.edidProductCodeId = 0x27B3u;
+            tDgpu.isInactive = true;
+
+            AudioMixer::LocalSpeakerHardwareHint hDgpu{};
+            hDgpu.transportFamily = "hdmi";
+            hDgpu.jackConnType = "hdmi";
+            hDgpu.sinkPortLuid = luidDgpu;
+            hDgpu.edidManufacturerId = 0xA961u;
+            hDgpu.edidProductCodeId = 0x27B3u;
+            hDgpu.hasJackSinkInfo = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-only-dgpu", hDgpu },
+            };
+
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, { tIgpu, tDgpu }, hints), 1u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#DGPU_INACT)"));
+        }
+    }
+
+    // 72. [必测 6] [AudioTopoBind] 诊断报告双表渲染、隐私脱敏防误伤与 AudioTopoDiagDeduper::Reset()
+    void TestAudioTopoBindDiagnosticReportSanitizationAndDeduperReset()
+    {
+        // 1. 诊断格式化辅助校验
+        EXPECT_EQ(AudioMixer::FormatPackedLuidDiag(0u), "-");
+        EXPECT_EQ(AudioMixer::FormatPackedLuidDiag(SystemDisplay::PackAdapterLuid(0x00014a20u, 0)), "0:0x00014a20");
+        EXPECT_EQ(AudioMixer::FormatEdidIdsDiag(0u, 0u), "-");
+        EXPECT_EQ(AudioMixer::FormatEdidIdsDiag(0xA961u, 0x27B3u), "XMI27B3(0xa961:0x27b3)");
+        EXPECT_EQ(AudioMixer::FormatEdidIdsDiag(0x61A9u, 0x27B3u), "XMI27B3(0x61a9:0x27b3)");
+
+        // 2. DiagnosticReportBuilder 双表渲染与脱敏验证
+        DiagnosticReport::ReportInput input{};
+        input.appVersion = "2.9.0";
+        input.osPlatform = "Windows";
+        input.osVersion = "11 24H2";
+        input.defaultAudioOutputCategory = DiagnosticReport::AudioOutputCategory::HdmiDp;
+        input.audioRoutingPolicy = "FollowActiveOutputDevice";
+        input.includeAudioTopoSection = true;
+
+        DiagnosticReport::AudioTopoEndpointReportEntry epEntry{};
+        epEntry.hostTag = "local";
+        epEntry.uid = "{0.0.0.00000000}.{37e6c98f-1111-2222-3333-444444444444}";
+        epEntry.name = "Redmi G Pro 27U (Zhang's AirPods fallback 192.168.1.99)";
+        epEntry.epCid = "-";
+        epEntry.epTr = "hdmi";
+        epEntry.jackConn = "hdmi";
+        epEntry.portId = "0:0x00014a20";
+        epEntry.edidIds = "XMI27B3(0xa961:0x27b3)";
+        epEntry.sinkDesc = "Redmi G Pro 27U";
+        epEntry.boundKey = R"(\\?\DISPLAY#XMI27B3#5&abc&0&UID4354)";
+        epEntry.visible = true;
+        epEntry.projName = "Redmi G Pro 27U (MySecretWorkstation SN12345678)";
+        input.audioTopoEndpoints.push_back(epEntry);
+
+        DiagnosticReport::AudioTopoTargetReportEntry tgtEntry{};
+        tgtEntry.displayKey = R"(\\.\DISPLAY1)";
+        tgtEntry.name = "Redmi G Pro 27U";
+        tgtEntry.active = true;
+        tgtEntry.targetCid = "-";
+        tgtEntry.targetTr = "hdmi";
+        tgtEntry.adapterLuid = "0:0x00014a20";
+        tgtEntry.vidpnTargetId = "4354";
+        tgtEntry.connectorInstance = 1u;
+        tgtEntry.edidIds = "XMI27B3(0xa961:0x27b3)";
+        input.audioTopoTargets.push_back(tgtEntry);
+
+        DiagnosticReport::SanitizationContext ctx{};
+        ctx.hostName = "MySecretWorkstation";
+        ctx.userName = "AliceSecret";
+        ctx.knownSerialNumbers.push_back("SN12345678");
+        ctx.rawAudioDeviceNames.push_back("Zhang's AirPods");
+
+        auto const report = DiagnosticReport::BuildSanitizedReport(input, ctx);
+        std::string const& md = report.markdown;
+
+        // 完整结构化标题与全部关键诊断字段必须保留
+        EXPECT_TRUE(md.find("#### Audio Topology Binding ([AudioTopoBind])") != std::string::npos);
+        EXPECT_TRUE(md.find("##### WASAPI Display Endpoints (1)") != std::string::npos);
+        EXPECT_TRUE(md.find("##### Physical Display Targets (1)") != std::string::npos);
+        EXPECT_TRUE(md.find("0:0x00014a20") != std::string::npos);
+        EXPECT_TRUE(md.find("XMI27B3(0xa961:0x27b3)") != std::string::npos);
+        EXPECT_TRUE(md.find(R"(\\.\DISPLAY1)") != std::string::npos);
+        EXPECT_TRUE(md.find(R"(\\?\DISPLAY#XMI27B3#5&abc&0&UID4354)") != std::string::npos);
+        EXPECT_TRUE(md.find("4354") != std::string::npos);
+        EXPECT_TRUE(md.find("Redmi G Pro 27U") != std::string::npos);
+
+        // 敏感信息零泄露（主机名 / IP / 序列号 / 个人耳机名）
+        EXPECT_TRUE(md.find("MySecretWorkstation") == std::string::npos);
+        EXPECT_TRUE(md.find("192.168.1.99") == std::string::npos);
+        EXPECT_TRUE(md.find("SN12345678") == std::string::npos);
+        EXPECT_TRUE(md.find("Zhang's AirPods") == std::string::npos);
+
+        // UNC 文件共享路径仍必须 100% 脱敏（只放行 \\.\DISPLAY）
+        std::string const uncSanitized = DiagnosticReport::SanitizeDiagnosticText(
+            R"(path=\\filesrv\share\secret.txt disp=\\.\DISPLAY2)", ctx);
+        EXPECT_TRUE(uncSanitized.find("filesrv") == std::string::npos);
+        EXPECT_TRUE(uncSanitized.find(R"(\\.\DISPLAY2)") != std::string::npos);
+
+        // 3. AudioTopoDiagDeduper 去重与 ClearLogs 重置语义
+        AudioMixer::AudioTopoDiagDeduper deduper;
+        EXPECT_TRUE(!deduper.HasEmitted());
+        EXPECT_TRUE(deduper.ShouldEmitAndRecord("sig-v1"));
+        EXPECT_TRUE(deduper.HasEmitted());
+        EXPECT_EQ(deduper.LastSignature(), "sig-v1");
+        EXPECT_TRUE(!deduper.ShouldEmitAndRecord("sig-v1"));
+        EXPECT_TRUE(deduper.ShouldEmitAndRecord("sig-v2"));
+        EXPECT_TRUE(!deduper.ShouldEmitAndRecord("sig-v2"));
+        deduper.Reset();
+        EXPECT_TRUE(!deduper.HasEmitted());
+        EXPECT_TRUE(deduper.ShouldEmitAndRecord("sig-v2"));
+        EXPECT_TRUE(!deduper.ShouldEmitAndRecord("sig-v2"));
+    }
 } // namespace
 
 int main()
@@ -5548,6 +6428,12 @@ int main()
     RunTest("PureAec3SubscriptionNeverInflatesFanoutOrTriggersLevel3OrSyncGroup", TestPureAec3SubscriptionNeverInflatesFanoutOrTriggersLevel3OrSyncGroup);
     RunTest("PersonalHeadphoneReconnectRestoresUnmutedStateWithoutUnmutingSpeaker", TestPersonalHeadphoneReconnectRestoresUnmutedStateWithoutUnmutingSpeaker);
     RunTest("CollapsedMasterOutputSummaryCrossPlatformParity", TestCollapsedMasterOutputSummaryCrossPlatformParity);
+    RunTest("ContainerIdBaseFilteringCrossSubsystem", TestContainerIdBaseFilteringCrossSubsystem);
+    RunTest("DualZeroSerialXmi27b3NoSwapAcrossVariantsAndPermutations", TestDualZeroSerialXmi27b3NoSwapAcrossVariantsAndPermutations);
+    RunTest("ExplicitTransportConflictBlockedAcrossAllPasses", TestExplicitTransportConflictBlockedAcrossAllPasses);
+    RunTest("SameModelSamePortAmbiguousDisplaysAntiFalseHide", TestSameModelSamePortAmbiguousDisplaysAntiFalseHide);
+    RunTest("Tier1bEdidEndiannessSinkDescAndMultiGpuLuidDisambiguation", TestTier1bEdidEndiannessSinkDescAndMultiGpuLuidDisambiguation);
+    RunTest("AudioTopoBindDiagnosticReportSanitizationAndDeduperReset", TestAudioTopoBindDiagnosticReportSanitizationAndDeduperReset);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
