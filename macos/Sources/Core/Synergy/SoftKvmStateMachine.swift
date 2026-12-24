@@ -2200,10 +2200,11 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
 }
 
 /// 吸收 macOS `CGWarpMouseCursorPosition` 注入到紧随其后的首帧硬件 `CGEvent` 的虚假位移跳变 `(warpTarget - preWarpPos)`，
-/// 以及跨入远端焦点态（含非安全停泊原地隐藏）后 600ms 内 OS 合成的巨幅伪跳变（如 `d=(+1788, -897)`）：
+/// 以及跨入远端焦点态（含非安全停泊原地隐藏）后首帧非零 HID 到达前的 OS 合成/解绑巨幅伪跳变（如 `d=(-282, -13)`、`(-921, +1051)`）：
 /// - 实测 macOS 26/27 WindowServer 在后台未真正解耦时调用 `CGWarpMouseCursorPosition(park)`，
 ///   紧接着的首帧硬件鼠标事件（`dt = +0.1..+2.4ms`）会携带 `delta ≈ (park - preWarp) + realDelta`；
-/// - 非安全停泊跨入后 300~400ms 首帧亦可能收到 OS 合成巨幅伪跳变（单轴 `> 250`），`PendingPostEnterSpikeGuard` 在 600ms 内前若干非零帧执行熔断丢弃；
+/// - 跨入远端焦点态后，`PendingPostEnterSpikeGuard` 在首次观测到非零物理 HID 帧前不因 600ms 墙钟超时提前撤防，
+///   超过 600ms 后的延迟首帧尖峰会被吞掉并保留 80ms 尾窗（最多连续吞 2 帧），遇正常帧则立即撤防；
 /// - 正常高速物理手扫（单轴 `<= 250`，如 `(-15, 2)`、`(-60, 10)`）100% 零延迟放行。
 public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
     public struct PendingWarp: Equatable, Sendable {
@@ -2216,16 +2217,22 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
     public struct PendingPostEnterSpikeGuard: Equatable, Sendable {
         public let enterTimestampNs: UInt64
         public let maxWindowNs: UInt64
+        public let postSpikeTailWindowNs: UInt64
         public let spikeAxisThreshold: Int32
         public let maxObservedFrames: Int
+        public let maxConsecutivePostWindowSpikes: Int
         public var observedNonZeroFrames: Int
+        public var lastSpikeTimestampNs: UInt64
+        public var consecutiveSpikes: Int
     }
 
     public static let defaultMaxWindowNs: UInt64 = 120_000_000
     public static let defaultMaxObservedFrames: Int = 4
     public static let defaultPostEnterSpikeWindowNs: UInt64 = 600_000_000
+    public static let defaultPostEnterSpikeTailWindowNs: UInt64 = 80_000_000
     public static let defaultPostEnterSpikeThreshold: Int32 = 250
     public static let defaultPostEnterMaxObservedFrames: Int = 6
+    public static let defaultMaxConsecutivePostWindowSpikes: Int = 2
 
     public private(set) var pendingWarp: PendingWarp?
     public private(set) var pendingPostEnterSpike: PendingPostEnterSpikeGuard?
@@ -2237,6 +2244,10 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
 
     public mutating func reset() {
         pendingWarp = nil
+        pendingPostEnterSpike = nil
+    }
+
+    public mutating func disarmPostEnterSpikeGuard() {
         pendingPostEnterSpike = nil
     }
 
@@ -2263,15 +2274,21 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
     public mutating func armPostEnterSpikeGuard(
         enterTimestampNs: UInt64,
         maxWindowNs: UInt64 = defaultPostEnterSpikeWindowNs,
+        postSpikeTailWindowNs: UInt64 = defaultPostEnterSpikeTailWindowNs,
         spikeAxisThreshold: Int32 = defaultPostEnterSpikeThreshold,
-        maxObservedFrames: Int = defaultPostEnterMaxObservedFrames
+        maxObservedFrames: Int = defaultPostEnterMaxObservedFrames,
+        maxConsecutivePostWindowSpikes: Int = defaultMaxConsecutivePostWindowSpikes
     ) {
         pendingPostEnterSpike = PendingPostEnterSpikeGuard(
             enterTimestampNs: enterTimestampNs,
             maxWindowNs: maxWindowNs,
+            postSpikeTailWindowNs: postSpikeTailWindowNs,
             spikeAxisThreshold: max(1, spikeAxisThreshold),
             maxObservedFrames: max(1, maxObservedFrames),
-            observedNonZeroFrames: 0
+            maxConsecutivePostWindowSpikes: max(1, maxConsecutivePostWindowSpikes),
+            observedNonZeroFrames: 0,
+            lastSpikeTimestampNs: 0,
+            consecutiveSpikes: 0
         )
     }
 
@@ -2307,13 +2324,20 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
         }
 
         if var spike = pendingPostEnterSpike {
-            if eventTimestampNs > 0 && spike.enterTimestampNs > 0 {
-                if eventTimestampNs >= spike.enterTimestampNs,
-                   (eventTimestampNs - spike.enterTimestampNs) > spike.maxWindowNs {
-                    pendingPostEnterSpike = nil
-                    return false
-                }
+            let pastInitialWindow = eventTimestampNs > 0
+                && spike.enterTimestampNs > 0
+                && eventTimestampNs >= spike.enterTimestampNs
+                && (eventTimestampNs - spike.enterTimestampNs) > spike.maxWindowNs
+            let withinSpikeTailWindow = spike.lastSpikeTimestampNs > 0
+                && eventTimestampNs >= spike.lastSpikeTimestampNs
+                && (eventTimestampNs - spike.lastSpikeTimestampNs) <= spike.postSpikeTailWindowNs
+                && spike.consecutiveSpikes < spike.maxConsecutivePostWindowSpikes
+
+            if spike.observedNonZeroFrames > 0 && pastInitialWindow && !withinSpikeTailWindow {
+                pendingPostEnterSpike = nil
+                return false
             }
+
             if dx == 0 && dy == 0 {
                 return false
             }
@@ -2321,14 +2345,35 @@ public struct KvmPostWarpDeltaFilter: Equatable, Sendable {
             let threshold = Int64(spike.spikeAxisThreshold)
             let isSpike = abs(Int64(dx)) > threshold || abs(Int64(dy)) > threshold
             spike.observedNonZeroFrames += 1
-            if spike.observedNonZeroFrames >= spike.maxObservedFrames {
+
+            if isSpike {
+                spike.consecutiveSpikes += 1
+                if eventTimestampNs > 0 {
+                    spike.lastSpikeTimestampNs = eventTimestampNs
+                }
+                if pastInitialWindow {
+                    if spike.consecutiveSpikes >= spike.maxConsecutivePostWindowSpikes
+                        || spike.observedNonZeroFrames >= spike.maxObservedFrames {
+                        pendingPostEnterSpike = nil
+                    } else {
+                        pendingPostEnterSpike = spike
+                    }
+                } else if spike.observedNonZeroFrames >= spike.maxObservedFrames {
+                    pendingPostEnterSpike = nil
+                } else {
+                    pendingPostEnterSpike = spike
+                }
+                return true
+            }
+
+            spike.consecutiveSpikes = 0
+            spike.lastSpikeTimestampNs = 0
+            if pastInitialWindow || spike.observedNonZeroFrames >= spike.maxObservedFrames {
                 pendingPostEnterSpike = nil
             } else {
                 pendingPostEnterSpike = spike
             }
-            if isSpike {
-                return true
-            }
+            return false
         }
 
         return false
