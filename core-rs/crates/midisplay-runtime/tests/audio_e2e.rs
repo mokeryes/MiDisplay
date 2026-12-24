@@ -2117,3 +2117,180 @@ fn test_positive_acoustic_calibration_offset_lifts_solo_and_sync_group_floor() {
         "SyncGroup floor ({sync_delay} us) must cover calibrated local Solo floor ({solo_delay_with_cal} us)"
     );
 }
+
+#[test]
+fn windows_wasapi_local_multi_output_d_group_exceeds_65ms_and_renders_zero_underruns() {
+    use midisplay_runtime::audio_ctl::{SOLO_LOCAL_MARGIN_US, WINDOWS_WASAPI_LOCAL_MARGIN_US};
+
+    assert_eq!(WINDOWS_WASAPI_LOCAL_MARGIN_US, 48_000);
+    assert_eq!(SOLO_LOCAL_MARGIN_US, 26_000);
+
+    let t0 = 300_000_000i64;
+    let hw_us = 21_332u32;
+
+    // 1. Verify macOS keeps its 26 ms local margin unchanged (21_332 + 26_000 = 47_332 us).
+    let mac_clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let rt_mac = make_rt(HOST_A, &mac_clock);
+    rt_mac
+        .register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "mac::cap".into())
+        .unwrap();
+    rt_mac
+        .register_local_audio_endpoint_ex(1, false, 48_000, 2, hw_us, "mac::spk".into())
+        .unwrap();
+    rt_mac
+        .register_local_audio_endpoint_ex(2, false, 48_000, 2, hw_us, "mac::hdmi".into())
+        .unwrap();
+    rt_mac.set_sync_group(2, 0, false).unwrap();
+    assert_eq!(
+        rt_mac.group_playout_delay_us(),
+        hw_us + SOLO_LOCAL_MARGIN_US
+    );
+
+    // 2. Windows Level-3 local multi-output (Realtek + HDMI, both 21_332 us) must compute
+    //    D_group = 21_332 + 48_000 = 69_332 us (>= 65_000 us).
+    let win_clock = Arc::new(VClock(AtomicI64::new(t0)));
+    let win_cfg = CoreRuntimeConfig::with_defaults(
+        HostId::parse(HOST_A).unwrap(),
+        "win-node",
+        "windows",
+    );
+    let rt_win = CoreRuntime::new(win_cfg, win_clock.clone()).unwrap();
+    rt_win
+        .register_local_audio_endpoint_ex(0, true, 48_000, 2, 0, "win::vbus-loopback".into())
+        .unwrap();
+    rt_win
+        .register_local_audio_endpoint_ex(1, false, 48_000, 2, hw_us, "win::realtek".into())
+        .unwrap();
+    rt_win
+        .register_local_audio_endpoint_ex(2, false, 48_000, 2, hw_us, "win::hdmi".into())
+        .unwrap();
+    rt_win.set_sync_group(2, 0, false).unwrap();
+    let expected_win_d_group = hw_us + WINDOWS_WASAPI_LOCAL_MARGIN_US;
+    assert_eq!(expected_win_d_group, 69_332);
+    assert!(expected_win_d_group >= 65_000);
+    assert_eq!(rt_win.group_playout_delay_us(), expected_win_d_group);
+    assert!(rt_win.snapshot().audio.sync_group_active);
+
+    // 3. Simulate Windows WASAPI 10 ms (480-frame) Loopback block + 2 ms pump poll delay
+    //    + 512-frame double-buffered render callbacks
+    //    (dac_output_mono_us = t_render + 10_667 padding + 21_332 post-buffer hw) for 200 callbacks.
+    let reg1 = rt_win.endpoint_registration(1).unwrap();
+    let reg2 = rt_win.endpoint_registration(2).unwrap();
+    let chirp = rt_win.chirp_reference();
+    let mut state1 = RtRenderState::new(48_000, &chirp);
+    let mut state2 = RtRenderState::new(48_000, &chirp);
+    let mut cap_ring = MockRing::new(2);
+    let mut local_ring1 = MockRing::new(2);
+    let mut local_ring2 = MockRing::new(2);
+    let mut out1 = vec![0.0f32; 512 * 2];
+    let mut out2 = vec![0.0f32; 512 * 2];
+    let mut mda2 = vec![0u8; 8192];
+
+    let mut next_cap_idx = 0i64;
+    let mut early_peak1 = 0.0f32;
+    let mut late_peak1 = 0.0f32;
+    let mut early_peak2 = 0.0f32;
+    let mut late_peak2 = 0.0f32;
+    let mut last_t_render = t0;
+
+    for cb in 0..200i64 {
+        let t_render = t0 + (cb * 512 * 1_000_000) / 48_000;
+        last_t_render = t_render;
+        // Each 10 ms (480-frame) loopback block at `t_cap` finishes capture after 10 ms
+        // and is drained by the 2 ms pump loop (`+12_000 us` total availability latency).
+        while t0 + next_cap_idx * 10_000 + 12_000 <= t_render {
+            let cap_ts = t0 + next_cap_idx * 10_000;
+            win_clock.set(cap_ts + 12_000);
+            assert!(cap_ring.push_chunk(
+                &stereo_block(0.5, 480),
+                480,
+                TimestampedRingAnchor {
+                    unified_capture_ts_us: cap_ts,
+                    ..Default::default()
+                }
+            ));
+            let mut sinks: [(u32, &mut dyn PcmChunkSink); 2] =
+                [(1, &mut local_ring1), (2, &mut local_ring2)];
+            let rep = rt_win
+                .pump_local_capture_multi(0, &mut cap_ring, &mut sinks, &mut mda2)
+                .unwrap();
+            assert_eq!(rep.group_playout_delay_us, expected_win_d_group);
+            next_cap_idx += 1;
+        }
+
+        state1.drain_local(&mut local_ring1);
+        state2.drain_local(&mut local_ring2);
+        let snap = rt_win.clock_reader().snapshot();
+        let dac_output_mono_us = t_render + 10_667 + i64::from(hw_us);
+        let res1 = state1.render(&mut out1, 512, &snap, dac_output_mono_us, &reg1.atomics);
+        let res2 = state2.render(&mut out2, 512, &snap, dac_output_mono_us, &reg2.atomics);
+        assert!(
+            !res1.underrun,
+            "Realtek (slot 1) underran at callback {cb} with D_group={expected_win_d_group}"
+        );
+        assert!(
+            !res2.underrun,
+            "HDMI (slot 2) underran at callback {cb} with D_group={expected_win_d_group}"
+        );
+
+        let p1 = out1.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let p2 = out2.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        if (30..60).contains(&cb) {
+            early_peak1 = early_peak1.max(p1);
+            early_peak2 = early_peak2.max(p2);
+        } else if cb >= 160 {
+            late_peak1 = late_peak1.max(p1);
+            late_peak2 = late_peak2.max(p2);
+        }
+    }
+
+    let tel1 = rt_win.read_audio_endpoint_telemetry(1).unwrap();
+    let tel2 = rt_win.read_audio_endpoint_telemetry(2).unwrap();
+    assert_eq!(tel1.underrun_callbacks, 0);
+    assert_eq!(tel2.underrun_callbacks, 0);
+    assert!(
+        early_peak1 > 0.40 && late_peak1 > 0.40,
+        "Realtek output must stay audible without decay (early={early_peak1}, late={late_peak1})"
+    );
+    assert!(
+        early_peak2 > 0.40 && late_peak2 > 0.40,
+        "HDMI output must stay audible without decay (early={early_peak2}, late={late_peak2})"
+    );
+
+    // 4. Verify 5-second shrink hysteresis timer does NOT cause sawtooth shrinkage on D_group.
+    win_clock.set(last_t_render + 6_000_000);
+    rt_win.refresh_audio_telemetry().unwrap();
+    assert_eq!(rt_win.group_playout_delay_us(), expected_win_d_group);
+}
+
+#[test]
+fn source_only_sync_group_without_local_output_endpoints_sets_snapshot_sync_group_active() {
+    use midisplay_audio::SyncPlayoutMode;
+
+    let clock = Arc::new(VClock(AtomicI64::new(400_000_000)));
+    let rt = make_rt(HOST_A, &clock);
+
+    // Register ONLY a stereo capture input slot (zero local output endpoints).
+    rt.register_local_audio_endpoint_ex(0, true, 48_000, 2, 10_000, "src::tap".into())
+        .unwrap();
+    assert!(!rt.snapshot().audio.sync_group_active);
+
+    // Entering a multi-output sync group as source-only must immediately publish sync_group_active=true.
+    rt.set_sync_group(2, 55_000, false).unwrap();
+    assert!(rt.snapshot().audio.sync_group_active);
+    assert!(rt.group_playout_delay_us() > 0);
+    assert_eq!(
+        rt.sync_playout_mode(),
+        SyncPlayoutMode::SyncGroupTransitioning
+    );
+
+    // Telemetry refresh must keep sync_group_active=true even with zero local output endpoints.
+    clock.set(400_100_000);
+    rt.refresh_audio_telemetry().unwrap();
+    assert!(rt.snapshot().audio.sync_group_active);
+
+    // Returning to Solo (1 output, 0 remote budget) must immediately clear sync_group_active=false.
+    rt.set_sync_group(1, 0, false).unwrap();
+    assert!(!rt.snapshot().audio.sync_group_active);
+    assert_eq!(rt.group_playout_delay_us(), 0);
+}
