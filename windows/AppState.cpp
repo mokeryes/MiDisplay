@@ -17313,15 +17313,17 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
     onlineDisplays.reserve(m_monitors.size() + m_displays.size() + m_inactiveAvailableDisplays.size());
     std::unordered_set<std::string> seenPhysicalKeysLower;
 
-    auto markPhysicalKeySeen = [&](std::string const& keyUtf8) {
-        if (!keyUtf8.empty())
+    auto markPhysicalKeySeen = [&](std::string_view keyUtf8) {
+        std::string_view const trimmed = AudioMixer::TrimAsciiWhitespaceView(keyUtf8);
+        if (!trimmed.empty())
         {
-            seenPhysicalKeysLower.insert(AudioMixer::CatalogMatchDetail::ToAsciiLower(keyUtf8));
+            seenPhysicalKeysLower.insert(AudioMixer::CatalogMatchDetail::ToAsciiLower(trimmed));
         }
     };
-    auto isPhysicalKeySeen = [&](std::string const& keyUtf8) -> bool {
-        if (keyUtf8.empty()) return false;
-        return seenPhysicalKeysLower.contains(AudioMixer::CatalogMatchDetail::ToAsciiLower(keyUtf8));
+    auto isPhysicalKeySeen = [&](std::string_view keyUtf8) -> bool {
+        std::string_view const trimmed = AudioMixer::TrimAsciiWhitespaceView(keyUtf8);
+        if (trimmed.empty()) return false;
+        return seenPhysicalKeysLower.contains(AudioMixer::CatalogMatchDetail::ToAsciiLower(trimmed));
     };
 
     auto findActiveDisplay = [&](std::wstring const& key) -> SystemDisplay::DisplayInfo const* {
@@ -17426,63 +17428,77 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
         }
     };
 
-    for (auto const& entry : m_monitors)
+    // 两遍扫描 m_monitors：先采集在位活跃物理屏（pass 0），再采集自动软断开钉住屏（pass 1），
+    // 并按规范化 physicalDisplayKey 严格去重，防止多 Profile 自愈重映射后同一物理屏重复入表触发伪孪生歧义。
+    for (int monitorPass = 0; monitorPass < 2; ++monitorPass)
     {
-        if (!entry) continue;
-        bool const isPinnedSoftOff = (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty());
-        if (!entry->hasPhysicalDisplay && !isPinnedSoftOff) continue;
-        std::wstring const& physKeyW = !entry->physicalDisplayKey.empty()
-            ? entry->physicalDisplayKey
-            : entry->pinnedDisplayKey;
-        if (physKeyW.empty()) continue;
-
-        auto const* activeDisp = findActiveDisplay(physKeyW);
-        auto const* inactDisp = findInactiveDisplay(physKeyW);
-        auto const* cachedDisp = findCachedDisplayMeta(physKeyW);
-        bool isInactive = entry->isAutoSoftDisconnected
-            || (activeDisp == nullptr)
-            || isInManualSoftDisconnect(physKeyW)
-            || (inactDisp != nullptr);
-        if (!isInactive && !entry->isSyntheticExternal)
+        for (auto const& entry : m_monitors)
         {
-            OffHostDisconnect::MonitorEvaluationInput evalIn{};
-            evalIn.monitorId = entry->profile.id;
-            evalIn.isOnline = entry->selection.IsOnline();
-            evalIn.hasPhysicalDisplay = entry->hasPhysicalDisplay;
-            evalIn.physicalDisplayKey = entry->physicalDisplayKey;
-            evalIn.isAutoSoftDisconnected = entry->isAutoSoftDisconnected;
-            evalIn.pinnedDisplayKey = entry->pinnedDisplayKey;
-            evalIn.lockedLocalPort = entry->lockedLocalPort;
-            evalIn.pinnedLocalPort = entry->pinnedLocalPort;
-            evalIn.currentSource = entry->currentSource;
-            evalIn.pendingLocalSwitchTarget = entry->pendingLocalSwitchTarget;
-            evalIn.peerConfirmedActiveOnPeer = IsSmartMonitorConfirmedActiveOnPeer(*entry);
-            if (!OffHostDisconnect::IsDisplayVisiblyOnLocalHost(evalIn))
+            if (!entry) continue;
+            bool const isPinnedSoftOff = (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty());
+            if (monitorPass == 0)
             {
-                isInactive = true;
+                if (!entry->hasPhysicalDisplay) continue;
             }
-        }
+            else
+            {
+                if (entry->hasPhysicalDisplay || !isPinnedSoftOff) continue;
+            }
+            std::wstring const& physKeyW = !entry->physicalDisplayKey.empty()
+                ? entry->physicalDisplayKey
+                : entry->pinnedDisplayKey;
+            if (physKeyW.empty()) continue;
+            std::string const physKey = Util::WideToUtf8(physKeyW);
+            if (physKey.empty() || isPhysicalKeySeen(physKey)) continue;
 
-        AudioMixer::OnlineDisplaySpeakerTarget target{};
-        target.displayId = entry->profile.id;
-        target.friendlyName = Util::WideToUtf8(EntryName(*entry));
-        target.supportsBleOrAdb = (!isInactive
-            && entry->backendKind == SystemDisplay::DisplayBackendKind::Smart
-            && IsEntryOnline(*entry)
-            && entry->lastKnownVolume >= 0);
-        target.supportsDdc = (!isInactive
-            && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
-            && entry->ddcVolume.supported);
-        target.hasPhysicalDisplay = true;
-        target.physicalDisplayKey = Util::WideToUtf8(physKeyW);
-        target.transportFamily = transportFamilyToStr(
-            entry->physicalTransportFamily != SystemDisplay::DisplayTransportFamily::Unknown
-                ? entry->physicalTransportFamily
-                : entry->pinnedTransportFamily);
-        applyDisplayMetaToTarget(target, activeDisp, inactDisp, cachedDisp);
-        target.isInactive = isInactive;
-        markPhysicalKeySeen(target.physicalDisplayKey);
-        onlineDisplays.push_back(std::move(target));
+            auto const* activeDisp = findActiveDisplay(physKeyW);
+            auto const* inactDisp = findInactiveDisplay(physKeyW);
+            auto const* cachedDisp = findCachedDisplayMeta(physKeyW);
+            bool isInactive = entry->isAutoSoftDisconnected
+                || (activeDisp == nullptr)
+                || isInManualSoftDisconnect(physKeyW)
+                || (inactDisp != nullptr);
+            if (!isInactive && !entry->isSyntheticExternal)
+            {
+                OffHostDisconnect::MonitorEvaluationInput evalIn{};
+                evalIn.monitorId = entry->profile.id;
+                evalIn.isOnline = entry->selection.IsOnline();
+                evalIn.hasPhysicalDisplay = entry->hasPhysicalDisplay;
+                evalIn.physicalDisplayKey = entry->physicalDisplayKey;
+                evalIn.isAutoSoftDisconnected = entry->isAutoSoftDisconnected;
+                evalIn.pinnedDisplayKey = entry->pinnedDisplayKey;
+                evalIn.lockedLocalPort = entry->lockedLocalPort;
+                evalIn.pinnedLocalPort = entry->pinnedLocalPort;
+                evalIn.currentSource = entry->currentSource;
+                evalIn.pendingLocalSwitchTarget = entry->pendingLocalSwitchTarget;
+                evalIn.peerConfirmedActiveOnPeer = IsSmartMonitorConfirmedActiveOnPeer(*entry);
+                if (!OffHostDisconnect::IsDisplayVisiblyOnLocalHost(evalIn))
+                {
+                    isInactive = true;
+                }
+            }
+
+            AudioMixer::OnlineDisplaySpeakerTarget target{};
+            target.displayId = entry->profile.id;
+            target.friendlyName = Util::WideToUtf8(EntryName(*entry));
+            target.supportsBleOrAdb = (!isInactive
+                && entry->backendKind == SystemDisplay::DisplayBackendKind::Smart
+                && IsEntryOnline(*entry)
+                && entry->lastKnownVolume >= 0);
+            target.supportsDdc = (!isInactive
+                && entry->backendKind == SystemDisplay::DisplayBackendKind::Ddc
+                && entry->ddcVolume.supported);
+            target.hasPhysicalDisplay = true;
+            target.physicalDisplayKey = physKey;
+            target.transportFamily = transportFamilyToStr(
+                entry->physicalTransportFamily != SystemDisplay::DisplayTransportFamily::Unknown
+                    ? entry->physicalTransportFamily
+                    : entry->pinnedTransportFamily);
+            applyDisplayMetaToTarget(target, activeDisp, inactDisp, cachedDisp);
+            target.isInactive = isInactive;
+            markPhysicalKeySeen(target.physicalDisplayKey);
+            onlineDisplays.push_back(std::move(target));
+        }
     }
 
     // 补充未归入 m_monitors 的在位外接物理屏（确保其也获得 physicalDisplayKey 供物理拓扑去重）

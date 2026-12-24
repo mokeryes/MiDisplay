@@ -2500,7 +2500,15 @@ namespace AudioMixer
                         }
                         if (hIt != hardwareHintsByUid.end())
                         {
-                            tag = InterfaceTagFromTransportFamily(hIt->second.transportFamily);
+                            tag = InterfaceTagFromTransportFamily(hIt->second.jackConnType);
+                            if (tag.empty())
+                            {
+                                tag = InterfaceTagFromTransportFamily(hIt->second.transportFamily);
+                            }
+                            if (tag.empty())
+                            {
+                                tag = ExtractDisplayInterfaceTag(hIt->second.sinkDescription);
+                            }
                             if (tag.empty())
                             {
                                 tag = ExtractDisplayInterfaceTag(hIt->second.deviceDesc);
@@ -2722,6 +2730,19 @@ namespace AudioMixer
             epInfos.push_back(std::move(info));
         }
 
+        bool anyEpMatchesTargetAdapterLuid = false;
+        if (multiGpuAvailable)
+        {
+            for (auto const& epInfo : epInfos)
+            {
+                if (epInfo.epPortLuid != 0u && distinctTargetAdapterLuids.contains(epInfo.epPortLuid))
+                {
+                    anyEpMatchesTargetAdapterLuid = true;
+                    break;
+                }
+            }
+        }
+
         // 全局（跨 active + inactive）统计 ContainerID 出现次数，识别经证实的 1:1 跨子系统物理容器锁
         auto hasExplicitTransportConflict = [&](DisplaySpeakerEpInfo const& info, size_t targetIdx) noexcept -> bool {
             return !info.epTransport.empty()
@@ -2824,6 +2845,16 @@ namespace AudioMixer
             {
                 return true;
             }
+            // 3. 多显卡精确归属 GPU 亲和门禁：仅当本机存在 >=2 张显卡且该端点 PortId 精确命中本机显卡 LUID 集合时，
+            //    禁止跨显卡错绑到另一张已知不同 adapterLuid 的显示器（epPortLuid==0 或私有编码 100% 零误杀）
+            if (multiGpuAvailable
+                && info.epPortLuid != 0u
+                && distinctTargetAdapterLuids.contains(info.epPortLuid)
+                && onlineDisplays[targetIdx].adapterLuid != 0u
+                && onlineDisplays[targetIdx].adapterLuid != info.epPortLuid)
+            {
+                return true;
+            }
             return false;
         };
 
@@ -2840,6 +2871,7 @@ namespace AudioMixer
             if (!transportCompatible) return false;
 
             if (multiGpuAvailable
+                && anyEpMatchesTargetAdapterLuid
                 && onlineDisplays[a].adapterLuid != 0u
                 && onlineDisplays[b].adapterLuid != 0u
                 && onlineDisplays[a].adapterLuid != onlineDisplays[b].adapterLuid)

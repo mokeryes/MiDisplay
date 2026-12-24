@@ -6148,6 +6148,121 @@ namespace
             EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#DGPU_2)"));
             EXPECT_EQ(outputs[1].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#IGPU_1)"));
         }
+
+        // 5d: 多显卡（核显活跃 + 独显非活跃，双同型号 HDMI）但音频驱动均未填 ELD PortId (sinkPortLuid == 0)：
+        //     跨阶段孪生守卫必须依然生效，严禁 Phase 1 盲猜错绑
+        {
+            uint64_t const luidIgpu = SystemDisplay::PackAdapterLuid(0x00014a10u, 0);
+            uint64_t const luidDgpu = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+
+            AudioMixer::AudioEndpointDescriptor ep1{};
+            ep1.globalId = "win::uid-zero-1";
+            ep1.hostId = "win";
+            ep1.platformUid = "uid-zero-1";
+            ep1.displayName = "Redmi G Pro 27U";
+            ep1.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            AudioMixer::AudioEndpointDescriptor ep2{};
+            ep2.globalId = "win::uid-zero-2";
+            ep2.hostId = "win";
+            ep2.platformUid = "uid-zero-2";
+            ep2.displayName = "Redmi G Pro 27U";
+            ep2.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { ep1, ep2 };
+
+            AudioMixer::OnlineDisplaySpeakerTarget tIgpu{};
+            tIgpu.displayId = "mon-igpu";
+            tIgpu.friendlyName = "Redmi G Pro 27U";
+            tIgpu.hasPhysicalDisplay = true;
+            tIgpu.transportFamily = "hdmi";
+            tIgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#IGPU_ACT)";
+            tIgpu.adapterLuid = luidIgpu;
+            tIgpu.edidManufacturerId = 0xA961u;
+            tIgpu.edidProductCodeId = 0x27B3u;
+            tIgpu.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget tDgpu{};
+            tDgpu.displayId = "mon-dgpu";
+            tDgpu.friendlyName = "Redmi G Pro 27U";
+            tDgpu.hasPhysicalDisplay = true;
+            tDgpu.transportFamily = "hdmi";
+            tDgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DGPU_INACT)";
+            tDgpu.adapterLuid = luidDgpu;
+            tDgpu.edidManufacturerId = 0xA961u;
+            tDgpu.edidProductCodeId = 0x27B3u;
+            tDgpu.isInactive = true;
+
+            AudioMixer::LocalSpeakerHardwareHint hNoPort{};
+            hNoPort.transportFamily = "hdmi";
+            hNoPort.jackConnType = "hdmi";
+            hNoPort.sinkPortLuid = 0u;
+            hNoPort.edidManufacturerId = 0xA961u;
+            hNoPort.edidProductCodeId = 0x27B3u;
+            hNoPort.hasJackSinkInfo = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-zero-1", hNoPort },
+                { "uid-zero-2", hNoPort },
+            };
+
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, { tIgpu, tDgpu }, hints), 0u);
+            EXPECT_TRUE(!outputs[0].physicalDisplayKey.has_value());
+            EXPECT_TRUE(!outputs[1].physicalDisplayKey.has_value());
+        }
+
+        // 5e: 多显卡（核显活跃无端点 + 独显非活跃有明确 sinkPortLuid == luidDgpu 端点）：
+        //     严禁跨 GPU 错绑到核显活跃屏，而是在 Phase 2 精确绑定到独显屏
+        {
+            uint64_t const luidIgpu = SystemDisplay::PackAdapterLuid(0x00014a10u, 0);
+            uint64_t const luidDgpu = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+
+            AudioMixer::AudioEndpointDescriptor epDgpu{};
+            epDgpu.globalId = "win::uid-only-dgpu";
+            epDgpu.hostId = "win";
+            epDgpu.platformUid = "uid-only-dgpu";
+            epDgpu.displayName = "Redmi G Pro 27U";
+            epDgpu.kind = AudioMixer::AudioEndpointKind::DisplaySpeaker;
+
+            std::vector<AudioMixer::AudioEndpointDescriptor> outputs = { epDgpu };
+
+            AudioMixer::OnlineDisplaySpeakerTarget tIgpu{};
+            tIgpu.displayId = "mon-igpu";
+            tIgpu.friendlyName = "Redmi G Pro 27U";
+            tIgpu.hasPhysicalDisplay = true;
+            tIgpu.transportFamily = "hdmi";
+            tIgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#IGPU_ACT)";
+            tIgpu.adapterLuid = luidIgpu;
+            tIgpu.edidManufacturerId = 0xA961u;
+            tIgpu.edidProductCodeId = 0x27B3u;
+            tIgpu.isInactive = false;
+
+            AudioMixer::OnlineDisplaySpeakerTarget tDgpu{};
+            tDgpu.displayId = "mon-dgpu";
+            tDgpu.friendlyName = "Redmi G Pro 27U";
+            tDgpu.hasPhysicalDisplay = true;
+            tDgpu.transportFamily = "hdmi";
+            tDgpu.physicalDisplayKey = R"(\\?\DISPLAY#XMI27B3#DGPU_INACT)";
+            tDgpu.adapterLuid = luidDgpu;
+            tDgpu.edidManufacturerId = 0xA961u;
+            tDgpu.edidProductCodeId = 0x27B3u;
+            tDgpu.isInactive = true;
+
+            AudioMixer::LocalSpeakerHardwareHint hDgpu{};
+            hDgpu.transportFamily = "hdmi";
+            hDgpu.jackConnType = "hdmi";
+            hDgpu.sinkPortLuid = luidDgpu;
+            hDgpu.edidManufacturerId = 0xA961u;
+            hDgpu.edidProductCodeId = 0x27B3u;
+            hDgpu.hasJackSinkInfo = true;
+
+            std::map<std::string, AudioMixer::LocalSpeakerHardwareHint> hints = {
+                { "uid-only-dgpu", hDgpu },
+            };
+
+            EXPECT_EQ(AudioMixer::BindDisplaySpeakersInPlace(outputs, { tIgpu, tDgpu }, hints), 1u);
+            EXPECT_EQ(outputs[0].physicalDisplayKey, std::optional<std::string>(R"(\\?\DISPLAY#XMI27B3#DGPU_INACT)"));
+        }
     }
 
     // 72. [必测 6] [AudioTopoBind] 诊断报告双表渲染、隐私脱敏防误伤与 AudioTopoDiagDeduper::Reset()
