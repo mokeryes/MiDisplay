@@ -3083,6 +3083,7 @@ namespace
                         bool ClearLogs() override
                         {
                             MiDisplay::AppLogger::Shared().ClearLogs();
+                            app.OnDiagnosticLogsCleared();
                             host.prefsFeedback_ = "已清空诊断日志";
                             return true;
                         }

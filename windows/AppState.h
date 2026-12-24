@@ -249,6 +249,7 @@ public:
     std::string BuildDiagnosticReportMarkdown() const;
     void CopyDiagnosticReportToClipboard();
     void ExportDiagnosticReportToFile();
+    void OnDiagnosticLogsCleared();
     void SetDiagnosticFeedback(std::wstring const& message);
 
     void BeginVolumeDrag();
@@ -851,7 +852,8 @@ private:
     std::string LocalAudioHostId() const;
     std::string LocalAudioHostShortName() const;
     std::vector<std::string> OnlineAudioHostIds() const;
-    std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
+    std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog(
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget>* outOnlineTargets = nullptr) const;
     void EnsureAudioMixerDefaults();
     struct ActiveMicLiveState
     {
@@ -871,6 +873,7 @@ private:
     void ReconcilePhysicalTopologyAudio();
     void LogAudioTopologyBindingDiagnostics(
         std::vector<AudioMixer::AudioEndpointDescriptor> const& catalog,
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> const& onlineTargets,
         PhysicalTopology::ResolvedPhysicalTopology const& resolved,
         AudioMixer::PhysicalTopologyAudioProjection const& proj) const;
     void SyncAudioMixerRoutingAndHardware();
@@ -1128,7 +1131,7 @@ private:
     bool m_lastSentWantActiveMic{ false };
     uint32_t m_lastSentMaxActiveHwLatencyUs{ 0u };
     std::string m_lastSentAudioCatalogSig;
-    mutable std::string m_lastAudioTopoDiagSig;
+    mutable AudioMixer::AudioTopoDiagDeduper m_audioTopoDiagDeduper;
     std::string m_lastTopoAudioVisibilitySig;
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
