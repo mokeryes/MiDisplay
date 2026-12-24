@@ -1271,6 +1271,115 @@ int main()
         Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(8u, explicitRollback.revision), "严格更新 rev=8 正常放行");
     });
 
+    // MARK: - CCD / EDID / ContainerID 硬件线索契约测试
+
+    check("NormalizeContainerId：过滤 GUID_CONTAINER_ID_BASE 与全零 GUID（忽略大小写/大括号/空白）", [] {
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"00000000-0000-0000-ffff-ffffffffffff"),
+            std::wstring{},
+            "小写 GUID_CONTAINER_ID_BASE 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-FFFF-FFFFFFFFFFFF}"),
+            std::wstring{},
+            "大写带大括号 GUID_CONTAINER_ID_BASE 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L" \t{ 00000000-0000-0000-FfFf-FfFfFfFfFfFf }\r\n "),
+            std::wstring{},
+            "带首尾与内部空白的 GUID_CONTAINER_ID_BASE 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-0000-000000000000}"),
+            std::wstring{},
+            "全零 GUID 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"  {A1B2C3D4-E5F6-1234-5678-90ABCDEF1234}  "),
+            std::wstring(L"a1b2c3d4-e5f6-1234-5678-90abcdef1234"),
+            "合法非基类 GUID 应规范化为小写无大括号");
+    });
+
+    check("ParseEdidPhysicalInfo & TryEncodeEdidHardwareIdToRawIds：16-bit 厂商与产品 ID 一致性", [] {
+        std::array<uint8_t, 128> edid{};
+        edid[0] = 0x00; edid[1] = 0xFF; edid[2] = 0xFF; edid[3] = 0xFF;
+        edid[4] = 0xFF; edid[5] = 0xFF; edid[6] = 0xFF; edid[7] = 0x00;
+        // XMI27B3: "XMI" 大端 0x61A9 -> bytes[8..9]={0x61,0xA9} (Windows 小端 0xA961); prod 0x27B3 -> bytes[10..11]={0xB3,0x27}
+        edid[8] = 0x61;
+        edid[9] = 0xA9;
+        edid[10] = 0xB3;
+        edid[11] = 0x27;
+        edid[16] = 12;
+        edid[17] = 34; // 2024
+        edid[21] = 60;
+        edid[22] = 34;
+
+        auto const parsed = SystemDisplay::ParseEdidPhysicalInfo(edid.data(), edid.size());
+        ExpectEqual(parsed.edidManufactureId, uint16_t(0xA961u), "ParseEdidPhysicalInfo 厂商 ID 应为 0xA961");
+        ExpectEqual(parsed.edidProductCodeId, uint16_t(0x27B3u), "ParseEdidPhysicalInfo 产品 ID 应为 0x27B3");
+
+        uint16_t encManuf = 0u;
+        uint16_t encProd = 0u;
+        Expect(SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"XMI27B3", encManuf, encProd), "XMI27B3 反解应成功");
+        ExpectEqual(encManuf, parsed.edidManufactureId, "TryEncodeEdidHardwareIdToRawIds 厂商 ID 应与 EDID 解析完全一致");
+        ExpectEqual(encProd, parsed.edidProductCodeId, "TryEncodeEdidHardwareIdToRawIds 产品 ID 应与 EDID 解析完全一致");
+
+        uint16_t encManufLower = 0u;
+        uint16_t encProdLower = 0u;
+        Expect(SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"xmi27b3", encManufLower, encProdLower), "小写 xmi27b3 应支持反解");
+        ExpectEqual(encManufLower, uint16_t(0xA961u), "小写厂商 ID 应一致");
+        ExpectEqual(encProdLower, uint16_t(0x27B3u), "小写产品 ID 应一致");
+
+        uint16_t badManuf = 0x1234u;
+        uint16_t badProd = 0x5678u;
+        Expect(!SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"XMI27B", badManuf, badProd), "长度不足应失败");
+        ExpectEqual(badManuf, uint16_t(0u), "失败时应清零 outManufId");
+        ExpectEqual(badProd, uint16_t(0u), "失败时应清零 outProdId");
+        Expect(!SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"12327B3", badManuf, badProd), "非字母厂商码应失败");
+        Expect(!SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"XMI27GZ", badManuf, badProd), "非十六进制产品码应失败");
+    });
+
+    check("PackAdapterLuid 与 DisplayInfo / InactiveAvailableDisplay CCD 新字段契约", [] {
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0x00014a20u, 0), uint64_t(0x0000000000014a20ULL), "HighPart=0 打包");
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0x89abcdefu, 0x00000002), uint64_t(0x0000000289abcdefULL), "正 HighPart 打包");
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0x00001234u, -1), uint64_t(0xffffffff00001234ULL), "负 HighPart 无低位污染");
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0xffffffffu, -2), uint64_t(0xfffffffeffffffffULL), "全 1 LowPart 与负 HighPart");
+
+        auto d1 = MakeDisplay(
+            L"\\\\?\\DISPLAY#XMI27B3#UID4354", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, true, 2160, 3840, 160, 90, { 0, 0, 2160, 3840 });
+        d1.adapterLuid = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+        d1.vidpnTargetId = 4354u;
+        d1.hasVidpnTargetId = true;
+        d1.connectorInstance = 1u;
+        d1.edidManufactureId = 0xA961u;
+        d1.edidProductCodeId = 0x27B3u;
+
+        auto d2 = d1;
+        ExpectEqual(d1, d2, "完全相同的 DisplayInfo 应相等");
+        d2.vidpnTargetId = 4352u;
+        Expect(!(d1 == d2), "vidpnTargetId 不同应判定不相等");
+        d2 = d1;
+        d2.adapterLuid = SystemDisplay::PackAdapterLuid(0x00014a21u, 0);
+        Expect(!(d1 == d2), "adapterLuid 不同应判定不相等");
+        d2 = d1;
+        d2.edidProductCodeId = 0x1234u;
+        Expect(!(d1 == d2), "edidProductCodeId 不同应判定不相等");
+
+        SystemDisplay::InactiveAvailableDisplay i1{};
+        i1.stableKey = L"\\\\?\\DISPLAY#XMI27B3#UID4352";
+        i1.adapterLuid = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+        i1.vidpnTargetId = 4352u;
+        i1.hasVidpnTargetId = true;
+        i1.connectorInstance = 2u;
+        i1.edidManufactureId = 0xA961u;
+        i1.edidProductCodeId = 0x27B3u;
+
+        auto i2 = i1;
+        ExpectEqual(i1, i2, "完全相同的 InactiveAvailableDisplay 应相等");
+        i2.connectorInstance = 3u;
+        Expect(!(i1 == i2), "connectorInstance 不同应判定不相等");
+        i2 = i1;
+        i2.hasVidpnTargetId = false;
+        Expect(!(i1 == i2), "hasVidpnTargetId 不同应判定不相等");
+    });
+
     std::cout << "\n结果: " << (total - failed) << "/" << total << " 通过\n";
     return failed == 0 ? 0 : 1;
 }

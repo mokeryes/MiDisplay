@@ -422,6 +422,16 @@ namespace AudioMixer
             2
         };
 
+        inline constexpr PROPERTYKEY kPkeyDeviceInterfaceFriendlyName = {
+            { 0x026e516e, 0xb814, 0x414b, { 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22 } },
+            2
+        };
+
+        inline constexpr PROPERTYKEY kPkeyDeviceInstanceId = {
+            { 0x78c34fc8, 0x104a, 0x4aca, { 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 } },
+            256
+        };
+
         inline std::string FormatGuidNormalizedWin32(GUID const& g)
         {
             char buf[40]{};
@@ -4242,76 +4252,129 @@ namespace AudioMixer
             {
                 return;
             }
-            ComPtr<IConnector> conn;
-            if (FAILED(topo->GetConnector(0, conn.Put())) || !conn)
+
+            UINT connCount = 0u;
+            if (FAILED(topo->GetConnectorCount(&connCount)) || connCount == 0u)
             {
-                return;
-            }
-            ComPtr<IConnector> peerConn;
-            if (FAILED(conn->GetConnectedTo(peerConn.Put())) || !peerConn)
-            {
-                return;
-            }
-            ComPtr<IPart> peerPart;
-            if (FAILED(peerConn->QueryInterface(
-                    __uuidof(IPart),
-                    reinterpret_cast<void**>(peerPart.Put())))
-                || !peerPart)
-            {
-                return;
+                connCount = 1u;
             }
 
-            // 优先通过 IKsJackSinkInformation 获取精确 HDMI / DisplayPort 接口家族与 EDID SinkDescription
-            ComPtr<IKsJackSinkInformation> sinkInfoIf;
-            if (SUCCEEDED(peerPart->Activate(
-                    CLSCTX_INPROC_SERVER,
-                    __uuidof(IKsJackSinkInformation),
-                    reinterpret_cast<void**>(sinkInfoIf.Put())))
-                && sinkInfoIf)
+            bool capturedKsDeviceId = false;
+            bool capturedJackDesc = false;
+            for (UINT ci = 0u; ci < connCount; ++ci)
             {
-                KSJACK_SINK_INFORMATION sinkInfo{};
-                if (SUCCEEDED(sinkInfoIf->GetJackSinkInformation(&sinkInfo)))
+                ComPtr<IConnector> conn;
+                if (FAILED(topo->GetConnector(ci, conn.Put())) || !conn)
                 {
-                    if (sinkInfo.ConnType == KSJACK_SINK_CONNECTIONTYPE_HDMI)
+                    continue;
+                }
+
+                if (!capturedKsDeviceId)
+                {
+                    LPWSTR rawConnDevId = nullptr;
+                    if (SUCCEEDED(conn->GetDeviceIdConnectedTo(&rawConnDevId)) && rawConnDevId != nullptr)
                     {
-                        hint.transportFamily = "hdmi";
-                    }
-                    else if (sinkInfo.ConnType == KSJACK_SINK_CONNECTIONTYPE_DISPLAYPORT)
-                    {
-                        hint.transportFamily = "dp";
-                    }
-                    if (hint.deviceDesc.empty() && sinkInfo.SinkDescriptionLength > 0)
-                    {
-                        size_t const maxChars = std::size(sinkInfo.SinkDescription);
-                        size_t len = (std::min)(static_cast<size_t>(sinkInfo.SinkDescriptionLength), maxChars);
-                        while (len > 0u && sinkInfo.SinkDescription[len - 1u] == L'\0')
+                        std::string connDevId = WideToUtf8(rawConnDevId);
+                        ::CoTaskMemFree(rawConnDevId);
+                        if (!connDevId.empty())
                         {
-                            --len;
-                        }
-                        if (len > 0u)
-                        {
-                            hint.deviceDesc = WideToUtf8(std::wstring(sinkInfo.SinkDescription, len));
+                            hint.pnpInstanceId = std::move(connDevId);
+                            capturedKsDeviceId = true;
                         }
                     }
                 }
-            }
 
-            // 兜底探活 IKsJackDescription（安全判空、零崩溃）
-            if (hint.transportFamily.empty())
-            {
-                ComPtr<IKsJackDescription> jackDesc;
+                ComPtr<IConnector> peerConn;
+                if (FAILED(conn->GetConnectedTo(peerConn.Put())) || !peerConn)
+                {
+                    continue;
+                }
+                ComPtr<IPart> peerPart;
+                if (FAILED(peerConn->QueryInterface(
+                        __uuidof(IPart),
+                        reinterpret_cast<void**>(peerPart.Put())))
+                    || !peerPart)
+                {
+                    continue;
+                }
+
+                // 优先通过 IKsJackSinkInformation 获取权威 HDMI / DisplayPort 接口、ELD SinkDescription、EDID IDs 与 PortId
+                ComPtr<IKsJackSinkInformation> sinkInfoIf;
                 if (SUCCEEDED(peerPart->Activate(
                         CLSCTX_INPROC_SERVER,
-                        __uuidof(IKsJackDescription),
-                        reinterpret_cast<void**>(jackDesc.Put())))
-                    && jackDesc)
+                        __uuidof(IKsJackSinkInformation),
+                        reinterpret_cast<void**>(sinkInfoIf.Put())))
+                    && sinkInfoIf)
                 {
-                    UINT jackCount = 0u;
-                    if (SUCCEEDED(jackDesc->GetJackCount(&jackCount)) && jackCount > 0u)
+                    KSJACK_SINK_INFORMATION sinkInfo{};
+                    if (SUCCEEDED(sinkInfoIf->GetJackSinkInformation(&sinkInfo)))
                     {
-                        KSJACK_DESCRIPTION jDesc{};
-                        (void)jackDesc->GetJackDescription(0u, &jDesc);
+                        hint.hasJackSinkInfo = true;
+                        if (sinkInfo.ConnType == KSJACK_SINK_CONNECTIONTYPE_HDMI)
+                        {
+                            hint.jackConnType = "hdmi";
+                            hint.transportFamily = "hdmi";
+                        }
+                        else if (sinkInfo.ConnType == KSJACK_SINK_CONNECTIONTYPE_DISPLAYPORT)
+                        {
+                            hint.jackConnType = "dp";
+                            hint.transportFamily = "dp";
+                        }
+                        hint.edidManufacturerId = static_cast<uint16_t>(sinkInfo.ManufacturerId);
+                        hint.edidProductCodeId = static_cast<uint16_t>(sinkInfo.ProductId);
+                        hint.sinkPortLuid =
+                            (static_cast<uint64_t>(static_cast<uint32_t>(sinkInfo.PortId.HighPart)) << 32)
+                            | static_cast<uint64_t>(static_cast<uint32_t>(sinkInfo.PortId.LowPart));
+
+                        if (sinkInfo.SinkDescriptionLength > 0u)
+                        {
+                            size_t const maxChars = std::size(sinkInfo.SinkDescription);
+                            size_t sinkLen = (std::min)(
+                                static_cast<size_t>(sinkInfo.SinkDescriptionLength),
+                                maxChars);
+                            while (sinkLen > 0u && sinkInfo.SinkDescription[sinkLen - 1u] == L'\0')
+                            {
+                                --sinkLen;
+                            }
+                            if (sinkLen > 0u)
+                            {
+                                hint.sinkDescription = WideToUtf8(std::wstring(sinkInfo.SinkDescription, sinkLen));
+                                if (hint.deviceDesc.empty())
+                                {
+                                    hint.deviceDesc = hint.sinkDescription;
+                                }
+                            }
+                        }
                     }
+                }
+
+                // 读取 IKsJackDescription 仅供诊断展示（严禁按 GeoLocation == eGeoLocHDMI 推断 transportFamily）
+                if (!capturedJackDesc)
+                {
+                    ComPtr<IKsJackDescription> jackDesc;
+                    if (SUCCEEDED(peerPart->Activate(
+                            CLSCTX_INPROC_SERVER,
+                            __uuidof(IKsJackDescription),
+                            reinterpret_cast<void**>(jackDesc.Put())))
+                        && jackDesc)
+                    {
+                        UINT jackCount = 0u;
+                        if (SUCCEEDED(jackDesc->GetJackCount(&jackCount)) && jackCount > 0u)
+                        {
+                            KSJACK_DESCRIPTION jDesc{};
+                            if (SUCCEEDED(jackDesc->GetJackDescription(0u, &jDesc)))
+                            {
+                                hint.jackConnectionType = static_cast<uint32_t>(jDesc.ConnectionType);
+                                hint.jackGeoLocation = static_cast<uint32_t>(jDesc.GeoLocation);
+                                capturedJackDesc = true;
+                            }
+                        }
+                    }
+                }
+
+                if (hint.hasJackSinkInfo)
+                {
+                    break;
                 }
             }
         };
@@ -4345,6 +4408,7 @@ namespace AudioMixer
                 ::CoTaskMemFree(rawId);
 
                 std::string friendlyName;
+                std::string pnpInstanceFallback;
                 uint32_t formFactor = kAudioFormFactorUnknown;
                 LocalSpeakerHardwareHint hwHint{};
                 ComPtr<IPropertyStore> store;
@@ -4382,6 +4446,20 @@ namespace AudioMixer
                         && pvDesc.Value().pwszVal != nullptr)
                     {
                         hwHint.deviceDesc = WideToUtf8(pvDesc.Value().pwszVal);
+                    }
+                    PropVariantGuard pvIfaceName;
+                    if (SUCCEEDED(store->GetValue(kPkeyDeviceInterfaceFriendlyName, pvIfaceName.Get()))
+                        && pvIfaceName.Value().vt == VT_LPWSTR
+                        && pvIfaceName.Value().pwszVal != nullptr)
+                    {
+                        hwHint.adapterFriendlyName = WideToUtf8(pvIfaceName.Value().pwszVal);
+                    }
+                    PropVariantGuard pvInstId;
+                    if (SUCCEEDED(store->GetValue(kPkeyDeviceInstanceId, pvInstId.Get()))
+                        && pvInstId.Value().vt == VT_LPWSTR
+                        && pvInstId.Value().pwszVal != nullptr)
+                    {
+                        pnpInstanceFallback = WideToUtf8(pvInstId.Value().pwszVal);
                     }
                 }
                 if (friendlyName.empty())
@@ -4513,20 +4591,43 @@ namespace AudioMixer
                     if (desc.kind == AudioEndpointKind::DisplaySpeaker)
                     {
                         probeDisplayJackHints(dev.Get(), hwHint);
+                        if (hwHint.pnpInstanceId.empty() && !pnpInstanceFallback.empty())
+                        {
+                            hwHint.pnpInstanceId = std::move(pnpInstanceFallback);
+                        }
+                        if (hwHint.deviceDesc.empty() && !hwHint.sinkDescription.empty())
+                        {
+                            hwHint.deviceDesc = hwHint.sinkDescription;
+                        }
                         if (hwHint.deviceDesc.empty() && !friendlyName.empty())
                         {
                             hwHint.deviceDesc = friendlyName;
+                        }
+                        // 严格优先级：jackConnType > friendlyName > sinkDescription > deviceDesc；
+                        // 严禁从 adapterFriendlyName / pnpInstanceId / jackGeoLocation 推断 transportFamily
+                        if (hwHint.transportFamily.empty() && !hwHint.jackConnType.empty())
+                        {
+                            hwHint.transportFamily = NormalizeAudioTransportFamily(hwHint.jackConnType);
                         }
                         if (hwHint.transportFamily.empty())
                         {
                             hwHint.transportFamily = NormalizeAudioTransportFamily(
                                 CatalogMatchDetail::ExtractDisplayInterfaceTag(friendlyName));
                         }
+                        if (hwHint.transportFamily.empty() && !hwHint.sinkDescription.empty())
+                        {
+                            hwHint.transportFamily = NormalizeAudioTransportFamily(
+                                CatalogMatchDetail::ExtractDisplayInterfaceTag(hwHint.sinkDescription));
+                        }
                         if (hwHint.transportFamily.empty() && !hwHint.deviceDesc.empty())
                         {
                             hwHint.transportFamily = NormalizeAudioTransportFamily(
                                 CatalogMatchDetail::ExtractDisplayInterfaceTag(hwHint.deviceDesc));
                         }
+                    }
+                    else if (hwHint.pnpInstanceId.empty() && !pnpInstanceFallback.empty())
+                    {
+                        hwHint.pnpInstanceId = std::move(pnpInstanceFallback);
                     }
                     hwHintsByUid[uid] = std::move(hwHint);
                     osStatesByUid[uid] = osState;

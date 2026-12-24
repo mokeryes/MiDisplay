@@ -16503,7 +16503,8 @@ std::string AppState::BuildDiagnosticReportMarkdown() const
     DiagnosticReport::SanitizationContext ctx{};
     ctx.hostName = Config::LocalComputerNameUtf8();
     ctx.userName = QueryCurrentUserNameUtf8();
-    if (!m_activeAudioOutput.friendlyName.empty())
+    if (!m_activeAudioOutput.friendlyName.empty()
+        && input.defaultAudioOutputCategory != DiagnosticReport::AudioOutputCategory::HdmiDp)
     {
         ctx.rawAudioDeviceNames.push_back(m_activeAudioOutput.friendlyName);
     }
@@ -16585,6 +16586,136 @@ std::string AppState::BuildDiagnosticReportMarkdown() const
         input.displays.push_back(std::move(d));
     }
 
+    // 实时注入 [AudioTopoBind] 双表快照（端点绑定 + 物理目标显示器硬件线索）
+    {
+        input.includeAudioTopoSection = true;
+        std::string const topoLocalHostId = LocalAudioHostId();
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> topoTargets;
+        auto const topoCatalog = BuildCombinedAudioCatalog(&topoTargets);
+        auto const topoResolved = BuildResolvedPhysicalTopology();
+        auto const topoProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(topoCatalog, topoResolved);
+        auto const topoHwHints = m_audioEngine
+            ? m_audioEngine->GetLocalOutputHardwareHints()
+            : std::map<std::string, AudioMixer::LocalSpeakerHardwareHint>{};
+
+        std::vector<AudioMixer::AudioEndpointDescriptor const*> topoDisplayEps;
+        topoDisplayEps.reserve(topoCatalog.size());
+        for (auto const& ep : topoCatalog)
+        {
+            if (ep.isInput || ep.kind != AudioMixer::AudioEndpointKind::DisplaySpeaker) continue;
+            topoDisplayEps.push_back(&ep);
+        }
+        std::sort(topoDisplayEps.begin(), topoDisplayEps.end(),
+            [](AudioMixer::AudioEndpointDescriptor const* a, AudioMixer::AudioEndpointDescriptor const* b) {
+                return a->globalId < b->globalId;
+            });
+
+        for (auto const* epPtr : topoDisplayEps)
+        {
+            auto const& ep = *epPtr;
+            DiagnosticReport::AudioTopoEndpointReportEntry epEntry{};
+            epEntry.hostTag = (ep.hostId == topoLocalHostId) ? "local" : "peer";
+            epEntry.uid = ep.platformUid;
+            epEntry.name = ep.displayName;
+            epEntry.epCid = "-";
+            epEntry.epTr = "-";
+            epEntry.jackConn = "none";
+            epEntry.portId = "-";
+            epEntry.edidIds = "-";
+            epEntry.sinkDesc = "-";
+            epEntry.boundKey = (ep.physicalDisplayKey.has_value() && !ep.physicalDisplayKey->empty())
+                ? *ep.physicalDisplayKey
+                : "<unbound>";
+            epEntry.visible = topoProj.IsEndpointVisible(ep.globalId);
+            epEntry.projName = topoProj.ProjectedNameFor(ep);
+
+            if (ep.hostId == topoLocalHostId)
+            {
+                AudioMixer::LocalSpeakerHardwareHint const* hint = nullptr;
+                if (auto itHint = topoHwHints.find(ep.platformUid); itHint != topoHwHints.end())
+                {
+                    hint = &itHint->second;
+                }
+                else if (auto itHint2 = topoHwHints.find(ep.globalId); itHint2 != topoHwHints.end())
+                {
+                    hint = &itHint2->second;
+                }
+                std::string epTr;
+                if (hint != nullptr)
+                {
+                    std::string const cid = AudioMixer::NormalizeContainerIdUtf8(hint->containerId);
+                    if (!cid.empty()) epEntry.epCid = cid;
+                    epTr = AudioMixer::NormalizeAudioTransportFamily(hint->jackConnType);
+                    if (epTr.empty())
+                    {
+                        epTr = AudioMixer::NormalizeAudioTransportFamily(hint->transportFamily);
+                    }
+                    if (!hint->jackConnType.empty())
+                    {
+                        epEntry.jackConn = hint->jackConnType;
+                    }
+                    else if (hint->hasJackSinkInfo)
+                    {
+                        epEntry.jackConn = "other";
+                    }
+                    epEntry.portId = AudioMixer::FormatPackedLuidDiag(hint->sinkPortLuid);
+                    epEntry.edidIds = AudioMixer::FormatEdidIdsDiag(
+                        hint->edidManufacturerId, hint->edidProductCodeId);
+                    if (!hint->sinkDescription.empty())
+                    {
+                        epEntry.sinkDesc = hint->sinkDescription;
+                    }
+                }
+                if (epTr.empty())
+                {
+                    epTr = AudioMixer::NormalizeAudioTransportFamily(
+                        AudioMixer::CatalogMatchDetail::ExtractDisplayInterfaceTag(ep.displayName));
+                }
+                if (epTr.empty() && hint != nullptr && !hint->sinkDescription.empty())
+                {
+                    epTr = AudioMixer::NormalizeAudioTransportFamily(
+                        AudioMixer::CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->sinkDescription));
+                }
+                if (epTr.empty() && hint != nullptr && !hint->deviceDesc.empty())
+                {
+                    epTr = AudioMixer::NormalizeAudioTransportFamily(
+                        AudioMixer::CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->deviceDesc));
+                }
+                if (!epTr.empty()) epEntry.epTr = epTr;
+            }
+            input.audioTopoEndpoints.push_back(std::move(epEntry));
+        }
+
+        std::sort(topoTargets.begin(), topoTargets.end(),
+            [](AudioMixer::OnlineDisplaySpeakerTarget const& a, AudioMixer::OnlineDisplaySpeakerTarget const& b) {
+                if (a.physicalDisplayKey != b.physicalDisplayKey) return a.physicalDisplayKey < b.physicalDisplayKey;
+                return a.displayId < b.displayId;
+            });
+        for (auto const& tgt : topoTargets)
+        {
+            if (tgt.edidSerialNumber != 0u)
+            {
+                char tgtSerHex[16]{};
+                std::snprintf(tgtSerHex, sizeof(tgtSerHex), "%08X", tgt.edidSerialNumber);
+                ctx.knownSerialNumbers.push_back(tgtSerHex);
+            }
+            DiagnosticReport::AudioTopoTargetReportEntry tgtEntry{};
+            tgtEntry.displayKey = tgt.physicalDisplayKey.empty() ? tgt.displayId : tgt.physicalDisplayKey;
+            tgtEntry.name = tgt.friendlyName;
+            tgtEntry.active = !tgt.isInactive;
+            std::string const tgtCid = AudioMixer::NormalizeContainerIdUtf8(tgt.containerId);
+            tgtEntry.targetCid = tgtCid.empty() ? "-" : tgtCid;
+            std::string const tgtTr = AudioMixer::NormalizeAudioTransportFamily(tgt.transportFamily);
+            tgtEntry.targetTr = tgtTr.empty() ? "-" : tgtTr;
+            tgtEntry.adapterLuid = AudioMixer::FormatPackedLuidDiag(tgt.adapterLuid);
+            tgtEntry.vidpnTargetId = tgt.hasVidpnTargetId ? std::to_string(tgt.vidpnTargetId) : "-";
+            tgtEntry.connectorInstance = tgt.connectorInstance;
+            tgtEntry.edidIds = AudioMixer::FormatEdidIdsDiag(
+                tgt.edidManufacturerId, tgt.edidProductCodeId);
+            input.audioTopoTargets.push_back(std::move(tgtEntry));
+        }
+    }
+
     std::string md = DiagnosticReport::BuildSanitizedReport(input, ctx).markdown;
     std::ostringstream kvmOss;
     kvmOss << "\n## Symmetric KVM & PeerClockSync\n\n"
@@ -16599,6 +16730,21 @@ std::string AppState::BuildDiagnosticReportMarkdown() const
            << "- **Clock Offset (peer - local)**: " << m_peerState.clockPeerMinusLocalOffsetUs << " us\n";
     md += kvmOss.str();
     return md;
+}
+
+void AppState::OnDiagnosticLogsCleared()
+{
+    m_audioTopoDiagDeduper.Reset();
+    m_lastDiagSummaryText.clear();
+    UpdateRuntimeDiagnosticSummary();
+    if (m_audioEngine || !m_localAudioCatalog.outputs.empty() || !m_remoteAudioCatalogs.empty())
+    {
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> targets;
+        auto const catalog = BuildCombinedAudioCatalog(&targets);
+        auto const resolved = BuildResolvedPhysicalTopology();
+        auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolved);
+        LogAudioTopologyBindingDiagnostics(catalog, targets, resolved, proj);
+    }
 }
 
 void AppState::CopyDiagnosticReportToClipboard()
@@ -17143,7 +17289,8 @@ void AppState::StartAudioMixer()
     }
 }
 
-std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCatalog() const
+std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCatalog(
+    std::vector<AudioMixer::OnlineDisplaySpeakerTarget>* outOnlineTargets) const
 {
     std::vector<AudioMixer::AudioEndpointDescriptor> out;
     out.reserve(m_localAudioCatalog.mics.size() + m_localAudioCatalog.outputs.size() + 8);
@@ -17151,7 +17298,7 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
     for (auto const& m : m_localAudioCatalog.mics) out.push_back(m);
 
     // 原地将真实本地 WASAPI .DisplaySpeaker 端点与在线/软断开外接屏配对（对齐 macOS AudioMixerCoordinator）：
-    // 结合 ContainerID / IKsJackSinkInformation (HDMI vs DP) / DeviceDesc 精确写入 physicalDisplayKey、linkedDisplayKey 与 gainMode
+    // 结合 ContainerID / IKsJackSinkInformation (HDMI vs DP) / EDID / AdapterLuid / DeviceDesc 精确写入 physicalDisplayKey、linkedDisplayKey 与 gainMode
     auto transportFamilyToStr = [](SystemDisplay::DisplayTransportFamily fam) -> std::string {
         switch (fam)
         {
@@ -17189,6 +17336,21 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
         }
         return nullptr;
     };
+    auto findCachedDisplayMeta = [&](std::wstring const& key) -> SystemDisplay::DisplayInfo const* {
+        if (key.empty()) return nullptr;
+        if (auto it = m_cachedDisplayMetaByKey.find(key); it != m_cachedDisplayMetaByKey.end())
+        {
+            return &it->second;
+        }
+        for (auto const& [k, v] : m_cachedDisplayMetaByKey)
+        {
+            if (OffHostDisconnect::Detail::DisplayKeysEqual(k, key))
+            {
+                return &v;
+            }
+        }
+        return nullptr;
+    };
     auto isInManualSoftDisconnect = [&](std::wstring const& key) -> bool {
         if (key.empty()) return false;
         if (m_manualSoftDisconnectedKeys.contains(key)) return true;
@@ -17212,13 +17374,71 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
         }
         return nullptr;
     };
+    auto applyDisplayMetaToTarget = [&](
+        AudioMixer::OnlineDisplaySpeakerTarget& tgt,
+        SystemDisplay::DisplayInfo const* activeDisp,
+        SystemDisplay::InactiveAvailableDisplay const* inactDisp,
+        SystemDisplay::DisplayInfo const* cachedDisp) {
+        if (activeDisp != nullptr)
+        {
+            if (tgt.containerId.empty()) tgt.containerId = Util::WideToUtf8(activeDisp->containerId);
+            if (tgt.transportFamily.empty()) tgt.transportFamily = transportFamilyToStr(activeDisp->transportFamily);
+            if (tgt.adapterLuid == 0u) tgt.adapterLuid = activeDisp->adapterLuid;
+            if (!tgt.hasVidpnTargetId && activeDisp->hasVidpnTargetId)
+            {
+                tgt.vidpnTargetId = activeDisp->vidpnTargetId;
+                tgt.hasVidpnTargetId = true;
+            }
+            if (tgt.connectorInstance == 0u) tgt.connectorInstance = activeDisp->connectorInstance;
+            if (tgt.edidManufacturerId == 0u) tgt.edidManufacturerId = activeDisp->edidManufactureId;
+            if (tgt.edidProductCodeId == 0u) tgt.edidProductCodeId = activeDisp->edidProductCodeId;
+            if (tgt.edidSerialNumber == 0u) tgt.edidSerialNumber = activeDisp->edidSerialNumber;
+        }
+        if (inactDisp != nullptr)
+        {
+            if (tgt.containerId.empty()) tgt.containerId = Util::WideToUtf8(inactDisp->containerId);
+            if (tgt.transportFamily.empty()) tgt.transportFamily = transportFamilyToStr(inactDisp->transportFamily);
+            if (tgt.adapterLuid == 0u) tgt.adapterLuid = inactDisp->adapterLuid;
+            if (!tgt.hasVidpnTargetId && inactDisp->hasVidpnTargetId)
+            {
+                tgt.vidpnTargetId = inactDisp->vidpnTargetId;
+                tgt.hasVidpnTargetId = true;
+            }
+            if (tgt.connectorInstance == 0u) tgt.connectorInstance = inactDisp->connectorInstance;
+            if (tgt.edidManufacturerId == 0u) tgt.edidManufacturerId = inactDisp->edidManufactureId;
+            if (tgt.edidProductCodeId == 0u) tgt.edidProductCodeId = inactDisp->edidProductCodeId;
+            if (tgt.edidSerialNumber == 0u) tgt.edidSerialNumber = inactDisp->edidSerialNumber;
+        }
+        if (cachedDisp != nullptr)
+        {
+            if (tgt.containerId.empty()) tgt.containerId = Util::WideToUtf8(cachedDisp->containerId);
+            if (tgt.transportFamily.empty()) tgt.transportFamily = transportFamilyToStr(cachedDisp->transportFamily);
+            if (tgt.adapterLuid == 0u) tgt.adapterLuid = cachedDisp->adapterLuid;
+            if (!tgt.hasVidpnTargetId && cachedDisp->hasVidpnTargetId)
+            {
+                tgt.vidpnTargetId = cachedDisp->vidpnTargetId;
+                tgt.hasVidpnTargetId = true;
+            }
+            if (tgt.connectorInstance == 0u) tgt.connectorInstance = cachedDisp->connectorInstance;
+            if (tgt.edidManufacturerId == 0u) tgt.edidManufacturerId = cachedDisp->edidManufactureId;
+            if (tgt.edidProductCodeId == 0u) tgt.edidProductCodeId = cachedDisp->edidProductCodeId;
+            if (tgt.edidSerialNumber == 0u) tgt.edidSerialNumber = cachedDisp->edidSerialNumber;
+        }
+    };
 
     for (auto const& entry : m_monitors)
     {
-        if (!entry || !entry->hasPhysicalDisplay) continue;
-        std::wstring const& physKeyW = entry->physicalDisplayKey;
+        if (!entry) continue;
+        bool const isPinnedSoftOff = (entry->isAutoSoftDisconnected && !entry->pinnedDisplayKey.empty());
+        if (!entry->hasPhysicalDisplay && !isPinnedSoftOff) continue;
+        std::wstring const& physKeyW = !entry->physicalDisplayKey.empty()
+            ? entry->physicalDisplayKey
+            : entry->pinnedDisplayKey;
+        if (physKeyW.empty()) continue;
+
         auto const* activeDisp = findActiveDisplay(physKeyW);
         auto const* inactDisp = findInactiveDisplay(physKeyW);
+        auto const* cachedDisp = findCachedDisplayMeta(physKeyW);
         bool isInactive = entry->isAutoSoftDisconnected
             || (activeDisp == nullptr)
             || isInManualSoftDisconnect(physKeyW)
@@ -17255,23 +17475,11 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
             && entry->ddcVolume.supported);
         target.hasPhysicalDisplay = true;
         target.physicalDisplayKey = Util::WideToUtf8(physKeyW);
-        target.transportFamily = transportFamilyToStr(entry->physicalTransportFamily);
-        if (activeDisp != nullptr)
-        {
-            target.containerId = Util::WideToUtf8(activeDisp->containerId);
-            if (target.transportFamily.empty())
-            {
-                target.transportFamily = transportFamilyToStr(activeDisp->transportFamily);
-            }
-        }
-        else if (inactDisp != nullptr)
-        {
-            target.containerId = Util::WideToUtf8(inactDisp->containerId);
-            if (target.transportFamily.empty())
-            {
-                target.transportFamily = transportFamilyToStr(inactDisp->transportFamily);
-            }
-        }
+        target.transportFamily = transportFamilyToStr(
+            entry->physicalTransportFamily != SystemDisplay::DisplayTransportFamily::Unknown
+                ? entry->physicalTransportFamily
+                : entry->pinnedTransportFamily);
+        applyDisplayMetaToTarget(target, activeDisp, inactDisp, cachedDisp);
         target.isInactive = isInactive;
         markPhysicalKeySeen(target.physicalDisplayKey);
         onlineDisplays.push_back(std::move(target));
@@ -17288,10 +17496,9 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
         AudioMixer::OnlineDisplaySpeakerTarget target{};
         target.friendlyName = Util::WideToUtf8(disp.friendlyName);
         target.hasPhysicalDisplay = true;
-        target.containerId = Util::WideToUtf8(disp.containerId);
-        target.transportFamily = transportFamilyToStr(disp.transportFamily);
         target.physicalDisplayKey = physKey;
         target.isInactive = isInactive;
+        applyDisplayMetaToTarget(target, &disp, nullptr, findCachedDisplayMeta(disp.stableKey));
         markPhysicalKeySeen(physKey);
         onlineDisplays.push_back(std::move(target));
     }
@@ -17307,18 +17514,41 @@ std::vector<AudioMixer::AudioEndpointDescriptor> AppState::BuildCombinedAudioCat
         target.supportsBleOrAdb = false;
         target.supportsDdc = false;
         target.hasPhysicalDisplay = true;
-        target.containerId = Util::WideToUtf8(inact.containerId);
-        target.transportFamily = transportFamilyToStr(inact.transportFamily);
         target.physicalDisplayKey = physKey;
         target.isInactive = true;
+        applyDisplayMetaToTarget(target, nullptr, &inact, findCachedDisplayMeta(inact.stableKey));
         markPhysicalKeySeen(physKey);
         onlineDisplays.push_back(std::move(target));
+    }
+
+    // 兜底补充手动软断开但瞬态未在 m_inactiveAvailableDisplays 出现的缓存外接物理屏
+    for (auto const& manualKeyW : m_manualSoftDisconnectedKeys)
+    {
+        if (manualKeyW.empty()) continue;
+        std::string const manualPhysKey = Util::WideToUtf8(manualKeyW);
+        if (isPhysicalKeySeen(manualPhysKey)) continue;
+        auto const* cachedDisp = findCachedDisplayMeta(manualKeyW);
+        if (!cachedDisp || cachedDisp->isBuiltin) continue;
+        AudioMixer::OnlineDisplaySpeakerTarget manualTarget{};
+        manualTarget.friendlyName = Util::WideToUtf8(cachedDisp->friendlyName);
+        manualTarget.supportsBleOrAdb = false;
+        manualTarget.supportsDdc = false;
+        manualTarget.hasPhysicalDisplay = true;
+        manualTarget.physicalDisplayKey = manualPhysKey;
+        manualTarget.isInactive = true;
+        applyDisplayMetaToTarget(manualTarget, nullptr, nullptr, cachedDisp);
+        markPhysicalKeySeen(manualPhysKey);
+        onlineDisplays.push_back(std::move(manualTarget));
     }
 
     auto const hwHints = m_audioEngine
         ? m_audioEngine->GetLocalOutputHardwareHints()
         : std::map<std::string, AudioMixer::LocalSpeakerHardwareHint>{};
     (void)AudioMixer::BindDisplaySpeakersInPlace(localOutputs, onlineDisplays, hwHints);
+    if (outOnlineTargets != nullptr)
+    {
+        *outOnlineTargets = onlineDisplays;
+    }
     for (auto& o : localOutputs) out.push_back(std::move(o));
 
     for (auto const& [peerId, cat] : m_remoteAudioCatalogs)
@@ -17671,6 +17901,7 @@ void AppState::CaptureMonitorAudioTransferOnConfigChange(
 
 void AppState::LogAudioTopologyBindingDiagnostics(
     std::vector<AudioMixer::AudioEndpointDescriptor> const& catalog,
+    std::vector<AudioMixer::OnlineDisplaySpeakerTarget> const& onlineTargets,
     PhysicalTopology::ResolvedPhysicalTopology const& resolved,
     AudioMixer::PhysicalTopologyAudioProjection const& proj) const
 {
@@ -17692,13 +17923,29 @@ void AppState::LogAudioTopologyBindingDiagnostics(
             return a->globalId < b->globalId;
         });
 
+    std::vector<AudioMixer::OnlineDisplaySpeakerTarget const*> sortedTargets;
+    sortedTargets.reserve(onlineTargets.size());
+    for (auto const& t : onlineTargets)
+    {
+        sortedTargets.push_back(&t);
+    }
+    std::sort(sortedTargets.begin(), sortedTargets.end(),
+        [](AudioMixer::OnlineDisplaySpeakerTarget const* a, AudioMixer::OnlineDisplaySpeakerTarget const* b) {
+            if (a->physicalDisplayKey != b->physicalDisplayKey) return a->physicalDisplayKey < b->physicalDisplayKey;
+            return a->displayId < b->displayId;
+        });
+
     std::string sig;
-    sig.reserve(displaySpeakers.size() * 160u);
+    sig.reserve(displaySpeakers.size() * 240u + sortedTargets.size() * 180u);
     for (size_t i = 0u; i < displaySpeakers.size(); ++i)
     {
         auto const& ep = *displaySpeakers[i];
         std::string epCid;
         std::string epTr;
+        std::string jackConn = "none";
+        std::string portId = "-";
+        std::string edidIds = "-";
+        std::string sinkDesc = "-";
         if (ep.hostId == localHostId)
         {
             AudioMixer::LocalSpeakerHardwareHint const* hint = nullptr;
@@ -17713,14 +17960,38 @@ void AppState::LogAudioTopologyBindingDiagnostics(
             if (hint != nullptr)
             {
                 epCid = AudioMixer::NormalizeContainerIdUtf8(hint->containerId);
-                epTr = AudioMixer::NormalizeAudioTransportFamily(hint->transportFamily);
+                epTr = AudioMixer::NormalizeAudioTransportFamily(hint->jackConnType);
+                if (epTr.empty())
+                {
+                    epTr = AudioMixer::NormalizeAudioTransportFamily(hint->transportFamily);
+                }
+                if (!hint->jackConnType.empty())
+                {
+                    jackConn = hint->jackConnType;
+                }
+                else if (hint->hasJackSinkInfo)
+                {
+                    jackConn = "other";
+                }
+                portId = AudioMixer::FormatPackedLuidDiag(hint->sinkPortLuid);
+                edidIds = AudioMixer::FormatEdidIdsDiag(
+                    hint->edidManufacturerId, hint->edidProductCodeId);
+                if (!hint->sinkDescription.empty())
+                {
+                    sinkDesc = hint->sinkDescription;
+                }
             }
             if (epTr.empty())
             {
                 epTr = AudioMixer::NormalizeAudioTransportFamily(
                     AudioMixer::CatalogMatchDetail::ExtractDisplayInterfaceTag(ep.displayName));
             }
-            if (epTr.empty() && hint != nullptr)
+            if (epTr.empty() && hint != nullptr && !hint->sinkDescription.empty())
+            {
+                epTr = AudioMixer::NormalizeAudioTransportFamily(
+                    AudioMixer::CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->sinkDescription));
+            }
+            if (epTr.empty() && hint != nullptr && !hint->deviceDesc.empty())
             {
                 epTr = AudioMixer::NormalizeAudioTransportFamily(
                     AudioMixer::CatalogMatchDetail::ExtractDisplayInterfaceTag(hint->deviceDesc));
@@ -17740,11 +18011,19 @@ void AppState::LogAudioTopologyBindingDiagnostics(
         sig.append(" epName=\"");
         sig.append(ep.displayName);
         sig.append("\" cid=");
-        sig.append(epCid);
+        sig.append(epCid.empty() ? "-" : epCid);
         sig.append(" tr=");
-        sig.append(epTr);
-        sig.append(" boundPhys=");
-        sig.append(boundPhys);
+        sig.append(epTr.empty() ? "-" : epTr);
+        sig.append(" jackConn=");
+        sig.append(jackConn);
+        sig.append(" portId=");
+        sig.append(portId);
+        sig.append(" edidIds=");
+        sig.append(edidIds);
+        sig.append(" sinkDesc=\"");
+        sig.append(sinkDesc);
+        sig.append("\" boundPhys=");
+        sig.append(boundPhys.empty() ? "<unbound>" : boundPhys);
         sig.append(" targetInactive=");
         sig.push_back(targetInactive ? '1' : '0');
         sig.append(" topoVis=");
@@ -17754,11 +18033,40 @@ void AppState::LogAudioTopologyBindingDiagnostics(
         sig.push_back('"');
     }
 
-    if (sig == m_lastAudioTopoDiagSig)
+    if (!sortedTargets.empty())
+    {
+        if (!sig.empty()) sig.append(" || ");
+        sig.append("targets=[");
+        for (size_t ti = 0u; ti < sortedTargets.size(); ++ti)
+        {
+            auto const& tgt = *sortedTargets[ti];
+            std::string const tgtCid = AudioMixer::NormalizeContainerIdUtf8(tgt.containerId);
+            std::string const tgtTr = AudioMixer::NormalizeAudioTransportFamily(tgt.transportFamily);
+            if (ti > 0u) sig.append(" ; ");
+            sig.append("displayKey=");
+            sig.append(tgt.physicalDisplayKey.empty() ? tgt.displayId : tgt.physicalDisplayKey);
+            sig.append(" active=");
+            sig.push_back(tgt.isInactive ? '0' : '1');
+            sig.append(" targetCid=");
+            sig.append(tgtCid.empty() ? "-" : tgtCid);
+            sig.append(" targetTr=");
+            sig.append(tgtTr.empty() ? "-" : tgtTr);
+            sig.append(" adapterLuid=");
+            sig.append(AudioMixer::FormatPackedLuidDiag(tgt.adapterLuid));
+            sig.append(" vidpnTargetId=");
+            sig.append(tgt.hasVidpnTargetId ? std::to_string(tgt.vidpnTargetId) : "-");
+            sig.append(" connectorInstance=");
+            sig.append(std::to_string(tgt.connectorInstance));
+            sig.append(" edidIds=");
+            sig.append(AudioMixer::FormatEdidIdsDiag(tgt.edidManufacturerId, tgt.edidProductCodeId));
+        }
+        sig.push_back(']');
+    }
+
+    if (!m_audioTopoDiagDeduper.ShouldEmitAndRecord(sig))
     {
         return;
     }
-    m_lastAudioTopoDiagSig = sig;
     MiDisplay::AppLogger::Shared().Info(
         "[AudioTopoBind] " + (sig.empty() ? std::string("<none>") : sig),
         MiDisplay::LogCategory::App);
@@ -17777,10 +18085,11 @@ void AppState::ReconcilePhysicalTopologyAudio()
         return;
     }
 
-    auto const catalog = BuildCombinedAudioCatalog();
+    std::vector<AudioMixer::OnlineDisplaySpeakerTarget> onlineTargets;
+    auto const catalog = BuildCombinedAudioCatalog(&onlineTargets);
     auto const resolved = BuildResolvedPhysicalTopology();
     auto const proj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(catalog, resolved);
-    LogAudioTopologyBindingDiagnostics(catalog, resolved, proj);
+    LogAudioTopologyBindingDiagnostics(catalog, onlineTargets, resolved, proj);
     uint64_t const nowMs = MonotonicNowMs();
 
     // 记录端点键 -> 最近 globalId 映射，供切源瞬间原对端端点已下线时仍可捕获其切换前路由与焦点
@@ -19279,10 +19588,11 @@ void AppState::SendAudioCatalogSyncToPeer(bool force)
     AudioMixer::AudioCatalogSyncPacket cat = m_localAudioCatalog;
     cat.hostId = LocalAudioHostId();
     // 将投影后的显示器扬声器一并同步给对端
-    auto const combined = BuildCombinedAudioCatalog();
+    std::vector<AudioMixer::OnlineDisplaySpeakerTarget> syncTargets;
+    auto const combined = BuildCombinedAudioCatalog(&syncTargets);
     auto const resolvedTopo = BuildResolvedPhysicalTopology();
     auto const topoProj = AudioMixer::ResolvePhysicalTopologyAudioVisibility(combined, resolvedTopo);
-    LogAudioTopologyBindingDiagnostics(combined, resolvedTopo, topoProj);
+    LogAudioTopologyBindingDiagnostics(combined, syncTargets, resolvedTopo, topoProj);
     cat.outputs.clear();
     for (auto const& d : combined)
     {
