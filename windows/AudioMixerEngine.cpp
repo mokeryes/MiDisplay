@@ -1886,7 +1886,11 @@ namespace AudioMixer
         void DetachAllEndpointVolumeCallbacksWin32();
         void PerformCrashRecoveryMuteRestoreWin32();
         void PerformCrashRecoveryDefaultRenderRestoreWin32();
-        bool EnterLevel3VirtualBusWin32(std::string const& virtualBusUid, std::string const& physicalDefaultUid);
+        void ReleasePhysicalDefaultSilenceForLevel3Win32(int effectiveDefaultHwVol);
+        bool EnterLevel3VirtualBusWin32(
+            std::string const& virtualBusUid,
+            std::string const& physicalDefaultUid,
+            int effectiveDefaultHwVol);
         void ExitLevel3VirtualBusWin32();
         void ProbeBluetoothA2dpRecoveryWin32(uint64_t nowMs);
         void PersistSessionMuteRecoveryWin32();
@@ -2029,12 +2033,15 @@ namespace AudioMixer
                 return false;
             }
             const MdAudioRenderContext* renderCtx = nullptr;
+            uint32_t const effectiveInitHwLatencyUs = (initialHwLatencyUs > 0u)
+                ? initialHwLatencyUs
+                : kWindowsDefaultPostBufferHwLatencyUs;
             MdStatus const st = rustBridge.RegisterLocalEndpoint(
                 rustSlot,
                 false,
                 kDefaultSampleRateHz,
                 2u,
-                initialHwLatencyUs,
+                effectiveInitHwLatencyUs,
                 globalId,
                 nullptr,
                 &renderCtx);
@@ -2046,7 +2053,7 @@ namespace AudioMixer
                 {
                     slot.rustRenderCtx.ctx = renderCtx;
                     slot.rustRenderCtx.endpointSlot = rustSlot;
-                    slot.rustRenderCtx.hwLatencyUs.store(initialHwLatencyUs, std::memory_order_relaxed);
+                    slot.rustRenderCtx.hwLatencyUs.store(effectiveInitHwLatencyUs, std::memory_order_relaxed);
                     slot.rustRenderReady.store(true, std::memory_order_release);
                 }
                 return true;
@@ -2940,9 +2947,88 @@ namespace AudioMixer
         (void)Config::ClearAudioDefaultRenderRecoveryUid();
     }
 
+    void AudioMixerEngine::Impl::ReleasePhysicalDefaultSilenceForLevel3Win32(int effectiveDefaultHwVol)
+    {
+        int const clampedVol = std::clamp(effectiveDefaultHwVol, 0, 100);
+        if (level1MuteEngaged)
+        {
+            std::wstring const targetW = level1MutedEndpointW;
+            level1MuteEngaged = false;
+            level1MutedEndpointW.clear();
+            (void)Config::ClearAudioMuteRecovery();
+
+            if (!targetW.empty())
+            {
+                std::string const uidUtf8 = WideToUtf8(targetW);
+                ScopedComInit com;
+                if (com.Ok())
+                {
+                    ComPtr<IMMDeviceEnumerator> enumerator;
+                    if (SUCCEEDED(::CoCreateInstance(
+                            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
+                        && enumerator)
+                    {
+                        ComPtr<IMMDevice> dev;
+                        if (SUCCEEDED(enumerator->GetDevice(targetW.c_str(), dev.Put())) && dev)
+                        {
+                            ComPtr<IAudioEndpointVolume> epVol;
+                            if (SUCCEEDED(dev->Activate(
+                                    __uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                    reinterpret_cast<void**>(epVol.Put())))
+                                && epVol)
+                            {
+                                {
+                                    std::lock_guard<std::mutex> lock(echoGuardMutex);
+                                    echoGuard.RecordWrite(
+                                        uidUtf8,
+                                        clampedVol,
+                                        false,
+                                        SteadyNowMs(),
+                                        SelfWriteEchoGuard::kDefaultWindowMs,
+                                        SelfWriteEchoGuard::kDefaultTolerancePct,
+                                        true);
+                                }
+                                (void)epVol->SetMute(FALSE, nullptr);
+                                float const scalar = static_cast<float>(clampedVol) / 100.0f;
+                                (void)epVol->SetMasterVolumeLevelScalar(scalar, nullptr);
+                            }
+                        }
+                    }
+                }
+                routingCoordinator.SeedObservedHardwareState(uidUtf8, clampedVol, false);
+            }
+        }
+
+        if (level2DisplayMuteEngaged)
+        {
+            std::function<void(std::string const&, std::string const&, bool)> cb;
+            std::string dispGlobalId;
+            std::string dispKey;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                cb = callbacks.onDisplayHardwareMuteRequested;
+            }
+            dispGlobalId = std::move(level2DisplayGlobalId);
+            dispKey = std::move(level2LinkedDisplayKey);
+            level2DisplayMuteEngaged = false;
+            level2DisplayGlobalId.clear();
+            level2LinkedDisplayKey.clear();
+            if (cb)
+            {
+                cb(dispGlobalId, dispKey, false);
+            }
+        }
+
+        loopbackProbe.Reset();
+        level1WantLoopbackProbe = false;
+        RestoreSuppressedDefaultSessionsWin32(true);
+    }
+
     bool AudioMixerEngine::Impl::EnterLevel3VirtualBusWin32(
         std::string const& virtualBusUid,
-        std::string const& physicalDefaultUid)
+        std::string const& physicalDefaultUid,
+        int effectiveDefaultHwVol)
     {
         if (virtualBusUid.empty() || physicalDefaultUid.empty() || virtualBusUid == physicalDefaultUid)
         {
@@ -2952,6 +3038,10 @@ namespace AudioMixer
             && level3ActiveVirtualDefaultUid == virtualBusUid
             && savedUserDefaultRenderUid == physicalDefaultUid)
         {
+            if (level1MuteEngaged || level2DisplayMuteEngaged)
+            {
+                ReleasePhysicalDefaultSilenceForLevel3Win32(effectiveDefaultHwVol);
+            }
             return true;
         }
         if (level3BusEngaged.load(std::memory_order_acquire))
@@ -3026,6 +3116,9 @@ namespace AudioMixer
             return false;
         }
 
+        // 5. 系统默认流已切往 virtBus，此时解除原物理默认端点 Level-1/Level-2 静音实现零漏音无缝切入
+        ReleasePhysicalDefaultSilenceForLevel3Win32(effectiveDefaultHwVol);
+
         level3BusEngaged.store(true, std::memory_order_release);
         needsVirtualSinkHint.store(false, std::memory_order_release);
         silenceLevel.store(static_cast<int>(LocalSilenceLevel::Level3VirtualSinkParked), std::memory_order_release);
@@ -3079,10 +3172,63 @@ namespace AudioMixer
             level3ActiveVirtualDefaultUid.clear();
             savedUserDefaultRenderUid.clear();
         }
-        if (silenceLevel.load(std::memory_order_acquire) == static_cast<int>(LocalSilenceLevel::Level3VirtualSinkParked))
+
+        // 防御性收敛（RC-1A）：确保退出 Level-3 时不会残留 level1MuteEngaged 脏状态破坏后续 EvaluateThreeLevelSilenceWin32
+        if (level1MuteEngaged)
         {
-            silenceLevel.store(static_cast<int>(LocalSilenceLevel::None), std::memory_order_release);
+            std::wstring const targetW = level1MutedEndpointW;
+            level1MuteEngaged = false;
+            level1MutedEndpointW.clear();
+            (void)Config::ClearAudioMuteRecovery();
+            if (!targetW.empty())
+            {
+                std::string const uidUtf8 = WideToUtf8(targetW);
+                ScopedComInit com;
+                if (com.Ok())
+                {
+                    ComPtr<IMMDeviceEnumerator> enumerator;
+                    if (SUCCEEDED(::CoCreateInstance(
+                            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.Put())))
+                        && enumerator)
+                    {
+                        ComPtr<IMMDevice> dev;
+                        if (SUCCEEDED(enumerator->GetDevice(targetW.c_str(), dev.Put())) && dev)
+                        {
+                            ComPtr<IAudioEndpointVolume> epVol;
+                            if (SUCCEEDED(dev->Activate(
+                                    __uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                    reinterpret_cast<void**>(epVol.Put())))
+                                && epVol)
+                            {
+                                float scalar = 0.5f;
+                                (void)epVol->GetMasterVolumeLevelScalar(&scalar);
+                                int const curVol = std::clamp(
+                                    static_cast<int>(std::lround(static_cast<double>(scalar) * 100.0)),
+                                    0,
+                                    100);
+                                {
+                                    std::lock_guard<std::mutex> lock(echoGuardMutex);
+                                    echoGuard.RecordWrite(
+                                        uidUtf8,
+                                        curVol,
+                                        false,
+                                        SteadyNowMs(),
+                                        SelfWriteEchoGuard::kDefaultWindowMs,
+                                        SelfWriteEchoGuard::kDefaultTolerancePct,
+                                        true);
+                                }
+                                (void)epVol->SetMute(FALSE, nullptr);
+                            }
+                        }
+                    }
+                }
+                routingCoordinator.InvalidateEndpoint(uidUtf8);
+            }
         }
+        loopbackProbe.Reset();
+        level1WantLoopbackProbe = false;
+        silenceLevel.store(static_cast<int>(LocalSilenceLevel::None), std::memory_order_release);
     }
 
     void AudioMixerEngine::Impl::ProbeBluetoothA2dpRecoveryWin32(uint64_t nowMs)
@@ -5622,6 +5768,20 @@ namespace AudioMixer
             return;
         }
         loopbackCaptureRunning.store(true, std::memory_order_release);
+        {
+            // 对称于 ProcessLoopbackCaptureLoopWin32：部分 WASAPI 共享模式驱动在 Start() 前返回 0 或占位延迟，启动后重探刷新
+            WasapiLatencyProbeResult const postStartProbe = ProbeWasapiEndpointLatencyWin32(
+                audioClient.Get(),
+                capSampleRate,
+                loopbackBufferFrames);
+            if (postStartProbe.streamLatencyUs > 0u
+                || postStartProbe.postBufferHwLatencyUs != latencyProbe.postBufferHwLatencyUs)
+            {
+                latencyProbe = postStartProbe;
+                rustSysCaptureCtx.hwLatencyUs.store(latencyProbe.postBufferHwLatencyUs, std::memory_order_relaxed);
+                UpdateRustEndpointLatencyNonRt(kRustSysCaptureSlot, latencyProbe.postBufferHwLatencyUs);
+            }
+        }
         {
             uint64_t const startedNowMs = SteadyNowMs();
             uint64_t const elapsedMs = (startedNowMs >= startBeginMs) ? (startedNowMs - startBeginMs) : 0u;
@@ -8889,6 +9049,8 @@ namespace AudioMixer
 
     void AudioMixerEngine::Impl::DrainPendingHardwareVolumesWin32()
     {
+        std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex);
+
         auto pending = routingCoordinator.TakePendingHardwareWrites();
         if (pending.empty())
         {
@@ -8901,15 +9063,22 @@ namespace AudioMixer
             defUid = defaultRenderPlatformUid;
         }
 
+        bool const level3EngagedNow = level3BusEngaged.load(std::memory_order_acquire);
         for (auto const& [uid, req] : pending)
         {
             if (controlStop.load(std::memory_order_acquire) || !running.load(std::memory_order_acquire))
             {
                 break;
             }
-            // 一级本机静音由引擎独占权威管理，激活期间跳过默认端点的队列写请求
-            if (!defUid.empty() && uid == defUid && level1MuteEngaged)
+            // 一级本机静音由引擎独占权威管理，仅在非 Level-3 接管态激活期间跳过默认端点的队列写请求；
+            // 每次跳过必须同步失效脏写缓存，杜绝解除一级静音后同目标值被假阴性吞掉（RC-1A）
+            if (ShouldBlockHardwareVolumeWriteByLevel1Silence(
+                    level3EngagedNow,
+                    level1MuteEngaged,
+                    uid,
+                    defUid))
             {
+                routingCoordinator.InvalidateEndpoint(uid);
                 continue;
             }
             (void)SetEndpointHardwareVolumeWin32(uid, req.volume0To100, req.muted);
@@ -9255,10 +9424,52 @@ namespace AudioMixer
                 }
             }
         }
-        if (remoteSubscribesLocalSys && remoteOutputsPerSource[myHostId] == 0u && isHostAudible(myHostId))
+        if (remoteOutputsPerSource[myHostId] == 0u && isHostAudible(myHostId))
         {
-            ++outputsPerSource[myHostId];
-            ++remoteOutputsPerSource[myHostId];
+            bool hasUncatalogedRemotePlaybackSub = false;
+            for (auto const& [pid, sub] : subsCopy)
+            {
+                if (pid.empty() || pid == myHostId)
+                {
+                    continue;
+                }
+                if (peerShortIds.find(pid) == peerShortIds.end())
+                {
+                    continue;
+                }
+                bool peerKnown = false;
+                for (auto const& d : allCatalog)
+                {
+                    if (!d.isInput && d.hostId == pid)
+                    {
+                        peerKnown = true;
+                        break;
+                    }
+                }
+                if (!peerKnown)
+                {
+                    std::string const prefix = pid + "::";
+                    for (auto const& [gid, st] : stateCopy.outputRouteStamps)
+                    {
+                        (void)st;
+                        if (gid.size() > prefix.size() && gid.compare(0u, prefix.size(), prefix) == 0)
+                        {
+                            peerKnown = true;
+                            break;
+                        }
+                    }
+                }
+                if (StateReducer::ShouldCountUncatalogedRemotePlaybackSubscriber(sub, peerKnown))
+                {
+                    hasUncatalogedRemotePlaybackSub = true;
+                    break;
+                }
+            }
+            if (hasUncatalogedRemotePlaybackSub)
+            {
+                ++outputsPerSource[myHostId];
+                ++remoteOutputsPerSource[myHostId];
+            }
         }
 
         uint32_t maxOutputsPerSource = 0u;
@@ -9367,10 +9578,30 @@ namespace AudioMixer
         {
             vMicRenderUid = virtAlloc.virtualMicRenderUid;
         }
+        // SmartMonitorBleAdb / DdcHardwareVcp62 的物理音量由显示器功放承担，OS IAudioEndpointVolume 固定保持 100%，
+        // 避免 Level-1 静音恢复或 Level-3 切入时误将 OS 端点拉低叠加功放造成二次衰减。
+        bool const defUsesExternalDisplayAmp =
+            (defOutputGainMode == OutputGainControlMode::SmartMonitorBleAdb
+                || defOutputGainMode == OutputGainControlMode::DdcHardwareVcp62);
+        int const precomputedLevel3PhysDefVol = defUsesExternalDisplayAmp
+            ? 100
+            : ComputeWindowsDefaultHardwareTargetPercent(
+                localHostVol,
+                localHostMuted,
+                desiredDefaultOutVol,
+                false,
+                defOutputGainMode,
+                defaultOutputRoutedLocal,
+                defaultOutputHasActiveRemote,
+                true);
+
         bool level3ReadyNow = false;
         if (wantLevel3Bus && !virtAlloc.level3BusRenderUid.empty())
         {
-            level3ReadyNow = EnterLevel3VirtualBusWin32(virtAlloc.level3BusRenderUid, defRenderUid);
+            level3ReadyNow = EnterLevel3VirtualBusWin32(
+                virtAlloc.level3BusRenderUid,
+                defRenderUid,
+                precomputedLevel3PhysDefVol);
             level3VirtualBusUnavailableHint.store(!level3ReadyNow, std::memory_order_release);
         }
         else
@@ -9399,11 +9630,6 @@ namespace AudioMixer
             defaultPolicy.defaultSlotUsesLocalLoopback,
             std::memory_order_release);
 
-        // SmartMonitorBleAdb / DdcHardwareVcp62 的物理音量由显示器功放承担，OS IAudioEndpointVolume 固定保持 100%，
-        // 避免 Level-1 静音恢复时误将 OS 端点拉低叠加功放造成二次衰减。
-        bool const defUsesExternalDisplayAmp =
-            (defOutputGainMode == OutputGainControlMode::SmartMonitorBleAdb
-                || defOutputGainMode == OutputGainControlMode::DdcHardwareVcp62);
         int const effectiveDefaultHwVol = defUsesExternalDisplayAmp
             ? 100
             : ComputeWindowsDefaultHardwareTargetPercent(
@@ -9484,6 +9710,10 @@ namespace AudioMixer
             for (auto const& [pid, sub] : subsCopy)
             {
                 (void)pid;
+                if (sub.forAecOnly)
+                {
+                    continue;
+                }
                 if (sub.maxActiveHwLatencyUs > peerMaxHwUs)
                 {
                     peerMaxHwUs = sub.maxActiveHwLatencyUs;
@@ -11819,6 +12049,21 @@ namespace AudioMixer
         return m_impl
             ? static_cast<AudioEngineBackend>(m_impl->audioEngineBackend.load(std::memory_order_acquire))
             : AudioEngineBackend::RustSyncV3;
+    }
+
+    bool AudioMixerEngine::ReadRustSnapshotPod(MdCoreSnapshotPod& outPod) const noexcept
+    {
+        outPod = MdCoreSnapshotPod{};
+        if (!m_impl)
+        {
+            return false;
+        }
+        std::lock_guard<std::mutex> bridgeLock(m_impl->rustBridgeMutex);
+        if (!m_impl->IsRustBackendActive() || !m_impl->rustBridge.IsValid())
+        {
+            return false;
+        }
+        return m_impl->rustBridge.ReadSnapshotPod(&outPod) == MD_OK;
     }
 
     bool AudioMixerEngine::SetEndpointUserAcousticOffsetMs(std::string const& endpointId, double offsetMs)

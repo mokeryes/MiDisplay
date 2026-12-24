@@ -13,6 +13,18 @@
 #include "AudioMixerProtocol.h"
 #include "AudioOutputMonitor.h"
 
+#if defined(__has_include)
+#if __has_include("midisplay_core.h")
+#include "midisplay_core.h"
+#elif __has_include("../core-rs/include/midisplay_core.h")
+#include "../core-rs/include/midisplay_core.h"
+#else
+#include "midisplay_core.h"
+#endif
+#else
+#include "midisplay_core.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1426,6 +1438,7 @@ namespace AudioMixer
         // Phase 1 Rust Core (M7 零回声同步音频) 后端切换、声学偏移与 Log-Chirp 标定接口
         void SetAudioEngineBackend(AudioEngineBackend backend);
         AudioEngineBackend GetAudioEngineBackend() const noexcept;
+        bool ReadRustSnapshotPod(MdCoreSnapshotPod& outPod) const noexcept;
         bool SetEndpointUserAcousticOffsetMs(std::string const& endpointId, double offsetMs);
         bool StartAcousticChirpCalibration(std::string const& endpointId);
         int PollAcousticChirpCalibration(double& outDelayMs, float& outSnrDb);
