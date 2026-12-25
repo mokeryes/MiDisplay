@@ -254,12 +254,37 @@ fn place(anchor: Bounds<Pixels>, viewport: Size<Pixels>, scale: f32, rows: usize
     }
 }
 
+impl ScreenRow {
+    // Normalize only the pop-up projection, shared by the workbench and display
+    // manager. The tray has its own controls and keeps the original route DTOs.
+    pub(super) fn picker_routes(&self) -> Option<Rc<[V27Route]>> {
+        let V27Routes::Switch(routes) = &self.card.routes else {
+            return None;
+        };
+        if self.card.asleep
+            || routes.is_empty()
+            || (routes.len() == 1 && routes[0].action.is_none() && !self.pending)
+        {
+            return None;
+        }
+        let mut items: Rc<[V27Route]> = routes.as_slice().into();
+        // A merged display can have two provisional active reports. Until
+        // the user resolves the conflict, neither is an authoritative check.
+        if self.needs_choice {
+            for item in Rc::make_mut(&mut items) {
+                item.active = false;
+            }
+        }
+        Some(items)
+    }
+}
+
 impl Kit {
-    pub(super) fn source_trigger(&self, r: &ScreenRow, routes: &[V27Route]) -> Button {
+    pub(super) fn source_trigger(&self, r: &ScreenRow, items: Rc<[V27Route]>) -> Button {
         let picker = &self.gestures.sources;
         let id = format!("desk-trigger-{}", r.card.id);
-        let expanded = !r.pending && picker.reconcile(&id, routes);
-        let active = routes.iter().find(|item| item.active);
+        let expanded = !r.pending && picker.reconcile(&id, &items);
+        let active = items.iter().find(|item| item.active);
         let (host, port) = if r.pending {
             ("正在切换…", "")
         } else if let Some(item) = active {
@@ -299,7 +324,6 @@ impl Kit {
         if r.pending {
             return button;
         }
-        let items: Rc<[V27Route]> = routes.into();
         let (mouse, keys) = (picker.clone(), picker.clone());
         let (key_id, key_items) = (id.clone(), items.clone());
         button

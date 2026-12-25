@@ -275,15 +275,15 @@ fn provisional_sources_require_confirmation_and_retain_their_port_actions() {
         "needsActiveChoice":true,
         "ports":[port(71,"HDMI 1",0,true),port(72,"DP",1,true)]
     }]));
-    let rows = collect_rows(&l);
-    let V27Routes::Switch(items) = &rows[0].card.routes else {
-        panic!("expected inputs")
-    };
-    assert!(items.iter().all(|item| !item.active));
-    for (item, id) in items.iter().zip([71, 72]) {
-        assert_eq!(
-            item.action,
-            Some(Device(Op::Setting(id, "layout.topo.activate", 1)))
-        );
+    for rows in [collect_rows(&l), super::manager::managed_rows(&l)] {
+        let items = rows[0].picker_routes().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| !item.active));
+        for (item, id) in items.iter().zip([71, 72]) {
+            assert_eq!(
+                item.action,
+                Some(Device(Op::Setting(id, "layout.topo.activate", 1)))
+            );
+        }
     }
 }

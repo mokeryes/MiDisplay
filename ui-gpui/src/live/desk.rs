@@ -111,6 +111,7 @@ struct ScreenRow {
     local: Option<u32>,
     selected: bool,
     pending: bool,
+    needs_choice: bool,
     number: usize,
     host: String,
     port: String,
@@ -170,6 +171,7 @@ impl ScreenRow {
             local: local.map(|s| s.key),
             selected: l.selected_topo == mon.id,
             pending,
+            needs_choice: mon.needs_active_choice,
             number: 0,
             host: host.to_owned(),
             port: port.to_owned(),
@@ -204,6 +206,7 @@ impl ScreenRow {
             local: Some(s.key),
             selected: l.selected_topo == 0 && l.selected == s.key,
             pending: l.pending_for(s.key, "input").is_some(),
+            needs_choice: false,
             number: 0,
             host: host.to_owned(),
             port: port.to_owned(),
@@ -241,21 +244,7 @@ fn collect_rows(l: &State) -> Vec<ScreenRow> {
     let mut rows = all_rows(l, true, true);
     if let Some(topo) = l.topo() {
         let local = overview_local_monitors(topo);
-        rows.retain_mut(|r| {
-            let Some(mon) = local.iter().find(|m| m.id == r.key) else {
-                return false;
-            };
-            // After merging two live reports the host needs an explicit choice.
-            // Neither provisional active flag is an authoritative checkmark.
-            if mon.needs_active_choice
-                && let V27Routes::Switch(routes) = &mut r.card.routes
-            {
-                for route in routes {
-                    route.active = false;
-                }
-            }
-            true
-        });
+        rows.retain(|r| local.iter().any(|m| m.id == r.key));
     }
     rows
 }
@@ -710,13 +699,8 @@ impl Kit {
         if r.card.asleep {
             return cell.child(txt(r.host.clone(), 12.).text_center().text_color(self.sub));
         }
-        if let V27Routes::Switch(routes) = &r.card.routes
-            && !routes.is_empty()
-        {
-            let fixed = routes.len() == 1 && routes[0].action.is_none();
-            if !fixed || r.pending {
-                return cell.child(self.source_trigger(r, routes));
-            }
+        if let Some(routes) = r.picker_routes() {
+            return cell.child(self.source_trigger(r, routes));
         }
         let label = if r.port.is_empty() {
             r.host.clone()
