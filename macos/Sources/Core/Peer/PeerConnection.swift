@@ -402,8 +402,8 @@ enum PeerSocketHelpers {
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(50, timeoutMs)) * 1_000_000
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
-            let frames = try decoder.append(Data())
-            if let first = frames.first {
+            // server_hello 后可能紧跟二进制心跳，留给会话的流解码器。
+            if let first = try decoder.append(Data(), maxFrames: 1).first {
                 return first
             }
             let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -420,8 +420,7 @@ enum PeerSocketHelpers {
             }
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
             if n > 0 {
-                let decoded = try decoder.append(Data(chunk[0..<n]))
-                if let first = decoded.first {
+                if let first = try decoder.append(Data(chunk[0..<n]), maxFrames: 1).first {
                     return first
                 }
             } else if n == 0 {
