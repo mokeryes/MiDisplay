@@ -285,13 +285,13 @@ struct PeerHandshakeFrameDecoder {
 
     var bufferedByteCount: Int { buffer.count }
 
-    /// 追加接收字节并返回完整解码出的握手 JSON 负载数组；余留字节保留用于下次粘包重组。
-    mutating func append(_ chunk: Data) throws -> [Data] {
+    /// 解码至多 maxFrames 个握手帧，保留其余原始字节，供后续协议解码。
+    mutating func append(_ chunk: Data, maxFrames: Int = .max) throws -> [Data] {
         if !chunk.isEmpty {
             buffer.append(chunk)
         }
         var frames: [Data] = []
-        while buffer.count >= PeerHandshakeFraming.headerSize {
+        while frames.count < maxFrames, buffer.count >= PeerHandshakeFraming.headerSize {
             let magic = buffer.prefix(4)
             guard magic == PeerWireConstants.handshakeMagic else {
                 buffer.removeAll(keepingCapacity: false)
