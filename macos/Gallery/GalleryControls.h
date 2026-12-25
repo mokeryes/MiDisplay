@@ -40,6 +40,11 @@ inline void updateControl(const std::shared_ptr<uiui::View>& view, int kind, ipr
     std::shared_ptr<uiui::LiquidLensView> lens;
     if (toggle) {
         const auto button = std::static_pointer_cast<uiui::Switch>(view);
+        // Off-state tertiaryLabel is translucent. Back only the well
+        // with the Gallery card so its refracted and exposed parts agree.
+        button->layer()->setCornerRadius(14.);
+        button->layer()->setCornerCurve(ipr::CornerCurve::Continuous);
+        button->setBackgroundColor(dark ? uiui::Color{.152f,.166f,.181f} : uiui::Color::white());
         if (button->onTintColor() != accent) button->setOnTintColor(accent);
         button->setOn(value >= .5, animated);
         lens = button->liquidLensView();
