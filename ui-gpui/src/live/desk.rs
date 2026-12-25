@@ -336,7 +336,26 @@ impl Scene {
     }
 }
 
-fn dots(width: f32, height: f32, tint: Rgba) -> Svg {
+// A single texture spans the complete calibrated desktop including empty space.
+// Workbench and spatial arrangement clip that texture inside each physical bezel.
+pub(super) fn panorama(dx: f32, dy: f32, width: f32, height: f32) -> Img {
+    art(11)
+        .absolute()
+        .left(ui(-dx))
+        .top(ui(-dy))
+        .w(ui(width))
+        .h(ui(height))
+        .object_fit(ObjectFit::Fill)
+}
+
+fn wallpaper_alpha(brightness: &V27Brightness) -> f32 {
+    match brightness {
+        V27Brightness::Available { value, .. } => (0.65 + *value as f32 * 0.0045).min(1.),
+        V27Brightness::Hidden | V27Brightness::Unavailable => 1.,
+    }
+}
+
+pub(super) fn dots(width: f32, height: f32, tint: Rgba) -> Svg {
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><defs><pattern id="d" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="0.85" fill="white"/></pattern></defs><rect width="100%" height="100%" fill="url(#d)"/></svg>"##
     );
@@ -367,6 +386,42 @@ impl Kit {
         } else {
             act(id, action)
         }
+    }
+
+    fn desk_secondary(&self, id: &str, action: Action) -> Button {
+        if self.liquid() {
+            self.quiet_plate(id, act_plain(id, action), 12.)
+        } else {
+            self.desk_link(id, action)
+        }
+    }
+
+    pub(super) fn screen_badge(&self, title: &str, detail: &str, w: f32, h: f32) -> Div {
+        let tight = w < 95. || h < 66.;
+        col()
+            .relative()
+            .items_center()
+            .max_w(ui((w - 12.).max(40.)))
+            .text_color(rgb(0xffffff))
+            .bg(self.surface(Finish::Badge))
+            .rounded(ui(if w < 130. || h < 86. { 11. } else { 15. }))
+            .px(ui(if tight { 5. } else { 13. }))
+            .py(ui(if tight { 3. } else { 6. }))
+            .when(!self.m.soft && !self.liquid(), |d| {
+                d.shadow(vec![shade(1., 3., 0x10181822)])
+            })
+            .child(
+                bold(title.to_owned(), if tight { 11. } else { 14. })
+                    .max_w_full()
+                    .truncate(),
+            )
+            .when(!detail.is_empty() && h >= 52., |d| {
+                d.child(
+                    txt(detail.to_owned(), if tight { 10. } else { 11.5 })
+                        .max_w_full()
+                        .truncate(),
+                )
+            })
     }
 
     fn desk_header(&self, l: &State, count: usize, width: f32) -> Div {
@@ -514,42 +569,14 @@ impl Kit {
                 .bg(rgb(0x122421))
                 .when(!r.card.asleep, |d| {
                     d.child(
-                        art(11)
-                            .absolute()
-                            .left(ui(-dx - trim))
-                            .top(ui(-dy - trim))
-                            .w(ui(image.w as f32))
-                            .h(ui(image.h as f32))
-                            .object_fit(ObjectFit::Fill),
+                        panorama(dx + trim, dy + trim, image.w as f32, image.h as f32)
+                            .when(self.liquid(), |image| {
+                                image.opacity(wallpaper_alpha(&r.card.brightness))
+                            }),
                     )
                 });
             if w >= 62. && h >= 38. {
-                let show_port = !r.port.is_empty() && h >= 52.;
-                let tight = w < 95. || h < 66.;
-                surface = surface.child(
-                    col()
-                        .relative()
-                        .items_center()
-                        .max_w(ui((w - 12.).max(40.)))
-                        .text_color(rgb(0xffffff))
-                        .bg(self.surface(Finish::Badge))
-                        .rounded(ui(if compact { 11. } else { 15. }))
-                        .px(ui(if tight { 5. } else { 13. }))
-                        .py(ui(if tight { 3. } else { 6. }))
-                        .when(!self.m.soft, |d| d.shadow(vec![shade(1., 3., 0x10181822)]))
-                        .child(
-                            bold(r.host.clone(), if tight { 11. } else { 14. })
-                                .max_w_full()
-                                .truncate(),
-                        )
-                        .when(show_port, |d| {
-                            d.child(
-                                txt(r.port.clone(), if tight { 10. } else { 11.5 })
-                                    .max_w_full()
-                                    .truncate(),
-                            )
-                        }),
-                );
+                surface = surface.child(self.screen_badge(&r.host, &r.port, w, h));
             }
             if w >= 30. && h >= 30. && (h >= 74. || w >= 126. || w < 62.) {
                 let size = if compact { 16. } else { 20. };
@@ -776,33 +803,37 @@ impl Kit {
     }
 
     fn desk_name(&self, r: &ScreenRow, width: f32) -> Div {
-        let mut name = self
-            .keycap(&format!("desk-name-{}", r.card.id), r.select)
-            .on_click(|_, _, _| dispatch(Page(1)))
-            .justify_start()
-            .flex_1()
-            .min_w_0()
-            .h(ui(50.))
-            .px(ui(8.))
-            .rounded(ui(13.))
-            .bg(self.surface(Finish::Control))
-            .child(
-                col()
-                    .gap(ui(1.))
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        row()
-                            .gap(ui(3.))
-                            .child(bold(r.card.name.clone(), 13.5).min_w_0().truncate())
-                            .child(icon("right", 13.).text_color(self.sub)),
-                    )
-                    .child(
-                        txt(r.specs(), if width < 260. { 10.5 } else { 11.5 })
-                            .text_color(self.sub)
-                            .truncate(),
-                    ),
-            );
+        let name_id = format!("desk-name-{}", r.card.id);
+        let mut name = if self.liquid() {
+            self.quiet_plate(&name_id, act_plain(&name_id, r.select), 13.)
+        } else {
+            self.keycap(&name_id, r.select)
+                .bg(self.surface(Finish::Control))
+        }
+        .on_click(|_, _, _| dispatch(Page(1)))
+        .justify_start()
+        .flex_1()
+        .min_w_0()
+        .h(ui(50.))
+        .px(ui(8.))
+        .rounded(ui(13.))
+        .child(
+            col()
+                .gap(ui(1.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    row()
+                        .gap(ui(3.))
+                        .child(bold(r.card.name.clone(), 13.5).min_w_0().truncate())
+                        .child(icon("right", 13.).text_color(self.sub)),
+                )
+                .child(
+                    txt(r.specs(), if width < 260. { 10.5 } else { 11.5 })
+                        .text_color(self.sub)
+                        .truncate(),
+                ),
+        );
         if let Some(key) = r.local {
             name = name.on_mouse_down(MouseButton::Right, move |_, _, _| {
                 dispatch(Device(Op::Options(key, None)))
@@ -920,7 +951,7 @@ impl Kit {
             .px(ui(16.))
             .child(icon("mouse", 19.).text_color(self.sub))
             .child(
-                self.desk_link("desk-keyboard-page", Page(destination))
+                self.desk_secondary("desk-keyboard-page", Page(destination))
                     .min_w_0()
                     .justify_start()
                     .flex_1()
@@ -992,7 +1023,7 @@ impl Kit {
             .flex_none()
             .items_start()
             .child(
-                self.desk_link("desk-audio-page", Page(7))
+                self.desk_secondary("desk-audio-page", Page(7))
                     .gap(ui(3.))
                     .h(ui(24.))
                     .rounded_full()
@@ -1009,11 +1040,21 @@ impl Kit {
                     .pl(ui(7.))
                     .child(txt(title.to_owned(), 11.5).text_color(self.sub).truncate())
             } else {
+                let action = Device(Op::DeskOutputs(!show));
+                let picker = if self.liquid() && !show {
+                    self.quiet_plate(
+                        "desk-output-picker",
+                        act_plain("desk-output-picker", action),
+                        12.5,
+                    )
+                } else {
+                    self.desk_choice("desk-output-picker", action, show)
+                        .bg(self.surface(Finish::Control))
+                };
                 row().max_w_full().child(
-                    self.desk_choice("desk-output-picker", Device(Op::DeskOutputs(!show)), show)
+                    picker
                         .max_w_full()
                         .rounded_full()
-                        .bg(self.surface(Finish::Control))
                         .gap(ui(4.))
                         .px(ui(8.))
                         .h(ui(25.))

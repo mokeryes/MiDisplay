@@ -72,7 +72,14 @@ impl Kit {
                         .overflow_hidden()
                         .bg(rgb(0x142523))
                         .when(!r.card.asleep, |d| {
-                            d.child(art(11).size_full().object_fit(ObjectFit::Cover))
+                            d.child(
+                                art(11)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .when(self.liquid(), |image| {
+                                        image.opacity(wallpaper_alpha(&r.card.brightness))
+                                    }),
+                            )
                         }),
                 )
                 .child(
@@ -110,36 +117,52 @@ impl Kit {
             .py(ui(3.))
             .overflow_x_scroll()
             .children(rows.iter().map(|r| {
-                let mut b = self
-                    .desk_choice(&format!("mg-select-{}", r.card.id), r.select, r.selected)
-                    .flex_col()
-                    .flex_1()
-                    .min_w(ui(148.))
-                    .h(ui(122.))
-                    .gap(ui(2.))
-                    .px(ui(9.))
-                    .rounded(ui(16.))
-                    .border(ui(if r.selected { 1.5 } else { 1. }))
-                    .border_color(if r.selected { self.jade } else { self.line })
-                    .bg(self.surface(if r.selected {
-                        Finish::Highlight
-                    } else {
-                        Finish::Control
-                    }))
-                    .when(!self.m.soft, |d| d.shadow(vec![shade(1., 4., 0x142c210d)]))
-                    .child(self.manager_thumbnail(r))
-                    .child(
-                        bold(r.card.name.clone(), 13.)
-                            .max_w_full()
-                            .truncate()
-                            .text_color(if r.selected { self.accent } else { self.ink }),
-                    )
-                    .child(
-                        txt(r.host.clone(), 11.5)
-                            .max_w_full()
-                            .truncate()
-                            .text_color(self.sub),
-                    );
+                let id = format!("mg-select-{}", r.card.id);
+                let mut b = if self.liquid() && !r.selected {
+                    self.quiet_plate(&id, act_plain(&id, r.select), 16.)
+                } else {
+                    self.desk_choice(&id, r.select, r.selected)
+                        .bg(self.surface(if r.selected {
+                            Finish::Highlight
+                        } else {
+                            Finish::Control
+                        }))
+                }
+                .flex_col()
+                .flex_1()
+                .min_w(ui(148.))
+                .h(ui(if self.liquid() { 129. } else { 122. }))
+                .gap(ui(2.))
+                .px(ui(9.))
+                .rounded(ui(16.))
+                .border(ui(if r.selected { 1.5 } else { 1. }))
+                .border_color(if r.selected { self.jade } else { self.line })
+                .when(!self.m.soft && !self.liquid(), |d| {
+                    d.shadow(vec![shade(1., 4., 0x142c210d)])
+                })
+                .child(self.manager_thumbnail(r))
+                .child(
+                    bold(r.card.name.clone(), 13.)
+                        .max_w_full()
+                        .when_else(
+                            self.liquid(),
+                            |d| {
+                                d.whitespace_normal()
+                                    .text_center()
+                                    .line_height(ui(16.))
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                            },
+                            |d| d.truncate(),
+                        )
+                        .text_color(if r.selected { self.accent } else { self.ink }),
+                )
+                .child(
+                    txt(r.host.clone(), 11.5)
+                        .max_w_full()
+                        .truncate()
+                        .text_color(self.sub),
+                );
                 if let Some(key) = r.local {
                     b = b.on_mouse_down(MouseButton::Right, move |_, _, _| {
                         dispatch(Device(Op::Options(key, None)))

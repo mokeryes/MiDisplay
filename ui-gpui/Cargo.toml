@@ -24,6 +24,10 @@ png = "0.18"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = {version="0.3.2",default-features=false,features=["std","NSWorkspace","NSAccessibility"]}
 
+objc2-core-foundation = { version="=0.3.2", default-features=false }
+objc2-core-video = { version="=0.3.2", default-features=false, features=["CVBuffer","CVImageBuffer","CVPixelBuffer"] }
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="=0.61.2", features=["Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_UI_Accessibility","Win32_System_Registry"]}
 

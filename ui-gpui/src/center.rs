@@ -1,6 +1,7 @@
 pub(crate) mod collaboration;
 mod navigation;
 pub(crate) mod preferences;
+mod wallpaper;
 use super::{
     kit::*,
     model::{Action::*, *},
@@ -40,11 +41,19 @@ impl Kit {
             .child(bold(n.to_string(), 12.).text_color(self.sub))
     }
     fn jump(&self, i: usize, n: &str) -> Button {
-        act(n, Page(i))
-            .gap(ui(5.))
-            .text_color(self.sub)
-            .child(bold(n.to_owned(), 12.))
-            .child(self.icon("right", 14.).text_color(self.sub))
+        if self.liquid() {
+            self.quiet_plate(n, act_plain(n, Page(i)), 15.)
+                .h(ui(30.))
+                .px(ui(9.))
+                .rounded_full()
+                .flex_none()
+        } else {
+            act(n, Page(i))
+        }
+        .gap(ui(5.))
+        .text_color(self.sub)
+        .child(bold(n.to_owned(), 12.))
+        .child(self.icon("right", 14.).text_color(self.sub))
     }
     pub(super) fn pill(&self, n: &str, a: Action, ic: &str) -> Button {
         self.btn(n, a, ic, "", false)
@@ -69,6 +78,43 @@ impl Kit {
             .h(ui(h))
             .flex_none()
             .when(b, |d| d.border_t_1().border_color(self.line))
+    }
+    // Host names, paths, permission errors and transfer progress can wrap.
+    // Keep the older fixed rows for the other material / accessibility modes.
+    fn detail_row(&self, h: f32, border: bool) -> Div {
+        if !self.liquid() {
+            return self.item(h, border);
+        }
+        row()
+            .gap(ui(10.))
+            .min_h(ui(59.))
+            .py(ui(10.))
+            .flex_none()
+            .when(border, |d| d.border_t_1().border_color(self.line))
+    }
+    fn detail_line(&self, title: &str, subtitle: &str) -> Div {
+        if !self.liquid() {
+            return self.line(title, subtitle);
+        }
+        col()
+            .gap(ui(3.))
+            .flex_1()
+            .min_w_0()
+            .child(
+                bold(title.to_owned(), 14.)
+                    .whitespace_normal()
+                    .line_clamp(2)
+                    .text_ellipsis(),
+            )
+            .when(!subtitle.is_empty(), |d| {
+                d.child(
+                    txt(subtitle.to_owned(), 12.)
+                        .text_color(self.sub)
+                        .whitespace_normal()
+                        .line_clamp(3)
+                        .text_ellipsis(),
+                )
+            })
     }
     fn switch(&self, i: usize) -> Button {
         let on = self.m.on(i);
@@ -462,7 +508,7 @@ impl Kit {
     // The swatch follows the sample's palette, contrast and relief depth. When
     // the app is in soft mode a static tint illustrates the other theme without
     // requesting a glass pass from Metal or D3D11.
-    fn theme_swatch(&self, active_soft: bool) -> Div {
+    fn theme_swatch(&self, active_soft: bool, illustrated: bool) -> Div {
         let soft = self.m.soft;
         let static_glass = active_soft && !soft;
         let tile: Hsla = if static_glass {
@@ -525,15 +571,31 @@ impl Kit {
                     ),
             );
         row()
-            .h(ui(127.))
+            .h(ui(if illustrated { 158. } else { 127. }))
             .w_full()
             .relative()
             .justify_center()
-            .rounded(ui(14.))
+            .rounded(ui(if illustrated { 11. } else { 14. }))
             .overflow_hidden()
             .bg(self.bg)
+            .when(illustrated, |d| {
+                d.flex_col()
+                    .gap(ui(12.))
+                    .when(!soft, |d| d.child(self.backdrop(false)))
+                    .child(
+                        div()
+                            .w(ui(108.))
+                            .h(ui(61.))
+                            .rounded(ui(5.))
+                            .border(ui(3.))
+                            .border_color(rgb(0x1a2022))
+                            .overflow_hidden()
+                            .shadow(vec![shade(3., 8., 0x0a172533)])
+                            .child(art(11).size_full().object_fit(ObjectFit::Cover)),
+                    )
+            })
             .when(
-                !soft && !self.comfort.opaque && !self.comfort.contrast,
+                !illustrated && !soft && !self.comfort.opaque && !self.comfort.contrast,
                 |d| {
                     d.child(
                         art(11)
@@ -549,9 +611,9 @@ impl Kit {
                 row()
                     .gap(ui(12.))
                     .rounded_full()
-                    .w(ui(218.))
+                    .w(ui(if illustrated { 202. } else { 218. }))
                     .max_w_full()
-                    .h(ui(55.))
+                    .h(ui(if illustrated { 38. } else { 55. }))
                     .px(ui(16.))
                     .bg(tile)
                     .border_1()
@@ -586,7 +648,7 @@ impl Kit {
                     .flex_col()
                     .p(ui(10.))
                     .gap(ui(11.))
-                    .h(ui(185.))
+                    .h(ui(if self.liquid() { 216. } else { 185. }))
                     .min_w_0()
                     .rounded(ui(20.))
                     .bg(self.surface(if on {
@@ -596,7 +658,7 @@ impl Kit {
                     }))
                     .border_1()
                     .border_color(if on { self.jade } else { self.line })
-                    .child(sample.theme_swatch(m.soft))
+                    .child(sample.theme_swatch(m.soft, self.liquid()))
                     .child(
                         row()
                             .w_full()
@@ -906,12 +968,12 @@ impl Kit {
             let devices = self
                 .group("音频设备")
                 .children(a.hosts.iter().flatten().map(|h| {
-                    self.item(66., false)
+                    self.detail_row(66., false)
                         .child(
                             self.bubble(46.)
                                 .child(self.logo(usize::from(h.icon == "mac"), 27.)),
                         )
-                        .child(self.line(&h.name, &h.hint))
+                        .child(self.detail_line(&h.name, &h.hint))
                 }));
             let mut settings = self.group("音频设置");
             for (op, title, detail, on) in [
@@ -942,14 +1004,19 @@ impl Kit {
                     a.visible,
                 ),
             ] {
-                settings =
-                    settings.child(self.item(66., true).child(self.line(title, detail)).child(
-                        self.live_switch(op, on, Device(live::Op::Setting(0, op, u32::from(!on)))),
-                    ));
+                settings = settings.child(
+                    self.detail_row(66., true)
+                        .child(self.detail_line(title, detail))
+                        .child(self.live_switch(
+                            op,
+                            on,
+                            Device(live::Op::Setting(0, op, u32::from(!on))),
+                        )),
+                );
             }
             settings = settings.child(
-                self.item(66., true)
-                    .child(self.line(
+                self.detail_row(66., true)
+                    .child(self.detail_line(
                         "虚拟麦克风",
                         if a.bridge.is_empty() {
                             "未检测到环回设备"
@@ -977,8 +1044,8 @@ impl Kit {
             for o in &a.outputs {
                 let subtitle = output_subtitle(o.bits, &o.hint);
                 editor = editor.child(
-                    self.item(66., true)
-                        .child(self.line(&o.name, &subtitle))
+                    self.detail_row(66., true)
+                        .child(self.detail_line(&o.name, &subtitle))
                         .when(o.bits != 0, |r| {
                             r.child(self.btn(
                                 &format!("disconnect-{}", o.id),
@@ -992,117 +1059,116 @@ impl Kit {
             }
             let master_sub = master_subtitle(a.master.volume, a.master.muted);
             let master = self
-                .item(66., true)
-                .child(self.line(&a.master.name, &master_sub));
-            let sync_card =
-                a.sync.as_ref().map(|sync| {
-                    let mode_label = match sync.mode.as_str() {
-                        "bypass" => "直通",
-                        "solo" => "Solo 零延迟",
-                        "sync" => "Sync 跨端同步",
-                        other if other.is_empty() => "未知模式",
-                        other => other,
-                    };
-                    let backend_label = if sync.backend.is_empty() {
-                        "未知后端"
+                .detail_row(66., true)
+                .child(self.detail_line(&a.master.name, &master_sub));
+            let sync_card = a.sync.as_ref().map(|sync| {
+                let mode_label = match sync.mode.as_str() {
+                    "bypass" => "直通",
+                    "solo" => "Solo 零延迟",
+                    "sync" => "Sync 跨端同步",
+                    other if other.is_empty() => "未知模式",
+                    other => other,
+                };
+                let backend_label = if sync.backend.is_empty() {
+                    "未知后端"
+                } else {
+                    sync.backend.as_str()
+                };
+                let codec_label = match sync.codec.as_str() {
+                    "pcm16" => "PCM16 无损",
+                    "opus" => "Opus 5ms CELT",
+                    "idle" => "空闲",
+                    other if other.is_empty() => "空闲",
+                    other => other,
+                };
+                let clock_detail = if sync.clock_synced {
+                    let offset_ms = sync.clock_offset_us as f64 / 1000.0;
+                    let offset_text = if offset_ms.abs() < 0.05 {
+                        "±0.0 ms".to_owned()
                     } else {
-                        sync.backend.as_str()
+                        format!("{offset_ms:+.1} ms")
                     };
-                    let codec_label = match sync.codec.as_str() {
-                        "pcm16" => "PCM16 无损",
-                        "opus" => "Opus 5ms CELT",
-                        "idle" => "空闲",
-                        other if other.is_empty() => "空闲",
-                        other => other,
-                    };
-                    let clock_detail = if sync.clock_synced {
-                        let offset_ms = sync.clock_offset_us as f64 / 1000.0;
-                        let offset_text = if offset_ms.abs() < 0.05 {
-                            "±0.0 ms".to_owned()
-                        } else {
-                            format!("{offset_ms:+.1} ms")
-                        };
-                        let err_ms = (sync.sync_error_us as f64).abs() / 1000.0;
-                        format!("时钟已锁定 · 偏移 {offset_text} · 同步误差 ±{err_ms:.1} ms")
-                    } else {
-                        "未锁定".to_owned()
-                    };
-                    let calibrating = sync.calibration == "running";
-                    let cal_detail = match sync.calibration.as_str() {
-                        "" | "idle" => "未校准".to_owned(),
-                        "running" => "校准中…".to_owned(),
-                        "failed" => "校准失败".to_owned(),
-                        other => match other.strip_prefix("ok:") {
-                            Some(offset) => format!("已校准 {offset}"),
-                            None => other.to_owned(),
-                        },
-                    };
-                    let target_id = a
-                        .outputs
-                        .iter()
-                        .find(|o| o.active)
-                        .or_else(|| a.outputs.first())
-                        .map_or(0, |o| o.id);
-                    let cal_button = if calibrating {
-                        row()
-                            .h(ui(34.))
-                            .px(ui(12.))
-                            .rounded_full()
-                            .bg(self.pad)
-                            .opacity(0.56)
-                            .text_color(self.sub)
-                            .flex_none()
-                            .child(txt("校准中…", 12.).font_weight(FontWeight::MEDIUM))
-                            .into_any_element()
-                    } else {
-                        self.pill(
-                            "声学延迟校准",
-                            Device(live::Op::Setting(target_id, "audio.calibrate", 0)),
-                            "",
-                        )
+                    let err_ms = (sync.sync_error_us as f64).abs() / 1000.0;
+                    format!("时钟已锁定 · 偏移 {offset_text} · 同步误差 ±{err_ms:.1} ms")
+                } else {
+                    "未锁定".to_owned()
+                };
+                let calibrating = sync.calibration == "running";
+                let cal_detail = match sync.calibration.as_str() {
+                    "" | "idle" => "未校准".to_owned(),
+                    "running" => "校准中…".to_owned(),
+                    "failed" => "校准失败".to_owned(),
+                    other => match other.strip_prefix("ok:") {
+                        Some(offset) => format!("已校准 {offset}"),
+                        None => other.to_owned(),
+                    },
+                };
+                let target_id = a
+                    .outputs
+                    .iter()
+                    .find(|o| o.active)
+                    .or_else(|| a.outputs.first())
+                    .map_or(0, |o| o.id);
+                let cal_button = if calibrating {
+                    row()
+                        .h(ui(34.))
+                        .px(ui(12.))
+                        .rounded_full()
+                        .bg(self.pad)
+                        .opacity(0.56)
+                        .text_color(self.sub)
                         .flex_none()
+                        .child(txt("校准中…", 12.).font_weight(FontWeight::MEDIUM))
                         .into_any_element()
-                    };
-                    self.group("同步状态")
-                        .child(self.item(60., false).child(
-                            self.line("运行模式", &format!("{mode_label} · {backend_label}")),
-                        ))
-                        .child(
-                            self.item(60., true)
-                                .child(self.line("编码与加密", codec_label))
-                                .when(sync.secure, |r| {
-                                    r.child(
-                                        row()
-                                            .h(ui(22.))
-                                            .px(ui(8.))
-                                            .rounded_full()
-                                            .bg(self.pad)
-                                            .border_1()
-                                            .border_color(self.line)
-                                            .flex_none()
-                                            .child(bold("AEAD 加密", 12.).text_color(self.ink)),
-                                    )
-                                }),
-                        )
-                        .child(
-                            col()
-                                .gap(ui(3.))
-                                .py(ui(12.))
-                                .border_t_1()
-                                .border_color(self.line)
-                                .child(bold("时钟同步", 15.))
-                                .child(
-                                    txt(clock_detail, 12.)
-                                        .whitespace_normal()
-                                        .text_color(self.sub),
-                                ),
-                        )
-                        .child(
-                            self.item(66., true)
-                                .child(self.line("校准状态", &cal_detail))
-                                .child(cal_button),
-                        )
-                });
+                } else {
+                    self.pill(
+                        "声学延迟校准",
+                        Device(live::Op::Setting(target_id, "audio.calibrate", 0)),
+                        "",
+                    )
+                    .flex_none()
+                    .into_any_element()
+                };
+                self.group("同步状态")
+                    .child(self.detail_row(60., false).child(
+                        self.detail_line("运行模式", &format!("{mode_label} · {backend_label}")),
+                    ))
+                    .child(
+                        self.detail_row(60., true)
+                            .child(self.detail_line("编码与加密", codec_label))
+                            .when(sync.secure, |r| {
+                                r.child(
+                                    row()
+                                        .h(ui(22.))
+                                        .px(ui(8.))
+                                        .rounded_full()
+                                        .bg(self.pad)
+                                        .border_1()
+                                        .border_color(self.line)
+                                        .flex_none()
+                                        .child(bold("AEAD 加密", 12.).text_color(self.ink)),
+                                )
+                            }),
+                    )
+                    .child(
+                        col()
+                            .gap(ui(3.))
+                            .py(ui(12.))
+                            .border_t_1()
+                            .border_color(self.line)
+                            .child(bold("时钟同步", 15.))
+                            .child(
+                                txt(clock_detail, 12.)
+                                    .whitespace_normal()
+                                    .text_color(self.sub),
+                            ),
+                    )
+                    .child(
+                        self.detail_row(66., true)
+                            .child(self.detail_line("校准状态", &cal_detail))
+                            .child(cal_button),
+                    )
+            });
             return row()
                 .items_start()
                 .gap(ui(16.))
@@ -1155,8 +1221,8 @@ impl Kit {
         }
         self.sheet().child(row().h(ui(84.)).pl(ui(8.)).child(art(5).size(ui(34.))).child(bold("MiDisplay",20.))).child(txt("控制中心 · 内置主题预览",14.)).child(self.item(73.,false).child(self.line("模拟环境","2 台电脑、3 台外接显示器、2 块内置屏幕"))).child(div().text_size(ui(12.)).text_color(self.sub).child("本页面不会操作真实设备或修改系统配置。主题、明暗模式与浮雕强度保存在当前预览，设备模拟数据会在重启后重置。剪贴板页的复制按钮会复制所选示例文本。"))
     }
-    fn layout(&self, width: f32) -> Div {
-        if let Some(d) = self.physical_layout((width - 44.).max(320.)) {
+    fn layout(&self, width: f32, height: f32) -> Div {
+        if let Some(d) = self.physical_layout((width - 44.).max(320.), height) {
             return d;
         }
         let m = self.m;
@@ -1287,8 +1353,13 @@ impl Kit {
                     ),
             )
     }
+    pub(crate) fn popup_edge(&self) -> Rgba {
+        if self.liquid() { rgba(0) } else { self.line }
+    }
     fn overlay_edge(&self) -> Rgba {
-        if self.m.soft || self.comfort.opaque || self.comfort.contrast {
+        if self.liquid() {
+            rgba(0)
+        } else if self.m.soft || self.comfort.opaque || self.comfort.contrast {
             self.line
         } else {
             rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb })
@@ -1315,6 +1386,10 @@ impl Kit {
             .pr(ui(32.))
             .gap(ui(13.))
             .bg(self.surface(Finish::Overlay))
+            .when(self.liquid(), |b| {
+                b.hover(|s| s.border_color(self.jade.opacity(0.5)))
+                    .active(|s| s.bg(self.surface(Finish::Pressed)))
+            })
             .when(self.m.soft, |b| {
                 b.hover(|s| s.bg(self.surface(Finish::Pressed)))
                     .active(|s| s.bg(self.pad).shadow(self.shadow(true)))
@@ -1516,28 +1591,39 @@ impl Kit {
                     ),
             )
     }
-    fn notices(&self) -> Div {
+    fn preview_wallpaper(&self) -> Img {
+        if self.liquid() {
+            img(wallpaper::background()).object_fit(ObjectFit::Fill)
+        } else {
+            art(11).object_fit(ObjectFit::Cover)
+        }
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+    fn notices(&self, height: f32) -> Div {
         let m = self.m;
         let i = m.selected as usize;
         let stage = col()
-            .h(ui(339.))
+            .h(ui(if self.liquid() {
+                (height * 0.30).clamp(198., 315.)
+            } else {
+                339.
+            }))
             .relative()
-            .rounded(ui(24.))
+            .rounded(ui(if self.liquid() { 19. } else { 24. }))
             .overflow_hidden()
             .justify_between()
             .p(ui(16.))
             .child(
-                art(11)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
+                self.preview_wallpaper()
+                    .when(self.liquid(), |image| image.rounded(ui(19.))),
             )
             .child(
                 row()
                     .justify_between()
                     .items_start()
-                    .child(self.btn("expand", Modal(90), "expand", "全屏预览", true))
+                    .child(self.btn("expand", Modal(90), "expand", "全屏预览", !self.liquid()))
                     .when(!m.dismissed, |d| d.child(self.notice_box(false))),
             )
             .child(
@@ -1719,7 +1805,7 @@ impl Kit {
         let mut content = col()
             .bg(self.surface(Finish::Popover))
             .border_1()
-            .border_color(self.line)
+            .border_color(self.popup_edge())
             .rounded(ui(28.))
             .p(ui(20.))
             .gap(ui(12.))
@@ -1912,13 +1998,7 @@ impl Kit {
                             }));
                             cx.stop_propagation()
                         })
-                        .child(
-                            art(11)
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
-                        )
+                        .child(self.preview_wallpaper())
                         .child(
                             row()
                                 .items_start()

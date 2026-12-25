@@ -99,8 +99,8 @@ pub(super) fn pref(op: &'static str, v: u32) -> Action {
 }
 impl Kit {
     fn pref_row(&self, title: &str, desc: &str, op: &'static str, on: bool) -> Div {
-        self.item(73., true)
-            .child(self.line(title, desc))
+        self.detail_row(73., true)
+            .child(self.detail_line(title, desc))
             .child(self.live_switch(op, on, pref(op, u32::from(!on))))
     }
     pub(super) fn system_settings(&self, p: &Preferences) -> Div {
@@ -121,7 +121,10 @@ impl Kit {
                 p.login,
             ))
             .when(p.approval, |r| {
-                r.child(self.pill("在登录项中允许", pref("pref.approval", 0), "right"))
+                r.child(
+                    self.pill("在登录项中允许", pref("pref.approval", 0), "right")
+                        .when(self.liquid(), |b| b.self_end().mb(ui(8.))),
+                )
             });
         #[cfg(target_os = "macos")]
         let general = general.child(self.pref_row(
@@ -141,8 +144,8 @@ impl Kit {
                     p.devices,
                 ))
                 .child(
-                    self.item(66., true)
-                        .child(self.line("通知与浮层", "预览通知、亮度和音量浮层"))
+                    self.detail_row(66., true)
+                        .child(self.detail_line("通知与浮层", "预览通知、亮度和音量浮层"))
                         .child(self.pill("预览", Page(9), "right")),
                 );
             return col().gap(ui(14.)).child(general).child(notifications);
@@ -167,7 +170,7 @@ impl Kit {
                 "pref.brightness",
                 p.brightness,
             ))
-            .child(self.item(60., true).child(self.line(
+            .child(self.detail_row(60., true).child(self.detail_line(
                 "亮度键控制目标",
                 if p.targets.is_empty() {
                     "未读取到可调节亮度的显示器"
@@ -197,16 +200,16 @@ impl Kit {
                 r.child(row().pt(ui(6.)).child(txt(hint, 12.).text_color(self.sub)))
             })
             .child(
-                self.item(66., true)
-                    .child(self.line("增加亮度快捷键", up_desc))
+                self.detail_row(66., true)
+                    .child(self.detail_line("增加亮度快捷键", up_desc))
                     .child(self.pill("录制", pref("pref.recordBrightnessUp", 0), ""))
                     .when(!p.brightness_up_key.is_empty(), |r| {
                         r.child(self.pill("清除", pref("pref.clearBrightnessUp", 0), ""))
                     }),
             )
             .child(
-                self.item(66., true)
-                    .child(self.line("降低亮度快捷键", down_desc))
+                self.detail_row(66., true)
+                    .child(self.detail_line("降低亮度快捷键", down_desc))
                     .child(self.pill("录制", pref("pref.recordBrightnessDown", 0), ""))
                     .when(!p.brightness_down_key.is_empty(), |r| {
                         r.child(self.pill("清除", pref("pref.clearBrightnessDown", 0), ""))
@@ -214,8 +217,8 @@ impl Kit {
             )
         };
         let keys = keys.child(
-            self.item(73., false)
-                .child(self.line(
+            self.detail_row(73., false)
+                .child(self.detail_line(
                     "打开快捷面板",
                     if cfg!(windows) {
                         "Ctrl + 1 · MiDisplay 窗口内"
@@ -276,8 +279,8 @@ impl Kit {
         };
         for (name, op, status) in perm_items {
             permissions = permissions.child(
-                self.item(66., true)
-                    .child(self.line(name, status))
+                self.detail_row(66., true)
+                    .child(self.detail_line(name, status))
                     .child(self.btn(op, pref(op, 0), "right", "系统设置", false)),
             );
         }
@@ -354,16 +357,23 @@ impl Kit {
             .child(
                 row()
                     .gap(ui(8.))
+                    .when(self.liquid(), |d| d.flex_wrap().mt(ui(8.)))
                     .child(self.pill("打开目录", pref("pref.logs", 0), "folder"))
                     .child(self.pill("导出诊断日志", pref("pref.export", 0), "up"))
                     .child(self.pill("清空日志", pref("pref.clear", 0), "")),
             )
             .when(!p.feedback.is_empty(), |r| {
-                r.child(txt(p.feedback.clone(), 12.).text_color(self.sub))
+                r.child(
+                    txt(p.feedback.clone(), 12.)
+                        .text_color(self.sub)
+                        .when(self.liquid(), |d| d.whitespace_normal().mt(ui(8.))),
+                )
             })
     }
     pub(super) fn system_about(&self, p: &Preferences) -> Div {
-        let mut update = self.item(78., true).child(self.line("软件更新", &p.update));
+        let mut update = self
+            .detail_row(78., true)
+            .child(self.detail_line("软件更新", &p.update));
         if let Some((label, op)) = match p.action.as_str() {
             "install" => Some(("下载并安装", "pref.install")),
             "cancel" => Some(("取消下载", "pref.cancel")),
@@ -388,12 +398,10 @@ impl Kit {
                             .h(ui(84.))
                             .gap(ui(14.))
                             .child(art(5).size(ui(42.)))
-                            .child(
-                                self.line(
-                                    "MiDisplay",
-                                    &format!("版本 {} · GPUI · {arch}", p.version),
-                                ),
-                            ),
+                            .child(self.detail_line(
+                                "MiDisplay",
+                                &format!("版本 {} · GPUI · {arch}", p.version),
+                            )),
                     )
                     .child(update),
             )

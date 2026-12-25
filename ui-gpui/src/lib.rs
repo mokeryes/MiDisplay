@@ -4,6 +4,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{sync::OnceLock, time::Instant};
 mod calibration;
 mod center;
+mod gallery;
 mod gesture;
 #[cfg(feature = "snapshots")]
 pub mod glass_check;
@@ -708,6 +709,7 @@ fn md_run_inner(callback: Event) {
                                     role,
                                     index,
                                     model,
+                                    gallery: Default::default(),
                                     motion: Default::default(),
                                     gestures: Default::default(),
                                 }

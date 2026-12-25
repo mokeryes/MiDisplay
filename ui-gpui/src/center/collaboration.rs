@@ -100,14 +100,22 @@ fn control(op: &str, id: u32) -> Option<(&'static str, Action)> {
 }
 impl Kit {
     fn peer_entry(&self, e: &Entry, border: bool, compact: bool) -> Div {
-        let mut r = self.item(if compact { 54. } else { 73. }, border);
+        let mut r = if compact {
+            self.item(54., border)
+        } else {
+            self.detail_row(73., border)
+        };
         if (0..=1).contains(&e.host) {
             r = r.child(self.bubble(46.).child(self.logo(e.host as usize, 27.)));
             if matches!(e.link.as_str(), "ethernet" | "wifi") {
                 r = r.child(self.icon(&e.link, 16.));
             }
         }
-        r = r.child(self.line(&e.title, &e.detail));
+        r = r.child(if compact {
+            self.line(&e.title, &e.detail)
+        } else {
+            self.detail_line(&e.title, &e.detail)
+        });
         if !e.link.is_empty() && e.actions.iter().any(|a| a == "disconnect") {
             r = r
                 .child(self.jump(5, "剪贴板"))
@@ -147,12 +155,19 @@ impl Kit {
     }
     fn peer_rows(&self, data: &[Entry], empty: &str, compact: bool) -> Div {
         col()
-            .when(data.is_empty(), |d| {
-                d.child(
-                    self.item(73., false)
-                        .child(txt(empty.to_owned(), 13.).text_color(self.sub)),
-                )
-            })
+            .when(
+                data.is_empty() && (!self.liquid() || !empty.is_empty()),
+                |d| {
+                    d.child(
+                        self.item(73., false)
+                            .when(self.liquid() && !compact, |r| {
+                                r.justify_center()
+                                    .child(icon("info", 18.).text_color(self.sub))
+                            })
+                            .child(txt(empty.to_owned(), 13.).text_color(self.sub)),
+                    )
+                },
+            )
             .children(
                 data.iter()
                     .take(if compact { 2 } else { usize::MAX })
@@ -201,7 +216,11 @@ impl Kit {
                         )),
                 )
                 .child(self.peer_rows(&c.active, "暂无已连接设备", false))
-                .child(txt(c.status.clone(), 12.).text_color(self.sub)),
+                .child(
+                    txt(c.status.clone(), 12.)
+                        .text_color(self.sub)
+                        .when(self.liquid(), |d| d.whitespace_normal()),
+                ),
         );
         for (name, entries) in [
             ("共享显示器", &c.relay),
@@ -213,15 +232,18 @@ impl Kit {
                     self.group(name)
                         .child(self.peer_rows(entries, "未发现附近设备", false))
                         .when(name == "附近设备", |d| {
-                            d.child(self.pill(
-                                if cfg!(windows) {
-                                    "放行防火墙端口"
-                                } else {
-                                    "本地网络权限"
-                                },
-                                command("peer.network", 0),
-                                "",
-                            ))
+                            d.child(
+                                self.pill(
+                                    if cfg!(windows) {
+                                        "放行防火墙端口"
+                                    } else {
+                                        "本地网络权限"
+                                    },
+                                    command("peer.network", 0),
+                                    "",
+                                )
+                                .when(self.liquid(), |b| b.self_end()),
+                            )
                         }),
                 )
             }
@@ -282,7 +304,16 @@ impl Kit {
                             self.sub
                         })),
                 )
-                .child(bold(name.to_owned(), 13.).max_w(ui(210.)).truncate())
+                .child(bold(name.to_owned(), 13.).max_w(ui(210.)).when_else(
+                    self.liquid(),
+                    |d| {
+                        d.whitespace_normal()
+                            .text_center()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                    },
+                    |d| d.truncate(),
+                ))
         };
         let diagram = row()
             .h(ui(160.))
@@ -343,15 +374,27 @@ impl Kit {
             )
     }
     pub(super) fn peer_records(&self, c: &Peers, files: bool) -> Div {
-        let mut body = col().gap(ui(16.)).child(
-            self.group("共享功能")
-                .child(self.peer_rows(&c.sharing, "", false)),
-        );
+        let mut body = col()
+            .gap(ui(16.))
+            .child(self.group("共享功能").child(self.peer_rows(
+                &c.sharing,
+                if self.liquid() {
+                    "暂无可用的共享功能"
+                } else {
+                    ""
+                },
+                false,
+            )));
         if files {
-            body = body.child(
-                self.group("接收位置")
-                    .child(self.peer_rows(&c.directory, "", false)),
-            )
+            body = body.child(self.group("接收位置").child(self.peer_rows(
+                &c.directory,
+                if self.liquid() {
+                    "未读取到接收位置"
+                } else {
+                    ""
+                },
+                false,
+            )))
         }
         body.child(
             self.sheet()

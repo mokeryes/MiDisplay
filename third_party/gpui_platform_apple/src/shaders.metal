@@ -968,6 +968,21 @@ vertex SurfaceVertexOutput surface_vertex(
       texture_position};
 }
 
+// IPR renders premultiplied alpha. GPUI blends straight-alpha fragments.
+fragment float4 bgra_surface_fragment(SurfaceFragmentInput input [[stage_in]],
+                                     texture2d<float> image [[texture(SurfaceInputIndex_YTexture)]]) {
+  constexpr sampler linear_sampler(mag_filter::linear, min_filter::linear);
+  float4 c = image.sample(linear_sampler, input.texture_position);
+  // Gallery atlases reserve a guard band around each control. Reconstruct
+  // the foreground from the known card matte in its top-left guard pixel.
+  const float4 matte = image.read(uint2(0));
+  if (abs(matte.a - 64.0f / 255.0f) < .001f) {
+    const float transmittance = (1.0f - c.a) / (1.0f - matte.a);
+    c = saturate(c - matte * transmittance);
+  }
+  return float4(c.rgb / max(c.a, 1e-5f), c.a);
+}
+
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                                  texture2d<float> y_texture
                                  [[texture(SurfaceInputIndex_YTexture)]],

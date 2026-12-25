@@ -107,6 +107,16 @@ fn host_label(host: usize) -> &'static str {
 fn is_cross_host_seam(a: &Tile, b: &Tile) -> bool {
     a.host != b.host
 }
+// Use the rendered bounds (including transient drag offsets) so moving the
+// leftmost / topmost screen never uncovers an empty part of the wallpaper.
+fn panorama_bounds(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Bounds<f32> {
+    tiles
+        .iter()
+        .map(|&(_, x, y, w, h)| Bounds::new(point(x, y), size(w, h)))
+        .reduce(|a, b| a.union(&b))
+        .unwrap_or_default()
+}
+
 fn cross_host_seams(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Vec<Seam> {
     let mut seams = Vec::new();
     for &(t1, x, y, w, h) in tiles {
@@ -134,7 +144,7 @@ fn cross_host_seams(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Vec<Seam> {
     seams
 }
 impl Kit {
-    pub(crate) fn physical_layout(&self, width: f32) -> Option<Div> {
+    pub(crate) fn physical_layout(&self, width: f32, height: f32) -> Option<Div> {
         with(|s| {
             s.snapshot.layout.as_ref().map(|l| {
                 if self.m.layout_tab == 1 {
@@ -143,13 +153,21 @@ impl Kit {
                         None => self.topology_empty(),
                     }
                 } else {
-                    self.arrangement(l, s.motion, width)
+                    // The canvas has 18pt horizontal insets, the topology sheet 22pt.
+                    let canvas_width = if self.liquid() { width + 8. } else { width };
+                    self.arrangement(l, s.motion, canvas_width, height)
                 }
             })
         })
         .flatten()
     }
-    fn arrangement(&self, l: &Layout, drag: Option<Motion>, width: f32) -> Div {
+    fn arrangement(&self, l: &Layout, drag: Option<Motion>, width: f32, height: f32) -> Div {
+        let glass = self.liquid();
+        let stage_h = if glass {
+            (height * 0.49).clamp(300., 510.)
+        } else {
+            505.
+        };
         let mut head = row()
             .h(ui(34.))
             .gap(ui(8.))
@@ -211,7 +229,8 @@ impl Kit {
             .unwrap_or(1)
             .max(1) as f32;
         let zoom = self.m.zoom;
-        let scale = ((width - 90.) / w).min(420. / h) * zoom as f32 / 100.;
+        let fit_height = if glass { stage_h - 44. } else { 420. };
+        let scale = ((width - 90.) / w).min(fit_height / h) * zoom as f32 / 100.;
         let point = move |p: Point<Pixels>| {
             (
                 (f32::from(p.x) / scale).round() as i32,
@@ -220,9 +239,9 @@ impl Kit {
         };
         let mut stage = div()
             .id("stage")
-            .h(ui(505.))
+            .h(ui(stage_h))
             .flex_none()
-            .bg(self.pad)
+            .when(!glass, |d| d.bg(self.pad))
             .rounded(ui(19.))
             .relative()
             .overflow_hidden()
@@ -238,62 +257,107 @@ impl Kit {
             .on_mouse_up_out(MouseButton::Left, |_, _, _| {
                 dispatch(Device(Op::Arrange(Drag::Cancel)))
             });
-        let mut dots = String::new();
-        for y in 0..32 {
-            for x in 0..(width / 16.).ceil() as i32 {
-                dots.push_str(&format!("M{} {}h1", 8 + 16 * x, 8 + 16 * y))
+        if glass {
+            stage = stage.child(desk::dots(width, stage_h, self.sub));
+        } else {
+            let mut dots = String::new();
+            for y in 0..32 {
+                for x in 0..(width / 16.).ceil() as i32 {
+                    dots.push_str(&format!("M{} {}h1", 8 + 16 * x, 8 + 16 * y))
+                }
             }
+            stage=stage.child(svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="505"><path d="{dots}" stroke="white"/></svg>"#).as_bytes()).text_color(self.sub.opacity(0.3)).absolute().size_full());
         }
-        stage=stage.child(svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="505"><path d="{dots}" stroke="white"/></svg>"#).as_bytes()).text_color(self.sub.opacity(0.3)).absolute().size_full());
         let mut tiles = Vec::new();
         for t in &l.tiles {
             let d = drag.filter(|d| d.key == t.id).unwrap_or_default();
             let x = ((t.x + d.dx - minx) as f32 - w / 2.) * scale + width / 2.;
-            let y = ((t.y + d.dy - miny) as f32 - h / 2.) * scale + 252.5;
+            let y = ((t.y + d.dy - miny) as f32 - h / 2.) * scale + stage_h * 0.5;
             tiles.push((t, x, y, t.w as f32 * scale, t.h as f32 * scale));
         }
         tiles.sort_by_key(|(t, ..)| drag.is_some_and(|d| d.key == t.id));
+        let panorama = panorama_bounds(&tiles);
         for &(t, x, y, w, h) in &tiles {
             let id = t.id;
             let host = host_label(t.host);
-            let badge = if host.is_empty() || w < 56. || h < 68. {
-                None
-            } else if w >= 88. && h >= 82. {
-                Some(
-                    row()
-                        .flex_none()
-                        .max_w_full()
-                        .justify_center()
-                        .mt(ui(2.))
-                        .px(ui(8.))
-                        .py(ui(1.))
-                        .rounded_full()
-                        .bg(self.pad)
-                        .child(txt(host, 11.).text_color(self.sub).max_w_full().truncate())
-                        .into_any_element(),
-                )
+            let tile = col()
+                .id(("layout", id as usize))
+                .absolute()
+                .items_center()
+                .justify_center()
+                .left(relative(x / width))
+                .top(ui(y))
+                .w(relative(w / width))
+                .h(ui(h))
+                .overflow_hidden();
+            let tile = if glass {
+                let moving = drag.is_some_and(|d| d.key == id);
+                let radius = 6.0_f32.min(w.min(h) * 0.12);
+                let rim = (w.min(h) * 0.05).min(4.);
+                let trim = rim * 0.8;
+                tile.rounded(ui(radius))
+                    .bg(rgb(0x122421))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(ui(trim))
+                            .top(ui(trim))
+                            .w(ui(w - 2. * trim))
+                            .h(ui(h - 2. * trim))
+                            .overflow_hidden()
+                            .child(desk::panorama(
+                                x - panorama.origin.x + trim,
+                                y - panorama.origin.y + trim,
+                                panorama.size.width,
+                                panorama.size.height,
+                            )),
+                    )
+                    // Arrangement IDs aren't display / topology keys. Use only
+                    // the actual name and host reported with this physical tile.
+                    .when(w >= 62. && h >= 38., |d| {
+                        d.child(self.screen_badge(&t.name, host, w, h))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .rounded(ui(radius))
+                            .border(ui(rim))
+                            .border_color(if moving { self.jade } else { rgb(0x222a29) }),
+                    )
+                    .when(!l.active, |d| {
+                        d.shadow(vec![shade(3., 8., 0x0d171630)])
+                            .hover(|s| s.shadow(vec![shade(3., 14., 0x03b08050)]))
+                    })
             } else {
-                Some(
-                    txt(host, 11.)
-                        .text_color(self.sub)
-                        .max_w_full()
-                        .truncate()
-                        .into_any_element(),
-                )
-            };
-            stage = stage.child(
-                col()
-                    .id(("layout", id as usize))
-                    .absolute()
-                    .items_center()
-                    .justify_center()
-                    .gap(ui(2.))
+                let badge = if host.is_empty() || w < 56. || h < 68. {
+                    None
+                } else if w >= 88. && h >= 82. {
+                    Some(
+                        row()
+                            .flex_none()
+                            .max_w_full()
+                            .justify_center()
+                            .mt(ui(2.))
+                            .px(ui(8.))
+                            .py(ui(1.))
+                            .rounded_full()
+                            .bg(self.pad)
+                            .child(txt(host, 11.).text_color(self.sub).max_w_full().truncate())
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(
+                        txt(host, 11.)
+                            .text_color(self.sub)
+                            .max_w_full()
+                            .truncate()
+                            .into_any_element(),
+                    )
+                };
+                tile.gap(ui(2.))
                     .px(ui(6.))
-                    .left(relative(x / width))
-                    .top(ui(y))
-                    .w(relative(w / width))
-                    .h(ui(h))
-                    .overflow_hidden()
                     .bg(self.face)
                     .rounded(ui(9.))
                     .border_1()
@@ -301,17 +365,29 @@ impl Kit {
                     .child(self.logo(t.host, 32.))
                     .child(bold(t.name.clone(), 13.).max_w_full().truncate())
                     .when_some(badge, |d, b| d.child(b))
-                    .when(!l.active, |d| {
-                        d.cursor_pointer()
-                            .map(|b| self.pressable(b, drag.is_some_and(|drag| drag.key == id)))
-                            .on_mouse_down(MouseButton::Left, move |e, window, _| {
-                                let (x, y) = point(e.position / crate::layout::scale(window));
-                                dispatch(Device(Op::Arrange(Drag::Start(id, x, y))))
+            };
+            stage = stage.child(
+                tile.when(!l.active, |d| {
+                    d.when_else(
+                        glass,
+                        |d| {
+                            d.cursor(if drag.is_some() {
+                                CursorStyle::ClosedHand
+                            } else {
+                                CursorStyle::OpenHand
                             })
+                        },
+                        |d| d.cursor_pointer(),
+                    )
+                    .map(|b| self.pressable(b, drag.is_some_and(|drag| drag.key == id)))
+                    .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                        let (x, y) = point(e.position / crate::layout::scale(window));
+                        dispatch(Device(Op::Arrange(Drag::Start(id, x, y))))
                     })
-                    .when(l.can_calibrate(), |d| {
-                        d.on_mouse_down(MouseButton::Right, |_, _, _| dispatch(op("layout.start")))
-                    }),
+                })
+                .when(l.can_calibrate(), |d| {
+                    d.on_mouse_down(MouseButton::Right, |_, _, _| dispatch(op("layout.start")))
+                }),
             );
         }
         for seam_geom in cross_host_seams(&tiles) {
@@ -508,6 +584,14 @@ mod tests {
         assert_eq!(host_label(0), "Windows");
         assert_eq!(host_label(1), "Mac");
         assert_eq!(host_label(2), "");
+    }
+    #[test]
+    fn panorama_follows_dragged_extents_including_gaps_and_portrait_tiles() {
+        let (a, b) = (tile(1, 0), tile(2, 1));
+        let view = super::panorama_bounds(&[(&a, -67., -40., 60., 108.), (&b, 13., 0., 160., 90.)]);
+        assert_eq!((view.origin.x, view.origin.y), (-67., -40.));
+        assert_eq!((view.size.width, view.size.height), (240., 130.));
+        assert_eq!(super::panorama_bounds(&[]).size.width, 0.);
     }
     #[test]
     fn same_host_adjacent_tiles_produce_no_seams() {

@@ -30,6 +30,11 @@ if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLin
 fi
 
 ROOT_DIR="$PWD"
+# A separately signed runtime lets macOS 13 keep the GPUI renderer without
+# resolving symbols from newer SDKs. Missing dependencies are build errors.
+GALLERY_LIB="$(ARCHS="${ARCHS:-arm64 x86_64}" "$ROOT_DIR/macos/Gallery/build.sh")"
+mkdir -p "$APP/Contents/Frameworks"
+cp "$GALLERY_LIB" "$APP/Contents/Frameworks/libMiDisplayGallery.dylib"
 # 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
 ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-mac-bundle.sh"
 ARCHS=(${=ARCHS:-arm64 x86_64})
@@ -343,6 +348,8 @@ if [[ -f "$APP/Contents/Resources/adb" ]]; then
 fi
 
 # 2. 再签名主应用包：对 Apple Development 证书显式锚定 subject.OU，彻底不含 cdhash 且跨年度续期不掉权限
+codesign --force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP/Contents/Frameworks/libMiDisplayGallery.dylib"
+codesign --verify --strict "$APP/Contents/Frameworks/libMiDisplayGallery.dylib"
 APP_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" && "$SIGN_LABEL" == Apple\ Development:* ]]; then
   CERT_OU="$(extract_cert_ou "$SIGN_IDENTITY")"

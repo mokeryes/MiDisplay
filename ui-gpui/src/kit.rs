@@ -7,6 +7,7 @@ use crate::{
     gesture::{Gestures, Kind},
     layout::ui,
     material::{Comfort, Theme},
+    motion::{Control, Lift},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -97,6 +98,7 @@ pub fn act_plain(id: &str, a: Action) -> Button {
         .on_click(move |_, _, _| dispatch(a))
 }
 pub struct Kit {
+    pub(crate) gallery: crate::gallery::Frame,
     rails: std::cell::RefCell<
         std::collections::HashMap<String, Rc<std::cell::RefCell<crate::motion::Rail>>>,
     >,
@@ -162,6 +164,7 @@ impl Kit {
             theme.colors(m.dark, comfort.contrast).map(rgb);
         Self {
             theme,
+            gallery: Default::default(),
             rails: Default::default(),
             gestures: Default::default(),
             comfort,
@@ -298,9 +301,94 @@ impl Kit {
     }
     #[track_caller]
     pub fn selection(&self, id: &str, on: bool) -> f32 {
+        if !self.liquid() {
+            self.motion
+                .borrow_mut()
+                .select(id, on, self.still(), self.now)
+        } else if self.still() {
+            if on { 1. } else { 0. }
+        } else {
+            self.motion.borrow_mut().selection(id, on, self.now)
+        }
+    }
+    fn lift(&self, id: &str, control: Control, held: bool) -> Lift {
+        if !self.liquid() || self.still() {
+            return Lift::default();
+        }
         self.motion
             .borrow_mut()
-            .select(id, on, self.still(), self.now)
+            .lift(id, control, held, self.gestures.pulse(id), self.now)
+    }
+    /// Call before adding the label. The plate paints behind the content
+    /// without changing the outer button's size, focus ring or event handlers.
+    pub(crate) fn plate(&self, id: &str, b: Button, base: Hsla) -> Button {
+        let radius = if id == "fold-sidebar" { 12. } else { 0. };
+        self.button_plate(id, b, base, radius, false)
+    }
+    pub(crate) fn quiet_plate(&self, id: &str, b: Button, radius: f32) -> Button {
+        self.button_plate(id, b, self.surface(Finish::Control), radius, true)
+    }
+    pub(crate) fn button_plate(
+        &self,
+        id: &str,
+        b: Button,
+        base: Hsla,
+        radius: f32,
+        quiet: bool,
+    ) -> Button {
+        let key: SharedString = format!("plate/{id}").into();
+        let press = self
+            .lift(&key, Control::Button, self.gestures.button_down(&key))
+            .expansion;
+        // Gallery's 1.3pt inset only changes the decorative frame. The label,
+        // hit rectangle and keyboard focus stay fixed throughout the spring.
+        let inset = ui(1.3 * press);
+        let ordinary = base == self.surface(Finish::Control);
+        let plate = div()
+            .absolute()
+            .left(inset)
+            .right(inset)
+            .top(inset)
+            .bottom(inset)
+            .rounded_full()
+            .when(radius > 0., |p| p.rounded(ui(radius)));
+        let plate = if quiet {
+            plate
+                .bg(base.opacity(0.36))
+                .group_hover(key.clone(), |s| s.bg(base))
+        } else {
+            plate.bg(base).shadow(vec![shade(
+                0.8 - 0.5 * press,
+                2.6 - 1.1 * press,
+                0x14251f17,
+            )])
+        };
+        let plate = plate.when(ordinary, |p| {
+            let pigment = rgba(0x12cf85ff);
+            let strength = press.clamp(0., 1.);
+            p.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .when(radius > 0., |t| t.rounded(ui(radius)))
+                    .bg(pigment.opacity(0.22 * strength))
+                    .group_hover(key.clone(), |s| {
+                        s.bg(pigment.opacity(0.095 + 0.125 * strength))
+                    }),
+            )
+        });
+        let b = b
+            .group(key.clone())
+            .relative()
+            .child(plate)
+            .when(ordinary, |b| b.hover(|s| s.text_color(self.accent)))
+            .active(|s| s.opacity(0.88));
+        if self.still() {
+            b
+        } else {
+            self.gestures.observe_button(b, key)
+        }
     }
     #[track_caller]
     pub fn btn(&self, id: &str, a: Action, symbol: &str, label: &str, active: bool) -> Button {
@@ -319,15 +407,19 @@ impl Kit {
             } else {
                 Finish::Control
             });
-            let b = act_plain(id, a).bg(base);
+            let b = act_plain(id, a);
             if self.m.soft {
+                let b = b.bg(base);
                 if active {
                     self.primary_action(b)
                 } else {
                     self.pressable(b, false)
                 }
+            } else if self.liquid() {
+                self.plate(id, b, base)
             } else {
-                b.shadow(vec![shade(1., 4., 0x15262113)])
+                b.bg(base)
+                    .shadow(vec![shade(1., 4., 0x15262113)])
                     .hover(move |s| s.bg(base).opacity(0.88))
                     .active(move |s| s.bg(base).opacity(0.71))
             }
@@ -361,6 +453,21 @@ impl Kit {
             .or_default()
             .clone();
         let measure = rail.clone();
+        let (projection, lift) = if !self.liquid() || self.still() {
+            Default::default()
+        } else {
+            let held = self.gestures.active(group).is_some() || self.gestures.button_down(group);
+            let projection =
+                self.motion
+                    .borrow_mut()
+                    .follow(group, self.gestures.tracking(group), self.now);
+            (projection, self.lift(group, Control::Segment, held))
+        };
+        let color = if lift.optics > 0. {
+            self.lens_material(lift.optics, false)
+        } else {
+            color
+        };
         let radius = match group {
             "endpoints" => Some(12.),
             "peers" => Some(13.),
@@ -373,8 +480,10 @@ impl Kit {
                     let Some((bounds, alpha)) = rail.borrow_mut().thumb() else {
                         return;
                     };
+                    let scale = crate::layout::scale(window);
+                    let bounds = projection.apply(bounds, lift.expansion, scale);
                     let r = radius.map_or(bounds.size.height * 0.5, |r| {
-                        px(r * crate::layout::scale(window))
+                        px((r + 6. * lift.expansion) * scale)
                     });
                     let corners = Corners::all(r);
                     window.paint_drop_shadows(bounds, corners, &shadows);
@@ -395,7 +504,6 @@ impl Kit {
         let press = self.gestures.active(group);
         let hot = press.as_ref().map_or(on, |(hot, _)| hot.as_ref() == id);
         let t = self.selection(&format!("{group}/{id}"), hot);
-        let lifted = press.is_some() && !self.still();
         let b = row()
             .id(SharedString::from(id.to_owned()))
             .justify_center()
@@ -404,47 +512,91 @@ impl Kit {
             .rounded_full()
             .text_color(crate::motion::mix(self.ink, self.accent, t));
         let b = if a.is_some() || on {
-            self.gestures
-                .bind(b, group, id, a, Kind::Choice)
-                .hover(|s| s.bg(rgba(0x12b88714)))
+            self.gestures.bind(b, group, id, a, Kind::Choice).when_else(
+                self.liquid(),
+                |b| b.hover(|s| s.text_color(self.accent)),
+                |b| b.hover(|s| s.bg(rgba(0x12b88714))),
+            )
         } else {
             b.opacity(0.61)
         };
         let shadows = if self.m.soft {
             self.shadow(true)
+        } else if self.liquid() {
+            vec![shade(
+                0.7,
+                1.9,
+                if self.m.dark { 0x0a1c1a3d } else { 0x0a1c1a29 },
+            )]
         } else {
             vec![shade(1., 4., 0x10252229)]
         };
-        self.thumb(
-            b,
-            group,
-            t,
-            self.surface(if lifted && !self.m.soft {
-                Finish::Pressed
-            } else {
-                Finish::Selection
-            }),
-            shadows,
-        )
+        self.thumb(b, group, t, self.surface(Finish::Selection), shadows)
     }
+    /// A single GPUI gesture layer sits over either rendering path. No native
+    /// view owns keyboard focus or dispatches the associated business action.
+    fn gallery_control(&self, id: &str, toggle: bool, target: f32, pressed: bool) -> Option<Div> {
+        if !self.liquid() || self.still() {
+            return None;
+        }
+        let down = self
+            .motion
+            .borrow_mut()
+            .native_pressed(pressed, self.gestures.take_native_pulse(id));
+        self.native_control(id, toggle, target, down)
+    }
+
     pub fn toggle(&self, id: &str, on: bool, a: Action) -> Button {
         let held = self.gestures.active(id);
-        let t = self.selection(id, held.as_ref().and_then(|v| v.1).map_or(on, |n| n > 0));
+        let desired = held.as_ref().and_then(|v| v.1).map_or(on, |n| n > 0);
+        let target = if desired { 1. } else { 0. };
         let pressed = held.is_some();
-        let raised = pressed && !self.still() && !self.m.soft;
-        let w = if self.m.soft {
-            19.
-        } else if raised {
-            32.
+        let visual = self
+            .gallery_control(id, true, target, pressed)
+            .unwrap_or_else(|| self.toggle_track(id, desired, target, pressed));
+        let b = row()
+            .id(SharedString::from(id.to_owned()))
+            .flex_none()
+            .w(ui(46.))
+            .h(ui(28.))
+            .justify_center()
+            .child(visual);
+        self.gestures
+            .bind(
+                b,
+                id,
+                id,
+                Some(a),
+                Kind::Toggle {
+                    on,
+                    directional: self.liquid(),
+                },
+            )
+            .rounded_full()
+            .when(!self.liquid(), |b| b.hover(|s| s.opacity(0.88)))
+    }
+
+    fn toggle_track(&self, id: &str, desired: bool, target: f32, pressed: bool) -> Div {
+        let (position, well) = if !self.liquid() {
+            let t = self.selection(id, desired);
+            (t, t)
+        } else if self.still() {
+            (target, target)
         } else {
-            25.
+            self.motion
+                .borrow_mut()
+                .toggle(id, target, self.gestures.pan(id), self.now)
         };
-        let h = if self.m.soft {
-            19.
-        } else if raised {
-            28.
+        let lift = self.lift(id, Control::Thumb, pressed);
+        let (w, h) = self.thumb_size(true, pressed, lift.expansion);
+        let (height, left) = if self.liquid() {
+            // UiUi switch model bounds are 63 × 28 before the scale to 46pt.
+            (
+                28. * 46. / 63.,
+                (20.5 + position * 22.) * 46. / 63. - w * 0.5,
+            )
         } else {
-            18.
+            (22., 2. + position * 17. - (w - 25.) * 0.5)
         };
         let bg = crate::motion::mix(
             if self.m.dark {
@@ -453,47 +605,114 @@ impl Kit {
                 rgb(0xbfc7c8)
             },
             self.jade,
-            t,
+            well,
         );
-        let b = row()
-            .id(SharedString::from(id.to_owned()))
-            .flex_none()
+        div()
             .w(ui(46.))
-            .h(ui(28.))
-            .justify_center()
+            .h(ui(height))
+            .rounded_full()
+            .bg(bg)
+            .shadow(self.shadow(true))
+            .relative()
+            .child(
+                self.handle(true, pressed, lift)
+                    .left(ui(left))
+                    .top(ui((height - h) * 0.5))
+                    .w(ui(w))
+                    .h(ui(h)),
+            )
+    }
+
+    fn thumb_size(&self, toggle: bool, pressed: bool, expansion: f32) -> (f32, f32) {
+        if self.liquid() {
+            lens_size(toggle, expansion)
+        } else if self.m.soft {
+            if toggle { (19., 19.) } else { (20., 20.) }
+        } else if pressed && !self.still() {
+            (if toggle { 32. } else { 38. }, 28.)
+        } else {
+            (if toggle { 25. } else { 28. }, 18.)
+        }
+    }
+
+    fn handle(&self, toggle: bool, pressed: bool, lift: Lift) -> Div {
+        let d = div().absolute().rounded_full();
+        if self.m.soft {
+            return d
+                .shadow(self.shadow(pressed))
+                .bg(self.handle_material(false))
+                .when(self.comfort.contrast || self.m.depth == 0, |d| {
+                    d.border_1().border_color(self.sub)
+                });
+        }
+        if !self.liquid() {
+            let raised = pressed && !self.still();
+            let shadow = if toggle {
+                shade(1., 3., 0x0f281f38)
+            } else {
+                shade(1., if raised { 8. } else { 5. }, 0x102c2436)
+            };
+            return d.shadow(vec![shadow]).bg(self.handle_material(raised));
+        }
+        // GPUI paints the drop shadow before the refractive quad reads
+        // its background. Move the umbra below the lifted glass so that
+        // it cannot darken the track captured through the thumb.
+        let t = lift.optics;
+        let mut shadow = shade(1. + 12. * t, 3. + t, 0x10241d30);
+        shadow.spread_radius = px(-9. * t);
+        d.shadow(vec![shadow]).bg(self.lens_material(t, true))
+    }
+
+    fn slider_track(&self, t: f32) -> Div {
+        let track = div().absolute().left(ui(7.)).right(ui(7.)).rounded_full();
+        let groove = if self.m.soft {
+            self.pad
+        } else if self.m.dark {
+            rgb(0x525c5c)
+        } else {
+            rgb(0xcdd5d4)
+        };
+        if !self.liquid() {
+            return track
+                .h(ui(if self.m.soft { 8. } else { 5. }))
+                .shadow(self.shadow(true))
+                .bg(groove)
+                .child(div().h_full().rounded_full().bg(self.jade).w(relative(t)));
+        }
+        // Gallery paints the full 26/34-scaled track. Its filled
+        // end is a round cap at the pointer's 14pt center inset.
+        let rail = if self.m.dark {
+            rgb(0x5d6062)
+        } else {
+            rgb(0xd4d4d4)
+        };
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .rounded_full()
+            .h(ui(6. * 26. / 34.))
+            .bg(rail)
             .child(
                 div()
-                    .w(ui(46.))
-                    .h(ui(22.))
-                    .rounded_full()
-                    .bg(bg)
-                    .shadow(self.shadow(true))
-                    .relative()
+                    .absolute()
+                    .left(ui(14.))
+                    .right(ui(14.))
+                    .h_full()
                     .child(
-                        div()
-                            .absolute()
-                            .left(ui(2. + t * 17. - (w - 25.) * 0.5))
-                            .top(ui((22. - h) * 0.5))
-                            .w(ui(w))
-                            .h(ui(h))
-                            .rounded_full()
-                            .shadow(if self.m.soft {
-                                self.shadow(pressed)
-                            } else {
-                                vec![shade(1., 3., 0x0f281f38)]
-                            })
-                            .bg(self.handle_material(raised))
-                            .when(
-                                self.m.soft && (self.comfort.contrast || self.m.depth == 0),
-                                |d| d.border_1().border_color(self.sub),
-                            ),
+                        div().relative().h_full().w(relative(t)).child(
+                            div()
+                                .absolute()
+                                .left(ui(-14.))
+                                .right_0()
+                                .h_full()
+                                .rounded_full()
+                                .bg(self.jade),
+                        ),
                     ),
-            );
-        self.gestures
-            .bind(b, id, id, Some(a), Kind::Toggle(on))
-            .rounded_full()
-            .hover(|s| s.opacity(0.88))
+            )
     }
+
     pub fn slider(
         &self,
         id: impl Into<SharedString>,
@@ -502,63 +721,38 @@ impl Kit {
     ) -> Button {
         let id = id.into();
         let hold = self.gestures.active(&id);
-        let t = hold.as_ref().and_then(|(_, v)| *v).unwrap_or(v).min(100) as f32 / 100.;
+        let target = hold.as_ref().and_then(|(_, v)| *v).unwrap_or(v).min(100) as f32 / 100.;
         let pressed = hold.is_some();
-        let raised = pressed && !self.still() && !self.m.soft;
-        let (w, h) = if self.m.soft {
-            (20., 20.)
-        } else if raised {
-            (38., 28.)
-        } else {
-            (28., 18.)
-        };
-        // A fixed center range keeps the ends under the cursor even while the lens lifts.
         let b = row()
             .id(id.clone())
             .h(ui(28.))
             .min_w(ui(46.))
             .relative()
-            .flex_1()
-            .child(
-                div()
-                    .absolute()
-                    .left(ui(7.))
-                    .right(ui(7.))
-                    .h(ui(if self.m.soft { 8. } else { 5. }))
-                    .rounded_full()
-                    .shadow(self.shadow(true))
-                    .bg(if self.m.soft {
-                        self.pad
-                    } else if self.m.dark {
-                        rgb(0x525c5c)
-                    } else {
-                        rgb(0xcdd5d4)
-                    })
-                    .child(div().h_full().rounded_full().bg(self.jade).w(relative(t))),
-            )
-            .child(
-                div()
-                    .absolute()
+            .flex_1();
+        let b = if let Some(control) = self.gallery_control(&id, false, target, pressed) {
+            b.child(control)
+        } else {
+            let t = if !self.liquid() || self.still() {
+                target
+            } else {
+                self.motion
+                    .borrow_mut()
+                    .slider(&id, target, pressed, self.now)
+            };
+            let lift = self.lift(&id, Control::Thumb, pressed);
+            let (w, h) = self.thumb_size(false, pressed, lift.expansion);
+            b.child(self.slider_track(t)).child(
+                self.handle(false, pressed, lift)
                     .left(relative(t))
                     .ml(ui(14. - 28. * t - w * 0.5))
                     .w(ui(w))
-                    .h(ui(h))
-                    .rounded_full()
-                    .shadow(if self.m.soft {
-                        self.shadow(pressed)
-                    } else {
-                        vec![shade(1., if raised { 8. } else { 5. }, 0x102c2436)]
-                    })
-                    .bg(self.handle_material(raised))
-                    .when(
-                        self.m.soft && (self.comfort.contrast || self.m.depth == 0),
-                        |d| d.border_1().border_color(self.sub),
-                    ),
-            );
+                    .h(ui(h)),
+            )
+        };
         self.gestures
             .bind(b, &id, &id, Some(f(0)), Kind::Range(Rc::new(f)))
             .rounded_full()
-            .hover(|s| s.bg(rgba(0x0ac5940a)))
+            .when(!self.liquid(), |b| b.hover(|s| s.bg(rgba(0x0ac5940a))))
             .on_key_down(move |e, _, cx| {
                 let delta = if e.keystroke.modifiers.shift { 10 } else { 1 };
                 let next = match e.keystroke.key.as_str() {
@@ -571,6 +765,17 @@ impl Kit {
                 dispatch(f(next));
                 cx.stop_propagation();
             })
+    }
+}
+
+fn lens_size(toggle: bool, expansion: f32) -> (f32, f32) {
+    if toggle {
+        (
+            (37. + 21. * expansion) * 46. / 63.,
+            (24. + (38.333 - 24.) * expansion) * 46. / 63.,
+        )
+    } else {
+        (28. + 16. * expansion, 18. + 10. * expansion)
     }
 }
 
@@ -606,6 +811,7 @@ impl Kit {
         .flatten();
         let id = format!("gain-dial-{mic}-{endpoint}-{track:?}");
         let pressed = self.gestures.active(&id).is_some() && (self.m.soft || !self.still());
+        let press = self.lift(&id, Control::Button, pressed).expansion;
         let mut ticks = String::new();
         let muted = self.m.cut(endpoint + 2);
         for i in 0..=70 {
@@ -635,7 +841,7 @@ impl Kit {
             .rounded_full()
             .child(
                 col()
-                    .size(ui(128.))
+                    .size(ui(128. - 2.6 * press))
                     .rounded_full()
                     .relative()
                     .text_color(self.ink)
@@ -710,6 +916,17 @@ impl Kit {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thumb_sizes_follow_the_scaled_gallery_controls() {
+        use super::lens_size;
+        assert_eq!(lens_size(false, 0.), (28., 18.));
+        assert_eq!(lens_size(false, 1.), (44., 28.));
+        let (w, h) = lens_size(true, 0.);
+        assert_eq!((w.round(), h.round()), (27., 18.));
+        let (w, h) = lens_size(true, 1.);
+        assert_eq!((w.round(), h.round()), (42., 28.));
+    }
+
     #[test]
     fn arc() {
         use super::dial_value;

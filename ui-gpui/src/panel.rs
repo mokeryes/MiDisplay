@@ -530,6 +530,12 @@ impl Kit {
             (_, 0, _) => "点按选中输出设备，左右拖动调节音量",
             _ => "点按切换静音，左右拖动调节增益",
         };
+        let dial_host = i < 2 && m.dial;
+        let routed = dial_host
+            && m.routes[m.mic][m.endpoint] & (1 << i) != 0
+            && !m.cut(m.endpoint + 2)
+            && m.raw(m.endpoint + 2) > 0
+            && (m.mic == 1 || value > 0);
         let mut button = row()
             .id(("volume", i))
             .focusable()
@@ -538,17 +544,29 @@ impl Kit {
             .rounded(ui(12.))
             .relative()
             .overflow_hidden()
-            .bg(self.surface(Finish::Track))
             .focus_visible(|d| d.border_1().border_color(self.accent))
-            .when_else(
-                m.soft,
-                |button| self.pressable(button, true),
-                |button| {
-                    button
-                        .hover(|d| d.opacity(0.91))
-                        .active(|d| d.opacity(0.81))
-                },
-            )
+            .map(|button| {
+                if self.liquid() {
+                    let base = self.surface(if routed {
+                        Finish::Highlight
+                    } else {
+                        Finish::Track
+                    });
+                    let id = format!("gain-{}-{i}", m.mic);
+                    self.button_plate(&id, button, base, 12., false)
+                        .hover(|d| d.opacity(0.94))
+                } else {
+                    button.bg(self.surface(Finish::Track)).when_else(
+                        m.soft,
+                        |button| self.pressable(button, true),
+                        |button| {
+                            button
+                                .hover(|d| d.opacity(0.91))
+                                .active(|d| d.opacity(0.81))
+                        },
+                    )
+                }
+            })
             .child(bg)
             .map(|button| {
                 if i >= 2 {
@@ -584,11 +602,8 @@ impl Kit {
         } else {
             format!("{value}%")
         };
-        if i < 2 && m.dial {
-            let on = m.routes[m.mic][m.endpoint] & (1 << i) != 0
-                && !m.cut(m.endpoint + 2)
-                && m.raw(m.endpoint + 2) > 0
-                && (m.mic == 1 || value > 0);
+        if dial_host {
+            let on = routed;
             let t = self.selection(&format!("dial-host-{i}"), on);
             let fg = motion::mix(self.ink, self.accent, t);
             return pad(button
@@ -597,7 +612,9 @@ impl Kit {
                 .px(ui(10.))
                 .gap(ui(8.))
                 .text_color(fg)
-                .bg(self.surface(if on { Finish::Highlight } else { Finish::Track }))
+                .when(!self.liquid(), |b| {
+                    b.bg(self.surface(if on { Finish::Highlight } else { Finish::Track }))
+                })
                 .when(on, |d| d.child(self.signal(fg)))
                 .when(!on, |d| d.child(self.icon("silent", 18.)))
                 .child(self.logo(i, 24.).text_color(fg))
@@ -743,30 +760,28 @@ impl Kit {
             let id = format!("route{i}-{h}");
             let t = self.selection(&id, on);
             let fg = motion::mix(self.sub, self.accent, t);
-            act_plain(&id, Route(i, h))
+            let base = self.surface(if on {
+                Finish::Highlight
+            } else {
+                Finish::Control
+            });
+            let route = act_plain(&id, Route(i, h))
                 .flex_1()
                 .rounded(ui(13.))
-                .h_full()
-                .bg(self.surface(if on {
-                    Finish::Highlight
-                } else {
-                    Finish::Control
-                }))
-                .when_else(
+                .h_full();
+            let button = if self.liquid() {
+                self.button_plate(&id, route, base, 13., !on)
+            } else {
+                route.bg(base).when_else(
                     m.soft,
                     |b| self.pressable(b, on),
                     |b| {
-                        b.hover(|d| {
-                            d.bg(self.surface(if on {
-                                Finish::Highlight
-                            } else {
-                                Finish::Control
-                            }))
-                            .opacity(0.87)
-                        })
-                        .active(|d| d.bg(self.surface(Finish::Pressed)))
+                        b.hover(|d| d.bg(base).opacity(0.87))
+                            .active(|d| d.bg(self.surface(Finish::Pressed)))
                     },
                 )
+            };
+            button
                 .text_color(fg)
                 .relative()
                 .when(on, |d| {
@@ -1121,7 +1136,16 @@ impl Kit {
         col().gap(ui(10.)).child(top).child(body).child(live)
     }
     pub fn go(&self, i: usize, label: &str) -> Button {
-        act(label, Page(i))
+        let button = if self.liquid() {
+            self.quiet_plate(label, act_plain(label, Page(i)), 0.)
+                .h(ui(28.))
+                .px(ui(8.))
+                .gap(ui(4.))
+                .rounded_full()
+        } else {
+            act(label, Page(i))
+        };
+        button
             .text_color(self.sub)
             .child(bold(label.to_owned(), 12.))
             .child(self.icon("right", 14.))

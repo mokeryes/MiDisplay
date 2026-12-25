@@ -10,6 +10,7 @@ pub struct Surface {
     pub index: usize,
     pub model: Model,
     pub gestures: crate::gesture::Gestures,
+    pub gallery: crate::gallery::Host,
     pub motion: motion::Motion,
 }
 impl Render for Surface {
@@ -19,6 +20,7 @@ impl Render for Surface {
         }
         w.set_rem_size(px(16. * layout::fit(self.role, w.viewport_size())));
         let mut k = Kit::new(self.model);
+        k.gallery = self.gallery.begin(&k, w.scale_factor());
         self.gestures.begin();
         k.gestures = self.gestures.clone();
         *k.motion.get_mut() = std::mem::take(&mut self.motion);

@@ -1,5 +1,6 @@
 //! Off-screen integration runner. Built only by the snapshots feature.
 //! No native host is started and the command sink is deliberately disconnected.
+mod lift;
 mod mixer;
 mod sources;
 use super::*;
@@ -365,6 +366,7 @@ pub fn run() {
                             role,
                             index: 0,
                             model,
+                            gallery: Default::default(),
                             motion: Default::default(),
                             gestures: Default::default(),
                         })
@@ -374,6 +376,16 @@ pub fn run() {
                 let gestures = window.update(cx, |s, _, _| s.gestures.clone()).unwrap();
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
+                        // A hidden macOS window inherits the physical cursor.
+                        // Park this window's virtual pointer on its empty margin
+                        // to make the baseline independent of the user's mouse.
+                        w.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: point(px(1.), px(1.)),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
                         draw(w, cx);
                         if matches!(tab, sources::MENU | sources::LONG_MENU) {
                             sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
@@ -384,6 +396,20 @@ pub fn run() {
                 cx.background_executor()
                     .timer(Duration::from_millis(125))
                     .await;
+                #[cfg(target_os = "macos")]
+                if role == CENTER
+                    && page == 0
+                    && tab == 0
+                    && !material::Comfort::current().still
+                    && !material::Comfort::current().opaque
+                {
+                    let ready = window.update(cx, |s, _, _| s.gallery.ready()).unwrap();
+                    assert_eq!(
+                        ready,
+                        !soft && std::env::var_os("MIDISPLAY_GALLERY_TEST_LIB").is_some(),
+                        "unexpected native path for the resting desktop"
+                    );
+                }
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
                         material::take_glass_requests();
@@ -406,6 +432,16 @@ pub fn run() {
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
                         frame.save(out.join(format!("{name}.png"))).unwrap();
+                        if role == CENTER
+                            && page == 0
+                            && tab == 0
+                            && !soft
+                            && std::env::var_os("MIDISPLAY_CHECK_MOTION").is_some()
+                            && !material::Comfort::current().still
+                            && !material::Comfort::current().opaque
+                        {
+                            lift::verify(&gestures, w, cx, &rx, &out, dark);
+                        }
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
                             check_controls(&gestures, role, page, w, cx, &rx);
                         }

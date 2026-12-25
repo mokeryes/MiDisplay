@@ -409,3 +409,226 @@ Apache License
 
    END OF TERMS AND CONDITIONS
 ```
+
+## UiUi and IPR
+
+MiDisplay includes a native UiUi/IPR renderer for macOS and adaptations of the
+material, lens and animation techniques for Metal and Direct3D. Pinned sources:
+[UiUi](https://github.com/ktiays/UiUi/tree/cc7b613f82dde62bb85c1a22a30fcf6f7c1825db)
+and [IPR](https://github.com/ktiays/IPR/tree/76ece46c9291313af4d88670a339e20ab226c6bd).
+The following license texts and notices accompany the distributed software.
+
+### UiUi
+
+MIT License
+
+Copyright (c) 2026 ktiays
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+# Third-Party Notices
+
+UiUi uses or adapts the following third-party software components and assets.
+
+---
+
+## Respring
+
+- **Location:** `include/UiUi/Animation/Spring.h`, `Source/Animation/Spring.cpp`
+- **Upstream:** https://github.com/ktiays/Respring
+- **License:** MIT License (`Documentation/Licenses/Respring.txt`)
+
+```text
+MIT License
+
+Copyright (c) 2024 ktiays
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## IPR
+
+- **Location:** Fetched automatically into `External/IPR` during build
+- **Upstream:** https://github.com/ktiays/IPR
+- **License:** MIT License
+
+IPR bundles Clipper2 (Boost Software License 1.0), RTree (Public Domain / MIT), and MaxRects (Public Domain). See IPR's `THIRD_PARTY_NOTICES.md` for full license texts.
+
+---
+
+## stb_image (Web backend)
+
+- **Location:** Used by `Platform/Web/Images/ImageDecoder.cpp` via Emscripten's bundled `stb_image.h`
+- **Upstream:** https://github.com/nothings/stb
+- **Author:** Sean Barrett
+- **License:** Dual-licensed under MIT License or Public Domain (Unlicense)
+
+---
+
+## Vector Symbols & Apple SF Symbols Notice
+
+UiUi does not commit, bundle, or extract Apple SF Symbols artwork. `UIUI_BUILD_SYSTEM_RESOURCES` defaults to `OFF` so `Image::systemNamed` returns null and controls fall back to text labels unless you supply your own vector symbol outlines via `UIUI_SYSTEM_SYMBOLS_DIR`.
+
+Apple's SF Symbols are subject to Apple's license terms, which prohibit redistribution and use on non-Apple platforms. Do not use Apple SF Symbols in commercial products, and avoid relying on extracted SF Symbols in formal or production projects. See [Documentation/SystemSymbols.md](Documentation/SystemSymbols.md) for details.
+
+### IPR
+
+MIT License
+
+Copyright (c) 2025-2026 ktiays
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+# Third-Party Notices
+
+IPR bundles the following third-party software components. Each component remains subject to its own license terms, reproduced below and preserved alongside its source directory.
+
+---
+
+## Clipper2
+
+- **Location:** `Source/Clipper2`
+- **Upstream:** https://github.com/AngusJohnson/Clipper2
+- **Version:** 2.0.1 (commit `f9c5eb6e14a59f6f5d65fbfb3564519a561cf4fd`)
+- **Copyright:** Copyright (c) 2010-2025 Angus Johnson
+- **Modifications:** Added `#include <iterator>` to `Source/Clipper2/include/clipper2/clipper.core.h` for standard library compatibility.
+- **License:** Boost Software License 1.0 (`Source/Clipper2/LICENSE`)
+
+```text
+Boost Software License - Version 1.0 - August 17th, 2003
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+---
+
+## RTree
+
+- **Location:** `Source/Core/RTree`
+- **Upstream:** https://github.com/nushoin/RTree
+- **Copyright:** Copyright (c) 2011-2024 Yariv Barkan (based on the C++ template adaptation by Greg Douglas at Auran)
+- **License:** Public Domain / MIT License (`Source/Core/RTree/LICENSE`)
+
+```text
+The RTree library's source code, including accompanying documentation,
+tests and demonstration applications, are licensed under the following
+conditions:
+
+The author (Yariv Barkan) explicitly disclaims copyright in all
+jurisdictions which recognize such a disclaimer. In such jurisdictions,
+this software is released into the Public Domain.
+
+In jurisdictions which do not recognize Public Domain property (e.g. Germany as of
+2024), this software is Copyright (c) 2011-2024 by Yariv Barkan, and is
+released under the terms of the MIT License (see below).
+
+In jurisdictions which recognize Public Domain property, the user of this
+software may choose to accept it either as 1) Public Domain, 2) under the
+conditions of the MIT License (see below), or 3) under the terms of dual
+Public Domain/MIT License conditions described here, as they choose.
+
+Copyright (c) 2024 Yariv Barkan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## MaxRects Bin Packing
+
+- **Location:** `Source/Core/MaxRects`
+- **Upstream:** https://github.com/juj/RectangleBinPack
+- **Author:** Jukka Jylänki
+- **License:** Public Domain (`Source/Core/MaxRects/LICENSE`)
+
+```text
+MaxRects bin packing by Jukka Jylänki.
+
+This work is released to Public Domain, do whatever you want with it.
+```

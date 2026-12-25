@@ -333,6 +333,13 @@ impl Kit {
         };
         let accent = self.accent;
         let hover = self.surface(Finish::Pressed);
+        let material = if expanded && self.m.soft {
+            self.surface(Finish::Highlight)
+        } else if expanded {
+            hover
+        } else {
+            self.surface(Finish::Control)
+        };
         let button = row()
             .id(SharedString::from(id.clone()))
             .relative()
@@ -344,15 +351,21 @@ impl Kit {
             .pr(ui(10.))
             .gap(ui(8.))
             .border_1()
-            .border_color(if expanded { self.jade } else { self.line })
-            .when(!self.m.soft, |d| d.shadow(vec![shade(2., 6., 0x102d241c)]))
-            .bg(if expanded && self.m.soft {
-                self.surface(Finish::Highlight)
-            } else if expanded {
-                hover
+            .border_color(if expanded {
+                self.jade
+            } else if self.liquid() {
+                self.line.opacity(0.38)
             } else {
-                self.surface(Finish::Control)
+                self.line
             })
+            .when(!self.m.soft && !self.liquid(), |d| {
+                d.shadow(vec![shade(2., 6., 0x102d241c)])
+            })
+            .when_else(
+                self.liquid() && !r.pending,
+                |b| self.plate(&id, b, material),
+                |b| b.bg(material),
+            )
             .child(
                 bold(host.to_owned(), 12.5)
                     .flex_1()
@@ -380,7 +393,7 @@ impl Kit {
             .when_else(
                 self.m.soft,
                 |b| self.pressable(b, expanded),
-                |b| b.hover(move |s| s.bg(hover)),
+                |b| b.when(!self.liquid(), |b| b.hover(move |s| s.bg(hover))),
             )
             .on_mouse_down(MouseButton::Left, move |_, w, _| {
                 mouse.open(&id, items.clone(), true, w);

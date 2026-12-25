@@ -1,5 +1,5 @@
 //! V29 tray. Keep hardware intent and permissions in the existing screen,
-//! collaboration and audio models. The only panel-local state is the picker.
+//! collaboration and audio models. Only visual state is local to the panel.
 use super::*;
 
 fn miniature_size(size: Option<(f32, f32)>, book: bool) -> Option<(f32, f32)> {
@@ -66,15 +66,37 @@ fn preview_screens(m: &Model) -> Vec<QuickPanel> {
 }
 
 impl Kit {
+    // Gallery secondary plates rest at 36% opacity over the paper card. Only
+    // the material moves on press, leaving labels, focus and hit boxes fixed.
+    fn quick_plate(&self, id: &str, action: Action) -> Button {
+        if self.liquid() {
+            let radius = if id.starts_with("quick-info-") {
+                14.
+            } else {
+                0.
+            };
+            self.quiet_plate(id, act_plain(id, action), radius)
+        } else {
+            self.keycap(id, action)
+        }
+    }
+
     fn quick_header(&self, count: usize) -> Div {
         let layout = self.m.enabled(3) && (!live::enabled() || live::has_layout());
         row()
-            .h(ui(34.))
+            .h(ui(if self.liquid() { 31. } else { 34. }))
             .flex_none()
             .gap(ui(6.))
+            .when(self.liquid(), |d| d.pl(ui(2.)))
             .child(art(5).size(ui(30.)).flex_none())
             .child(bold("MiDisplay", 16.))
-            .child(txt(format!("{count} 块屏幕"), 12.).text_color(self.sub))
+            .child(
+                txt(format!("{count} 块屏幕"), 12.)
+                    .text_color(self.sub)
+                    .when(self.liquid(), |d| {
+                        d.text_color(self.ink).min_w_0().truncate()
+                    }),
+            )
             .child(div().flex_1())
             .when(layout, |d| {
                 d.child(
@@ -111,7 +133,7 @@ impl Kit {
             .items_center()
             .justify_center()
             .flex_none()
-            .w(ui(52.))
+            .w(ui(if self.liquid() { 50. } else { 52. }))
             .h(ui(44.));
         let Some((w, h)) = miniature_size(panel.size, book) else {
             return holder.child(self.icon(if book { "laptop" } else { "monitor" }, 30.));
@@ -131,9 +153,16 @@ impl Kit {
                         .absolute()
                         .inset_0()
                         .size_full()
+                        .when(self.liquid(), |i| i.rounded(ui(3.)))
                         .object_fit(ObjectFit::Cover),
                 )
-                .child(div().absolute().inset_0().bg(rgba(0x00181566)))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00181566))
+                        .when(self.liquid(), |d| d.rounded(ui(3.)).bg(rgba(0x00181533))),
+                )
             })
             .child(
                 div()
@@ -141,7 +170,8 @@ impl Kit {
                     .inset_0()
                     .border_1()
                     .border_color(rgb(0x111718))
-                    .rounded(ui(2.5)),
+                    .rounded(ui(2.5))
+                    .when(self.liquid(), |d| d.rounded(ui(3.)).border(ui(1.5))),
             )
             .when(panel.number > 0 && w >= 16. && h >= 15., |d| {
                 d.child(bold(panel.number.to_string(), 11.).text_color(rgb(0xffffff)))
@@ -183,7 +213,7 @@ impl Kit {
                 a,
                 if label.is_empty() { "power" } else { "" },
                 label,
-                false,
+                self.liquid() && !label.is_empty(),
             )
             .when(matches!(power, V27Power::Protected(_)), |b| b.opacity(0.5))
         } else {
@@ -232,11 +262,16 @@ impl Kit {
                             .min_w_0()
                             .gap(ui(4.))
                             .px(ui(5.))
+                            .when(self.liquid(), |b| b.text_color(self.ink))
                             .when(r.active, |b| {
                                 b.child(icon("check", 13.).text_color(self.accent))
                             });
                         let source = if r.host.is_empty() { &r.label } else { &r.host };
-                        let name = bold(source.clone(), if many { 11.5 } else { 12.5 }).truncate();
+                        let name = bold(source.clone(), if many { 11.5 } else { 12.5 })
+                            .when(self.liquid() && !r.active, |d| {
+                                d.font_weight(FontWeight::MEDIUM)
+                            })
+                            .truncate();
                         let label = txt(r.label.clone(), if many { 10.5 } else { 11. })
                             .text_color(self.sub)
                             .truncate();
@@ -271,9 +306,9 @@ impl Kit {
 
     fn quick_level(&self, symbol: impl IntoElement, slider: Button, value: u32) -> Div {
         row()
-            .pl(ui(2.))
+            .pl(ui(if self.liquid() { 4. } else { 2. }))
             .gap(ui(7.))
-            .h(ui(29.))
+            .h(ui(if self.liquid() { 27. } else { 29. }))
             .child(symbol)
             .child(slider)
             .child(
@@ -290,7 +325,7 @@ impl Kit {
         let note = status(panel);
         let select = panel.select;
         let details = self
-            .keycap(
+            .quick_plate(
                 &format!("quick-info-{}", card.id),
                 select.unwrap_or(Page(1)),
             )
@@ -304,11 +339,10 @@ impl Kit {
             .min_w_0()
             .h(ui(52.))
             .rounded(ui(14.))
-            .px(ui(5.))
-            .gap(ui(7.))
+            .px(ui(if self.liquid() { 7. } else { 5. }))
+            .gap(ui(if self.liquid() { 6. } else { 7. }))
             .justify_start()
-            .border_1()
-            .border_color(self.line)
+            .when(!self.liquid(), |b| b.border_1().border_color(self.line))
             .child(self.quick_monitor(panel))
             .child(
                 col()
@@ -344,11 +378,11 @@ impl Kit {
         let mut d = col()
             .flex_none()
             .py(ui(11.))
-            .gap(ui(7.))
+            .gap(ui(if self.liquid() { 8. } else { 7. }))
             .when(divider, |d| d.border_t_1().border_color(self.line))
             .child(
                 row()
-                    .gap(ui(7.))
+                    .gap(ui(if self.liquid() { 8. } else { 7. }))
                     .child(self.panel_tip(
                         details,
                         format!(
@@ -412,25 +446,31 @@ impl Kit {
                 Switch(0),
             ))
         };
-        let sharing = self
-            .btn("quick-sharing", Page(4), "mouse", "键鼠共享", false)
-            .gap(ui(4.))
-            .h(ui(31.))
-            .px(ui(9.))
-            .child(icon("right", 12.).text_color(self.sub))
-            .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
+        let sharing = if self.liquid() {
+            self.quick_plate("quick-sharing", Page(4))
+                .rounded_full()
+                .child(self.icon("mouse", 17.))
+                .child(bold("键鼠共享", 13.))
+        } else {
+            self.btn("quick-sharing", Page(4), "mouse", "键鼠共享", false)
+        }
+        .gap(ui(4.))
+        .h(ui(31.))
+        .px(ui(9.))
+        .child(icon("right", 12.).text_color(self.sub))
+        .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
         let peer = self
-            .keycap("quick-peer", Tab(1))
+            .quick_plate("quick-peer", Tab(1))
             .tab_index(-2)
             .h(ui(31.))
             .px(ui(8.))
             .gap(ui(5.))
             .rounded_full()
-            .bg(self.surface(Finish::Control))
+            .when(!self.liquid(), |b| b.bg(self.surface(Finish::Control)))
             .min_w_0()
             .max_w(ui(156.));
         let d = row()
-            .h(ui(49.))
+            .h(ui(if self.liquid() { 46. } else { 49. }))
             .gap(ui(7.))
             .child(sharing)
             .child(div().flex_1());
@@ -493,10 +533,10 @@ impl Kit {
             (list, Some((None, self.m.muted, self.m.volume)))
         });
         let mixer = self
-            .keycap("quick-mixer", Tab(2))
+            .quick_plate("quick-mixer", Tab(2))
             .tab_index(-1)
             .rounded_full()
-            .bg(self.surface(Finish::Control))
+            .when(!self.liquid(), |b| b.bg(self.surface(Finish::Control)))
             .h(ui(30.))
             .px(ui(9.))
             .gap(ui(4.))
@@ -505,8 +545,8 @@ impl Kit {
             .child(bold("混音器", 12.).text_color(self.sub))
             .child(icon("right", 12.).text_color(self.sub));
         let top = row()
-            .h(ui(33.))
-            .gap(ui(5.))
+            .h(ui(if self.liquid() { 30. } else { 33. }))
+            .gap(ui(if self.liquid() { 7. } else { 5. }))
             .child(
                 row()
                     .flex_1()
@@ -520,16 +560,19 @@ impl Kit {
                                 .iter()
                                 .find(|t| t.active)
                                 .map_or("选择输出设备", |t| t.name.as_str());
-                            let trigger = row()
-                                .id("quick-output-picker")
-                                .bg(self.surface(Finish::Control))
-                                .when_else(
+                            let id = "quick-output-picker";
+                            let trigger = row().id(id);
+                            let trigger = if self.liquid() {
+                                self.quiet_plate(id, trigger, 0.)
+                            } else {
+                                trigger.bg(self.surface(Finish::Control)).when_else(
                                     self.m.soft,
                                     |b| self.pressable(b, false),
                                     |b| b.hover(|s| s.opacity(0.82)),
                                 )
-                                .child(bold(name.to_owned(), 12.5).min_w_0().truncate())
-                                .child(icon("chevron-down", 13.).text_color(self.sub));
+                            }
+                            .child(bold(name.to_owned(), 12.5).min_w_0().truncate())
+                            .child(icon("chevron-down", 13.).text_color(self.sub));
                             d.child(OutputPicker {
                                 trigger: self
                                     .panel_tip(trigger, format!("选择要调节的输出设备 · {name}")),
@@ -556,7 +599,7 @@ impl Kit {
             .when_some(focused, |d, (id, muted, volume)| {
                 let mute = id.map_or(Mute, |id| Device(live::Op::Setting(id, "audio.mute", 0)));
                 let symbol = self
-                    .keycap("quick-mute", mute)
+                    .quick_plate("quick-mute", mute)
                     .size(ui(25.))
                     .rounded_full()
                     .child(self.icon(if muted { "silent" } else { "sound" }, 18.));
@@ -590,12 +633,15 @@ impl Kit {
                     .map(|(i, s)| self.quick_screen(s, i > 0)),
             );
         }
-        col().gap(ui(10.)).child(displays).child(
-            self.card()
-                .px(ui(12.))
-                .child(self.quick_sharing())
-                .when(self.m.enabled(1), |d| d.child(self.quick_audio())),
-        )
+        col()
+            .gap(ui(if self.liquid() { 9. } else { 10. }))
+            .child(displays)
+            .child(
+                self.card()
+                    .px(ui(12.))
+                    .child(self.quick_sharing())
+                    .when(self.m.enabled(1), |d| d.child(self.quick_audio())),
+            )
     }
 
     fn quick_tabs(&self) -> Div {
@@ -618,6 +664,59 @@ impl Kit {
             ("quick-files", "folder", "文件", Page(6)),
             ("exit", "exit", "退出", Action::Window(QUIT)),
         ];
+        if self.liquid() {
+            // The optical selection follows hover, but each destination keeps its
+            // normal GPUI click. Dragging across the bar must never trigger Quit.
+            let current = self.gestures.footer_hover().unwrap_or(0);
+            let group = "panel-footer";
+            let widths = [1.25, 1.0, 0.78, 1.0];
+            let total: f32 = widths.iter().sum();
+            return row()
+                .bg(self.surface(Finish::Control))
+                .rounded_full()
+                .p(ui(3.))
+                .h(ui(37.))
+                .flex_none()
+                .gap_0()
+                .children(
+                    links
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (id, sym, name, a))| {
+                            let t = self.selection(id, current == i);
+                            let color = motion::mix(self.ink, self.accent, t);
+                            let hover = self.gestures.clone();
+                            let action = act_plain(id, a)
+                                .when(i == 0 && self.m.tab == 0, |b| b.tab_index(-3))
+                                .w(relative(widths[i] / total))
+                                .min_w_0()
+                                .h_full()
+                                .gap(ui(5.))
+                                .rounded_full()
+                                .on_hover(move |over, w, _| {
+                                    hover.set_footer_hover(i, *over);
+                                    w.refresh();
+                                });
+                            let action = self.gestures.observe_button(action, group.into());
+                            let button = self
+                                .thumb(
+                                    action,
+                                    group,
+                                    t,
+                                    self.surface(Finish::Selection),
+                                    vec![shade(0.7, 1.9, 0x0a1c1929)],
+                                )
+                                .text_color(color)
+                                .child(icon(sym, 15.).text_color(color))
+                                .child(bold(name, 12.5));
+                            if matches!(a, Page(_)) {
+                                button.on_click(|_, _, _| dispatch(Action::Window(CENTER)))
+                            } else {
+                                self.panel_tip(button, "退出 MiDisplay")
+                            }
+                        }),
+                );
+        }
         row()
             .bg(self.surface(if self.m.soft {
                 Finish::Track
@@ -683,13 +782,17 @@ impl Kit {
             .text_color(self.ink)
             .p(ui(12.))
             .gap(ui(9.))
+            .when(self.liquid(), |d| d.px(ui(14.)).pt(ui(14.)).gap(ui(10.)))
             .child(self.backdrop(true))
             .child(
                 div()
                     .absolute()
                     .inset_0()
-                    .size_full()
-                    .rounded(ui(CORNER_RADIUS))
+                    .when_else(
+                        self.liquid(),
+                        |d| d.inset(ui(3.)).rounded(ui(22.)),
+                        |d| d.size_full().rounded(ui(CORNER_RADIUS)),
+                    )
                     .bg(self.surface(Finish::Toolbar)),
             )
             .child(head)
@@ -823,6 +926,21 @@ mod tests {
     use super::{columns, miniature_size, preview_screens, status};
     use crate::model::{Action, Model};
     use crate::panel::{V27Brightness, V27Power, V27Routes};
+
+    #[test]
+    fn footer_hover_follows_live_destination_and_clears_on_dismissal() {
+        let tray = crate::gesture::Gestures::default();
+        assert_eq!(tray.footer_hover(), None);
+        tray.set_footer_hover(1, true);
+        tray.set_footer_hover(2, true);
+        tray.set_footer_hover(1, false);
+        assert_eq!(tray.footer_hover(), Some(2));
+        tray.set_footer_hover(2, false);
+        assert_eq!(tray.footer_hover(), None);
+        tray.set_footer_hover(3, true);
+        crate::gesture::cancel();
+        assert_eq!(tray.footer_hover(), None);
+    }
 
     #[test]
     fn physical_minis_fit_portrait_square_ultrawide_and_laptop_aspects() {

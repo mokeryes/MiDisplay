@@ -70,6 +70,8 @@ impl Kit {
             }),
             if self.m.soft {
                 self.shadow(true)
+            } else if self.liquid() {
+                vec![]
             } else {
                 vec![shade(1., 4., 0x09271d1c)]
             },
@@ -150,10 +152,14 @@ impl Kit {
             .border_1()
             .border_color(if self.m.soft || self.comfort.contrast {
                 self.line
+            } else if self.liquid() {
+                rgba(0)
             } else {
                 self.ink.opacity(0.08)
             })
-            .when(!self.m.soft, |d| d.shadow(vec![shade(3., 18., 0x1435321a)]))
+            .when(!self.m.soft && !self.liquid(), |d| {
+                d.shadow(vec![shade(3., 18., 0x1435321a)])
+            })
             .px(ui(4.))
             .pb(ui(10.))
             .child(
@@ -252,10 +258,11 @@ impl Kit {
         let inside =
             (width - if m.sidebar_hidden { 0. } else { sidebar + 6. } - 2. * pad).max(320.);
         let height = f32::from(window.viewport_size().height) / layout::scale(window);
+        let button_height = if self.liquid() { 35. } else { 32. };
         let head = row()
             .h(ui(50.))
             .flex_none()
-            .gap(ui(8.))
+            .gap(ui(if self.liquid() { 10. } else { 8. }))
             .pl(ui(if m.sidebar_hidden && cfg!(target_os = "macos") {
                 86.
             } else {
@@ -272,12 +279,12 @@ impl Kit {
             .child(
                 self.btn("refresh", self.refresh_action(), "reset", "", false)
                     .tooltip(|_, cx| cx.new(|_| CaptionHint("刷新")).into())
-                    .size(ui(32.))
+                    .size(ui(button_height))
                     .p_0(),
             )
             .child(
                 self.btn("panel", Action::Window(PANEL), "center", "快捷面板", false)
-                    .h(ui(32.)),
+                    .h(ui(button_height)),
             );
         #[cfg(windows)]
         let head = head.child(self.caption_buttons(window.is_maximized()));
@@ -300,13 +307,13 @@ impl Kit {
             match m.page {
                 0 => self.overview(inside, (height - 72.).max(300.)),
                 1 => self.manage(inside),
-                2 => self.layout(inside),
+                2 => self.layout(inside, height),
                 3 => self.collaboration(),
                 4 => self.kvm(),
                 5 | 6 => self.records(m.page == 6),
                 7 => self.audio_page(),
                 8 => self.themes(),
-                9 => self.notices(),
+                9 => self.notices(height),
                 10 => self.general(),
                 _ => self.about(),
             }

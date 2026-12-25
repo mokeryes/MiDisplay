@@ -23,6 +23,24 @@ fn port(id: u32, label: &str, host: i32, active: bool) -> Value {
 }
 
 #[test]
+fn panorama_dim_uses_readings_and_preserves_unavailable_screens() {
+    use super::{V27LightTarget, wallpaper_alpha};
+
+    let dim = |value| {
+        wallpaper_alpha(&V27Brightness::Available {
+            slider_id: String::new(),
+            value,
+            target: V27LightTarget::Live(7),
+        })
+    };
+    assert_eq!(dim(0), 0.65);
+    assert!((dim(50) - 0.875).abs() < 0.0001);
+    assert_eq!(dim(100), 1.);
+    assert_eq!(wallpaper_alpha(&V27Brightness::Unavailable), 1.);
+    assert_eq!(wallpaper_alpha(&V27Brightness::Hidden), 1.);
+}
+
+#[test]
 fn calibrated_coordinates_keep_negative_origin_and_true_aspects() {
     let l = state(json!([
         {"id":9,"name":"Mi Monitor","displayKey":41,"desktopUm":[0,0,1200000,300000]},

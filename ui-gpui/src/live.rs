@@ -1234,7 +1234,7 @@ fn topo_info_rows(
 
 impl Kit {
     fn live_modal_shadow(&self) -> Vec<BoxShadow> {
-        if self.m.soft {
+        if self.m.soft || self.liquid() {
             self.floating()
         } else {
             vec![shade(30., 80., 0x10122130)]
@@ -1279,7 +1279,7 @@ pub fn confirm(k: &Kit) -> Option<Div> {
                     col()
                         .bg(k.surface(Finish::Popover))
                         .border_1()
-                        .border_color(k.line)
+                        .border_color(k.popup_edge())
                         .rounded(ui(28.))
                         .p(ui(20.))
                         .gap(ui(12.))

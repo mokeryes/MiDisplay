@@ -117,6 +117,13 @@ impl Kit {
         let fill = self.surface(Finish::Badge);
         label
             .cursor_move()
+            .when(self.liquid(), |b| {
+                b.rounded(ui(8.))
+                    .px(ui(5.))
+                    .py(ui(3.))
+                    .hover(|d| d.bg(self.surface(Finish::Control)))
+                    .active(|d| d.bg(self.surface(Finish::Pressed)))
+            })
             .when(self.m.soft, |b| {
                 b.rounded(ui(5.))
                     .hover(|s| s.bg(self.pad))
@@ -521,7 +528,7 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
             col()
                 .bg(k.surface(Finish::Popover))
                 .border_1()
-                .border_color(k.line)
+                .border_color(k.popup_edge())
                 .rounded(ui(28.))
                 .p(ui(22.))
                 .gap(ui(14.))

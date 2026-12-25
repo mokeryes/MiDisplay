@@ -576,12 +576,21 @@ impl Kit {
             .bg(floating)
             .text_color(chrome)
             .border_1()
-            .border_color(if m.soft { self.line } else { rgba(0xecfeff45) })
+            .border_color(if self.liquid() {
+                rgba(0)
+            } else if m.soft {
+                self.line
+            } else {
+                rgba(0xecfeff45)
+            })
             .shadow(self.floating())
             .child(
                 self.keycap("screen-menu", Cal(Op::Menu(k)))
                     .rounded_full()
-                    .when(m.soft, |b| b.h(px(30.)).pr(px(6.)))
+                    .when(m.soft || self.liquid(), |b| b.h(px(30.)).pr(px(6.)))
+                    .when(self.liquid() && c.menu == Some(k), |b| {
+                        b.bg(self.jade.opacity(0.18))
+                    })
                     .when(m.soft && c.menu == Some(k), |b| {
                         b.bg(self.surface(Finish::Highlight))
                             .shadow(self.shadow(true))

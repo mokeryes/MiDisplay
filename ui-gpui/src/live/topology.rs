@@ -959,25 +959,29 @@ impl Kit {
             .gap(ui(8.))
             .child(title_left)
             .when(mon.merged, |r| {
+                let id = format!("topo-split-{mon_id}");
                 r.child(
-                    act_plain(
-                        &format!("topo-split-{mon_id}"),
-                        topo_action(is_live, mon_id, "layout.topo.split", 0),
-                    )
-                    .flex_none()
-                    .rounded(ui(16.))
-                    .bg(self.pad)
-                    .text_color(self.ink)
-                    .px(ui(10.))
-                    .py(ui(5.))
-                    .border_1()
-                    .border_color(rgba(0))
-                    .when_else(
-                        self.m.soft,
-                        |b| self.pressable(b.bg(self.surface(Finish::Control)), false),
-                        |b| b.hover(|s| s.border_color(self.sub)),
-                    )
-                    .child(txt("已合并 · 拆分", 11.).font_weight(FontWeight::MEDIUM)),
+                    act_plain(&id, topo_action(is_live, mon_id, "layout.topo.split", 0))
+                        .flex_none()
+                        .rounded(ui(16.))
+                        .when(!self.liquid(), |b| b.bg(self.pad))
+                        .text_color(self.ink)
+                        .px(ui(10.))
+                        .py(ui(5.))
+                        .border_1()
+                        .border_color(rgba(0))
+                        .when_else(
+                            self.m.soft,
+                            |b| self.pressable(b.bg(self.surface(Finish::Control)), false),
+                            |b| {
+                                if self.liquid() {
+                                    self.quiet_plate(&id, b, 16.)
+                                } else {
+                                    b.hover(|s| s.border_color(self.sub))
+                                }
+                            },
+                        )
+                        .child(txt("已合并 · 拆分", 11.).font_weight(FontWeight::MEDIUM)),
                 )
             });
 
@@ -1067,6 +1071,78 @@ impl Kit {
             .child(meta)
     }
 
+    pub(super) fn connection_wire(&self, active: bool) -> Div {
+        let color = if active { self.jade } else { self.sub };
+        let end = || div().size(ui(5.)).rounded_full().bg(color);
+        row()
+            .w(ui(21.))
+            .flex_none()
+            .gap_0()
+            .child(end())
+            .child(div().flex_1().h(ui(2.)).bg(color.opacity(0.42)))
+            .child(end())
+    }
+
+    // Keep the whole row clickable. The short link points only to a host
+    // actually present in the snapshot, never to an inferred input.
+    fn glass_port_row(&self, port: &TopoPort, host: Option<&str>) -> Div {
+        let ink = if port.active { self.accent } else { self.ink };
+        let label = host.unwrap_or(if port.active {
+            "已连接"
+        } else {
+            "未连接"
+        });
+        let socket = row()
+            .w(relative(0.32))
+            .max_w(ui(92.))
+            .min_w(ui(48.))
+            .flex_none()
+            .justify_center()
+            .h(ui(30.))
+            .px(ui(4.))
+            .rounded(ui(10.))
+            .bg(self.surface(if port.active {
+                Finish::Highlight
+            } else {
+                Finish::Control
+            }))
+            .child(
+                bold(port.label.clone(), 11.5)
+                    .max_w_full()
+                    .text_center()
+                    .whitespace_normal()
+                    .line_height(ui(13.))
+                    .line_clamp(2)
+                    .text_ellipsis(),
+            );
+        row()
+            .w_full()
+            .h(ui(36.))
+            .px(ui(2.))
+            .rounded(ui(11.))
+            .gap(ui(5.))
+            .text_color(ink)
+            .child(socket)
+            .when(host.is_some(), |r| {
+                r.child(self.connection_wire(port.active))
+                    .child(self.logo(port.host as usize, 15.).text_color(ink))
+            })
+            .child(
+                txt(label.to_owned(), 11.5)
+                    .font_weight(FontWeight::MEDIUM)
+                    .min_w_0()
+                    .flex_1()
+                    .whitespace_normal()
+                    .line_height(ui(14.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .when(host.is_none() && !port.active, |d| d.text_color(self.sub)),
+            )
+            .when(port.active, |r| {
+                r.child(icon("check", 14.).text_color(self.accent))
+            })
+    }
+
     fn physical_port_row(
         &self,
         mon: &TopoMonitor,
@@ -1075,38 +1151,42 @@ impl Kit {
         is_live: bool,
     ) -> AnyElement {
         let host_name = host_name_for(hosts, port.host);
-        let right_text = if port.active {
-            format!("✓ {}", host_name.unwrap_or("已连接"))
+        let base = if self.liquid() {
+            self.glass_port_row(port, host_name)
         } else {
-            host_name.unwrap_or("未连接").to_owned()
+            let right_text = if port.active {
+                format!("✓ {}", host_name.unwrap_or("已连接"))
+            } else {
+                host_name.unwrap_or("未连接").to_owned()
+            };
+
+            let left_label = txt(port.label.clone(), 12.)
+                .font_weight(FontWeight::MEDIUM)
+                .min_w_0()
+                .truncate();
+            let right_label = txt(right_text, 11.)
+                .font_weight(FontWeight::MEDIUM)
+                .flex_none()
+                .when(!port.active && port.host < 0, |d| d.text_color(self.sub));
+
+            row()
+                .w_full()
+                .h(ui(31.))
+                .px(ui(9.))
+                .rounded(ui(9.))
+                .justify_between()
+                .gap(ui(4.))
+                .when_else(
+                    port.active,
+                    |r| {
+                        r.bg(self.surface(Finish::Highlight))
+                            .text_color(self.accent)
+                    },
+                    |r| r.bg(self.surface(Finish::Control)).text_color(self.ink),
+                )
+                .child(left_label)
+                .child(right_label)
         };
-
-        let left_label = txt(port.label.clone(), 12.)
-            .font_weight(FontWeight::MEDIUM)
-            .min_w_0()
-            .truncate();
-        let right_label = txt(right_text, 11.)
-            .font_weight(FontWeight::MEDIUM)
-            .flex_none()
-            .when(!port.active && port.host < 0, |d| d.text_color(self.sub));
-
-        let base = row()
-            .w_full()
-            .h(ui(31.))
-            .px(ui(9.))
-            .rounded(ui(9.))
-            .justify_between()
-            .gap(ui(4.))
-            .when_else(
-                port.active,
-                |r| {
-                    r.bg(self.surface(Finish::Highlight))
-                        .text_color(self.accent)
-                },
-                |r| r.bg(self.surface(Finish::Control)).text_color(self.ink),
-            )
-            .child(left_label)
-            .child(right_label);
 
         if mon.builtin {
             return base.into_any_element();
@@ -1129,8 +1209,13 @@ impl Kit {
                 self.m.soft,
                 |b| self.pressable(b, port.active),
                 |b| {
-                    b.hover(|s| s.border_color(self.sub))
-                        .active(|s| s.opacity(0.74))
+                    if self.liquid() {
+                        b.hover(|s| s.bg(self.surface(Finish::Highlight).opacity(0.48)))
+                            .active(|s| s.bg(self.surface(Finish::Pressed)))
+                    } else {
+                        b.hover(|s| s.border_color(self.sub))
+                            .active(|s| s.opacity(0.74))
+                    }
                 },
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1169,7 +1254,14 @@ fn menu_row(k: &Kit, id: &str, label: impl Into<SharedString>, action: Action) -
         .rounded(ui(9.))
         .justify_start()
         .focus_visible(|s| s.bg(k.pad))
-        .hover(|s| s.bg(k.pad))
+        .when_else(
+            k.liquid(),
+            |b| {
+                b.hover(|s| s.bg(k.surface(Finish::Highlight)))
+                    .active(|s| s.bg(k.surface(Finish::Pressed)))
+            },
+            |b| b.hover(|s| s.bg(k.pad)),
+        )
         .when(k.m.soft, |b| {
             b.active(|s| s.bg(k.surface(Finish::Highlight)).shadow(k.shadow(true)))
         })
@@ -1317,7 +1409,7 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
         .rounded(ui(14.))
         .bg(k.surface(Finish::Popover))
         .border_1()
-        .border_color(k.line)
+        .border_color(k.popup_edge())
         .p(ui(6.))
         .gap(ui(2.))
         .shadow(k.floating())

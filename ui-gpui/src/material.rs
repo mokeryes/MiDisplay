@@ -202,11 +202,43 @@ fn glass_surface(kind: Finish, dark: bool, opaque: bool) -> Hsla {
     hsla(
         (432. + kind as u8 as f32) / 1024.,
         137. / 1024.,
-        if dark { 0.16 } else { 0.94 },
+        if dark { 0.375 } else { 0.875 },
         0.999,
     )
 }
 impl Kit {
+    pub fn liquid(&self) -> bool {
+        self.theme == Theme::Glass && !self.comfort.opaque && !self.comfort.contrast
+    }
+
+    // Preserve the same semantic marker on both GPUs. The lightness channel
+    // carries independent lift progress, never a thresholded press flag.
+    pub(crate) fn lens_material(&self, lift: f32, white: bool) -> Hsla {
+        if !self.liquid() {
+            return if white {
+                self.handle_material(false)
+            } else {
+                self.surface(Finish::Selection)
+            };
+        }
+        let dark = self.m.dark && !white;
+        if lift <= 0.0 {
+            return glass_surface(Finish::Selection, dark, false);
+        }
+        let mut lens = glass_surface(Finish::Pressed, dark, false);
+        lens.l = (if dark { 0.125 } else { 0.625 }) + lift.clamp(0., 1.) * 0.25;
+        lens
+    }
+
+    pub(crate) fn native_control(
+        &self,
+        id: &str,
+        toggle: bool,
+        value: f32,
+        pressed: bool,
+    ) -> Option<Div> {
+        self.gallery.control(id, toggle, value, pressed)
+    }
     pub fn surface(&self, kind: Finish) -> Hsla {
         self.theme.resolve(kind, self.m.dark, self.comfort)
     }
@@ -259,47 +291,58 @@ fn ambient(dark: bool, panel: bool) -> Arc<Image> {
     static IMAGES: [OnceLock<Arc<Image>>; 4] = [const { OnceLock::new() }; 4];
     IMAGES[dark as usize + 2 * panel as usize]
         .get_or_init(|| {
+            // Swift Gallery's four radial layers at its reference sizes.
+            // The upper-right light is 600 × 414 points, so it covers much
+            // more of a tray than a desktop. Keep one bitmap per appearance
+            // and window kind. Scaling and repainting never regenerate it.
+            let (w, h, edge) = if panel {
+                (392., 616., 392.)
+            } else {
+                (1216., 802., 265.)
+            };
+            let jade = if dark {
+                [0.01, 0.50, 0.37]
+            } else {
+                [0.05, 0.80, 0.59]
+            };
+            // Center and radii in points, peak alpha, RGB.
+            let lights = [
+                (0.14 * edge, 0.83 * h, 1.33 * edge, 0.61 * h, 0.44, jade),
+                (
+                    0.425 * edge,
+                    0.145 * h,
+                    1.285 * edge,
+                    0.565 * h,
+                    0.36,
+                    [0.39, 0.55, 0.65],
+                ),
+                (w - 168., -7., 300., 207., 0.31, jade),
+                (0.91 * w, 1.055 * h, 0.73 * w, 0.405 * h, 0.24, jade),
+            ];
             let mut data = Vec::with_capacity(288 * 208 * 3);
             for y in 0..208 {
                 for x in 0..288 {
-                    let u = x as f32 / 287.;
-                    let v = y as f32 / 207.;
+                    let u = w * x as f32 / 287.;
+                    let v = h * y as f32 / 207.;
                     let mut pixel = if dark {
-                        [20., 24., 27.]
+                        [0.079, 0.093, 0.105]
                     } else {
-                        [240., 244., 245.]
+                        [0.94, 0.955, 0.96]
                     };
-                    let mut glow = |cx: f32, cy: f32, rx: f32, ry: f32, alpha: f32, c: [f32; 3]| {
-                        let dist = ((u - cx) / rx).powi(2) + ((v - cy) / ry).powi(2);
-                        let t = (1. - dist).max(0.).powi(2) * alpha;
-                        for (p, k) in pixel.iter_mut().zip(c) {
-                            *p += t * (k - *p);
+                    for (cx, cy, rx, ry, peak, color) in lights {
+                        let d = (((u - cx) / rx).powi(2) + ((v - cy) / ry).powi(2)).sqrt();
+                        // Three opacity stops at 0, 0.5, 1 with strengths 1, 0.64, 0.
+                        let falloff = if d < 0.5 {
+                            1. - 0.72 * d
+                        } else {
+                            1.28 * (1. - d).max(0.)
+                        };
+                        let alpha = peak * falloff * if dark { 1. } else { 0.82 };
+                        for (p, c) in pixel.iter_mut().zip(color) {
+                            *p += alpha * (c - *p);
                         }
-                    };
-                    let jade = if dark {
-                        [0., 121., 91.]
-                    } else {
-                        [53., 216., 170.]
-                    };
-                    glow(
-                        0.02,
-                        0.14,
-                        if panel { 0.87 } else { 0.36 },
-                        0.8,
-                        0.29,
-                        [105., 151., 178.],
-                    );
-                    glow(
-                        0.04,
-                        0.89,
-                        if panel { 1.05 } else { 0.49 },
-                        0.74,
-                        0.39,
-                        jade,
-                    );
-                    glow(0.9, -0.08, 0.38, 0.46, 0.28, jade);
-                    glow(0.92, 1.07, 0.87, 0.39, 0.21, jade);
-                    data.extend(pixel.map(|n| n.round() as u8));
+                    }
+                    data.extend(pixel.map(|n| (n * 255.).round() as u8));
                 }
             }
             let mut buf = Vec::new();

@@ -57,7 +57,17 @@ impl Kit {
                     .min_w_0()
                     .truncate()
                     .rounded(ui(7.))
-                    .bg(self.pad)
+                    .when_else(
+                        self.liquid(),
+                        |d| {
+                            d.bg(self.surface(if active {
+                                Finish::Highlight
+                            } else {
+                                Finish::Control
+                            }))
+                        },
+                        |d| d.bg(self.pad),
+                    )
                     .px(ui(10.))
                     .py(ui(4.)),
             )
@@ -148,16 +158,18 @@ impl Kit {
         let mut count = 0;
         for p in mon.ports.iter().filter(|p| p.detected) {
             count += 1;
-            let host = topology::host_name_for(&topo.hosts, p.host)
+            let reported = topology::host_name_for(&topo.hosts, p.host);
+            let host = reported
                 .or_else(|| model::HOSTS.get(p.host as usize).copied())
                 .unwrap_or("未分配");
+            let active = p.active && !mon.off && !mon.offline && !mon.needs_active_choice;
             card = card.child(
                 self.item(46., true)
                     .justify_between()
-                    .child(self.port_badge(
-                        p.label.clone(),
-                        p.active && !mon.off && !mon.offline && !mon.needs_active_choice,
-                    ))
+                    .child(self.port_badge(p.label.clone(), active))
+                    .when(self.liquid() && reported.is_some(), |r| {
+                        r.gap(ui(7.)).child(self.connection_wire(active))
+                    })
                     .child(txt(host.to_owned(), 12.5).max_w(relative(0.47)).truncate()),
             );
         }
@@ -427,7 +439,7 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                     col()
                         .bg(k.surface(Finish::Popover))
                         .border_1()
-                        .border_color(k.line)
+                        .border_color(k.popup_edge())
                         .rounded(ui(28.))
                         .p(ui(20.))
                         .gap(ui(12.))
