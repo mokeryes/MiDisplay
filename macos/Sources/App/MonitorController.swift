@@ -2447,3 +2447,21 @@ final class MonitorController: ObservableObject, Identifiable {
         return HpdAdbRunner.mode(for: source)
     }
 }
+
+extension MonitorController {
+    // A UI prediction or the last cached value must never acknowledge a hardware command.
+    func gpuiObservedValue(source: Bool) async -> Int? {
+        if bluetoothHealth.online || bluetoothStatus == .ready,
+           let snapshot = await sendBleRawAsync(.state), snapshot.ok,
+           let value = source ? snapshot.source : snapshot.backlight {
+            return value
+        }
+        guard adbHealth.online, let address = profile.adb.normalizedAddress else { return nil }
+        return await Task.detached(priority: .utility) {
+            if !source, let level = Mtk.readBacklight(address: address) { return level }
+            let key = source ? "mitv.tvplayer.hdmi.last.source" : "picture_backlight"
+            return Adb.shell("settings get global " + key, address: address)
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }.value
+    }
+}

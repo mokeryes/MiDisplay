@@ -1,0 +1,445 @@
+import AppKit
+
+extension DisplaySession {
+  struct Tile: Encodable, Equatable {
+    let id: UInt32, name: String, host: Int, x: Int, y: Int, w: Int, h: Int
+  }
+  struct TopoPort: Encodable, Equatable {
+    let id: UInt32
+    let label: String
+    let kind: String
+    let host: Int32
+    let confirmed: Bool
+    let active: Bool
+    let detected: Bool
+    let canActivate: Bool
+  }
+  struct TopoMonitor: Encodable, Equatable {
+    let id: UInt32
+    let name: String
+    let pnp: String
+    let week: UInt32
+    let year: UInt32
+    let mmW: UInt32
+    let mmH: UInt32
+    let pxW: UInt32
+    let pxH: UInt32
+    let hz: UInt32
+    let displayKey: UInt32
+    let portrait: Bool
+    let builtin: Bool
+    let merged: Bool
+    let needsActiveChoice: Bool
+    let off: Bool
+    let offline: Bool
+    let activeOnLocal: Bool
+    let hardwareSwitchKind: String
+    let needsSmartPairing: Bool
+    let remoteLight: Int32
+    let suspectGroup: UInt32
+    let suspectHint: String
+    let ports: [TopoPort]
+  }
+  struct TopoHost: Encodable, Equatable {
+    let id: UInt32
+    let name: String
+    let local: Bool
+    let online: Bool
+  }
+  struct Topology: Encodable, Equatable {
+    let monitors: [TopoMonitor]
+    let hosts: [TopoHost]
+    let suspectCount: UInt32
+    let undoMergeId: UInt32
+  }
+  struct Arrangement: Encodable, Equatable {
+    let tiles: [Tile], warp: Bool, recommended: Bool, active: Bool, initiator: Bool,
+      available: Bool, undo: Bool, topology: Topology?
+  }
+
+  private func internTopoMonitorId(for stableKey: String) -> UInt32 {
+    if let existing = topoMonitorHandles[stableKey] {
+      return existing
+    }
+    let allocated = next
+    next += 1
+    topoMonitorHandles[stableKey] = allocated
+    return allocated
+  }
+
+  private func internTopoPortId(monitorKey: String, portId: String) -> UInt32 {
+    let composite = "\(monitorKey)#\(portId)"
+    if let existing = topoPortHandles[composite] {
+      return existing
+    }
+    let allocated = next
+    next += 1
+    topoPortHandles[composite] = allocated
+    return allocated
+  }
+
+  private func buildTopologySnapshot(
+    localDisplayKeys: [String: UInt32],
+    localDisplayNames: [UInt32: String]
+  ) -> Topology? {
+    let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+    let resolved = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+
+    var lowerLocalDisplayKeys = [String: UInt32]()
+    lowerLocalDisplayKeys.reserveCapacity(localDisplayKeys.count)
+    for (k, v) in localDisplayKeys {
+      let lower = k.lowercased()
+      if lowerLocalDisplayKeys[lower] == nil {
+        lowerLocalDisplayKeys[lower] = v
+      }
+    }
+
+    var monKeyById = [UInt32: String]()
+    var monIdByKey = [String: UInt32]()
+    var portRefById = [UInt32: (monitorKey: String, portId: String, label: String)]()
+    var activeMonKeys = Set<String>()
+    var activePortKeys = Set<String>()
+
+    let monitors: [TopoMonitor] = resolved.monitors.prefix(PhysicalTopologyEngine.maxMonitors).map { mon in
+      activeMonKeys.insert(mon.stableKey)
+      let monId = internTopoMonitorId(for: mon.stableKey)
+      monKeyById[monId] = mon.stableKey
+      monIdByKey[mon.stableKey] = monId
+      let displayKey: UInt32 = mon.localDisplayKey.flatMap { rawKey in
+        localDisplayKeys[rawKey] ?? lowerLocalDisplayKeys[rawKey.lowercased()]
+      } ?? 0
+      let ports: [TopoPort] = mon.ports.prefix(PhysicalTopologyEngine.maxPortsPerMonitor).map { port in
+        let composite = "\(mon.stableKey)#\(port.portId)"
+        activePortKeys.insert(composite)
+        let portId = internTopoPortId(monitorKey: mon.stableKey, portId: port.portId)
+        portRefById[portId] = (monitorKey: mon.stableKey, portId: port.portId, label: port.label)
+        return TopoPort(
+          id: portId,
+          label: port.label,
+          kind: port.kind,
+          host: port.host,
+          confirmed: port.confirmed,
+          active: port.active,
+          detected: port.detected,
+          canActivate: port.canActivate
+        )
+      }
+      let resolvedName: String = {
+        if mon.builtin, displayKey > 0, let localName = localDisplayNames[displayKey], !localName.isEmpty {
+          return localName
+        }
+        return mon.name
+      }()
+      return TopoMonitor(
+        id: monId,
+        name: resolvedName,
+        pnp: mon.pnp,
+        week: mon.week,
+        year: mon.year,
+        mmW: mon.mmW,
+        mmH: mon.mmH,
+        pxW: mon.pxW,
+        pxH: mon.pxH,
+        hz: mon.hz,
+        displayKey: displayKey,
+        portrait: mon.portrait,
+        builtin: mon.builtin,
+        merged: mon.merged,
+        needsActiveChoice: mon.needsActiveChoice,
+        off: mon.off,
+        offline: mon.offline,
+        activeOnLocal: mon.activeOnLocal,
+        hardwareSwitchKind: mon.hardwareSwitchKind.rawValue,
+        needsSmartPairing: mon.needsSmartPairing,
+        remoteLight: mon.remoteLight,
+        suspectGroup: mon.suspectGroup,
+        suspectHint: mon.suspectHint,
+        ports: ports
+      )
+    }
+
+    topoMonitorKeyById = monKeyById
+    topoPortRefById = portRefById
+    if topoMonitorHandles.count > activeMonKeys.count + 64 {
+      topoMonitorHandles = topoMonitorHandles.filter { activeMonKeys.contains($0.key) }
+    }
+    if topoPortHandles.count > activePortKeys.count + 128 {
+      topoPortHandles = topoPortHandles.filter { activePortKeys.contains($0.key) }
+    }
+
+    let undoMergeId = PhysicalTopologyEngine.resolveUndoMergeMonitorId(
+      lastMergedGroupId: state.peerLink.lastMergedTopologyGroupId,
+      in: resolved,
+      monitorIdForStableKey: { monIdByKey[$0] ?? 0 }
+    )
+
+    let hosts: [TopoHost] = resolved.hosts.prefix(PhysicalTopologyEngine.maxHosts).map { h in
+      TopoHost(id: h.id, name: h.name, local: h.local, online: h.online)
+    }
+    return Topology(
+      monitors: monitors,
+      hosts: hosts,
+      suspectCount: resolved.suspectCount,
+      undoMergeId: undoMergeId
+    )
+  }
+
+  func arrangement(
+    localDisplayKeys: [String: UInt32] = [:],
+    localDisplayNames: [UInt32: String] = [:]
+  ) -> Arrangement {
+    let p = state.peerLink
+    let cal = state.screenCalibration
+    var inactiveIds = Set<String>()
+    if let lt = p.localTopology {
+      for d in lt.displays where !d.isActive {
+        inactiveIds.insert("\(lt.hostId)#\(d.displayKey)")
+      }
+    }
+    if let pt = p.peerTopology {
+      for d in pt.displays where !d.isActive {
+        inactiveIds.insert("\(pt.hostId)#\(d.displayKey)")
+      }
+    }
+    let incoming = (p.unifiedLayout?.displays ?? []).filter { !inactiveIds.contains($0.id) }
+    let valid =
+      incoming.count <= 32
+      && incoming.allSatisfy {
+        abs($0.xMm) <= 1_000_000 && abs($0.yMm) <= 1_000_000
+          && (0...100_000).contains($0.widthMm) && (0...100_000).contains($0.heightMm)
+      }
+    let list = valid ? incoming : []
+    if placements != list {
+      placements = list
+      tileIDs = list.map { _ in
+        defer { next += 1 }
+        return next
+      }
+      if undoAfter != list {
+        undoBefore = nil
+        undoAfter = nil
+      }
+    }
+    let tiles = zip(tileIDs, list).prefix(32).map { id, d in
+      Tile(
+        id: id, name: String(d.name.prefix(64)),
+        host: d.hostOs.lowercased().contains("win") ? 0 : 1, x: Int(d.xMm.rounded()),
+        y: Int(d.yMm.rounded()), w: max(1, Int(d.widthMm.rounded())),
+        h: max(1, Int(d.heightMm.rounded())))
+    }
+    return Arrangement(
+      tiles: tiles, warp: state.localSeamWarpEnabled, recommended: state.isLocalSeamWarpRecommended,
+      active: cal.isActive, initiator: cal.isInitiator, available: valid && cal.canStartCalibration,
+      undo: undoBefore != nil,
+      topology: buildTopologySnapshot(
+        localDisplayKeys: localDisplayKeys, localDisplayNames: localDisplayNames))
+  }
+
+  func routeLayout(_ c: Command) -> String {
+    let p = state.peerLink
+    let cal = state.screenCalibration
+    let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+    switch c.op {
+    case "layout.identify": state.identifyAllScreens()
+    case "layout.warp": state.localSeamWarpEnabled = c.value == 1
+    case "layout.start":
+      guard !cal.isActive, cal.canStartCalibration, switching.isEmpty else { return "layoutDenied" }
+      cal.startCalibrationFromLocal()
+    case "layout.finish", "layout.cancel":
+      guard cal.isActive, cal.isInitiator else { return "layoutDenied" }
+      if c.op == "layout.cancel" {
+        cal.handleSingleEscapeExit()
+      } else {
+        cal.commitAndFinishCalibration()
+      }
+    case "layout.move", "layout.undo":
+      guard !cal.isActive, var layout = p.unifiedLayout, layout.displays == placements else {
+        return "layoutDenied"
+      }
+      var list = placements
+      if c.op == "layout.undo" {
+        guard let old = undoBefore, undoAfter == placements else { return "layoutDenied" }
+        list = old
+      } else {
+        guard let index = tileIDs.firstIndex(of: c.key) else { return "layoutDenied" }
+        let dx = Double(Int16(truncatingIfNeeded: c.value >> 16))
+        let dy = Double(Int16(truncatingIfNeeded: c.value))
+        var d = list[index]
+        d.xMm += dx
+        d.yMm += dy
+        let neighbors = list.filter { $0.id != d.id }
+        var bx = 12.0
+        var by = 12.0
+        var x = d.xMm
+        var y = d.yMm
+        for n in neighbors {
+          for t in [
+            n.maxXMm, n.xMm - d.widthMm, n.xMm, n.maxXMm - d.widthMm, n.midXMm - d.widthMm / 2,
+          ] where abs(t - d.xMm) < bx {
+            bx = abs(t - d.xMm)
+            x = t
+          }
+          for t in [
+            n.maxYMm, n.yMm - d.heightMm, n.yMm, n.maxYMm - d.heightMm, n.midYMm - d.heightMm / 2,
+          ] where abs(t - d.yMm) < by {
+            by = abs(t - d.yMm)
+            y = t
+          }
+        }
+        d.xMm = x
+        d.yMm = y
+        guard
+          !neighbors.contains(where: {
+            min(d.maxXMm, $0.maxXMm) - max(x, $0.xMm) > 0.01
+              && min(d.maxYMm, $0.maxYMm) - max(y, $0.yMm) > 0.01
+          })
+        else { return "layoutDenied" }
+        list[index] = d
+      }
+      guard list != placements else { return "ok" }
+      layout.displays = list
+      layout.updatedAtMs = p.canonicalNowMs()
+      layout.updatedByHostId = p.localHostId
+      layout.applyToSystem = true
+      let local = list.filter { $0.hostId == p.localHostId }
+      guard local.count == list.count || p.isConnected else { return "layoutDenied" }
+      if local.count > 1 && local != placements.filter({ $0.hostId == p.localHostId }) {
+        guard p.applyUnifiedLayoutToLocalSystem(layout, forceApplyEvenIfUnchanged: true) != nil
+        else { return "layoutDenied" }
+      }
+      undoBefore = c.op == "layout.undo" ? nil : placements
+      undoAfter = list
+      p.commitCalibrationUnifiedLayout(layout, broadcastToPeer: p.isConnected)
+      state.refreshSystemDisplays()
+
+    case "layout.topo.merge":
+      let ok: Bool
+      if c.value == 0 {
+        ok = p.mergePhysicalTopologySuspect(
+          suspectGroupId: c.key,
+          activeLocalPhysicalCount: activeLocalPhysicalCount
+        )
+      } else {
+        guard let monA = topoMonitorKeyById[c.key],
+              let monB = topoMonitorKeyById[c.value] else {
+          return "layoutDenied"
+        }
+        ok = p.mergePhysicalTopologyMonitors(
+          monitorKeyA: monA,
+          monitorKeyB: monB,
+          activeLocalPhysicalCount: activeLocalPhysicalCount
+        )
+      }
+      return ok ? "ok" : "layoutDenied"
+
+    case "layout.topo.separate":
+      guard c.key > 0 else { return "layoutDenied" }
+      return p.separatePhysicalTopologySuspect(
+        suspectGroupId: c.key,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
+
+    case "layout.topo.split":
+      guard let monKey = topoMonitorKeyById[c.key] else { return "layoutDenied" }
+      return p.splitPhysicalTopologyMonitor(
+        monitorKey: monKey,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
+
+    case "layout.topo.wire":
+      guard c.value <= 1 || c.value == PhysicalTopologyEngine.unwireHostValue,
+            let ref = topoPortRefById[c.key] else {
+        return "layoutDenied"
+      }
+      return p.wirePhysicalTopologyPort(
+        monitorKey: ref.monitorKey,
+        portId: ref.portId,
+        targetHostUiId: c.value,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
+
+    case "layout.topo.activate":
+      guard (c.value == 1 || c.value == 2), let ref = topoPortRefById[c.key] else {
+        return "layoutDenied"
+      }
+      let manualMarkOnly = (c.value == 2)
+      switch p.activatePhysicalTopologyPort(
+        monitorKey: ref.monitorKey,
+        portId: ref.portId,
+        activeLocalPhysicalCount: activeLocalPhysicalCount,
+        manualMarkOnly: manualMarkOnly
+      ) {
+      case .applied, .protected:
+        return "ok"
+      case .switchUnavailable(let needsSmartPairing):
+        let detail = needsSmartPairing
+          ? "需先配对智能显示器（BLE / 无线 ADB）以启用硬件切源"
+          : "显示器未开启 DDC/CI，请在显示器 OSD 开启后重试"
+        later(0) { [weak self] in
+          self?.notify(2, "无法切换输入源", detail, page: 1)
+        }
+        return "switchUnavailable"
+      case .denied:
+        return "layoutDenied"
+      }
+
+    case "layout.topo.light":
+      guard c.value <= 100, let monKey = topoMonitorKeyById[c.key] else {
+        return "denied"
+      }
+      let resolved = p.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+      guard let mon = resolved.monitors.first(where: { $0.stableKey == monKey }) else {
+        return "denied"
+      }
+      return state.applyTopologySliderBrightness(monitor: mon, percent: Int(c.value)) ? "ok" : "denied"
+
+    case "layout.topo.portLabel":
+      guard let ref = topoPortRefById[c.key] else { return "layoutDenied" }
+      let label: String
+      if c.value == 0 {
+        guard let entered = NativePrompt.ask(
+          "编辑接口标签",
+          "请输入接口显示名称（如 DP 1、HDMI 2、USB-C）：",
+          fields: [("接口名称", ref.label)],
+          accept: "保存"
+        ) else {
+          return "ok"
+        }
+        guard let first = entered.first, !first.isEmpty else { return "layoutDenied" }
+        label = first
+      } else {
+        guard let preset = PhysicalTopologyEngine.presetPortLabel(for: c.value) else {
+          return "layoutDenied"
+        }
+        label = preset
+      }
+      return p.setPhysicalTopologyPortLabel(
+        monitorKey: ref.monitorKey,
+        portId: ref.portId,
+        label: label,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
+
+    case "layout.topo.portAdd":
+      guard (1...3).contains(c.value), let monKey = topoMonitorKeyById[c.key] else {
+        return "layoutDenied"
+      }
+      return p.addPhysicalTopologyManualPort(
+        monitorKey: monKey,
+        kindCode: c.value,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
+
+    case "layout.topo.portRemove":
+      guard let ref = topoPortRefById[c.key] else { return "layoutDenied" }
+      return p.removePhysicalTopologyManualPort(
+        monitorKey: ref.monitorKey,
+        portId: ref.portId,
+        activeLocalPhysicalCount: activeLocalPhysicalCount
+      ) ? "ok" : "layoutDenied"
+
+    default: return "layoutDenied"
+    }
+    return "ok"
+  }
+}

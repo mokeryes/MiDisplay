@@ -1,4 +1,8 @@
 import AppKit
+
+private func calibrationAccent(_ active: Bool, _ alpha: CGFloat) -> NSColor {
+    return NSColor(srgbRed: 52/255, green: 211/255, blue: 153/255, alpha: alpha)
+}
 import CoreGraphics
 import Foundation
 
@@ -294,20 +298,20 @@ private final class CalibrationEdgeStripView: NSView {
     private static let terracottaGlowClear = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.0)
     private static let terracottaBracket = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.56)
 
-    private static let tealRailNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.96)
-    private static let tealRailActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let tealRailNormal = calibrationAccent(false, 0.96)
+    private static let tealRailActive = calibrationAccent(true, 1.0)
     private static let tealHaloKeyline = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.45)
     private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94)
     private static let iceCoreActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.98)
 
-    private static let tealGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.46)
-    private static let tealGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.14)
-    private static let tealGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.035)
-    private static let tealGlowClear = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.0)
+    private static let tealGlow0 = calibrationAccent(false, 0.46)
+    private static let tealGlow1 = calibrationAccent(false, 0.14)
+    private static let tealGlow2 = calibrationAccent(false, 0.035)
+    private static let tealGlowClear = calibrationAccent(false, 0.0)
 
-    private static let tealActiveGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
-    private static let tealActiveGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.24)
-    private static let tealActiveGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.06)
+    private static let tealActiveGlow0 = calibrationAccent(false, 0.58)
+    private static let tealActiveGlow1 = calibrationAccent(false, 0.24)
+    private static let tealActiveGlow2 = calibrationAccent(false, 0.06)
 
     // 标尺与 T 形止点色板
     private static let rulerDarkBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.55)
@@ -317,19 +321,19 @@ private final class CalibrationEdgeStripView: NSView {
     private static let rulerMinorActive = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.62)
     private static let rulerNumeralBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.85)
     private static let tStopDarkBacking = NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55)
-    private static let tStopNormal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let tStopNormal = calibrationAccent(true, 1.0)
     private static let tStopActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
 
     // 熏黑曜石游标滑块色板
     private static let handleBackingNormal = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.88)
     private static let handleBackingActive = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.95)
-    private static let handleBorderNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.82)
-    private static let handleBorderActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.98)
+    private static let handleBorderNormal = calibrationAccent(false, 0.82)
+    private static let handleBorderActive = calibrationAccent(true, 0.98)
     private static let handleInnerRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
     private static let handleChevronNormal = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.92)
     private static let handleChevronActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
-    private static let handleKnurlNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 1.0)
-    private static let handleKnurlActive = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let handleKnurlNormal = calibrationAccent(false, 1.0)
+    private static let handleKnurlActive = calibrationAccent(true, 1.0)
 
     private static let rulerFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
 
@@ -975,7 +979,7 @@ private final class CalibrationGuideLineView: NSView {
     private static let darkBacking = NSColor(srgbRed: 10.0 / 255.0, green: 12.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.68)
     private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.96)
     private static let iceCoreEmphasized = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    private static let tealHaloEmphasized = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.52)
+    private static let tealHaloEmphasized = calibrationAccent(true, 0.52)
 
     init(frame: NSRect, isHorizontal: Bool) {
         self.isHorizontal = isHorizontal
@@ -1062,9 +1066,9 @@ private final class CalibrationDragReadoutView: NSView {
     }
 
     private static let obsidianFill = NSColor(srgbRed: 19.0 / 255.0, green: 21.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.92)
-    private static let tealBorder = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.58)
+    private static let tealBorder = calibrationAccent(false, 0.58)
     private static let specularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.16)
-    private static let statusDotColor = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let statusDotColor = calibrationAccent(true, 1.0)
     private static let inkIce = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
 
     private static let dotDiameter: CGFloat = 6.0
@@ -1187,7 +1191,7 @@ private final class CalibrationDonePillView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private static let hintText = "可跨接缝 · 拖动滑块对齐"
+    private static let hintText = "可跨接缝 · 拖动滑块对齐 · Esc 取消"
     private static let doneText = "完成"
 
     // 方案 C 熏黑曜石 + 双色图例色板
@@ -1195,16 +1199,16 @@ private final class CalibrationDonePillView: NSView {
     private static let outerIceBorder = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.28)
     private static let topSpecularRim = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
     private static let legendTerracotta = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.85)
-    private static let legendTeal = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private static let legendTeal = calibrationAccent(true, 1.0)
     private static let hintInk = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.90)
     private static let dividerColor = NSColor(srgbRed: 232.0 / 255.0, green: 237.0 / 255.0, blue: 242.0 / 255.0, alpha: 0.16)
 
     // 右侧「完成」胶囊按钮色板
     private static let buttonFillNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.12)
-    private static let buttonFillHover = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.24)
-    private static let buttonFillPressed = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.34)
+    private static let buttonFillHover = calibrationAccent(true, 0.24)
+    private static let buttonFillPressed = calibrationAccent(true, 0.34)
     private static let buttonRimNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.22)
-    private static let buttonRimHover = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 0.58)
+    private static let buttonRimHover = calibrationAccent(true, 0.58)
     private static let buttonLabelColor = NSColor(srgbRed: 244.0 / 255.0, green: 248.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
 
     private static var hintAttributes: [NSAttributedString.Key: Any] {

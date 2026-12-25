@@ -667,8 +667,13 @@ func runAudioHalLifecycleAndLoggingTests() {
     testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice()
     testSameModelDualDisplayAudioDisambiguationAndSoftDisconnectSuppression()
     testHdmiMultiChannelPhysicalFormatStereoNegotiation()
+    testProcessTapSuppressionPolicyAndTopologySignatureConsistency()
+    testHdmiDpProactivePacked16BitPhysicalFormatNegotiation()
+    testStereoLinearResamplerZeroAllocAccuracy()
+    testDefaultInputTakeoverWalAndBluetoothTransitionGuard()
+    testOneWayHardwareInputUnmuteAndEchoGuardNeverSwallowsObservedMute()
 
-    print("✅ 全部 20 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
+    print("✅ 全部 24 项 AudioHalLifecycleAndLoggingTests 单元测试通过")
 }
 
 private func testTelemetryHeartbeatSilentWhenIdleAndLogsDeltasWhenActive() {
@@ -1661,7 +1666,11 @@ private func testBluetoothHfpMicFormatPriorityAndLinearResampling() {
 }
 
 private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
-    var detector = BluetoothHfpZeroStallDetector(thresholdFrames: [60, 150, 300])
+    halAssert(
+        BluetoothHfpZeroStallDetector.defaultThresholdFrames == [150, 250, 400],
+        "defaultThresholdFrames must be [150, 250, 400] (1.5s / 2.5s / 4.0s)"
+    )
+    var detector = BluetoothHfpZeroStallDetector()
 
     // 1. Muted user mic must NEVER trigger re-arm even on sustained exact zeros
     for _ in 0..<500 {
@@ -1669,23 +1678,24 @@ private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
     }
     halAssert(detector.attemptsUsed == 0 && detector.consecutiveExactZeroFrames == 0, "Muted frames must keep detector clean")
 
-    // 2. Unmuted AirPods stuck on virtual hnet (exact 0.0) triggers Attempt #1 at frame 60 (600ms)
-    for _ in 0..<59 {
-        halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must wait full 60 frames before attempt 1")
+    // 2. Unmuted AirPods during bluetoothd Sniff-exit / eSCO setup (60..149 frames = 600ms..1.49s) must NEVER falsely trigger re-arm;
+    //    Attempt #1 triggers strictly at frame 150 (1.5s).
+    for f in 1..<150 {
+        halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must wait full 150 frames before attempt 1 (failed at frame \(f))")
     }
-    halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Attempt #1 must trigger at frame 60")
+    halAssert(detector.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Attempt #1 must trigger at frame 150")
     halAssert(detector.attemptsUsed == 1, "attemptsUsed must be 1")
 
-    // 3. Reconstructed detector preserving attempt=1 triggers Attempt #2 at 150 frames, Attempt #3 at 300 frames, then stops
-    var resumed = BluetoothHfpZeroStallDetector(thresholdFrames: [60, 150, 300], initialAttemptsUsed: 1)
-    for _ in 0..<149 {
-        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 2 threshold is 150 frames")
+    // 3. Reconstructed detector preserving attempt=1 triggers Attempt #2 at 250 frames, Attempt #3 at 400 frames, then stops
+    var resumed = BluetoothHfpZeroStallDetector(initialAttemptsUsed: 1)
+    for _ in 0..<249 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 2 threshold is 250 frames")
     }
-    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 2, "Attempt #2 must trigger at frame 150")
-    for _ in 0..<299 {
-        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 3 threshold is 300 frames")
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 2, "Attempt #2 must trigger at frame 250")
+    for _ in 0..<399 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Attempt 3 threshold is 400 frames")
     }
-    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 3, "Attempt #3 must trigger at frame 300")
+    halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 3, "Attempt #3 must trigger at frame 400")
     for _ in 0..<1000 {
         halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Must stop retrying after max 3 attempts")
     }
@@ -1693,12 +1703,12 @@ private func testBluetoothHfpZeroStallDetectorAndRearmPolicy() {
     // 4. Any non-zero live HFP sample resets both zero counter and retry budget (handles later eSCO drop recovery)
     halAssert(resumed.observeRawFrame(maxAbsRaw: 1e-4, isGloballyMuted: false) == nil, "Non-zero frame must not trigger")
     halAssert(resumed.attemptsUsed == 0 && resumed.consecutiveExactZeroFrames == 0, "Live audio must reset retry budget to 0")
-    for _ in 0..<59 {
-        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Fresh cycle waits 60 frames")
+    for _ in 0..<149 {
+        halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == nil, "Fresh cycle waits 150 frames")
     }
     halAssert(resumed.observeRawFrame(maxAbsRaw: 0.0, isGloballyMuted: false) == 1, "Fresh eSCO drop must recover at attempt #1")
 
-    print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、60/150/300 退避上限 3 次、有声自动重置）")
+    print("  ✓ [AirPods TiPi] 蓝牙 HFP 精确零帧死锁自愈策略（静音豁免、150/250/400 退避上限 3 次、60~149 帧零误杀、有声自动重置）")
 }
 
 private func testPerDeviceHalExecutorIsolationDoesNotBlockHealthyDevice() {
@@ -1917,4 +1927,552 @@ private func testHdmiMultiChannelPhysicalFormatStereoNegotiation() {
     halAssert(noOp == nil, "identical format must return nil")
 
     print("  ✓ [HDMI 多声道物理流 2ch 协商] 8ch 24-bit HDMI 自动降维至 2ch 48kHz LPCM，2ch 设备零副作用且支持 16-bit 兜底")
+}
+
+private func testProcessTapSuppressionPolicyAndTopologySignatureConsistency() {
+    // 1. healthyActiveLocalOutputs 为空且 !needSilenceSuppressionTap -> suppress=false（绝不静音 Mac 本机直出）
+    let suppressWhenRemoteOnlyNoLocalSink = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: false,
+        needSilenceSuppressionTap: false
+    )
+    halAssert(!suppressWhenRemoteOnlyNoLocalSink, "Empty healthyActiveLocalOutputs without silence suppression must NOT suppress native direct output")
+
+    let sigNoSuppress = AudioHalTopologySignature(
+        bypass: false,
+        wantProcessTap: true,
+        suppressNativeDirectOut: suppressWhenRemoteOnlyNoLocalSink,
+        targetSinks: [],
+        wantLocalMicCapture: false,
+        localMicDeviceId: nil,
+        wantVirtualMicBridge: false,
+        virtualMicDeviceUid: nil
+    )
+
+    // 2. 当需要静音抑制（或默认输出由本地 AUHAL sink 接管）时 -> suppress=true 且拓扑签名必然变化，驱动 HAL 动态更新
+    let suppressWhenSilenceRequired = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: false,
+        needSilenceSuppressionTap: true
+    )
+    halAssert(suppressWhenSilenceRequired, "needSilenceSuppressionTap=true must suppress native direct output")
+
+    let sigWithSuppress = AudioHalTopologySignature(
+        bypass: false,
+        wantProcessTap: true,
+        suppressNativeDirectOut: suppressWhenSilenceRequired,
+        targetSinks: [],
+        wantLocalMicCapture: false,
+        localMicDeviceId: nil,
+        wantVirtualMicBridge: false,
+        virtualMicDeviceUid: nil
+    )
+    halAssert(sigNoSuppress != sigWithSuppress, "Toggling suppressNativeDirectOut must change AudioHalTopologySignature so HAL reconfigures tap")
+
+    let suppressWhenLocalSinkActive = AudioProcessTapPolicy.shouldSuppressNativeDirectOutput(
+        defaultOutputIsHealthyActiveLocalSink: true,
+        needSilenceSuppressionTap: false
+    )
+    halAssert(suppressWhenLocalSinkActive, "Healthy active local AUHAL sink on default output must suppress native direct output to avoid double playback")
+
+    print("  ✓ [Fix 4 processTap 静音保护] 无本地活跃 sink 且无需抑制时 suppress=false，且与 AudioHalTopologySignature 严格联动")
+}
+
+private func testHdmiDpProactivePacked16BitPhysicalFormatNegotiation() {
+    func makeDesc(
+        sr: Double,
+        ch: UInt32,
+        bits: UInt32,
+        flags: UInt32
+    ) -> AudioStreamBasicDescription {
+        let bytesPerSample: UInt32 = (flags & kAudioFormatFlagIsPacked) != 0 ? (bits / 8) : 4
+        return AudioStreamBasicDescription(
+            mSampleRate: sr,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: flags,
+            mBytesPerPacket: bytesPerSample * ch,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerSample * ch,
+            mChannelsPerFrame: ch,
+            mBitsPerChannel: bits,
+            mReserved: 0
+        )
+    }
+    func ranged(_ d: AudioStreamBasicDescription) -> AudioStreamRangedDescription {
+        AudioStreamRangedDescription(
+            mFormat: d,
+            mSampleRateRange: AudioValueRange(mMinimum: d.mSampleRate, mMaximum: d.mSampleRate)
+        )
+    }
+
+    let nonPackedFlags: UInt32 = kAudioFormatFlagIsSignedInteger // 0x4 (非紧缩 24-bit in 32-bit container)
+    let packedFlags: UInt32 = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked // 0xC
+
+    let miMonitorDefault24 = makeDesc(sr: 48_000, ch: 2, bits: 24, flags: nonPackedFlags)
+    let packed16 = makeDesc(sr: 48_000, ch: 2, bits: 16, flags: packedFlags)
+    let nonPacked16 = makeDesc(sr: 48_000, ch: 2, bits: 16, flags: nonPackedFlags)
+    let avail = [
+        ranged(miMonitorDefault24),
+        ranged(nonPacked16),
+        ranged(packed16),
+    ]
+
+    // 1. HDMI 2ch/24bit 非紧缩在 prefer16Bit=false（首次启动前）即主动协商至 2ch/16bit/48kHz 紧缩格式
+    let hdmiPick = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: miMonitorDefault24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI
+    )
+    halAssert(hdmiPick != nil, "HDMI 2ch/24bit non-packed must proactively negotiate to 16-bit packed")
+    halAssert(hdmiPick?.mChannelsPerFrame == 2, "HDMI pick must be 2ch")
+    halAssert(hdmiPick?.mBitsPerChannel == 16, "HDMI pick must be 16-bit")
+    halAssert(((hdmiPick?.mFormatFlags ?? 0) & kAudioFormatFlagIsPacked) != 0, "HDMI pick must be packed LPCM")
+    halAssert(abs((hdmiPick?.mSampleRate ?? 0) - 48_000.0) < 1.0, "HDMI pick must be 48kHz")
+
+    // 2. DisplayPort 2ch/24bit 非紧缩在 prefer16Bit=false 同样主动协商至 2ch/16bit/48kHz 紧缩格式
+    let dpPick = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: miMonitorDefault24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeDisplayPort
+    )
+    halAssert(dpPick != nil && dpPick?.mBitsPerChannel == 16 && ((dpPick?.mFormatFlags ?? 0) & kAudioFormatFlagIsPacked) != 0,
+              "DP 2ch/24bit non-packed must proactively negotiate to 16-bit packed")
+
+    // 3. 非 HDMI/DP（如内置扬声器）不受影响，保持 nil 零副作用
+    let builtInPick = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: miMonitorDefault24,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeBuiltIn
+    )
+    halAssert(builtInPick == nil, "Built-in speaker 2ch/24bit must remain untouched when prefer16Bit=false")
+
+    // 4. HDMI 已处于 2ch/16bit/48kHz 紧缩格式时，默认冷启重武装（rearmHdmiDpDifferentFormat=true）必须主动切到 2ch/24bit/48kHz LPCM
+    let rearmTo24 = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI
+    )
+    halAssert(rearmTo24 != nil, "Already-packed 2ch/16bit/48kHz HDMI stream must re-arm to another valid 2ch/48kHz format")
+    halAssert(rearmTo24?.mChannelsPerFrame == 2 && rearmTo24?.mBitsPerChannel == 24 && abs((rearmTo24?.mSampleRate ?? 0) - 48_000.0) < 1.0,
+              "HDMI re-arm from 16-bit packed must prefer 2ch/24bit/48kHz LPCM")
+
+    // 4b. DisplayPort 16-bit packed 无 24-bit 时，回退切至其他 2ch/48kHz 合法格式（如 16-bit non-packed）
+    let availNo24 = [
+        ranged(packed16),
+        ranged(nonPacked16),
+        ranged(makeDesc(sr: 44_100, ch: 2, bits: 24, flags: nonPackedFlags)),
+    ]
+    let dpFallbackOther = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: availNo24,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeDisplayPort
+    )
+    halAssert(dpFallbackOther != nil && dpFallbackOther?.mFormatFlags == nonPackedFlags && abs((dpFallbackOther?.mSampleRate ?? 0) - 48_000.0) < 1.0,
+              "DP re-arm without 24-bit must select another 2ch/48kHz format rather than 44.1kHz")
+
+    // 4c. 设备仅暴露单一合法 2ch/48kHz LPCM 格式时（即使存在 44.1kHz），安全返回 nil 跳过
+    let single48kOnly = [
+        ranged(packed16),
+        ranged(makeDesc(sr: 44_100, ch: 2, bits: 24, flags: nonPackedFlags)),
+    ]
+    let singleSkip = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: single48kOnly,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI
+    )
+    halAssert(singleSkip == nil, "HDMI device exposing only a single 2ch/48kHz format must safely return nil")
+
+    // 4d. 显式关闭 rearmHdmiDpDifferentFormat=false（如热重配首轮防监听乒乓）时，已处于 16-bit packed 返回 nil
+    let noRearm = CoreAudioPhysicalFormatSelector.selectPreferredStereoPhysicalFormat(
+        current: packed16,
+        available: avail,
+        targetSampleRate: 48_000.0,
+        prefer16Bit: false,
+        transportType: kAudioDeviceTransportTypeHDMI,
+        rearmHdmiDpDifferentFormat: false
+    )
+    halAssert(noRearm == nil, "rearmHdmiDpDifferentFormat=false must skip when already 2ch/16bit packed")
+
+    // 4e. 外部取消回调 shouldAbort 返回 true 时，sink.start 立即返回 .cancelled
+    do {
+        let cancelSink = CoreAudioDirectedOutputSink(
+            deviceId: AudioDeviceID(kAudioObjectUnknown),
+            deviceUid: "test-cancel-sink",
+            isLoudspeaker: false
+        )
+        var gotCancelled = false
+        do {
+            try cancelSink.start(shouldAbort: { true })
+        } catch CoreAudioDirectedRendererError.cancelled {
+            gotCancelled = true
+        } catch {
+            halAssert(false, "Expected .cancelled when shouldAbort returns true, got \(error)")
+        }
+        halAssert(gotCancelled, "sink.start(shouldAbort: { true }) must throw .cancelled immediately")
+    }
+
+    // 5. 30s 遥测格式化包含 lateDrop 字段且增量唤醒
+    let hbPrev = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass", boundPort: 49530, activeSinkCount: 0,
+        txPackets: 0, rxPackets: 0, txDtxHeartbeats: 0, rxAuthDrops: 0, rxUnknownPeerDrops: 0,
+        plcFrames: 0, jitterMs: 0.0, captureCallbacks: 0, captureNonZeroCallbacks: 0,
+        sinkUnderruns: 0, aecActive: false, lateDrops: 0
+    )
+    let hbWithLate = AudioTelemetryHeartbeatSnapshot(
+        mode: "bypass", boundPort: 49530, activeSinkCount: 0,
+        txPackets: 0, rxPackets: 0, txDtxHeartbeats: 0, rxAuthDrops: 0, rxUnknownPeerDrops: 0,
+        plcFrames: 3, jitterMs: 2.5, captureCallbacks: 0, captureNonZeroCallbacks: 0,
+        sinkUnderruns: 0, aecActive: false, lateDrops: 5
+    )
+    let formatted = AudioTelemetryHeartbeatFormatter.format(current: hbWithLate, previous: hbPrev)
+    halAssert(formatted != nil && formatted!.contains("lateDrop=5"), "Heartbeat must include lateDrop=5: \(formatted ?? "nil")")
+
+    print("  ✓ [HDMI/DP 16-bit 主动协商] 2ch/24bit 非紧缩启动前即切至 2ch/16bit/48kHz 紧缩，内置扬声器零副作用")
+}
+
+private func testStereoLinearResamplerZeroAllocAccuracy() {
+    // 1. 44.1 kHz -> 48 kHz 流式分块重采样（100 块 * 441 帧 = 1.0 秒）
+    do {
+        var resampler = StereoLinearResampler(inputSampleRate: 44_100.0, outputSampleRate: 48_000.0)
+        halAssert(!resampler.isPassthrough, "44.1k -> 48k must not be passthrough")
+
+        let chunkInFrames = 441
+        let numChunks = 100
+        let freqL = 440.0
+        let freqR = 1_000.0
+        var inBuf = [Float](repeating: 0.0, count: chunkInFrames * 2)
+        var outBuf = [Float](repeating: 0.0, count: 1024 * 2)
+        var allOutL: [Float] = []
+        var allOutR: [Float] = []
+        allOutL.reserveCapacity(48_100)
+        allOutR.reserveCapacity(48_100)
+
+        for c in 0..<numChunks {
+            let baseIdx = c * chunkInFrames
+            for f in 0..<chunkInFrames {
+                let t = Double(baseIdx + f) / 44_100.0
+                inBuf[f * 2] = Float(sin(2.0 * Double.pi * freqL * t))
+                inBuf[f * 2 + 1] = Float(cos(2.0 * Double.pi * freqR * t))
+            }
+            let produced = inBuf.withUnsafeBufferPointer { iPtr in
+                outBuf.withUnsafeMutableBufferPointer { oPtr in
+                    resampler.process(
+                        input: iPtr.baseAddress!,
+                        inputFrameCount: chunkInFrames,
+                        output: oPtr.baseAddress!,
+                        outputCapacityFrames: 1024
+                    )
+                }
+            }
+            for f in 0..<produced {
+                allOutL.append(outBuf[f * 2])
+                allOutR.append(outBuf[f * 2 + 1])
+            }
+        }
+
+        halAssert(abs(allOutL.count - 48_000) <= 2, "44.1k->48k 1s output frames expected ~48000, got \(allOutL.count)")
+        var maxErrL: Float = 0.0
+        var maxErrR: Float = 0.0
+        for f in 10..<(allOutL.count - 10) {
+            let t = Double(f) / 48_000.0
+            let expectedL = Float(sin(2.0 * Double.pi * freqL * t))
+            let expectedR = Float(cos(2.0 * Double.pi * freqR * t))
+            maxErrL = max(maxErrL, fabsf(allOutL[f] - expectedL))
+            maxErrR = max(maxErrR, fabsf(allOutR[f] - expectedR))
+        }
+        halAssert(maxErrL < 0.005, "44.1k->48k L-ch 440Hz waveform error too high: \(maxErrL)")
+        halAssert(maxErrR < 0.015, "44.1k->48k R-ch 1kHz waveform error too high: \(maxErrR)")
+    }
+
+    // 2. 96 kHz -> 48 kHz 流式分块降采样（100 块 * 960 帧 = 1.0 秒）
+    do {
+        var resampler = StereoLinearResampler(inputSampleRate: 96_000.0, outputSampleRate: 48_000.0)
+        halAssert(!resampler.isPassthrough, "96k -> 48k must not be passthrough")
+
+        let chunkInFrames = 960
+        let numChunks = 100
+        let freqL = 500.0
+        let freqR = 1_200.0
+        var inBuf = [Float](repeating: 0.0, count: chunkInFrames * 2)
+        var outBuf = [Float](repeating: 0.0, count: 1024 * 2)
+        var allOutL: [Float] = []
+        var allOutR: [Float] = []
+        allOutL.reserveCapacity(48_100)
+        allOutR.reserveCapacity(48_100)
+
+        for c in 0..<numChunks {
+            let baseIdx = c * chunkInFrames
+            for f in 0..<chunkInFrames {
+                let t = Double(baseIdx + f) / 96_000.0
+                inBuf[f * 2] = Float(sin(2.0 * Double.pi * freqL * t))
+                inBuf[f * 2 + 1] = Float(cos(2.0 * Double.pi * freqR * t))
+            }
+            let produced = inBuf.withUnsafeBufferPointer { iPtr in
+                outBuf.withUnsafeMutableBufferPointer { oPtr in
+                    resampler.process(
+                        input: iPtr.baseAddress!,
+                        inputFrameCount: chunkInFrames,
+                        output: oPtr.baseAddress!,
+                        outputCapacityFrames: 1024
+                    )
+                }
+            }
+            for f in 0..<produced {
+                allOutL.append(outBuf[f * 2])
+                allOutR.append(outBuf[f * 2 + 1])
+            }
+        }
+
+        halAssert(allOutL.count == 48_000, "96k->48k 1s output frames expected exact 48000, got \(allOutL.count)")
+        var maxErrL: Float = 0.0
+        var maxErrR: Float = 0.0
+        for f in 0..<allOutL.count {
+            let t = Double(f) / 48_000.0
+            let expectedL = Float(sin(2.0 * Double.pi * freqL * t))
+            let expectedR = Float(cos(2.0 * Double.pi * freqR * t))
+            maxErrL = max(maxErrL, fabsf(allOutL[f] - expectedL))
+            maxErrR = max(maxErrR, fabsf(allOutR[f] - expectedR))
+        }
+        halAssert(maxErrL < 1e-4, "96k->48k L-ch waveform error too high: \(maxErrL)")
+        halAssert(maxErrR < 1e-4, "96k->48k R-ch waveform error too high: \(maxErrR)")
+    }
+
+    // 3. 48 kHz -> 48 kHz 零拷贝直通判定
+    do {
+        var passthrough = StereoLinearResampler(inputSampleRate: 48_000.0, outputSampleRate: 48_000.0)
+        halAssert(passthrough.isPassthrough, "48k -> 48k must report isPassthrough=true")
+        let input: [Float] = [0.25, -0.5, 0.75, -0.125]
+        var output = [Float](repeating: 0.0, count: 4)
+        let n = input.withUnsafeBufferPointer { iPtr in
+            output.withUnsafeMutableBufferPointer { oPtr in
+                passthrough.process(input: iPtr.baseAddress!, inputFrameCount: 2, output: oPtr.baseAddress!, outputCapacityFrames: 2)
+            }
+        }
+        halAssert(n == 2 && output == input, "48k passthrough must preserve exact samples")
+    }
+
+    print("  ✓ [StereoLinearResampler] 44.1kHz/96kHz -> 48kHz 零分配流式重采样帧数与波形精度验证通过")
+}
+
+private func testDefaultInputTakeoverWalAndBluetoothTransitionGuard() {
+    // 1. 远端麦接管默认输入、WAL 崩溃恢复、单机发远端不切系统输入、停用/静音/stop 还原及原设备拔出回退
+    do {
+        var currentDefaultUid: String? = "BuiltInMic_UID"
+        var walStore: String? = nil
+        var onlinePhysicalInputs: [String] = ["BuiltInMic_UID", "UsbMic_UID"]
+        var setCalls: [String] = []
+
+        let makeReconciler: () -> MacDefaultInputDeviceReconciler = {
+            MacDefaultInputDeviceReconciler(
+                readCurrentDefaultInputUid: { currentDefaultUid },
+                setDefaultInputUid: { uid in
+                    setCalls.append(uid)
+                    currentDefaultUid = uid
+                    return true
+                },
+                isVirtualLoopbackUid: { uid in
+                    uid.lowercased().contains("blackhole")
+                },
+                onlineNonVirtualInputUids: { onlinePhysicalInputs },
+                walRead: { walStore },
+                walWrite: { walStore = $0 }
+            )
+        }
+
+        let reconciler = makeReconciler()
+
+        // A. 缺虚拟麦驱动时远端麦给本机 Mac + 必须拒绝接管，不修改默认输入也不写 WAL
+        let noDriverOutcome = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: true,
+            virtualMicAvailable: false,
+            virtualMicRunning: false,
+            virtualMicUid: nil
+        ))
+        halAssert(noDriverOutcome == .unchanged, "missing virtual mic must refuse takeover")
+        halAssert(currentDefaultUid == "BuiltInMic_UID", "default input must remain unchanged without BlackHole")
+        halAssert(walStore == nil, "WAL must stay nil when takeover is refused")
+
+        // B. 本机麦仅分发给远端（localMacReceives == false）时绝不乱切 macOS 默认输入
+        let localOnlyToRemote = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "mac-host",
+            activeMicPlatformUid: "UsbMic_UID",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: false,
+            virtualMicAvailable: true,
+            virtualMicRunning: false,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(localOnlyToRemote == .unchanged, "local mic routed only to remote must not change macOS default input")
+        halAssert(currentDefaultUid == "BuiltInMic_UID" && setCalls.isEmpty, "must not touch HAL default input")
+
+        // C. 远端 Windows 麦点亮本机 Mac +（有 BlackHole 64ch）-> 记录原输入至内存与 WAL，切换默认输入为 BlackHole 64ch
+        let takeover = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: true,
+            virtualMicAvailable: true,
+            virtualMicRunning: true,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(
+            takeover == .switchedTo(targetUid: "BlackHole64ch_UID", savedOriginalUid: "BuiltInMic_UID"),
+            "remote mic takeover should switch to BlackHole and save BuiltInMic_UID, got \(takeover)"
+        )
+        halAssert(currentDefaultUid == "BlackHole64ch_UID", "default input must now be BlackHole64ch_UID")
+        halAssert(walStore == "BuiltInMic_UID", "WAL must persist original non-virtual input")
+
+        // D. 静音或关闭本机 + -> 自动还原原始默认输入并清 WAL
+        let mutedRestore = reconciler.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: true,
+            localMacReceives: true,
+            virtualMicAvailable: true,
+            virtualMicRunning: false,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(mutedRestore == .restored(targetUid: "BuiltInMic_UID", usedFallback: false), "muting must restore BuiltInMic_UID")
+        halAssert(currentDefaultUid == "BuiltInMic_UID", "default input must be restored")
+        halAssert(walStore == nil, "WAL must be cleared after restore")
+
+        // E. 模拟崩溃遗留 WAL（进程重启后新实例在 start() 检测当前默认输入仍为 BlackHole 64ch 且原 USB 麦已拔出 -> 回退首台在线物理麦并清 WAL）
+        currentDefaultUid = "BlackHole64ch_UID"
+        walStore = "UnpluggedUsbMic_UID"
+        onlinePhysicalInputs = ["BuiltInMic_UID"]
+        let crashedInstance = makeReconciler()
+        let crashRecovery = crashedInstance.recoverFromCrashIfNeeded()
+        halAssert(crashRecovery == .restored(targetUid: "BuiltInMic_UID", usedFallback: true), "crash recovery must fallback to BuiltInMic_UID")
+        halAssert(currentDefaultUid == "BuiltInMic_UID", "crash recovery must restore physical input")
+        halAssert(walStore == nil, "crash recovery must clear WAL")
+
+        // F. stop() 同步还原路径
+        _ = crashedInstance.reconcile(DefaultInputReconcileRequest(
+            activeMicHostId: "win-host",
+            activeMicPlatformUid: "win-usb-mic",
+            localHostId: "mac-host",
+            micMuted: false,
+            localMacReceives: true,
+            virtualMicAvailable: true,
+            virtualMicRunning: true,
+            virtualMicUid: "BlackHole64ch_UID"
+        ))
+        halAssert(currentDefaultUid == "BlackHole64ch_UID", "must be taken over before stop")
+        let stopRestore = crashedInstance.restoreOriginalIfTakenOver()
+        halAssert(stopRestore == .restored(targetUid: "BuiltInMic_UID", usedFallback: false), "stop() must synchronously restore original default input")
+        halAssert(currentDefaultUid == "BuiltInMic_UID" && walStore == nil, "after stop(), default input must be restored and WAL empty")
+    }
+
+    // 2. 蓝牙耳机 3.0s HFP/A2DP 切换保护窗内抑制防外放断连静音判定
+    do {
+        var guardState = BluetoothProfileTransitionGuard()
+        guardState.arm(bluetoothDeviceUid: "AA-BB-CC-DD-EE-FF:input", nowUptime: 100.0)
+
+        // 2.5s 内同副蓝牙耳机（冒号或连字符 MAC 格式均应匹配）受保护 -> 抑制防外放静音
+        halAssert(
+            guardState.isProtected(outputDeviceUid: "AA-BB-CC-DD-EE-FF:output", nowUptime: 102.5),
+            "same BT headset output within 3.0s window must suppress disconnect mute"
+        )
+        halAssert(
+            guardState.isProtected(outputDeviceUid: "Bluetooth-aa:bb:cc:dd:ee:ff-output", nowUptime: 103.0),
+            "normalized MAC match at 3.0s boundary must remain protected"
+        )
+        // 不同副蓝牙耳机绝不被误抑制
+        halAssert(
+            !guardState.isProtected(outputDeviceUid: "11-22-33-44-55-66:output", nowUptime: 101.0),
+            "different BT headset must NOT be protected"
+        )
+        // 超过 3.0s 保护窗后恢复正常防外放断连保护
+        halAssert(
+            !guardState.isProtected(outputDeviceUid: "AA-BB-CC-DD-EE-FF:output", nowUptime: 103.01),
+            "after 3.0s window expires, normal disconnect guard must resume"
+        )
+    }
+
+    print("  ✓ [M5-AudioMicSync] 远端麦接管/WAL 崩溃恢复/stop 还原 与 蓝牙 3.0s 切换保护窗单测通过")
+}
+
+private func testOneWayHardwareInputUnmuteAndEchoGuardNeverSwallowsObservedMute() {
+    let airpods = LocalAudioEndpointSnapshot(
+        deviceId: 701,
+        deviceUid: "BT-AirPods-HFP:input",
+        name: "AirPods Pro",
+        isInput: true,
+        isOutput: false,
+        transport: .bluetooth,
+        inputChannelCount: 1,
+        outputChannelCount: 0,
+        channelCount: 1,
+        supportsHardwareInputVolume: false,
+        supportsHardwareInputMute: true,
+        inputVolumePercent: 100,
+        isInputMuted: true
+    )
+    let reader = MockInputHardwareCatalogReader(endpoints: [airpods], allowNativeInputMute: true)
+    let monitor = SystemAudioOutputMonitor(
+        reader: MockOutputReaderForCache(defaultInfo: nil),
+        catalogReader: reader,
+        attachCoreAudioCatalogListeners: false
+    )
+
+    let reportedEvents = LockedBox<[(String, Int, Bool)]>([])
+    monitor.onExternalHardwareInputVolumeChange = { uid, vol, muted in
+        reportedEvents.withLock { $0.append((uid, vol, muted)) }
+    }
+
+    // 1. AirPods one-way unmute writes writeHardwareInputMute(701, false) without touching writeHardwareInputVolume
+    halAssert(
+        monitor.setHardwareInputMute(deviceUid: airpods.deviceUid, muted: false, restoreVolumePercent: 85, nowMs: 1_000),
+        "One-way hardware input unmute on AirPods must succeed"
+    )
+    halAssert(
+        reader.writtenInputMutes.count == 1 && reader.writtenInputMutes[0].0 == 701 && reader.writtenInputMutes[0].1 == false,
+        "Expected exactly one writeHardwareInputMute(701, false)"
+    )
+    halAssert(reader.writtenInputVolumes.isEmpty, "AirPods without input volume must not write hardware input volume")
+    halAssert(
+        monitor.cachedAllEndpoints.first(where: { $0.deviceUid == airpods.deviceUid })?.isInputMuted == false,
+        "Cached endpoint isInputMuted must be updated to false after one-way unmute"
+    )
+
+    // 2. SelfWriteEchoGuard volume-only token (targetMuted == nil) must NEVER swallow observedMuted == true
+    let echoGuard = SelfWriteEchoGuard(windowMs: 250, tolerancePercent: 2)
+    echoGuard.recordSelfWrite(deviceUid: airpods.deviceUid, targetVolumePercent: 50, targetMuted: nil, nowMs: 2_000)
+    halAssert(
+        !echoGuard.shouldSuppressNotification(deviceUid: airpods.deviceUid, observedVolumePercent: 50, observedMuted: true, nowMs: 2_040),
+        "Volume-only self-write token must NEVER swallow observedMuted == true"
+    )
+    halAssert(
+        echoGuard.shouldSuppressNotification(deviceUid: airpods.deviceUid, observedVolumePercent: 50, observedMuted: false, nowMs: 2_040),
+        "Volume-only self-write token must still suppress observedMuted == false within window"
+    )
+
+    // 3. Hardware input mute=true notification during unmute echo window must propagate for self-healing
+    let propagated = monitor.handleObservedHardwareInputVolumeChange(
+        deviceUid: airpods.deviceUid,
+        observedVolumePercent: 100,
+        observedMuted: true,
+        nowMs: 1_200
+    )
+    halAssert(propagated, "Observed hardware mute=true must propagate to coordinator self-heal")
+    halAssert(reportedEvents.withLock { $0.count == 1 && $0[0].2 == true }, "Expected muted=true callback")
+
+    print("  ✓ [RC-3A] AirPods 单向硬件输入解静音、缓存同步与 EchoGuard 绝不吞没 observedMuted=true 单测通过")
 }

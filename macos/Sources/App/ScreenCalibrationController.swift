@@ -49,6 +49,56 @@ final class ScreenCalibrationController: ObservableObject {
     private var sessionTsMs: Int64 = 0
     private var startedWithConnectedPeer: Bool = false
     private var currentResolution = WorkspaceSeamResolution(seams: [], borders: [])
+    private var initialLayout: UnifiedWorkspaceLayout?
+    private var initialOrigins: [(key: String, id: CGDirectDisplayID, bounds: CGRect)] = []
+    private var initialCursor: CGPoint?
+    private func captureBaseline() {
+        initialLayout = lastCommittedLayout
+        initialCursor = currentCursorCGPoint()
+        initialOrigins = (AppState.current?.systemDisplays ?? [])
+            .filter { $0.isActive && $0.isWorkspaceCalibratable }
+            .map { ($0.stableSettingsKey, $0.id, CGDisplayBounds($0.id)) }
+    }
+    private func baselineIsCurrent() -> Bool {
+        let now = (AppState.current?.systemDisplays ?? []).filter { $0.isActive && $0.isWorkspaceCalibratable }
+        return now.count == initialOrigins.count && initialOrigins.allSatisfy { old in
+            now.contains { $0.stableSettingsKey == old.key && $0.id == old.id && CGDisplayIsActive(old.id) != 0 &&
+                CGDisplayBounds(old.id).size == old.bounds.size }
+        }
+    }
+    private func reportLayoutFailure() {
+        AppLogger.shared.warning("屏幕排列未能确认，需要重新核对", category: .peer)
+        DispatchQueue.main.async {
+            hardware?.notify(2, "屏幕排列需要核对", "显示器连接已变化或系统未接受写入", page: 2)
+        }
+    }
+
+    // Restore the projection before ending the session so older peers also receive 0x11.
+    private func restoreDraftOrigin(broadcast: Bool) {
+        guard var layout = initialLayout, let current = lastCommittedLayout,
+              Set(layout.displays.map(\.id)) == Set(current.displays.map(\.id)),
+              layout.displays != current.displays else { return }
+        let local = Set(peerLink.localTopology?.displays.filter(\.isActive).map(\.displayKey) ?? [])
+        let expected = Set(layout.displays.filter { $0.hostId == peerLink.localHostId }.map(\.displayKey))
+        guard local == expected, baselineIsCurrent() else { reportLayoutFailure(); return }
+        layout.updatedAtMs = max(current.updatedAtMs + 1, peerLink.canonicalNowMs())
+        layout.updatedByHostId = peerLink.localHostId
+        layout.applyToSystem = true
+        if hasIntraHostOriginChanges && local.count > 1 {
+            let restore = initialOrigins.map { (displayId: $0.id, x: Int32($0.bounds.minX), y: Int32($0.bounds.minY)) }
+            peerLink.suppressOsLayoutPush(for: 4)
+            if !initialOrigins.allSatisfy({ CGDisplayBounds($0.id).origin == $0.bounds.origin }) {
+                guard peerLink.onApplyLocalDisplayOrigins?(restore, .forSession) == true,
+                      initialOrigins.allSatisfy({ CGDisplayBounds($0.id).origin == $0.bounds.origin })
+                else { reportLayoutFailure(); return }
+            }
+        }
+        if let cursor = initialCursor, isLocalDriver, initialOrigins.contains(where: { $0.bounds.contains(cursor) }) {
+            softKvm.applyCalibrationCursorCompensation(to: cursor, isRemoteInjected: false)
+        }
+        peerLink.commitCalibrationUnifiedLayout(layout, broadcastToPeer: broadcast && peerLink.isConnected)
+        onRefreshLocalDisplays?()
+    }
     private var lastCommittedLayout: UnifiedWorkspaceLayout?
     private var lastCursorSyncSentMs: Int64 = 0
     private var lastLocalCursorMm: CGPoint?
@@ -230,6 +280,7 @@ final class ScreenCalibrationController: ObservableObject {
         activeSeamDrag = nil
         liveDraftDisplays = nil
         lastCommittedLayout = effectiveCurrentLayout()
+        captureBaseline()
         lastCursorSyncSentMs = 0
 
         if peerHasActiveDisplays {
@@ -259,8 +310,8 @@ final class ScreenCalibrationController: ObservableObject {
         )
     }
 
-    /// 单按 `ESC` 优雅退出校准：若正在拖蓝边未松手，先放弃半成品草稿并恢复光标（保留之前每次松手已提交的成果），
-    /// 随后按正常提交路径持久化 `.permanently`、广播 `0x11`、发 `0x14(user_commit)` 并结束会话。
+    /// 单按 `ESC` 安全退出校准：若正在拖蓝边未松手，先放弃半成品草稿并恢复光标，
+    /// 随后执行整轮校准回滚（`restoreDraftOrigin` + `abort_safety`），同步对端并结束会话。
     func handleSingleEscapeExit() {
         guard isActive else { return }
         if let drag = activeSeamDrag {
@@ -271,7 +322,7 @@ final class ScreenCalibrationController: ObservableObject {
             overlay.hideDragReadout()
             softKvm.finishCalibrationSeamDragVisualIfNeeded(warpTo: nil, isRemoteInjected: drag.isRemoteInjected)
         }
-        commitAndFinishCalibration(logReason: "user_commit_esc")
+        abortCalibration(reason: "abort_safety", notifyPeer: true)
     }
 
     func commitAndFinishCalibration(logReason: String = "user_commit") {
@@ -280,6 +331,11 @@ final class ScreenCalibrationController: ObservableObject {
         let finalId = calibrationId
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
+        guard baselineIsCurrent() else {
+            reportLayoutFailure()
+            abortCalibration(reason: "abort_safety", notifyPeer: true)
+            return
+        }
         let hadIntraChanges = hasIntraHostOriginChanges
 
         // 若仍在拖蓝边时被外部按钮触发完成，先计算并落盘草稿
@@ -310,6 +366,14 @@ final class ScreenCalibrationController: ObservableObject {
                     suppressWindowMs: Self.calibrationSuppressWindowMs,
                     forceApplyEvenIfUnchanged: true
                 )
+                guard let confirmed = changes, confirmed.allSatisfy({ item in
+                    let point = CGDisplayBounds(item.displayId).origin
+                    return abs(point.x - item.newOrigin.x) <= 1 && abs(point.y - item.newOrigin.y) <= 1
+                }) else {
+                    reportLayoutFailure()
+                    abortCalibration(reason: "abort_safety", notifyPeer: true)
+                    return
+                }
                 if let changes, !changes.isEmpty {
                     onRefreshLocalDisplays?()
                     if let cursorBefore {
@@ -343,6 +407,7 @@ final class ScreenCalibrationController: ObservableObject {
         let finalInitiator = initiatorHostId
         let finalDriver = activeDriverHostId
 
+        restoreDraftOrigin(broadcast: notifyPeer && startedWithConnectedPeer)
         if notifyPeer && startedWithConnectedPeer && peerLink.isConnected {
             let payload = CalibrationStateSyncPayload(
                 calibrationId: finalId,
@@ -566,8 +631,11 @@ final class ScreenCalibrationController: ObservableObject {
         }
 
         let capturedSessionId = calibrationId
+        if localIntraChanged { hasIntraHostOriginChanges = true }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard self.isActive, self.calibrationId == capturedSessionId,
+                  stampedLayout == nil || stampedLayout == self.lastCommittedLayout else { return }
             if let stamped = stampedLayout {
                 if localIntraChanged {
                     let changes = self.peerLink.applyUnifiedLayoutToLocalSystem(
@@ -658,6 +726,7 @@ final class ScreenCalibrationController: ObservableObject {
 
             // 若对端发起方正式点击「完成」，且本机期间存在同机多屏改动，则补提一次 `.permanently` 落盘并立即刷新本地拓扑
             let isNormalCommit = (payload.reason == "user_commit")
+            if !isNormalCommit { restoreDraftOrigin(broadcast: false) }
             if isNormalCommit, hasIntraHostOriginChanges, let layout = effectiveCurrentLayout() {
                 let changes = peerLink.applyUnifiedLayoutToLocalSystem(
                     layout,
@@ -689,6 +758,7 @@ final class ScreenCalibrationController: ObservableObject {
         activeSeamDrag = nil
         liveDraftDisplays = nil
         lastCommittedLayout = effectiveCurrentLayout()
+        captureBaseline()
         lastCursorSyncSentMs = 0
 
         softKvm.enterCalibrationSession(asDriver: localIsDriver)
@@ -768,6 +838,9 @@ final class ScreenCalibrationController: ObservableObject {
         pendingRefreshHoveredSeamId = nil
         activeSeamDrag = nil
         liveDraftDisplays = nil
+        initialLayout = nil
+        initialOrigins.removeAll()
+        initialCursor = nil
         lastCommittedLayout = nil
         lastLocalCursorMm = nil
         currentResolution = WorkspaceSeamResolution(seams: [], borders: [])
@@ -796,7 +869,7 @@ final class ScreenCalibrationController: ObservableObject {
                 nowMs: peerLink.canonicalNowMs()
             )
         }
-        softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession)
+        softKvm.exitCalibrationSession(preserveActiveSession: preserveKvmSession, reason: logReason)
 
         AppLogger.shared.info("实屏校准已结束 (reason=\(logReason), preserveKvm=\(preserveKvmSession))", category: .peer)
     }

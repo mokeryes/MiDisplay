@@ -6,6 +6,7 @@ on:
     tags: ['v*', 'windows-v*']
     paths:
       - 'windows/**'
+      - 'ui-gpui/**'
       - 'core-rs/**'
       - 'scripts/build-rust-core-windows.ps1'
       - 'third_party/**'
@@ -17,6 +18,7 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'ui-gpui/**'
       - 'core-rs/**'
       - 'scripts/build-rust-core-windows.ps1'
       - 'third_party/**'
@@ -141,10 +143,18 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Install Rust 1.100.1 for GPUI (MSVC x64)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install Rust 1.100.1 toolchain.' }
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: core-rs -> target
+          workspaces: |
+            core-rs -> target
+            ui-gpui -> target
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -164,9 +174,28 @@ jobs:
           }
           "value=$version" >> $env:GITHUB_OUTPUT
 
-      - name: Build MiDisplay (WinUI 3, x64)
+      - name: Build MiDisplay (GPUI + Rust Core, x64)
         shell: pwsh
         run: ./windows/build.ps1
+
+      - name: Test GPUI Rust unit tests (ui-gpui)
+        shell: pwsh
+        working-directory: ui-gpui
+        run: |
+          if (-not (Get-Command fxc.exe -ErrorAction SilentlyContinue)) {
+            $kitsBin = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
+            if (Test-Path -LiteralPath $kitsBin -PathType Container) {
+              $fxc = Get-ChildItem -LiteralPath $kitsBin -Directory |
+                Where-Object { $_.Name -match '^10\.\d+\.\d+\.\d+$' } |
+                Sort-Object { [version]$_.Name } -Descending |
+                ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
+                Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                Select-Object -First 1
+              if ($fxc) { $env:PATH = "$(Split-Path -Parent $fxc);$env:PATH" }
+            }
+          }
+          cargo +1.100.1 test --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'ui-gpui cargo tests failed.' }
 
       - name: Test startup registration in an isolated registry
         shell: pwsh
@@ -212,8 +241,29 @@ jobs:
           if not exist "windows\build\tests\rust_bridges" mkdir "windows\build\tests\rust_bridges" || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore-rs\include /Iwindows windows\tests\RustClipboardFileBridgeTests.cpp /Fo"windows\build\tests\rust_bridges\RustClipboardFileBridgeTests.obj" /Fe"windows\build\tests\rust_bridges\RustClipboardFileBridgeTests.exe" /link core-rs\target\x86_64-pc-windows-msvc\release\midisplay_core.lib ws2_32.lib bcrypt.lib userenv.lib ntdll.lib advapi32.lib synchronization.lib || exit /b 1
           cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Icore-rs\include /Iwindows windows\tests\RustSynergyBridgeTests.cpp /Fo"windows\build\tests\rust_bridges\RustSynergyBridgeTests.obj" /Fe"windows\build\tests\rust_bridges\RustSynergyBridgeTests.exe" /link core-rs\target\x86_64-pc-windows-msvc\release\midisplay_core.lib ws2_32.lib bcrypt.lib userenv.lib ntdll.lib advapi32.lib synchronization.lib || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icore-rs\include /Iwindows /Ithird_party\webrtc_aec3\include windows\tests\AudioMixerTests.cpp windows\AudioMixerEngine.cpp windows\AppLogger.cpp /Fowindows\build\tests\rust_bridges\ /Fe"windows\build\tests\rust_bridges\AudioMixerTests.exe" /link core-rs\target\x86_64-pc-windows-msvc\release\midisplay_core.lib ws2_32.lib bcrypt.lib userenv.lib ntdll.lib advapi32.lib synchronization.lib ole32.lib oleaut32.lib uuid.lib mmdevapi.lib avrt.lib || exit /b 1
           "windows\build\tests\rust_bridges\RustClipboardFileBridgeTests.exe" || exit /b 1
           "windows\build\tests\rust_bridges\RustSynergyBridgeTests.exe" || exit /b 1
+          "windows\build\tests\rust_bridges\AudioMixerTests.exe" || exit /b 1
+
+      - name: Test Windows GPUI bridge unit tests (MSVC)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%I"
+          if not defined VSINSTALL (
+            echo ::error::Failed to locate Visual Studio with VC x64 tools via vswhere.exe
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not exist "windows\build\tests\gpui_bridges" mkdir "windows\build\tests\gpui_bridges" || exit /b 1
+          cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /W4 /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Iui-gpui\windows /Iwindows ui-gpui\windows\tests\bridge_protocol_tests.cpp /Fo"windows\build\tests\gpui_bridges\bridge_protocol_tests.obj" /Fe"windows\build\tests\gpui_bridges\bridge_protocol_tests.exe" || exit /b 1
+          "windows\build\tests\gpui_bridges\bridge_protocol_tests.exe" || exit /b 1
+          for %%F in (ui-gpui\windows\tests\test_wave*.cpp) do (
+            echo Compiling %%~nF
+            cl.exe /nologo /std:c++20 /EHsc /utf-8 /MD /W4 /O2 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Iui-gpui\windows /Iwindows "%%F" /Fo"windows\build\tests\gpui_bridges\%%~nF.obj" /Fe"windows\build\tests\gpui_bridges\%%~nF.exe" || exit /b 1
+            echo Running %%~nF
+            "windows\build\tests\gpui_bridges\%%~nF.exe" || exit /b 1
+          )
 
       - name: Package installer and portable ZIP
         shell: pwsh
@@ -221,7 +271,7 @@ jobs:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
         run: ./windows/package.ps1 -Version $env:PACKAGE_VERSION
 
-      - name: Verify bundled adb, JARs, and MiDisplayBLE APK in ZIP
+      - name: Verify bundled binaries, licenses, adb, JARs, and MiDisplayBLE APK in ZIP
         shell: pwsh
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
@@ -237,7 +287,8 @@ jobs:
               [void]$entries.Add($entry.FullName.Replace('\', '/'))
             }
             foreach ($required in @(
-              'MiDisplayInputService.exe',
+              'MiDisplay.exe', 'MiDisplayUI.exe', 'MiDisplayInputService.exe',
+              'NotoSansSC-OFL.txt', 'LICENSE', 'THIRD_PARTY_LICENSES.md',
               'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
               'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
               'MiDisplayBLE.apk'
@@ -246,12 +297,15 @@ jobs:
                 throw "Portable ZIP is missing required bundled asset: $required"
               }
             }
+            if ($entries.Contains('Microsoft.ui.xaml.dll')) {
+              throw 'Portable ZIP must not contain legacy WinUI runtime file Microsoft.ui.xaml.dll.'
+            }
           }
           finally {
             $zip.Dispose()
           }
 
-      - name: Test install, upgrade, WinUI startup, and uninstall
+      - name: Test install, upgrade, GPUI startup, and uninstall
         shell: pwsh
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.value }}
@@ -317,7 +371,7 @@ jobs:
             - **免卸载安装 / 升级**：下载 `MiDisplay-*-Windows-x64-Setup.exe` 双击直接安装或覆盖升级（当前用户级安装，无需管理员权限，自动释放内置 `adb` 文件锁并重启新版），或下载便携版 `MiDisplay-*-Windows-x64.zip` 解压即用。已安装版本亦可在 **「设置 → 通用与快捷键 → 软件更新」** 中经 SHA-256 校验一键原地升级。
             - **通用多屏控制与单机校准**：开箱支持任意 DDC/CI 外接显示器亮度/音量/切源，内置全屏毫米级光学标尺校准（独立工作区持久化，解绑后 100% 保留本机偏移；休眠唤醒拓扑防坍塌冻结）与会话态异机 CCD 软断开保护。
             - **多机协同（Soft KVM + 并行文件传输）**：支持 `Windows ↔ Mac` / `Windows ↔ Windows` 跨屏键鼠（2.5ms 高精度 `WaitableTimer`、UAC 安全桌面自动逃生、ArmedLocal 首次操作修饰键 FIFO 中和、单次 UAC 提权自启；同构修饰键直通需双端均升至 `v2.8.0+`）及双向并行拖拽/剪贴板文件传输（悬浮进度胶囊、独立暂停/继续/取消、`MoveFileExW` 无覆盖原子落盘）。
-            - **Redmi G Pro 27U 无线增强 & 零外部依赖**：安装包与便携包均已内置 Windows App SDK、Visual C++ 运行库、官方 `adb.exe` 与多主机版 `MiDisplayBLE.apk`（原生 BLE 断网直连 + 无线 ADB，最多 4 主机共存不互踢），托盘常驻内存 < 10 MiB。
+            - **Redmi G Pro 27U 无线增强 & 零外部依赖**：安装包与便携包均已内置原生 GPUI 图形引擎（零 Windows App SDK 运行时冗余）、Visual C++ 运行库、官方 `adb.exe` 与多主机版 `MiDisplayBLE.apk`（原生 BLE 断网直连 + 无线 ADB，最多 4 主机共存不互踢），托盘常驻内存 < 10 MiB。
 
       - name: Prune older GitHub Releases (keep latest only)
         if: startsWith(github.ref_name, 'v')

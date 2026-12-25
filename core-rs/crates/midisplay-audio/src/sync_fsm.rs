@@ -148,6 +148,20 @@ impl GroupDelayController {
         self.pending_expand_since_us = None;
     }
 
+    /// Enforces a minimum active group delay floor (clamped to `MAX_SYNC_GROUP_DELAY_US`)
+    /// when a multi-endpoint sync group is active (`current_delay_us > 0`).
+    #[inline]
+    pub fn enforce_floor_us(&mut self, floor_us: u32) -> u32 {
+        if self.current_delay_us > 0 {
+            let clamped = floor_us.min(MAX_SYNC_GROUP_DELAY_US);
+            if self.current_delay_us < clamped {
+                self.current_delay_us = clamped;
+                self.shrink_eligible_since_us = None;
+            }
+        }
+        self.current_delay_us
+    }
+
     /// Computes instantaneous raw `D_group` from active endpoints without advancing state.
     pub fn compute_raw_target(endpoints: &[SyncEndpointBudget]) -> (u32, usize, bool) {
         let mut active_count = 0usize;
@@ -346,6 +360,17 @@ impl SyncPlayoutFsm {
     #[inline]
     pub const fn transition_strategy(&self) -> TransitionStrategy {
         self.active_strategy
+    }
+
+    /// Enforces a minimum `D_group` floor (clamped to `MAX_SYNC_GROUP_DELAY_US`) whenever
+    /// sync-group mode is active (`group_delay_us > 0`).
+    #[inline]
+    pub fn enforce_group_delay_floor_us(&mut self, floor_us: u32) -> u32 {
+        let d = self.delay_ctrl.enforce_floor_us(floor_us);
+        if self.mode == SyncPlayoutMode::SyncPlayoutLocked && d > self.last_locked_delay_us {
+            self.last_locked_delay_us = d;
+        }
+        d
     }
 
     /// Evaluates the 4-state FSM for the current endpoint set and max observed phase error.

@@ -95,6 +95,7 @@ final class ClipboardSyncController: ObservableObject {
     private var peerLinkCancellable: AnyCancellable?
     private var lastObservedChangeCount: Int
     private var isResolvingPasteTarget = false
+    private var activePasteDirectoryPanel: NSOpenPanel?
 
     // 动态 Carbon Cmd+V 热键（仅当远程文件索引激活且链路在线时注册；平时 100% 不拦截原生 Cmd+V）
     private var cmdVEventHandlerRef: EventHandlerRef?
@@ -527,7 +528,7 @@ final class ClipboardSyncController: ObservableObject {
         handleTransferProgress(failedSnapshot)
     }
 
-    // MARK: - 用户操作 API（供 PanelContent / PeerSettingsView / MenuBarController 调用）
+    // MARK: - 用户操作 API（供宿主控制中心与胶囊浮层调用）
 
     func pasteArmedFilesToDefaultDirectory() {
         guard let idx = armedRemoteFileIndex else { return }
@@ -636,6 +637,12 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     func chooseDefaultPasteDirectory() {
+        if let existing = activePasteDirectoryPanel {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
         let panel = NSOpenPanel()
         panel.title = "选择跨机文件默认接收目录"
         panel.message = "在微信、浏览器或聊天软件中按 ⌘V 粘贴对端文件时将默认保存到此目录。"
@@ -645,8 +652,16 @@ final class ClipboardSyncController: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.directoryURL = defaultPasteDirectoryURL
 
-        if panel.runModal() == .OK, let selected = panel.url {
-            defaultPasteDirectoryPath = selected.path
+        activePasteDirectoryPanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.activePasteDirectoryPanel = nil
+                if response == .OK, let selected = panel.url {
+                    self.defaultPasteDirectoryPath = selected.path
+                }
+            }
         }
     }
 
@@ -662,12 +677,14 @@ final class ClipboardSyncController: ObservableObject {
         engine.onApplyRemoteText = { [weak self] text in
             Task { @MainActor [weak self] in
                 self?.applyRemoteTextToPasteboard(text)
+                self?.receivedContent?(text, nil)
             }
         }
 
         engine.onApplyRemoteImage = { [weak self] pngData in
             Task { @MainActor [weak self] in
                 self?.applyRemoteImageToPasteboard(pngData)
+                self?.receivedContent?(nil, pngData)
             }
         }
 
@@ -709,8 +726,8 @@ final class ClipboardSyncController: ObservableObject {
         capsuleController.onDismiss = { [weak self] transferId in
             self?.dismissTransfer(transferId: transferId)
         }
-        capsuleController.onOpenPanel = {
-            MenuBarController.shared?.openMainPanel()
+        capsuleController.onOpenPanel = { [weak self] in
+            self?.onOpenFilesPanel?()
         }
     }
 
@@ -745,15 +762,16 @@ final class ClipboardSyncController: ObservableObject {
     // MARK: - NSPasteboard 250ms 轻量轮询
 
     private func reconcilePasteboardTimer() {
-        let shouldPoll = isEnabled && (peerLink.pairedPeer != nil)
+        let shouldPoll = isEnabled && peerLink.isConnected
         if shouldPoll {
             if pasteboardTimer == nil {
                 lastObservedChangeCount = NSPasteboard.general.changeCount
-                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         self?.pollPasteboardIfNeeded()
                     }
                 }
+                timer.tolerance = 0.35
                 RunLoop.main.add(timer, forMode: .common)
                 pasteboardTimer = timer
             }
@@ -822,6 +840,13 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
+
+    var onOpenFilesPanel: (() -> Void)?
+    var receivedContent: ((String?, Data?) -> Void)?
+    func copyReceived(_ text: String?, _ png: Data?) {
+        if let text { applyRemoteTextToPasteboard(text) }
+        else if let png { applyRemoteImageToPasteboard(png) }
+    }
 
     private func applyRemoteTextToPasteboard(_ text: String) {
         let pb = NSPasteboard.general

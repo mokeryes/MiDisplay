@@ -1,4 +1,5 @@
 #include "AlphaDimmingOverlay.h"
+#include "PhysicalTopology.h"
 #include "ScreenIpBinding.h"
 #include "SystemDisplay.h"
 #include "WmiBuiltinBrightness.h"
@@ -774,19 +775,32 @@ int main()
         Expect(emptyInactive.friendlyName.empty(), "默认 friendlyName 为空");
         Expect(!emptyInactive.isBuiltin && !emptyInactive.isSmartMonitor && !emptyInactive.activeInDatabase, "默认布尔字段均为 false");
         Expect(emptyInactive.transportFamily == SystemDisplay::DisplayTransportFamily::Unknown, "默认传输族为 Unknown");
+        ExpectEqual(emptyInactive.edidSerialNumber, uint32_t(0), "默认 edidSerialNumber 为 0");
+        ExpectEqual(emptyInactive.manufactureWeek, 0, "默认 manufactureWeek 为 0");
+        ExpectEqual(emptyInactive.manufactureYear, 0, "默认 manufactureYear 为 0");
+        ExpectEqual(emptyInactive.widthMm, 0.0, "默认 widthMm 为 0.0");
+        ExpectEqual(emptyInactive.heightMm, 0.0, "默认 heightMm 为 0.0");
 
-        SystemDisplay::InactiveAvailableDisplay orphanDisplay{
-            L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}",
-            L"Redmi G Pro 27U",
-            false,
-            true,
-            SystemDisplay::DisplayTransportFamily::Hdmi,
-            true,
-        };
+        SystemDisplay::InactiveAvailableDisplay orphanDisplay{};
+        orphanDisplay.stableKey = L"\\\\?\\DISPLAY#XMI27B3#5&1111&0&UID4352#{e6f07b5f}";
+        orphanDisplay.friendlyName = L"Redmi G Pro 27U";
+        orphanDisplay.isBuiltin = false;
+        orphanDisplay.isSmartMonitor = true;
+        orphanDisplay.transportFamily = SystemDisplay::DisplayTransportFamily::Hdmi;
+        orphanDisplay.activeInDatabase = true;
+        orphanDisplay.edidSerialNumber = 0x12345678u;
+        orphanDisplay.manufactureWeek = 12;
+        orphanDisplay.manufactureYear = 2025;
+        orphanDisplay.widthMm = 597.0;
+        orphanDisplay.heightMm = 336.0;
+        orphanDisplay.containerId = L"a1b2c3d4-e5f6-7890-abcd-ef0123456789";
         SystemDisplay::InactiveAvailableDisplay orphanCopy = orphanDisplay;
         ExpectEqual(orphanDisplay, orphanCopy, "相同 InactiveAvailableDisplay 应相等");
         orphanCopy.activeInDatabase = false;
         Expect(!(orphanDisplay == orphanCopy), "activeInDatabase 不同应不等");
+        orphanCopy = orphanDisplay;
+        orphanCopy.edidSerialNumber = 0x87654321u;
+        Expect(!(orphanDisplay == orphanCopy), "edidSerialNumber 不同应不等");
 
         // 4. CcdOperationDiagnostics 兼容既有 5 字段聚合初始化及新增 targetActiveAfter / queryStatus 字段
         SystemDisplay::CcdOperationDiagnostics legacyInit{ 12ULL, "db_current", 0, 1, 2 };
@@ -1093,6 +1107,277 @@ int main()
         Expect(mgr.SetBrightness(disp1, 100), "SetBrightness(100) 自动隐藏并恢复");
         Expect(!mgr.IsActive(disp1) && !mgr.IsBlanked(disp1), "100% 恢复后遮罩清理");
         ExpectEqual(mgr.CurrentAlphaByte(disp1), uint8_t(0));
+    });
+
+    check("NormalizeOrientedPixelSize：竖屏/横屏像素宽高方向规范化与幂等性", [] {
+        // 1. 竖屏（CCD source 仍为横屏 3840x2160，bounds 为竖屏 2160x3840，rot=90）-> (2160, 3840)
+        auto p1 = SystemDisplay::NormalizeOrientedPixelSize(3840, 2160, 2160, 3840, 90);
+        ExpectEqual(p1.first, 2160, "竖屏未翻转像素宽应交换为 2160");
+        ExpectEqual(p1.second, 3840, "竖屏未翻转像素高应交换为 3840");
+
+        // 2. 幂等性：已为竖屏 (2160, 3840) 时绝不二次交换
+        auto p2 = SystemDisplay::NormalizeOrientedPixelSize(2160, 3840, 2160, 3840, 90);
+        ExpectEqual(p2.first, 2160, "竖屏已规范化像素宽保持 2160");
+        ExpectEqual(p2.second, 3840, "竖屏已规范化像素高保持 3840");
+
+        // 3. 横屏（bounds 3840x2160，rot=0）遇到倒置像素 (2160, 3840) -> (3840, 2160)
+        auto p3 = SystemDisplay::NormalizeOrientedPixelSize(2160, 3840, 3840, 2160, 0);
+        ExpectEqual(p3.first, 3840, "横屏像素宽应规范为 3840");
+        ExpectEqual(p3.second, 2160, "横屏像素高应规范为 2160");
+
+        // 4. bounds 无效 (0, 0) 时按旋转角 rot=270 判定为竖屏 -> (2160, 3840)
+        auto p4 = SystemDisplay::NormalizeOrientedPixelSize(3840, 2160, 0, 0, 270);
+        ExpectEqual(p4.first, 2160, "bounds=0 且 rot=270 应判定竖屏宽 2160");
+        ExpectEqual(p4.second, 3840, "bounds=0 且 rot=270 应判定竖屏高 3840");
+
+        // 5. 无效/零像素尺寸原样保留
+        auto p5 = SystemDisplay::NormalizeOrientedPixelSize(0, 0, 2160, 3840, 90);
+        ExpectEqual(p5.first, 0, "无效零宽度原样保留");
+        ExpectEqual(p5.second, 0, "无效零高度原样保留");
+    });
+
+    check("NormalizeContainerId 与 DisplayInfo/InactiveAvailableDisplay containerId 契约", [] {
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"  {A1B2C3D4-E5F6-7890-ABCD-EF0123456789}  "),
+            std::wstring(L"a1b2c3d4-e5f6-7890-abcd-ef0123456789"),
+            "去大括号/空白并小写化");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"11111111-2222-3333-4444-555555555555"),
+            std::wstring(L"11111111-2222-3333-4444-555555555555"),
+            "无大括号小写 GUID 原样保留");
+        Expect(SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-0000-000000000000}").empty(), "全零大括号 GUID 必须过滤");
+        Expect(SystemDisplay::NormalizeContainerId(L"00000000-0000-0000-0000-000000000000").empty(), "全零 GUID 必须过滤");
+        Expect(SystemDisplay::NormalizeContainerId(L"   ").empty(), "纯空白返回空串");
+
+        auto d1 = MakeDisplay(L"KEY1", L"\\\\.\\DISPLAY1", L"Mi Monitor", false, true, 3840, 2160, 160, 0, { 0, 0, 3840, 2160 });
+        d1.containerId = SystemDisplay::NormalizeContainerId(L"{ABCDEF01-2345-6789-ABCD-EF0123456789}");
+        auto d2 = d1;
+        ExpectEqual(d1, d2, "相同 containerId 的 DisplayInfo 应相等");
+        d2.containerId = L"12345678-1234-1234-1234-1234567890ab";
+        Expect(!(d1 == d2), "不同 containerId 的 DisplayInfo 应不等");
+
+        SystemDisplay::InactiveAvailableDisplay in1{};
+        in1.stableKey = L"KEY_OFF";
+        in1.containerId = d1.containerId;
+        auto in2 = in1;
+        ExpectEqual(in1, in2, "相同 containerId 的 InactiveAvailableDisplay 应相等");
+        in2.containerId.clear();
+        Expect(!(in1 == in2), "不同 containerId 的 InactiveAvailableDisplay 应不等");
+    });
+
+    check("PhysicalTopology：硬件切源映射、盒盖防全黑原子回滚与 revision 防 0x11 乒乓决策", [] {
+        // 1. 智能屏端口映射 (DP=29, HDMI1=23, HDMI2=24, USB-C=30)
+        constexpr uint8_t kAllPortsMask = 0x0Fu;
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("dp", "DP", kAllPortsMask), std::optional<int>(29), "DP -> 29");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI 1", kAllPortsMask), std::optional<int>(23), "HDMI 1 -> 23");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI 2", kAllPortsMask), std::optional<int>(24), "HDMI 2 -> 24");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("usbc", "USB-C", kAllPortsMask), std::optional<int>(30), "USB-C -> 30");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, 24), std::optional<int>(24), "泛化 HDMI 尊重历史端口 24");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, std::nullopt, 23), std::optional<int>(24), "切往对端泛化 HDMI 时排除本机 HDMI 1 (23) -> HDMI 2 (24)");
+        ExpectEqual(PhysicalTopology::ResolveSmartInputSourceId("hdmi", "HDMI", kAllPortsMask, std::nullopt, 24), std::optional<int>(23), "切往对端泛化 HDMI 时排除本机 HDMI 2 (24) -> HDMI 1 (23)");
+        Expect(!PhysicalTopology::ResolveSmartInputSourceId("usbc", "USB-C", 0x07u).has_value(), "掩码不含 USB-C 时返回 nullopt");
+
+        // 2. DDC VCP 0x60 端口映射
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP"), std::optional<uint16_t>(0x0Fu), "DDC DP -> 0x0F");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP", std::nullopt, uint16_t(0x0Fu)), std::optional<uint16_t>(0x10u), "切往对端泛化 DP 排除本机 0x0F -> 0x10");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("dp", "DP 2"), std::optional<uint16_t>(0x10u), "DDC DP 2 -> 0x10");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI 1"), std::optional<uint16_t>(0x11u), "DDC HDMI 1 -> 0x11");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI 2"), std::optional<uint16_t>(0x12u), "DDC HDMI 2 -> 0x12");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI", std::nullopt, uint16_t(0x11u)), std::optional<uint16_t>(0x12u), "切往对端泛化 HDMI 排除本机 0x11 -> 0x12");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("usbc", "USB-C"), std::optional<uint16_t>(0x1Bu), "DDC USB-C -> 0x1B");
+        ExpectEqual(PhysicalTopology::ResolveDdcInputCode("hdmi", "HDMI", uint16_t(0x12u)), std::optional<uint16_t>(0x12u), "DDC 泛化 HDMI 尊重锚定 0x12");
+
+        // 3. 盒盖单屏防全黑预判
+        PeerProtocol::PeerHostTopology clamshellTopo{};
+        clamshellTopo.hostId = "win";
+        PeerProtocol::PeerDisplayDescriptor onlyExt{};
+        onlyExt.displayKey = R"(\\?\DISPLAY#M1)";
+        onlyExt.isActive = true;
+        onlyExt.isBuiltin = false;
+        clamshellTopo.displays.push_back(onlyExt);
+
+        PhysicalTopology::ActivePortOsActions singleDisconnect{};
+        singleDisconnect.disconnectDisplayKeys = { R"(\\?\DISPLAY#M1)" };
+        Expect(PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(clamshellTopo, singleDisconnect), "盒盖单外接屏软断开必须命中防全黑守卫");
+
+        PeerProtocol::PeerDisplayDescriptor builtinOpen{};
+        builtinOpen.displayKey = R"(\\?\DISPLAY#BUILTIN)";
+        builtinOpen.isActive = true;
+        builtinOpen.isBuiltin = true;
+        clamshellTopo.displays.push_back(builtinOpen);
+        Expect(!PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(clamshellTopo, singleDisconnect), "开盖双屏断开外接屏不应命中防全黑守卫");
+
+        // 4. 信号源切换永不因盒盖单屏防全黑保护（osSoftDisconnectProtected）拒绝或触发回滚；
+        //    底层静默跳过 0-屏 OS 软断开，活跃端口归属与跨机布局照常生效。
+        PeerProtocol::PhysicalTopologyConfig prevCfg{};
+        prevCfg.revision = 5u;
+        prevCfg.updatedAtMs = 1000;
+        prevCfg.originHostId = "win";
+        PeerProtocol::PhysicalMergedGroup grpPrev{};
+        grpPrev.groupId = "g1";
+        grpPrev.endpointKeys = { R"(win|\\?\DISPLAY#M1)", "mac|CG-M1" };
+        grpPrev.activePortId = "p-win";
+        prevCfg.mergedGroups.push_back(grpPrev);
+
+        PeerProtocol::PhysicalTopologyConfig nextCfg = prevCfg;
+        nextCfg.revision = 6u;
+        nextCfg.updatedAtMs = 1005;
+        nextCfg.mergedGroups[0].activePortId = "p-mac";
+
+        auto const hwOk = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+            prevCfg, nextCfg, "win", 1010,
+            /*hardwareSwitched=*/true,
+            /*osSoftDisconnectProtected=*/true,
+            /*isLocalInitiated=*/true,
+            /*lastReconciledRevision=*/6u);
+        Expect(!hwOk.shouldRollback && !hwOk.shouldReturnProtected, "真实硬件切源成功时即使命中防全黑也绝不回滚");
+        Expect(!hwOk.rollbackConfig.has_value(), "不应构造回滚配置");
+        ExpectEqual(hwOk.nextLastReconciledRevision, uint64_t(6u), "成功时不额外递增 revision");
+
+        auto const noHwProtected = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+            prevCfg, nextCfg, "win", 1010,
+            /*hardwareSwitched=*/false,
+            /*osSoftDisconnectProtected=*/true,
+            /*isLocalInitiated=*/true,
+            /*lastReconciledRevision=*/6u);
+        Expect(!noHwProtected.shouldRollback && !noHwProtected.shouldReturnProtected, "切源路径已移除 .protected 拦截与回滚，即使命中单屏防全黑也不拒绝不回滚");
+        Expect(!noHwProtected.rollbackConfig.has_value(), "切源路径不构造 anti-headless 回滚配置");
+        ExpectEqual(noHwProtected.nextLastReconciledRevision, uint64_t(6u), "revision 保持推进至 nextCfg.revision");
+
+        auto const remoteInit = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
+            prevCfg, nextCfg, "win", 1010,
+            /*hardwareSwitched=*/false,
+            /*osSoftDisconnectProtected=*/true,
+            /*isLocalInitiated=*/false,
+            /*lastReconciledRevision=*/6u);
+        Expect(!remoteInit.shouldRollback && !remoteInit.shouldReturnProtected, "远端发起的切源同样不回滚不返回 Protected");
+
+        // 5. OS 软断开红线门控与 BuildAntiHeadlessRollbackConfig LWW / 防乒乓辅助校验
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, true, PhysicalTopology::HardwareSwitchKind::Smart, true), "纯手动归属校正永远禁止 OS 软断开");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, true, PhysicalTopology::HardwareSwitchKind::Ddc, false), "本机发起但未确认硬件切源永远禁止 OS 软断开");
+        Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(true, true, PhysicalTopology::HardwareSwitchKind::Ddc, false), "本机已确认硬件切源允许 OS 软断开");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::None, false), "远端发起且无硬件切源能力永远禁止 OS 软断开");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::Ddc, false), "远端发起的普通 DDC 屏在 0x11 阶段禁止抢先 OS 软断开，须保持活跃接收后续 0x12");
+        Expect(!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::PeerDdc, false), "远端发起的 PeerDdc 屏在 0x11 阶段禁止抢先 OS 软断开，须待 0x12 I2C 完成后执行");
+        Expect(PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(false, false, PhysicalTopology::HardwareSwitchKind::Smart, false), "远端发起的已配对智能屏允许在 0x11 阶段执行 OS 软断开");
+
+        auto const explicitRollback = PhysicalTopology::BuildAntiHeadlessRollbackConfig(prevCfg, nextCfg, "win", 1010);
+        ExpectEqual(explicitRollback.revision, uint64_t(7u), "显式回滚配置 revision 必须严格递增至 7 覆盖失败的 6");
+        ExpectEqual(explicitRollback.mergedGroups[0].activePortId, std::optional<std::string>("p-win"), "显式回滚配置恢复原活跃端口 p-win");
+        Expect(PhysicalTopology::ShouldAcceptPhysicalTopology(explicitRollback, nextCfg), "对端 LWW 必须接受更高 revision 配置");
+        Expect(!PhysicalTopology::ShouldAcceptPhysicalTopology(explicitRollback, explicitRollback), "同 rev=7 完全回声由 ShouldAcceptPhysicalTopology 拦截杜绝乒乓");
+        Expect(!PhysicalTopology::ShouldReconcileIncomingTopologyRevision(6u, explicitRollback.revision), "陈旧 rev=6 绝不得触发再次调和");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(7u, explicitRollback.revision), "同 rev=7 通过 LWW 胜出包必须触发活跃端口调和（与 macOS 对称）");
+        Expect(PhysicalTopology::ShouldReconcileIncomingTopologyRevision(8u, explicitRollback.revision), "严格更新 rev=8 正常放行");
+    });
+
+    // MARK: - CCD / EDID / ContainerID 硬件线索契约测试
+
+    check("NormalizeContainerId：过滤 GUID_CONTAINER_ID_BASE 与全零 GUID（忽略大小写/大括号/空白）", [] {
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"00000000-0000-0000-ffff-ffffffffffff"),
+            std::wstring{},
+            "小写 GUID_CONTAINER_ID_BASE 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-FFFF-FFFFFFFFFFFF}"),
+            std::wstring{},
+            "大写带大括号 GUID_CONTAINER_ID_BASE 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L" \t{ 00000000-0000-0000-FfFf-FfFfFfFfFfFf }\r\n "),
+            std::wstring{},
+            "带首尾与内部空白的 GUID_CONTAINER_ID_BASE 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"{00000000-0000-0000-0000-000000000000}"),
+            std::wstring{},
+            "全零 GUID 必须过滤为空");
+        ExpectEqual(
+            SystemDisplay::NormalizeContainerId(L"  {A1B2C3D4-E5F6-1234-5678-90ABCDEF1234}  "),
+            std::wstring(L"a1b2c3d4-e5f6-1234-5678-90abcdef1234"),
+            "合法非基类 GUID 应规范化为小写无大括号");
+    });
+
+    check("ParseEdidPhysicalInfo & TryEncodeEdidHardwareIdToRawIds：16-bit 厂商与产品 ID 一致性", [] {
+        std::array<uint8_t, 128> edid{};
+        edid[0] = 0x00; edid[1] = 0xFF; edid[2] = 0xFF; edid[3] = 0xFF;
+        edid[4] = 0xFF; edid[5] = 0xFF; edid[6] = 0xFF; edid[7] = 0x00;
+        // XMI27B3: "XMI" 大端 0x61A9 -> bytes[8..9]={0x61,0xA9} (Windows 小端 0xA961); prod 0x27B3 -> bytes[10..11]={0xB3,0x27}
+        edid[8] = 0x61;
+        edid[9] = 0xA9;
+        edid[10] = 0xB3;
+        edid[11] = 0x27;
+        edid[16] = 12;
+        edid[17] = 34; // 2024
+        edid[21] = 60;
+        edid[22] = 34;
+
+        auto const parsed = SystemDisplay::ParseEdidPhysicalInfo(edid.data(), edid.size());
+        ExpectEqual(parsed.edidManufactureId, uint16_t(0xA961u), "ParseEdidPhysicalInfo 厂商 ID 应为 0xA961");
+        ExpectEqual(parsed.edidProductCodeId, uint16_t(0x27B3u), "ParseEdidPhysicalInfo 产品 ID 应为 0x27B3");
+
+        uint16_t encManuf = 0u;
+        uint16_t encProd = 0u;
+        Expect(SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"XMI27B3", encManuf, encProd), "XMI27B3 反解应成功");
+        ExpectEqual(encManuf, parsed.edidManufactureId, "TryEncodeEdidHardwareIdToRawIds 厂商 ID 应与 EDID 解析完全一致");
+        ExpectEqual(encProd, parsed.edidProductCodeId, "TryEncodeEdidHardwareIdToRawIds 产品 ID 应与 EDID 解析完全一致");
+
+        uint16_t encManufLower = 0u;
+        uint16_t encProdLower = 0u;
+        Expect(SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"xmi27b3", encManufLower, encProdLower), "小写 xmi27b3 应支持反解");
+        ExpectEqual(encManufLower, uint16_t(0xA961u), "小写厂商 ID 应一致");
+        ExpectEqual(encProdLower, uint16_t(0x27B3u), "小写产品 ID 应一致");
+
+        uint16_t badManuf = 0x1234u;
+        uint16_t badProd = 0x5678u;
+        Expect(!SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"XMI27B", badManuf, badProd), "长度不足应失败");
+        ExpectEqual(badManuf, uint16_t(0u), "失败时应清零 outManufId");
+        ExpectEqual(badProd, uint16_t(0u), "失败时应清零 outProdId");
+        Expect(!SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"12327B3", badManuf, badProd), "非字母厂商码应失败");
+        Expect(!SystemDisplay::TryEncodeEdidHardwareIdToRawIds(L"XMI27GZ", badManuf, badProd), "非十六进制产品码应失败");
+    });
+
+    check("PackAdapterLuid 与 DisplayInfo / InactiveAvailableDisplay CCD 新字段契约", [] {
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0x00014a20u, 0), uint64_t(0x0000000000014a20ULL), "HighPart=0 打包");
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0x89abcdefu, 0x00000002), uint64_t(0x0000000289abcdefULL), "正 HighPart 打包");
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0x00001234u, -1), uint64_t(0xffffffff00001234ULL), "负 HighPart 无低位污染");
+        ExpectEqual(SystemDisplay::PackAdapterLuid(0xffffffffu, -2), uint64_t(0xfffffffeffffffffULL), "全 1 LowPart 与负 HighPart");
+
+        auto d1 = MakeDisplay(
+            L"\\\\?\\DISPLAY#XMI27B3#UID4354", L"\\\\.\\DISPLAY1", L"Redmi G Pro 27U",
+            false, true, 2160, 3840, 160, 90, { 0, 0, 2160, 3840 });
+        d1.adapterLuid = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+        d1.vidpnTargetId = 4354u;
+        d1.hasVidpnTargetId = true;
+        d1.connectorInstance = 1u;
+        d1.edidManufactureId = 0xA961u;
+        d1.edidProductCodeId = 0x27B3u;
+
+        auto d2 = d1;
+        ExpectEqual(d1, d2, "完全相同的 DisplayInfo 应相等");
+        d2.vidpnTargetId = 4352u;
+        Expect(!(d1 == d2), "vidpnTargetId 不同应判定不相等");
+        d2 = d1;
+        d2.adapterLuid = SystemDisplay::PackAdapterLuid(0x00014a21u, 0);
+        Expect(!(d1 == d2), "adapterLuid 不同应判定不相等");
+        d2 = d1;
+        d2.edidProductCodeId = 0x1234u;
+        Expect(!(d1 == d2), "edidProductCodeId 不同应判定不相等");
+
+        SystemDisplay::InactiveAvailableDisplay i1{};
+        i1.stableKey = L"\\\\?\\DISPLAY#XMI27B3#UID4352";
+        i1.adapterLuid = SystemDisplay::PackAdapterLuid(0x00014a20u, 0);
+        i1.vidpnTargetId = 4352u;
+        i1.hasVidpnTargetId = true;
+        i1.connectorInstance = 2u;
+        i1.edidManufactureId = 0xA961u;
+        i1.edidProductCodeId = 0x27B3u;
+
+        auto i2 = i1;
+        ExpectEqual(i1, i2, "完全相同的 InactiveAvailableDisplay 应相等");
+        i2.connectorInstance = 3u;
+        Expect(!(i1 == i2), "connectorInstance 不同应判定不相等");
+        i2 = i1;
+        i2.hasVidpnTargetId = false;
+        Expect(!(i1 == i2), "hasVidpnTargetId 不同应判定不相等");
     });
 
     std::cout << "\n结果: " << (total - failed) << "/" << total << " 通过\n";

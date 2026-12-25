@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -28,6 +29,7 @@
 #include "PeerLayout.h"
 #include "PeerLink.h"
 #include "PeerProtocol.h"
+#include "PhysicalTopology.h"
 #include "PortHostSync.h"
 #include "ScreenCalibrationOverlay.h"
 #include "SoftKvmEngine.h"
@@ -51,6 +53,38 @@ public:
     AppState& operator=(AppState const&) = delete;
 
     TrayProtocol::Snapshot Snapshot() const;
+
+    // 全部显示器独立详情（端口列表/归属/画面模式/控光/状态摘要，不再局限于当前选中屏）
+    struct MonitorDetailItem
+    {
+        int slotIndex{ -1 };
+        std::string monitorId;
+        std::wstring stableKey;
+        bool isSmart{ false };
+        bool isDdc{ false };
+        bool online{ false };
+        bool ddcBlindWrite{ false };
+        bool ddcProbing{ false };
+        bool supportsDdcInput{ false };
+        bool supportsContrast{ false };
+        int contrast{ 50 };
+        uint16_t anchoredLocalInputCode{ 0 };
+        uint16_t peerAnchoredInputCode{ 0 };
+        bool hasPeerDdcMatch{ false };
+        uint32_t activeDdcInputEncoded{ 0 };
+        std::vector<TrayProtocol::DdcInputItem> ddcInputs;
+        std::array<int, 4> portHostOs{ 0, 0, 0, 0 };
+        int pictureMode{ -1 };
+        int localDimming{ -1 };
+        bool isHdrActive{ false };
+        std::wstring statusSummary;
+        bool canRepairBleViaAdb{ false };
+        bool bleRepairing{ false };
+        std::wstring bleRepairMessage;
+        bool canRelayPullBackToLocal{ false };
+    };
+    std::vector<MonitorDetailItem> GetAllMonitorDetails() const;
+
     void CancelDrags();
 
     // 退出 / 崩溃安全兜底：还原全部 Gamma 消隐，并尽力恢复本会话软熄屏显示器的背光（幂等，析构中自动兜底调用）
@@ -78,6 +112,7 @@ public:
         AudioOutputCategory activeAudioCategory{ AudioOutputCategory::Unknown };
         bool cursorOnExternalMonitor{ false };
         bool monitorSupportsVolume{ false };
+        bool deferToSoftKvm{ false };
     };
     VolumeHookEvalResult EvaluateVolumeCaptureAtPoint(POINT cursorPt) const noexcept;
     void RefreshAudioOutputAsync();
@@ -96,6 +131,8 @@ public:
     void ResetVolumeAcceleration() { m_volumeAccelerator.Reset(); }
     // HUD 反馈回调（音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别）；载荷通过 Snapshot().hud* 字段发布
     std::function<void()> OnHudFeedback;
+    // 用户提示横幅回调（kind: 0=文件, 1=设备, 2=告警/系统提示；page: 控制中心目标页）
+    std::function<void(uint32_t /*kind*/, std::wstring const& /*title*/, std::wstring const& /*detail*/, uint32_t /*page*/)> OnUserNotice;
     // 旧版回调，仅在 OnHudFeedback 未设置时触发
     std::function<void()> OnVolumeKeyFeedback;
     // 异机软断开防抖 / HPD 重试 / 15s 离线逃生阀精准单次唤醒定时器调度回调（nullopt 表示取消定时器）
@@ -108,6 +145,8 @@ public:
     void RefreshPhysicalDisplays();
     bool CanSwapDisplayBindings() const;
     void SwapDisplayBindings();
+    bool CanRebuildDisplayTopology() const;
+    bool RebuildDisplayTopology();
     // index < 100：显示器索引；index >= 100：物理屏幕索引（index - 100），在对应物理屏幕正中央弹出识别卡片
     void IdentifyMonitor(int index);
 
@@ -135,6 +174,43 @@ public:
     void SetAudioRouterExpanded(bool expanded);
     void SetAudioMicExpanded(bool expanded);
     void RescanVirtualMic();
+    uint16_t GetLiveAudioMicLevelPermille() const;
+    bool ShouldPollLiveAudioMicLevel() const;
+    bool ShouldSendAudioMicLevelToPeer() const;
+    void TickAudioMicLevelSync();
+
+    // 声学 Log-Chirp 标定与音频同步 / 核心引擎真实遥测
+    struct AcousticCalibrationPollResult
+    {
+        int state{ -1 };   // 0 = 进行中, 1 = 完成, -1 = 失败
+        int32_t delayUs{ 0 };
+        float snrDb{ 0.0f };
+    };
+    struct AudioSyncTelemetry
+    {
+        std::string backend{ "rustSyncV3" };
+        std::string mode{ "bypass" };
+        std::string codec{ "idle" };
+        bool secure{ false };
+        bool clockSynced{ false };
+        int64_t clockOffsetUs{ 0 };
+        int32_t syncErrorUs{ 0 };
+    };
+    struct EngineDiagnostics
+    {
+        uint32_t coreAbiVersion{ 0 };
+        bool audioRustV3{ true };
+        bool kvmRustV3{ true };
+        bool transferRustV3{ true };
+        bool transferProtocolV3{ false };
+        uint32_t kvmPollingHz{ 0 };
+        bool peerConnected{ false };
+        int32_t peerRttUs{ -1 };
+    };
+    bool StartAcousticChirpCalibration(std::string const& outputGlobalId);
+    AcousticCalibrationPollResult PollAcousticChirpCalibration();
+    AudioSyncTelemetry GetAudioSyncTelemetry() const;
+    EngineDiagnostics GetEngineDiagnostics() const;
 
     void SwitchSource(int sourceId);
     void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
@@ -148,14 +224,33 @@ public:
     void BeginContrastDrag();
     void SetContrast(int target);
     void SetBuiltinBrightness(int target);
+    void PublishBuiltinBrightnessHud(
+        int percent,
+        std::optional<SystemDisplay::DisplayInfo> const& display = std::nullopt);
+    void PublishSliderBrightnessHud(int monitorSlot, int percent);
+    bool SetBrightnessForSlot(int monitorSlot, int value, bool* outHandledRemotely = nullptr);
     void SetForceAlphaOverlay(bool enabled);
+    enum class SoftDisconnectResult
+    {
+        Ok = 0,
+        Protected = 1,
+        NotFound = 2,
+        Failed = 3,
+    };
     void ToggleDisplaySoftDisconnect(int index);
+    bool ToggleDisplaySoftDisconnectByKey(std::wstring const& stableKey);
+    SoftDisconnectResult SetDisplaySoftDisconnectedByKey(
+        std::wstring const& stableKey,
+        bool disconnect,
+        bool syncTopologyActivePort = true);
     void SetLocalSeamWarpEnabled(bool enabled);
     void SwitchToTrustedPeerSlot(int slotIndex);
     void RemoveTrustedPeerSlot(int slotIndex);
     std::string BuildDiagnosticReportMarkdown() const;
     void CopyDiagnosticReportToClipboard();
     void ExportDiagnosticReportToFile();
+    void OnDiagnosticLogsCleared();
+    void SetDiagnosticFeedback(std::wstring const& message);
 
     void BeginVolumeDrag();
     void SetVolume(int target);
@@ -195,6 +290,43 @@ public:
     void ReloadAndSyncPeerLayout();
     void RelayDdcBackToLocal(int monitorIndex = -1);
 
+    // —— 物理连接拓扑（0x10/0x11 同步、疑似同屏合并、端口连线与活跃端口软断开闭环）——
+    enum class PhysicalTopologyActivateOutcome
+    {
+        Applied = 0,
+        Protected = 1,
+        Denied = 2,
+        SwitchUnavailable = 3,
+    };
+    PhysicalTopology::ResolvedPhysicalTopology BuildResolvedPhysicalTopology() const;
+    std::optional<std::string> LastMergedTopologyGroupId() const { return m_lastMergedTopologyGroupId; }
+    void PruneStaleUndoMergeGroupId(PhysicalTopology::ResolvedPhysicalTopology const& resolved);
+    bool HandlePhysicalTopologyMerge(
+        uint32_t suspectGroupId,
+        std::string const& monitorKeyA,
+        std::string const& monitorKeyB);
+    bool HandlePhysicalTopologySplit(std::string const& monitorKey);
+    bool HandlePhysicalTopologySeparate(uint32_t suspectGroupId);
+    bool HandlePhysicalTopologyWire(
+        std::string const& monitorKey,
+        std::string const& portId,
+        uint32_t targetHostUiId);
+    PhysicalTopologyActivateOutcome HandlePhysicalTopologyActivate(
+        std::string const& monitorKey,
+        std::string const& portId,
+        uint32_t mode,
+        bool* outSwitchUnavailable = nullptr);
+    PhysicalTopologyActivateOutcome HandlePhysicalTopologyActivate(
+        std::string const& monitorKey,
+        std::string const& portId);
+    bool HandleTopologyLight(std::string const& topoMonitorKey, int value);
+    bool HandlePhysicalTopologyPortLabel(
+        std::string const& monitorKey,
+        std::string const& portId,
+        std::string const& label);
+    bool HandlePhysicalTopologyPortAdd(std::string const& monitorKey, uint32_t kindCode);
+    bool HandlePhysicalTopologyPortRemove(std::string const& monitorKey, std::string const& portId);
+
     // —— 统一剪贴板与无限大小跨机文件/文件夹流式传输 ——
     void StartClipboardAndFileSync(HWND listenerHwnd);
     void HandleClipboardUpdate();
@@ -208,16 +340,24 @@ public:
     void ResumeFileTransfer(uint32_t slotId = 0);
     void CancelFileTransfer(uint32_t slotId = 0);
     void DismissTransferCapsule(uint32_t slotId = 0);
+    std::vector<ClipboardAndFileSync::ClipboardHistorySummary> GetClipboardHistorySummaries() const;
+    bool CopyClipboardHistoryEntry(uint32_t entryId);
+    void ClearClipboardHistory();
+    void SetClipboardHistoryChangedCallback(std::function<void()> cb);
 
     // —— 跨屏键鼠共享 (Soft KVM Symmetric v2) ——
     void StartSoftKvm();
     void ReloadSoftKvmConfig();
+    void SetSoftKvmHotkeySuspended(bool suspended);
+    void SetSoftKvmBrightnessHotkeyMatcher(SoftKvm::BrightnessHotkeyMatcher const& matcher);
+    void SetCaptureVolumeKeys(bool enabled);
     bool KvmEngineV3Enabled() const noexcept { return m_kvmEngineV3Enabled; }
     void SetKvmEngineV3Enabled(bool enabled);
     void SetElevatedStartupTaskEnabled(bool enabled);
     void SetInputServiceEnabled(bool enabled);
     void UpdateInputService();
     void AllowFirewallRules();
+    void RefreshSystemPermissionsAsync();
     void ToggleKvmCrossing();
     void ToggleKvmCursorLock();
     void ReclaimKvmCursor();
@@ -231,7 +371,14 @@ public:
     // —— 方案 #1 实屏红/蓝光晕物理校准与画布粗排统一会话 ——
     void SetScreenCalibration(bool active);
     void FinishScreenCalibration();
+    void CancelScreenCalibration(std::string const& reason = "user_cancel", bool notifyPeer = true);
     void AbortScreenCalibration(std::string const& reason, bool notifyPeer, bool preserveActiveSession = false);
+    bool CanStartScreenCalibration() const;
+    bool IsLocalSeamWarpEnabled() const;
+    bool IsLocalSeamWarpRecommended() const;
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> CurrentUnifiedLayout() const;
+    std::string LocalPeerHostId() const;
+    bool IsPeerControlConnected() const;
     bool IsScreenCalibrationActive() const noexcept { return m_calibrationActive; }
     bool IsScreenCalibrationInitiator() const noexcept
     {
@@ -388,12 +535,16 @@ private:
         std::wstring badge;
     };
 
-    // 控制目标路由结果：passThrough == true 表示应放行给系统（鼠标停在笔记本内置屏 / 未绑定外接屏）
+    // 控制目标路由结果：passThrough == true 表示应放行给系统（未命中/不可控屏）
     struct RoutedTarget
     {
         std::vector<std::shared_ptr<MonitorEntry>> entries;
         bool passThrough{ false };
+        bool targetBuiltin{ false };
         std::optional<SystemDisplay::DisplayInfo> display;
+        bool peerSmartRelay{ false };
+        std::string peerSmartGroupId;
+        std::string peerSmartDisplayKey;
     };
 
     MonitorEntry* ActiveEntry();
@@ -439,6 +590,10 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
+    void SwitchDdcInputForEntry(
+        std::shared_ptr<MonitorEntry> const& entry,
+        DdcProtocol::DdcInputPortSpec spec,
+        DdcMonitor::WriteCallback onComplete = {});
     void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
@@ -451,10 +606,26 @@ private:
     std::wstring EntryName(MonitorEntry const& entry) const;
     std::optional<SystemDisplay::DisplayInfo> CachedDisplayAtCursor() const;
     SystemDisplay::DisplayInfo const* FindCachedDisplay(std::wstring const& stableKey) const;
-    RoutedTarget ResolveTargetMonitor(Hotkeys::ControlTargetConfig const& target, bool liveCursor) const;
+    std::optional<SystemDisplay::DisplayInfo> FindLocalBuiltinDisplay() const;
+    std::optional<SystemDisplay::DisplayInfo> FindLocalDisplayByKeyOrGroup(
+        std::string const& targetDisplayKey,
+        std::string const& physicalGroupId) const;
+    std::shared_ptr<MonitorEntry> FindOnlineSmartEntryForGroupOrKey(
+        std::string const& physicalGroupId,
+        std::string const& targetDisplayKey,
+        std::string* outPeerDisplayKey = nullptr,
+        std::string* outGroupId = nullptr) const;
+    std::optional<std::pair<std::string, std::string>> FindPeerSmartRelayForMonitor(
+        PhysicalTopology::ResolvedPhysicalMonitor const& mon) const;
+    RoutedTarget ResolveTargetMonitor(
+        Hotkeys::ControlTargetConfig const& target,
+        bool liveCursor,
+        bool isBrightness = false) const;
+    RoutedTarget ResolveBrightnessTarget(bool liveCursor) const;
 
     // 端口-主机 OS 租约同步（BLE PORT_HOST 优先，旧 APK / 无 BLE 回退 ADB Settings.Global）
     void RefreshInactiveAvailableDisplays();
+    bool ShouldRetainInactiveDisplay(SystemDisplay::InactiveAvailableDisplay const& inact) const;
     SystemDisplay::InactiveAvailableDisplay const* FindMatchedInactiveDisplay(MonitorEntry const& entry) const;
     std::vector<PeerProtocol::PeerSmartPortClaim> FindPeerSmartPortClaimsForEntry(MonitorEntry const& entry) const;
     std::string PeerSyntheticPortHostToken() const;
@@ -497,6 +668,23 @@ private:
         std::wstring const& headline,
         std::wstring const& badge,
         std::optional<SystemDisplay::DisplayInfo> const& display);
+    void PublishRemoteBrightnessHud(PeerProtocol::DisplayBrightnessHud const& hud);
+    void NotifyUser(
+        uint32_t kind,
+        std::wstring const& title,
+        std::wstring const& detail,
+        uint32_t page = 1u);
+    void SchedulePeerTopologyBrightnessSync();
+    void PersistAnchoredVcp60IfNeeded(std::wstring const& displayKey, uint16_t inputCode);
+    bool IsSoftKvmRemoteFocusActive() const noexcept;
+    bool SendDisplayBrightnessStep(PeerProtocol::DisplayBrightnessStep const& step);
+    bool SendDisplayBrightnessHud(PeerProtocol::DisplayBrightnessHud const& hud);
+    void HandleIncomingDisplayBrightnessStep(PeerProtocol::DisplayBrightnessStep const& step);
+    void HandleIncomingDisplayBrightnessHud(PeerProtocol::DisplayBrightnessHud const& hud);
+    void HandleRemoteBrightnessKeyFromSoftKvm(int direction, bool isRepeat, bool released);
+    std::string ResolveVolumeKeyTargetHostId() const;
+    void HandleVolumeKeyForTargetHost(VolumeKeyAction action, std::string const& targetHostId);
+    void HandleRemoteVolumeKeyFromSoftKvm(uint32_t vk, bool isRepeat, bool isRemoteFocus);
 
     // 软熄屏
     void ApplyScreenOffAction(
@@ -570,6 +758,17 @@ private:
     void HandleCalibrationSeamDragEnd(std::string const& seamId, double finalDeltaMm);
     void HandleCalibrationEscExit();
     void ClearCalibrationDragTopologyCache() noexcept;
+    void CaptureCalibrationBaseline();
+    bool IsCalibrationBaselineTopologyCurrent() const;
+    void ClearCalibrationBaseline() noexcept;
+    bool RestoreCalibrationEntryBaseline(
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> const& entryLayout,
+        bool topoCurrent,
+        bool hadIntraHostOriginChanges,
+        bool notifyPeer);
+    void SyncRustCalibrationStart();
+    void SyncRustCalibrationConfirm();
+    void SyncRustCalibrationCancel(std::string const& reason);
     void CheckCalibrationIdleTimeout();
     void TouchCalibrationActivity() noexcept;
     void HandlePeerStateChanged(PeerLink::StateSnapshot const& snap);
@@ -578,6 +777,74 @@ private:
     void HandlePeerPairingFailed(std::string const& error);
     void HandlePeerRemoteUnpaired();
     void ReconcilePeerDdcMatches();
+    void CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer = true);
+    void SyncManualDisplayToggleToPhysicalTopology(std::string const& displayKey, bool enabled);
+    enum class HardwareSwitchDispatchKind
+    {
+        NotAttempted = 0,
+        SwitchedLocally = 1,
+        PendingPeerDdcRelay = 2,
+        PendingLocalDdcSwitch = 3,
+    };
+    struct HardwareSwitchDispatchResult
+    {
+        HardwareSwitchDispatchKind kind{ HardwareSwitchDispatchKind::NotAttempted };
+        std::string relayRequestId;
+        std::string groupId;
+        std::vector<std::string> localDisplayKeysForAnchor;
+        bool targetIsLocal{ false };
+        uint16_t requestedInputCode{ 0u };
+        std::wstring displayLabel;
+        std::shared_ptr<MonitorEntry> localDdcEntry;
+        DdcProtocol::DdcInputPortSpec localDdcSpec{};
+    };
+    struct PendingLocalDdcSwitch
+    {
+        uint64_t token{ 0u };
+        uint64_t revision{ 0u };
+        std::string groupId;
+        std::vector<std::string> localDisplayKeysToDisconnect;
+        std::vector<std::string> localDisplayKeysForAnchor;
+        bool targetIsLocal{ false };
+        uint16_t requestedInputCode{ 0u };
+        PeerProtocol::PhysicalTopologyConfig prevConfig;
+        std::wstring displayLabel;
+    };
+    struct PendingDdcRelayContext
+    {
+        std::string requestId;
+        uint64_t revision{ 0u };
+        std::string groupId;
+        std::vector<std::string> localDisplayKeysToDisconnect;
+        std::vector<std::string> localDisplayKeysForAnchor;
+        bool targetIsLocal{ false };
+        uint16_t requestedInputCode{ 0u };
+        PeerProtocol::PhysicalTopologyConfig prevConfig;
+        std::wstring displayLabel;
+        uint64_t deadlineMs{ 0u };
+    };
+    HardwareSwitchDispatchResult TryHardwareSwitchForPhysicalPort(
+        std::vector<std::string> const& monitorEndpointKeys,
+        std::string const& localDisplayKeyHint,
+        std::string_view portKind,
+        std::string_view portLabel,
+        std::optional<std::string> const& targetHostId,
+        bool isLocalInitiated,
+        std::string const& groupIdHint = {});
+    PhysicalTopologyActivateOutcome ReconcilePhysicalTopologyActivePorts(
+        PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+        PeerProtocol::PhysicalTopologyConfig const& nextConfig,
+        std::optional<std::string> const& forceGroupId,
+        std::optional<std::string> const& targetStandaloneEndpointKey,
+        bool isLocalInitiated,
+        bool hardwareAlreadyAttempted = false,
+        bool hardwareAlreadySwitched = false,
+        bool isManualAttributionOnly = false);
+    void HandleIncomingDdcRelayRequest(PeerProtocol::DdcRelayRequest const& req, bool allowRetry);
+    void HandleIncomingDdcRelayAck(PeerProtocol::DdcRelayAck const& ack);
+    void HandlePendingDdcRelayTimeout(std::string const& requestId);
+    void RollbackPendingDdcRelay(PendingDdcRelayContext const& ctx, std::string const& errorCode);
+    void HandlePendingLocalDdcSwitchComplete(uint64_t token, bool ok);
 
     // —— Phase 5 跨设备音频混合器内部协调 ——
     static std::string FormatPeerUdpTarget(PeerLink::StateSnapshot const& snap);
@@ -585,8 +852,30 @@ private:
     std::string LocalAudioHostId() const;
     std::string LocalAudioHostShortName() const;
     std::vector<std::string> OnlineAudioHostIds() const;
-    std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog() const;
+    std::vector<AudioMixer::AudioEndpointDescriptor> BuildCombinedAudioCatalog(
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget>* outOnlineTargets = nullptr) const;
     void EnsureAudioMixerDefaults();
+    struct ActiveMicLiveState
+    {
+        bool activeOnline{ false };
+        bool isLocal{ false };
+        bool muted{ false };
+        bool hasEffectiveRoute{ false };
+        bool localReceives{ false };
+    };
+    ActiveMicLiveState EvaluateActiveMicLiveState() const;
+    void ApplyPersistedAudioAcousticOffsets();
+    void ArmBluetoothMicTransitionGuardIfNeeded(std::string const& micGlobalId);
+    bool IsBluetoothHeadsetOutputGuarded(std::string const& endpointGlobalId) const;
+    void CaptureMonitorAudioTransferOnConfigChange(
+        PeerProtocol::PhysicalTopologyConfig const& prevConfig,
+        PeerProtocol::PhysicalTopologyConfig const& nextConfig);
+    void ReconcilePhysicalTopologyAudio();
+    void LogAudioTopologyBindingDiagnostics(
+        std::vector<AudioMixer::AudioEndpointDescriptor> const& catalog,
+        std::vector<AudioMixer::OnlineDisplaySpeakerTarget> const& onlineTargets,
+        PhysicalTopology::ResolvedPhysicalTopology const& resolved,
+        AudioMixer::PhysicalTopologyAudioProjection const& proj) const;
     void SyncAudioMixerRoutingAndHardware();
     void SendLocalAudioHelloOnlyToPeer(bool requestReply, char const* reason);
     void MaybeSelfHealMissingPeerAudioSession(std::string const& reason);
@@ -600,8 +889,25 @@ private:
     void HandleAudioOutputDegradedFallback(std::string const& endpointGlobalId);
     void HandleAudioHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
     void HandleAudioMicHardwareVolumeChanged(std::string const& endpointGlobalId, int volume0To100, bool muted);
+    std::pair<std::string, bool> ResolveAudioHostHudIdentity(std::string const& hostId) const;
+    void PresentAudioHudNow(
+        std::string const& labelUtf8,
+        int value0To100,
+        bool muted,
+        std::optional<SystemDisplay::DisplayInfo> const& targetDisplay);
+    void ScheduleAudioHudTrailingFlush(uint64_t delayMs);
+    bool PublishAudioMixerVolumeHudForTarget(
+        std::string const& targetHostId,
+        std::optional<std::string> const& directUnroutedOutputId = std::nullopt,
+        bool forceImmediate = false,
+        std::string const& preferredFocusedOutputId = {});
     void PublishAudioMixerVolumeHud(std::wstring const& overrideHeadline = {});
-    bool SendDdcRelayToPeer(std::string const& pnpId, uint32_t serialNumber, std::string const& targetDisplayKey, uint8_t targetInputCode);
+    bool SendDdcRelayToPeer(
+        std::string const& pnpId,
+        uint32_t serialNumber,
+        std::string const& targetDisplayKey,
+        uint8_t targetInputCode,
+        std::string* outRequestId = nullptr);
     struct RelayPullBackCandidate
     {
         std::wstring monitorName;
@@ -620,8 +926,10 @@ private:
     std::unique_ptr<DdcMonitor::Manager> m_ddcManager;
     std::unique_ptr<PeerLink::Manager> m_peerLink;
     std::unique_ptr<ClipboardAndFileSync::Manager> m_clipSync;
+    std::function<void()> m_onClipboardHistoryChanged;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
+    bool m_softKvmHotkeySuspended{ false };
     bool m_kvmEngineV3Enabled{ true };
 
     // —— 方案 #1 实屏校准会话状态（托盘线程真值 + 原子/叶子锁热路径镜像）——
@@ -638,6 +946,8 @@ private:
     uint64_t m_calibrationLastActivityMs{ 0 };
     std::wstring m_calibrationInitiatorGdiDeviceName;
     std::optional<PeerProtocol::UnifiedWorkspaceLayout> m_calibrationDragBaseLayout;
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> m_calibrationEntryLayout;
+    std::vector<std::wstring> m_calibrationEntryDisplayKeys;
     std::optional<PeerProtocol::PeerHostTopology> m_calibrationDragCachedLocalTopo;
     std::unordered_map<std::wstring, double> m_calibrationDragCachedDpiByDevice;
     std::string m_calibrationHoveredSeamId;
@@ -659,6 +969,9 @@ private:
     bool m_processElevated{ false };
     bool m_elevatedTaskInstalled{ false };
     PeerProtocol::PeerLinkConfig m_peerConfig{};
+    PeerProtocol::PhysicalTopologyConfig m_physicalTopology{};
+    uint64_t m_lastReconciledTopologyRevision{ 0 };
+    std::optional<std::string> m_lastMergedTopologyGroupId;
     PeerLink::StateSnapshot m_peerState{};
     std::optional<PeerProtocol::PeerHostTopology> m_peerTopology;
     std::string m_lastPublishedPeerTopologySig;
@@ -666,6 +979,16 @@ private:
     std::wstring m_peerRelayStatus;
     std::wstring m_diagnosticFeedback;
     uint64_t m_ddcRelayReqSeq{ 0 };
+    std::unordered_map<std::string, PendingDdcRelayContext> m_pendingDdcRelays;
+    uint64_t m_localDdcSwitchSeq{ 0 };
+    std::unordered_map<uint64_t, PendingLocalDdcSwitch> m_pendingLocalDdcSwitches;
+    uint64_t m_peerBrightnessSyncToken{ 0 };
+    SoftKvm::BrightnessHotkeyMatcher m_brightnessHotkeyMatcher{};
+    bool m_captureVolumeKeysEnabled{ true };
+    VolumeStepAccelerator m_remoteBrightnessAccelerator;
+    VolumeStepAccelerator m_relayBrightnessAccelerator;
+    int m_activeRemoteBrightnessForwardDir{ 0 };
+    std::optional<std::pair<std::string, std::string>> m_activePeerSmartRelayTarget;
     bool m_wasPeerControlConnected{ false };
     uint64_t m_lastPeerControlSessionGen{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
@@ -755,6 +1078,7 @@ private:
     // 手动单屏物理软断开账本 & 手动对角线覆盖缓存
     std::unordered_set<std::wstring> m_manualSoftDisconnectedKeys;
     std::unordered_map<std::wstring, std::wstring> m_manualSoftDisconnectedNames;
+    std::unordered_map<std::wstring, SystemDisplay::DisplayInfo> m_cachedDisplayMetaByKey;
     std::unordered_map<std::wstring, double> m_manualDiagonalInchesByKey;
     std::unordered_set<std::wstring> m_forceAlphaOverlayKeys;
 
@@ -769,9 +1093,13 @@ private:
     bool m_inputServiceBusy{ false };
     bool m_firewallAllowed{ false };
     bool m_firewallBusy{ false };
+    std::atomic<bool> m_permissionsProbeInFlight{ false };
 
     // —— Phase 5 跨设备三栏音频混合器状态（托盘守护进程驻留）——
     std::unique_ptr<AudioMixer::AudioMixerEngine> m_audioEngine;
+    bool m_peerAudioSecureMediaActive{ false };
+    bool m_peerAudioOpusCapable{ false };
+    std::string m_calibratingAudioEndpointId;
     AudioMixer::DistributedAudioMixerState m_audioState{};
     AudioMixer::AudioCatalogSyncPacket m_localAudioCatalog{};
     std::map<std::string, AudioMixer::AudioCatalogSyncPacket> m_remoteAudioCatalogs;
@@ -791,12 +1119,28 @@ private:
     bool m_audioRouterExpanded{ false };
     bool m_audioMicExpanded{ true };
     std::string m_audioFocusedOutputId;
+    std::string m_focusedMicGlobalId;
+    std::string m_audioMicHint;
+    std::atomic<uint16_t> m_remoteActiveMicLevelPermille{ 0u };
+    uint16_t m_lastSentMicLevelPermille{ 0u };
+    uint64_t m_lastSentMicLevelMs{ 0u };
+    uint64_t m_btHeadsetMicGuardUntilMs{ 0u };
     std::map<std::string, int> m_masterDragStartVolumes;
     bool m_hasSentAudioSubscription{ false };
     bool m_lastSentWantSystemAudio{ false };
     bool m_lastSentWantActiveMic{ false };
+    uint32_t m_lastSentMaxActiveHwLatencyUs{ 0u };
     std::string m_lastSentAudioCatalogSig;
+    mutable AudioMixer::AudioTopoDiagDeduper m_audioTopoDiagDeduper;
+    std::string m_lastTopoAudioVisibilitySig;
     std::map<std::string, AudioMixer::CoalescedRoutingCoordinator::HwVolumeRequest> m_lastRequestedHwVolumeByUid;
     AudioMixer::AudioEventDedupWindow m_audioStepDedupWindow;
+    AudioMixer::AudioHudPresentThrottle m_audioHudThrottle;
+    uint64_t m_audioHudTrailingToken{ 0u };
+    bool m_audioHudTrailingScheduled{ false };
+    std::optional<SystemDisplay::DisplayInfo> m_pendingAudioHudDisplay;
     mutable std::unordered_map<std::string, uint64_t> m_audioOutputSortRank;
+    AudioMixer::MonitorAudioTransferManager m_monitorAudioTransfers;
+    std::map<std::string, std::string> m_lastTopoActiveEndpointByMonitor;
+    std::map<std::string, std::string> m_lastAudioGlobalIdByNormEndpointKey;
 };

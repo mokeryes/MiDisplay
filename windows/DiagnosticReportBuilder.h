@@ -224,10 +224,11 @@ namespace DiagnosticReport
                     {
                         matched = true;
                     }
-                    // UNC path: \\server\share...
+                    // UNC path: \\server\share... (放行 Win32 GDI 设备命名空间 \\.\DISPLAY...)
                     else if (i + 3 < input.size()
                         && input[i] == '\\' && input[i + 1] == '\\'
-                        && (IsAsciiAlnum(input[i + 2]) || input[i + 2] == '.' || input[i + 2] == '_' || input[i + 2] == '-'))
+                        && input[i + 2] != '.'
+                        && (IsAsciiAlnum(input[i + 2]) || input[i + 2] == '_' || input[i + 2] == '-'))
                     {
                         size_t k = i + 2;
                         while (k < input.size() && (IsAsciiAlnum(input[k]) || input[k] == '.' || input[k] == '_' || input[k] == '-')) ++k;
@@ -851,6 +852,35 @@ namespace DiagnosticReport
         }
     };
 
+    struct AudioTopoEndpointReportEntry
+    {
+        std::string hostTag;      // "local" | "peer"
+        std::string uid;          // WASAPI platformUid
+        std::string name;         // 端点名称
+        std::string epCid;        // 规范化 ContainerID 或 "-"
+        std::string epTr;         // "hdmi" | "dp" | "usbc" | "-"
+        std::string jackConn;     // KSJACK_SINK_INFORMATION ConnType: "hdmi" | "dp" | "none"
+        std::string portId;       // KSJACK_SINK_INFORMATION PortId: "0:0x..." | "-"
+        std::string edidIds;      // "XMI27B3(0xa961:0x27b3)" | "-"
+        std::string sinkDesc;     // ELD SinkDescription 或 "-"
+        std::string boundKey;     // 绑定的 physicalDisplayKey 或 "<unbound>"
+        bool visible{ true };     // ResolvePhysicalTopologyAudioVisibility 结果
+        std::string projName;     // 物理拓扑投影展示名
+    };
+
+    struct AudioTopoTargetReportEntry
+    {
+        std::string displayKey;         // \\?\DISPLAY#XMI27B3#...
+        std::string name;               // 友好名称
+        bool active{ true };            // !target.isInactive
+        std::string targetCid;          // 规范化 ContainerID 或 "-"
+        std::string targetTr;           // "hdmi" | "dp" | "usbc" | "-"
+        std::string adapterLuid;        // CCD adapterId: "0:0x..." | "-"
+        std::string vidpnTargetId;      // 如 "4354" | "-"
+        uint32_t connectorInstance{ 0 };
+        std::string edidIds;            // "XMI27B3(0xa961:0x27b3)" | "-"
+    };
+
     struct ReportInput
     {
         std::string appVersion;
@@ -861,6 +891,9 @@ namespace DiagnosticReport
         std::string audioRoutingPolicy;
         bool localSeamWarpEnabled{ false };
         std::optional<bool> localSeamWarpRecommended;
+        bool includeAudioTopoSection{ false };
+        std::vector<AudioTopoEndpointReportEntry> audioTopoEndpoints;
+        std::vector<AudioTopoTargetReportEntry> audioTopoTargets;
     };
 
     struct SanitizedReport
@@ -992,6 +1025,65 @@ namespace DiagnosticReport
                    << " | " << ControlTierLabel(d.controlTier)
                    << " | `" << Detail::EscapeMarkdownCell(vcpSummary) << "`"
                    << " | " << HdrStateLabel(d.hdrState) << " |\n";
+            }
+        }
+
+        if (input.includeAudioTopoSection
+            || !input.audioTopoEndpoints.empty()
+            || !input.audioTopoTargets.empty())
+        {
+            auto sanitizeCell = [&](std::string_view raw, std::string_view fallback) -> std::string {
+                return Detail::EscapeMarkdownCell(Detail::SanitizeSingleLineField(raw, fallback, ctx));
+            };
+
+            md << "\n#### Audio Topology Binding ([AudioTopoBind])\n";
+            md << "\n##### WASAPI Display Endpoints (" << input.audioTopoEndpoints.size() << ")\n";
+            if (input.audioTopoEndpoints.empty())
+            {
+                md << "- None detected\n";
+            }
+            else
+            {
+                md << "| Host | UID | Name | epCid | epTr | jackConn | portId | edidIds | sinkDesc | boundKey | visible | projName |\n";
+                md << "|---|---|---|---|---|---|---|---|---|---|---|---|\n";
+                for (auto const& ep : input.audioTopoEndpoints)
+                {
+                    md << "| " << sanitizeCell(ep.hostTag, "local")
+                       << " | `" << sanitizeCell(ep.uid, "-") << "`"
+                       << " | " << sanitizeCell(ep.name, "-")
+                       << " | `" << sanitizeCell(ep.epCid, "-") << "`"
+                       << " | `" << sanitizeCell(ep.epTr, "-") << "`"
+                       << " | `" << sanitizeCell(ep.jackConn, "none") << "`"
+                       << " | `" << sanitizeCell(ep.portId, "-") << "`"
+                       << " | `" << sanitizeCell(ep.edidIds, "-") << "`"
+                       << " | " << sanitizeCell(ep.sinkDesc, "-")
+                       << " | `" << sanitizeCell(ep.boundKey, "<unbound>") << "`"
+                       << " | " << (ep.visible ? "true" : "false")
+                       << " | " << sanitizeCell(ep.projName, "-") << " |\n";
+                }
+            }
+
+            md << "\n##### Physical Display Targets (" << input.audioTopoTargets.size() << ")\n";
+            if (input.audioTopoTargets.empty())
+            {
+                md << "- None detected\n";
+            }
+            else
+            {
+                md << "| displayKey | Name | active | targetCid | targetTr | adapterLuid | vidpnTargetId | connectorInstance | edidIds |\n";
+                md << "|---|---|---|---|---|---|---|---|---|\n";
+                for (auto const& tgt : input.audioTopoTargets)
+                {
+                    md << "| `" << sanitizeCell(tgt.displayKey, "-") << "`"
+                       << " | " << sanitizeCell(tgt.name, "-")
+                       << " | " << (tgt.active ? "true" : "false")
+                       << " | `" << sanitizeCell(tgt.targetCid, "-") << "`"
+                       << " | `" << sanitizeCell(tgt.targetTr, "-") << "`"
+                       << " | `" << sanitizeCell(tgt.adapterLuid, "-") << "`"
+                       << " | `" << sanitizeCell(tgt.vidpnTargetId, "-") << "`"
+                       << " | " << tgt.connectorInstance
+                       << " | `" << sanitizeCell(tgt.edidIds, "-") << "` |\n";
+                }
             }
         }
 

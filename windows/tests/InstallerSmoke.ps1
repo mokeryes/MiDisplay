@@ -38,15 +38,17 @@ if ((Get-ItemPropertyValue -LiteralPath $runKey -Name MiDisplay) -ne $startupCom
 }
 
 foreach ($name in @(
-    'MiDisplay.exe', 'unins000.exe', 'Microsoft.ui.xaml.dll', 'vcruntime140.dll',
+    'MiDisplay.exe', 'MiDisplayUI.exe', 'NotoSansSC-OFL.txt', 'unins000.exe', 'vcruntime140.dll',
     'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
     'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $installDir $name))) { throw "Installed payload is missing $name." }
 }
 
+$installedTrayExe = Join-Path $installDir 'MiDisplay.exe'
+$installedUiExe = Join-Path $installDir 'MiDisplayUI.exe'
 $startInfo = [Diagnostics.ProcessStartInfo]::new()
-$startInfo.FileName = Join-Path $installDir 'MiDisplay.exe'
+$startInfo.FileName = $installedTrayExe
 $startInfo.UseShellExecute = $false
 $startInfo.CreateNoWindow = $true
 $startInfo.Environment['MIDISPLAY_NO_AUTO_HIDE'] = '1'
@@ -59,15 +61,26 @@ $appLog = Join-Path $env:LOCALAPPDATA 'MiDisplay\app.log'
 try {
     Start-Sleep -Seconds 8
     if ($application.HasExited) { throw "MiDisplay exited during startup: $($application.ExitCode)" }
+    $uiProc = Get-Process -Name 'MiDisplayUI' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $installedUiExe } |
+        Select-Object -First 1
+    if (-not $uiProc -or $uiProc.HasExited) {
+        throw 'MiDisplayUI.exe did not stay alive during startup.'
+    }
     $text = Get-Content -LiteralPath $appLog -Raw -Encoding unicode
-    if ($text -notmatch 'panel created' -or $text -notmatch 'volume HUD preview created' -or
-        $text -match 'UnhandledException|OnLaunched hresult_error|OnLaunched unknown exception|Volume key listener could not start') {
-        throw 'The installed WinUI panel, volume HUD, or keyboard listener did not start successfully. See app.log.'
+    if ($text -notmatch 'GPUI UI ready' -or $text -notmatch 'GPUI snapshot delivered' -or
+        $text -match 'UnhandledException|Volume key listener could not start') {
+        throw 'The installed GPUI UI, snapshot delivery, or keyboard listener did not start successfully. See app.log.'
     }
 }
 finally {
     if (-not $application.HasExited) { $application.Kill($true); $application.WaitForExit() }
-    if (Test-Path -LiteralPath $appLog) { Copy-Item -LiteralPath $appLog -Destination $logDir }
+    foreach ($residual in @(Get-Process -Name 'MiDisplay', 'MiDisplayUI' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $installedTrayExe -or $_.Path -eq $installedUiExe })) {
+        if (-not $residual.HasExited) { $residual.Kill($true); $residual.WaitForExit() }
+        $residual.Dispose()
+    }
+    if (Test-Path -LiteralPath $appLog) { Copy-Item -LiteralPath $appLog -Destination $logDir -Force }
 }
 
 # A configured loopback address keeps this disposable runner in normal tray
@@ -113,9 +126,11 @@ try {
     }
 }
 finally {
-    Get-Process -Name 'MiDisplay' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $relaunchTarget } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+    foreach ($residual in @(Get-Process -Name 'MiDisplay', 'MiDisplayUI' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $relaunchTarget -or $_.Path -eq $installedUiExe })) {
+        if (-not $residual.HasExited) { $residual.Kill($true); $residual.WaitForExit() }
+        $residual.Dispose()
+    }
     Start-Sleep -Milliseconds 500
 }
 
@@ -140,4 +155,4 @@ try {
 finally {
     Remove-ItemProperty -LiteralPath $runKey -Name MiDisplay -ErrorAction SilentlyContinue
 }
-Write-Host 'Install, upgrade, WinUI startup, uninstall, and startup preference cleanup passed.'
+Write-Host 'Install, upgrade, GPUI startup, uninstall, and startup preference cleanup passed.'

@@ -115,7 +115,10 @@ pub unsafe extern "C" fn md_media_packet(
 
 use crate::os_clock::OsMonotonicClock;
 use midisplay_clock::MonotonicClockSource;
-use midisplay_runtime::media_clock::{MediaClock, SIZE};
+use midisplay_runtime::media_clock::{build_probe_request, MediaClock, SIZE};
+use std::sync::OnceLock;
+
+static PROBE_CLOCK: OnceLock<OsMonotonicClock> = OnceLock::new();
 
 pub struct MdMediaClock(MediaClock, OsMonotonicClock);
 
@@ -198,6 +201,55 @@ pub unsafe extern "C" fn md_media_receive(
             return -3;
         }
         i32::from(flags)
+    })
+    .unwrap_or(-99)
+}
+
+/// Builds and seals a 100-byte MDA2 0xfe kind=1 active probe/NAT-punch datagram.
+/// Thread-safe: borrows only `&MdMediaSession` and allocates from the dedicated
+/// 0xfe probe sequence domain without touching audio sequences or `MdMediaClock`.
+/// Returns 0 on success (100 bytes written to `out_frame_100`), negative on error:
+/// -1 invalid argument (null pointer, invalid 36-byte UUID, short_id == 0, os_tier > 3),
+/// -3 failed to seal probe, -99 panic.
+/// # Safety
+/// `session` must be live, `local_host_id` must point to 36 readable ASCII UUID bytes,
+/// and `out_frame_100` must point to 100 exclusively writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_media_make_probe(
+    session: *const MdMediaSession,
+    local_host_id: *const u8,
+    local_short_id: u32,
+    os_tier: u8,
+    out_frame_100: *mut u8,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if session.is_null()
+            || local_host_id.is_null()
+            || out_frame_100.is_null()
+            || os_tier > 3
+        {
+            return -1;
+        }
+        // SAFETY: non-null checked above; caller supplies live session, 36 readable bytes,
+        // and 100 exclusively writable bytes.
+        let (s, id_bytes, out) = unsafe {
+            (
+                &*session,
+                std::slice::from_raw_parts(local_host_id, 36),
+                &mut *out_frame_100.cast::<[u8; SIZE]>(),
+            )
+        };
+        let Ok(host_id) = std::str::from_utf8(id_bytes) else {
+            return -1;
+        };
+        let t1_us = PROBE_CLOCK.get_or_init(OsMonotonicClock::new).now_us();
+        if !build_probe_request(host_id, local_short_id, os_tier, t1_us, out) {
+            return -1;
+        }
+        if !s.0.seal_probe(out) {
+            return -3;
+        }
+        0
     })
     .unwrap_or(-99)
 }

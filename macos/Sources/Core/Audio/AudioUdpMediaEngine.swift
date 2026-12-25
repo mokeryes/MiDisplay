@@ -3,19 +3,19 @@ import Foundation
 import MiDisplayCoreFFI
 
 // A reference survives concurrent route refreshes until the last UDP operation ends.
-final class RustMediaSession: @unchecked Sendable {
-    static let prefix = "mda2-aead-v1:"
-    static let capability: String? = {
+public final class RustMediaSession: @unchecked Sendable {
+    public static let prefix = "mda2-aead-v1:"
+    public static let capability: String? = {
         var bytes = [UInt8](repeating: 0, count: 32)
         guard md_media_public_key(&bytes) == 0 else { return nil }
         return prefix + bytes.map { String(format: "%02x", $0) }.joined()
     }()
-    let publicHex: String
-    let local: Data
-    let remote: Data
-    fileprivate let handle: OpaquePointer
+    public let publicHex: String
+    public let local: Data
+    public let remote: Data
+    internal let handle: OpaquePointer
 
-    init?(local: Data, remote: Data, publicHex: String) {
+    public init?(local: Data, remote: Data, publicHex: String) {
         self.publicHex = publicHex
         guard local.count == 16, remote.count == 16 else { return nil }
         let created = local.withUnsafeBytes { a in remote.withUnsafeBytes { b in
@@ -32,7 +32,7 @@ final class RustMediaSession: @unchecked Sendable {
 
     deinit { md_media_destroy(handle) }
 
-    func process(_ input: Data, sequence: UInt32) -> Data? {
+    public func process(_ input: Data, sequence: UInt32) -> Data? {
         var packet = input
         let status = packet.withUnsafeMutableBytes { bytes in
             md_media_packet(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, sequence)
@@ -83,6 +83,7 @@ public struct AudioUdpSubscriber: Equatable, Sendable {
     public let sessionKey: Data
     public var wantSystemAudio: Bool
     public var wantActiveMic: Bool
+    public var allowLegacySystemAudioFallback: Bool
 
     public init(
         hostId: String,
@@ -90,7 +91,8 @@ public struct AudioUdpSubscriber: Equatable, Sendable {
         port: UInt16,
         sessionKey: Data,
         wantSystemAudio: Bool,
-        wantActiveMic: Bool
+        wantActiveMic: Bool,
+        allowLegacySystemAudioFallback: Bool = true
     ) {
         self.hostId = hostId
         self.ip = ip
@@ -98,6 +100,23 @@ public struct AudioUdpSubscriber: Equatable, Sendable {
         self.sessionKey = sessionKey
         self.wantSystemAudio = wantSystemAudio
         self.wantActiveMic = wantActiveMic
+        self.allowLegacySystemAudioFallback = allowLegacySystemAudioFallback
+    }
+}
+
+public enum AudioMda2ReceiveDisposition: Equatable, Sendable {
+    case accepted(deliverAudio: Bool)
+    case authFailure
+    case protocolError(status: Int32)
+
+    public static func classify(status: Int32) -> AudioMda2ReceiveDisposition {
+        if status >= 0 {
+            return .accepted(deliverAudio: (status & 1) != 0)
+        }
+        if status == -7 {
+            return .authFailure
+        }
+        return .protocolError(status: status)
     }
 }
 
@@ -130,6 +149,7 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
     public let droppedUnknownPeer: UInt64
     public let droppedAuthFailures: UInt64
     public let droppedReplays: UInt64
+    public let droppedProtocolErrors: UInt64
     public let txSendErrors: UInt64
     public let txMicPackets: UInt64
     public let rxMicPackets: UInt64
@@ -144,6 +164,7 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
         droppedUnknownPeer: UInt64,
         droppedAuthFailures: UInt64,
         droppedReplays: UInt64,
+        droppedProtocolErrors: UInt64 = 0,
         txSendErrors: UInt64 = 0,
         txMicPackets: UInt64 = 0,
         rxMicPackets: UInt64 = 0
@@ -157,6 +178,7 @@ public struct AudioUdpEngineMetrics: Equatable, Sendable {
         self.droppedUnknownPeer = droppedUnknownPeer
         self.droppedAuthFailures = droppedAuthFailures
         self.droppedReplays = droppedReplays
+        self.droppedProtocolErrors = droppedProtocolErrors
         self.txSendErrors = txSendErrors
         self.txMicPackets = txMicPackets
         self.rxMicPackets = rxMicPackets
@@ -638,6 +660,8 @@ public final class AudioUdpMediaEngine {
 
     private let lock = NSLock()
     private var socketFd: Int32 = -1
+    private var wakePipeReadFd: Int32 = -1
+    private var wakePipeWriteFd: Int32 = -1
     private var isDualStackIPv6: Bool = false
     private var _boundPort: UInt16 = 0
     private var _isRunning: Bool = false
@@ -664,6 +688,9 @@ public final class AudioUdpMediaEngine {
     private var clockPeers = Set<String>()
     private var secureMedia: [String: RustMediaSession] = [:]
     private var secureSystemMediaRequiredButFailed = Set<String>()
+    private var peerUdpEndpoints: [String: (ip: String, port: UInt16)] = [:]
+    private var firstProbeLoggedPeers = Set<String>()
+    private let probeLogThrottler = AudioLogThrottler()
     private var peersByShortId: [UInt32: AudioUdpPeerSession] = [:]
     private var receiveStreams: [AudioStreamKey: ReceiveStreamState] = [:]
 
@@ -679,6 +706,7 @@ public final class AudioUdpMediaEngine {
     private var droppedUnknownPeer: UInt64 = 0
     private var droppedAuthFailures: UInt64 = 0
     private var droppedReplays: UInt64 = 0
+    private var droppedProtocolErrors: UInt64 = 0
     private var plcFrames: UInt64 = 0
     private var _txSendErrors: UInt64 = 0
     private var firstSysTxLogged: Bool = false
@@ -689,6 +717,7 @@ public final class AudioUdpMediaEngine {
     // Optional observer callbacks (off RT audio callback thread)
     private var _onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)?
     private var _onFrameDecoded: ((AudioStreamKey, UInt32, Int) -> Void)?
+    private var _onMicFrameDecoded: ((AudioStreamKey, [Float]) -> Void)?
     private var _onVerifiedDatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ streamKind: AudioStreamKind, _ arrivalMonotonicUs: Int64) -> Void)?
     private var _onRawMda2DatagramReceived: ((_ datagram: Data, _ sourceHostShortId: UInt32, _ arrivalMonotonicUs: Int64) -> Void)?
     private var _onUnknownPeerDatagram: ((_ sourceHostShortId: UInt32) -> Void)?
@@ -709,6 +738,40 @@ public final class AudioUdpMediaEngine {
         lock.lock()
         defer { lock.unlock() }
         return _isRunning
+    }
+
+    /// 线程安全只读属性：是否已与对端协商并激活 `mda2-aead-v1` 安全媒体会话。
+    public var hasActiveSecureMedia: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !secureMedia.isEmpty
+    }
+
+    public func hasActiveSecureMedia(forHostId hostId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return secureMedia[hostId] != nil
+    }
+
+    /// 规范化 Darwin/KAME 内嵌到 `fe80::/10` 地址 `addr[2..3]` 的 IPv6 link-local scope ID：
+    /// 提取大端 scope ID 至 `sin6_scope_id`（若原为 0）并将 `addr[2..3]` 清零，确保 `sendto` 不因内嵌 scope 失败。
+    public static func normalizeKameIPv6Scope(in addr6: inout sockaddr_in6) {
+        let (cleanAddr, embeddedScope) = LanScanner.clearEmbeddedIPv6Scope(in: addr6.sin6_addr)
+        if embeddedScope != 0 {
+            addr6.sin6_addr = cleanAddr
+            if addr6.sin6_scope_id == 0 {
+                addr6.sin6_scope_id = embeddedScope
+            }
+        }
+    }
+
+    public static func normalizeKameIPv6Scope(in storage: inout sockaddr_storage) {
+        guard storage.ss_family == sa_family_t(AF_INET6) else { return }
+        withUnsafeMutablePointer(to: &storage) { storagePtr in
+            storagePtr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6Ptr in
+                normalizeKameIPv6Scope(in: &sin6Ptr.pointee)
+            }
+        }
     }
 
     public var onHeartbeatReceived: ((AudioStreamKey, UInt32) -> Void)? {
@@ -733,6 +796,19 @@ public final class AudioUdpMediaEngine {
         set {
             lock.lock()
             _onFrameDecoded = newValue
+            lock.unlock()
+        }
+    }
+
+    public var onMicFrameDecoded: ((AudioStreamKey, [Float]) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onMicFrameDecoded
+        }
+        set {
+            lock.lock()
+            _onMicFrameDecoded = newValue
             lock.unlock()
         }
     }
@@ -820,8 +896,20 @@ public final class AudioUdpMediaEngine {
             throw error
         }
 
+        var pipeFds: [Int32] = [-1, -1]
+        if Darwin.pipe(&pipeFds) == 0 {
+            for pfd in pipeFds {
+                let fl = Darwin.fcntl(pfd, F_GETFL, 0)
+                if fl >= 0 { _ = Darwin.fcntl(pfd, F_SETFL, fl | O_NONBLOCK) }
+                let fdFlags = Darwin.fcntl(pfd, F_GETFD, 0)
+                if fdFlags >= 0 { _ = Darwin.fcntl(pfd, F_SETFD, fdFlags | FD_CLOEXEC) }
+            }
+        }
+
         lock.lock()
         socketFd = fd
+        wakePipeReadFd = pipeFds[0]
+        wakePipeWriteFd = pipeFds[1]
         _boundPort = actualPort
         isDualStackIPv6 = dualStack
         _isRunning = true
@@ -832,8 +920,9 @@ public final class AudioUdpMediaEngine {
         stopFlag.pointee = 0
         OSMemoryBarrier()
 
+        let wakeReadFd = pipeFds[0]
         let thread = Thread { [weak self] in
-            self?.receiveLoop(fd: fd)
+            self?.receiveLoop(fd: fd, wakeReadFd: wakeReadFd)
         }
         thread.name = "com.midisplay.audio-udp-rx.\(actualPort)"
         thread.qualityOfService = .userInteractive
@@ -849,7 +938,7 @@ public final class AudioUdpMediaEngine {
     public func stop() {
         let startNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        guard _isRunning || socketFd >= 0 else {
+        guard _isRunning || socketFd >= 0 || wakePipeReadFd >= 0 || wakePipeWriteFd >= 0 else {
             lock.unlock()
             return
         }
@@ -858,11 +947,20 @@ public final class AudioUdpMediaEngine {
         OSMemoryBarrier()
         let fd = socketFd
         socketFd = -1
+        let wakeRead = wakePipeReadFd
+        let wakeWrite = wakePipeWriteFd
+        wakePipeReadFd = -1
+        wakePipeWriteFd = -1
         let prevPort = _boundPort
         _boundPort = 0
         let thread = receiveThread
         receiveThread = nil
         lock.unlock()
+
+        if wakeWrite >= 0 {
+            var wakeByte: UInt8 = 1
+            _ = Darwin.write(wakeWrite, &wakeByte, 1)
+        }
 
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
@@ -874,6 +972,13 @@ public final class AudioUdpMediaEngine {
             while !thread.isFinished && Date() < deadline {
                 usleep(2_000)
             }
+        }
+
+        if wakeWrite >= 0 {
+            Darwin.close(wakeWrite)
+        }
+        if wakeRead >= 0 {
+            Darwin.close(wakeRead)
         }
         let ms = AudioHalStatusFormatter.elapsedMs(since: startNs)
         AudioDiagnosticsLog.info("udpEngine stop ok prevPort=\(prevPort) elapsed=\(ms)ms")
@@ -896,10 +1001,26 @@ public final class AudioUdpMediaEngine {
         lock.unlock()
     }
 
-    public func registerPeerSession(_ session: AudioUdpPeerSession, secureLocalKey: Data? = nil, peerPublicHex: String? = nil, syncClock: Bool = false) throws {
+    public func updatePeerUdpEndpoint(hostId: String, ip: String, port: UInt16) {
+        let trimmedIp = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hostId.isEmpty, !trimmedIp.isEmpty, port > 0 else { return }
+        lock.lock()
+        peerUdpEndpoints[hostId] = (ip: trimmedIp, port: port)
+        lock.unlock()
+    }
+
+    public func registerPeerSession(
+        _ session: AudioUdpPeerSession,
+        secureLocalKey: Data? = nil,
+        peerPublicHex: String? = nil,
+        syncClock: Bool = false,
+        peerIp: String? = nil,
+        peerPort: UInt16? = nil
+    ) throws {
         guard session.sessionKey.count == AudioMediaWireCodec.sessionKeyByteCount else {
             throw AudioUdpMediaError.invalidSessionKey(session.sessionKey.count)
         }
+        let trimmedPeerIp = peerIp?.trimmingCharacters(in: .whitespacesAndNewlines)
         var secureInitFailed = false
         lock.lock()
         if let local = secureLocalKey, let publicHex = peerPublicHex {
@@ -921,6 +1042,9 @@ public final class AudioUdpMediaEngine {
             secureSystemMediaRequiredButFailed.remove(session.hostId)
         }
         if syncClock { clockPeers.insert(session.hostId) } else { clockPeers.remove(session.hostId) }
+        if let trimmedPeerIp, !trimmedPeerIp.isEmpty, let peerPort, peerPort > 0 {
+            peerUdpEndpoints[session.hostId] = (ip: trimmedPeerIp, port: peerPort)
+        }
         peersByShortId[session.hostShortId] = session
         for (key, state) in receiveStreams where key.sourceHostShortId == session.hostShortId {
             state.jitterBuffer.isWiredLink = session.isWiredLink
@@ -938,14 +1062,21 @@ public final class AudioUdpMediaEngine {
     }
 
     public func unregisterPeerSession(hostShortId: UInt32) {
+        var removedHostId: String?
         lock.lock()
         if let old = peersByShortId.removeValue(forKey: hostShortId) {
+            removedHostId = old.hostId
             secureMedia.removeValue(forKey: old.hostId)
             secureSystemMediaRequiredButFailed.remove(old.hostId)
             clockPeers.remove(old.hostId)
+            peerUdpEndpoints.removeValue(forKey: old.hostId)
+            firstProbeLoggedPeers.remove(old.hostId)
         }
         receiveStreams = receiveStreams.filter { $0.key.sourceHostShortId != hostShortId }
         lock.unlock()
+        if let removedHostId {
+            probeLogThrottler.reset(key: "probe::\(removedHostId)")
+        }
     }
 
     /// 为某远端音频流添加一个无锁接收环形缓冲区（支持多 Sink / AEC3 参考流并发扇出）。
@@ -1076,6 +1207,139 @@ public final class AudioUdpMediaEngine {
         )
     }
 
+    /// 构造已加密鉴权的 100 字节 `MDA2 0xfe` 主动探针/NAT 打洞数据报（无锁线程安全，独立 0xfe 序号域）。
+    public static func makeSignedMediaProbe(
+        session: RustMediaSession,
+        localHostId: String,
+        localHostShortId: UInt32,
+        osTier: UInt8 = 0
+    ) -> Data? {
+        let canonicalId = RustAudioSyncRuntime.canonicalizeHostId(localHostId)
+        let idBytes = Array(canonicalId.utf8)
+        guard idBytes.count == 36, localHostShortId != 0, osTier <= 3 else {
+            return nil
+        }
+        var out = Data(count: 100)
+        let rc: Int32 = idBytes.withUnsafeBufferPointer { idBuf in
+            out.withUnsafeMutableBytes { outRaw in
+                guard let outBase = outRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return md_media_make_probe(session.handle, idBuf.baseAddress, localHostShortId, osTier, outBase)
+            }
+        }
+        return rc == 0 ? out : nil
+    }
+
+    /// 向指定安全对端发送一枚 `MDA2 0xfe` 主动打洞探针（复用已绑定 49530 Socket，锁外构包与发包）。
+    @discardableResult
+    public func sendMediaProbe(toHostId hostId: String) -> Bool {
+        let fd: Int32
+        let dualStack: Bool
+        let media: RustMediaSession
+        let target: (ip: String, port: UInt16)
+        let host = localHostId
+        let shortId = localHostShortId
+
+        lock.lock()
+        guard _isRunning, socketFd >= 0,
+              let resolvedMedia = secureMedia[hostId],
+              let resolvedTarget = peerUdpEndpoints[hostId] ?? subscribers[hostId].map({ (ip: $0.ip, port: $0.port) }) else {
+            lock.unlock()
+            return false
+        }
+        fd = socketFd
+        dualStack = isDualStackIPv6
+        media = resolvedMedia
+        target = resolvedTarget
+        lock.unlock()
+
+        guard let probeData = Self.makeSignedMediaProbe(
+            session: media,
+            localHostId: host,
+            localHostShortId: shortId,
+            osTier: 0
+        ) else {
+            return false
+        }
+
+        let ok = sendBytes(fd: fd, dualStackIPv6: dualStack, data: probeData, ip: target.ip, port: target.port)
+        if ok {
+            logProbeSent(hostId: hostId, ip: target.ip, port: target.port)
+        }
+        return ok
+    }
+
+    /// 向当前全部具备安全会话与有效 UDP 端点的对端各发送一枚 `MDA2 0xfe` 保活/打洞探针，返回成功发送枚数。
+    @discardableResult
+    public func sendMediaProbesToAllSecurePeers() -> Int {
+        let fd: Int32
+        let dualStack: Bool
+        let host = localHostId
+        let shortId = localHostShortId
+        var targets: [(hostId: String, media: RustMediaSession, ip: String, port: UInt16)] = []
+
+        lock.lock()
+        guard _isRunning, socketFd >= 0 else {
+            lock.unlock()
+            return 0
+        }
+        fd = socketFd
+        dualStack = isDualStackIPv6
+        targets.reserveCapacity(secureMedia.count)
+        for (hostId, media) in secureMedia {
+            if let ep = peerUdpEndpoints[hostId] {
+                targets.append((hostId: hostId, media: media, ip: ep.ip, port: ep.port))
+            } else if let sub = subscribers[hostId] {
+                targets.append((hostId: hostId, media: media, ip: sub.ip, port: sub.port))
+            }
+        }
+        lock.unlock()
+
+        var sentCount = 0
+        for item in targets {
+            guard let probeData = Self.makeSignedMediaProbe(
+                session: item.media,
+                localHostId: host,
+                localHostShortId: shortId,
+                osTier: 0
+            ) else {
+                continue
+            }
+            if sendBytes(fd: fd, dualStackIPv6: dualStack, data: probeData, ip: item.ip, port: item.port) {
+                sentCount += 1
+                logProbeSent(hostId: item.hostId, ip: item.ip, port: item.port)
+            }
+        }
+        return sentCount
+    }
+
+    private func logProbeSent(hostId: String, ip: String, port: UInt16) {
+        lock.lock()
+        let isFirst = firstProbeLoggedPeers.insert(hostId).inserted
+        lock.unlock()
+        if isFirst {
+            AudioDiagnosticsLog.info("udpEngine sent initial 0xfe media probe hostId=\(hostId) target=\(ip):\(port)")
+            _ = probeLogThrottler.evaluate(key: "probe::\(hostId)", minInterval: 60.0)
+        } else {
+            let decision = probeLogThrottler.evaluate(key: "probe::\(hostId)", minInterval: 60.0)
+            if decision.shouldEmit {
+                let suffix = decision.suppressedCount > 0 ? " (suppressed \(decision.suppressedCount) repeats)" : ""
+                AudioDiagnosticsLog.info("udpEngine sent 0xfe media probe hostId=\(hostId) target=\(ip):\(port)\(suffix)")
+            }
+        }
+    }
+
+    /// 非 M2 路径打开 MDA2 数据报：验签成功后对 `0xfe` 探针返回 `0`（安静吸收，不交付音频），对音频包返回 `1`。
+    internal static func openNonM2MediaPacket(media: RustMediaSession, datagram: inout Data) -> Int32 {
+        datagram.withUnsafeMutableBytes { bytes -> Int32 in
+            let ptr = bytes.bindMemory(to: UInt8.self).baseAddress
+            let rc = md_media_packet(media.handle, ptr, bytes.count, 0)
+            if rc == 0 && bytes.count >= 6 && bytes[5] == 0xFE {
+                return 0
+            }
+            return rc == 0 ? 1 : rc
+        }
+    }
+
     /// 向指定目标发送原始 UDP 数据报（仅用于测试或自定义探测）。
     @discardableResult
     public func sendRawDatagram(_ data: Data, toIp ip: String, port: UInt16) -> Bool {
@@ -1091,7 +1355,10 @@ public final class AudioUdpMediaEngine {
         lock.lock()
         defer { lock.unlock() }
         return subscribers.values.contains {
-            $0.wantSystemAudio && secureMedia[$0.hostId] == nil && !secureSystemMediaRequiredButFailed.contains($0.hostId)
+            $0.wantSystemAudio
+                && $0.allowLegacySystemAudioFallback
+                && secureMedia[$0.hostId] == nil
+                && !secureSystemMediaRequiredButFailed.contains($0.hostId)
         }
     }
 
@@ -1114,10 +1381,12 @@ public final class AudioUdpMediaEngine {
         guard !targets.isEmpty else { return 0 }
 
         var sentCount = 0
+        var dtxSentCount = 0
         var sentBytesTotal: UInt64 = 0
         for datagram in datagrams where datagram.count >= 40 {
             let seq = md_media_next_sequence()
             guard seq != 0 else { break }
+            let isDtx = ((datagram[4] >> 5) & 0x01) != 0
             // Hello uses the native short ID, while the capture runtime hashes a canonical UUID.
             var wire = datagram
             withUnsafeBytes(of: localHostShortId.bigEndian) { wire.replaceSubrange(8..<12, with: $0) }
@@ -1125,6 +1394,9 @@ public final class AudioUdpMediaEngine {
                 guard let sealed = media.process(wire, sequence: seq) else { continue }
                 if sendBytes(fd: fd, dualStackIPv6: dualStack, data: sealed, ip: sub.ip, port: sub.port) {
                     sentCount += 1
+                    if isDtx {
+                        dtxSentCount += 1
+                    }
                     sentBytesTotal &+= UInt64(datagram.count)
                 }
             }
@@ -1132,6 +1404,9 @@ public final class AudioUdpMediaEngine {
         if sentCount > 0 {
             lock.lock()
             packetsSent &+= UInt64(sentCount)
+            if dtxSentCount > 0 {
+                heartbeatsSent &+= UInt64(dtxSentCount)
+            }
             bytesSent &+= sentBytesTotal
             lock.unlock()
         }
@@ -1162,7 +1437,10 @@ public final class AudioUdpMediaEngine {
         targets = subscribers.values.filter { sub in
             switch streamKind {
             case .hostSystemAudio:
-                return sub.wantSystemAudio && secureMedia[sub.hostId] == nil && !secureSystemMediaRequiredButFailed.contains(sub.hostId)
+                return sub.wantSystemAudio
+                    && sub.allowLegacySystemAudioFallback
+                    && secureMedia[sub.hostId] == nil
+                    && !secureSystemMediaRequiredButFailed.contains(sub.hostId)
             case .globalActiveMic:
                 return sub.wantActiveMic
             }
@@ -1305,6 +1583,7 @@ public final class AudioUdpMediaEngine {
             droppedUnknownPeer: droppedUnknownPeer,
             droppedAuthFailures: droppedAuthFailures,
             droppedReplays: droppedReplays,
+            droppedProtocolErrors: droppedProtocolErrors,
             txSendErrors: _txSendErrors,
             txMicPackets: txMicPackets,
             rxMicPackets: rxMicPackets
@@ -1362,14 +1641,64 @@ public final class AudioUdpMediaEngine {
 
     // MARK: High-Priority Receive Loop
 
-    private func receiveLoop(fd: Int32) {
+    private func cleanupAfterAbnormalReceiveLoopExit(exitingFd: Int32, exitingWakeReadFd: Int32) {
+        var fdToClose: Int32 = -1
+        var wakeReadToClose: Int32 = -1
+        var wakeWriteToClose: Int32 = -1
+
+        lock.lock()
+        if socketFd == exitingFd {
+            _isRunning = false
+            _boundPort = 0
+            stopFlag.pointee = 1
+            OSMemoryBarrier()
+            fdToClose = socketFd
+            socketFd = -1
+            if wakePipeReadFd == exitingWakeReadFd {
+                wakeReadToClose = wakePipeReadFd
+                wakePipeReadFd = -1
+                wakeWriteToClose = wakePipeWriteFd
+                wakePipeWriteFd = -1
+            }
+            if receiveThread === Thread.current {
+                receiveThread = nil
+            }
+        }
+        lock.unlock()
+
+        if fdToClose >= 0 {
+            Darwin.shutdown(fdToClose, SHUT_RDWR)
+            Darwin.close(fdToClose)
+        }
+        if wakeWriteToClose >= 0 {
+            Darwin.close(wakeWriteToClose)
+        }
+        if wakeReadToClose >= 0 {
+            Darwin.close(wakeReadToClose)
+        }
+    }
+
+    private func receiveLoop(fd: Int32, wakeReadFd: Int32) {
         let id = RustAudioSyncRuntime.canonicalizeHostId(localHostId)
         let clock = Array(id.utf8).withUnsafeBufferPointer {
             md_media_clock_create($0.baseAddress, localHostShortId, 0)
         }
-        defer { md_media_clock_destroy(clock) }
+        var abnormalExit = false
+        defer {
+            md_media_clock_destroy(clock)
+            if abnormalExit {
+                cleanupAfterAbnormalReceiveLoopExit(exitingFd: fd, exitingWakeReadFd: wakeReadFd)
+            }
+        }
         var recvBuf = [UInt8](repeating: 0, count: Self.maxDatagramBytes)
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var wakeDrainBuf = [UInt8](repeating: 0, count: 64)
+        var pfds: [pollfd] = wakeReadFd >= 0
+            ? [
+                pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeReadFd, events: Int16(POLLIN), revents: 0),
+            ]
+            : [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+        let timeoutMs: Int32 = wakeReadFd >= 0 ? -1 : 15
 
         while true {
             OSMemoryBarrier()
@@ -1377,18 +1706,50 @@ public final class AudioUdpMediaEngine {
                 break
             }
 
-            pfd.revents = 0
-            let pollRc = Darwin.poll(&pfd, 1, 15)
+            pfds[0].revents = 0
+            if pfds.count > 1 {
+                pfds[1].revents = 0
+            }
+            let pollRc = Darwin.poll(&pfds, nfds_t(pfds.count), timeoutMs)
             if pollRc <= 0 {
                 if pollRc < 0 && errno != EINTR {
+                    let pollErr = errno
+                    OSMemoryBarrier()
+                    if stopFlag.pointee == 0 {
+                        let errDesc = String(cString: strerror(pollErr))
+                        AudioDiagnosticsLog.warn(
+                            "udpEngine receiveLoop poll failed errno=\(pollErr)(\(errDesc)); tearing down for self-heal"
+                        )
+                        abnormalExit = true
+                    }
                     break
                 }
                 continue
             }
-            if (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+            if pfds.count > 1 && (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                if (pfds[1].revents & Int16(POLLIN)) != 0 {
+                    while Darwin.read(wakeReadFd, &wakeDrainBuf, wakeDrainBuf.count) > 0 {}
+                }
+                OSMemoryBarrier()
+                if stopFlag.pointee != 0 {
+                    break
+                }
+            }
+            if (pfds[0].revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                OSMemoryBarrier()
+                if stopFlag.pointee == 0 {
+                    var sockErr: Int32 = 0
+                    var sockErrLen = socklen_t(MemoryLayout<Int32>.size)
+                    _ = Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &sockErrLen)
+                    let errDesc = sockErr != 0 ? String(cString: strerror(sockErr)) : "none"
+                    AudioDiagnosticsLog.warn(
+                        "udpEngine receiveLoop socket poll error revents=0x\(String(UInt16(bitPattern: pfds[0].revents), radix: 16)) so_error=\(sockErr)(\(errDesc)); tearing down for self-heal"
+                    )
+                    abnormalExit = true
+                }
                 break
             }
-            guard (pfd.revents & Int16(POLLIN)) != 0 else { continue }
+            guard (pfds[0].revents & Int16(POLLIN)) != 0 else { continue }
 
             while true {
                 OSMemoryBarrier()
@@ -1411,9 +1772,22 @@ public final class AudioUdpMediaEngine {
 
                 let datagram = Data(recvBuf[0..<Int(bytesRead)])
                 handleIncomingDatagram(datagram, arrivalUs: AudioMonotonicClock.nowMicros(), clock: clock) { buffer in
-                    withUnsafePointer(to: &srcAddr) { address in
+                    var replyAddr = srcAddr
+                    Self.normalizeKameIPv6Scope(in: &replyAddr)
+                    let sent = withUnsafePointer(to: &replyAddr) { address in
                         address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            _ = Darwin.sendto(fd, buffer.baseAddress, buffer.count, 0, $0, addrLen)
+                            Darwin.sendto(fd, buffer.baseAddress, buffer.count, 0, $0, addrLen)
+                        }
+                    }
+                    if sent < 0 {
+                        let err = errno
+                        let errDesc = String(cString: strerror(err))
+                        AudioDiagnosticsLog.throttledWarn(
+                            key: "udp::rx::clockReplySendto::\(err)",
+                            minInterval: 15.0
+                        ) { suppressed in
+                            let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                            return "udpEngine M2 clock reply sendto failed errno=\(err)(\(errDesc)) bytes=\(buffer.count)\(suffix)"
                         }
                     }
                 }
@@ -1452,34 +1826,63 @@ public final class AudioUdpMediaEngine {
                 droppedAuthFailures &+= 1
             }
             lock.unlock()
-            guard knownPeer != nil else {
+            guard let knownPeer else {
                 unknownCb?(sourceShortId)
                 return
             }
             guard let media else { return }
             var plain = datagram
-            let status = plain.withUnsafeMutableBytes { bytes -> Int32 in
-                let ptr = bytes.bindMemory(to: UInt8.self).baseAddress
-                if !syncClock {
-                    return md_media_packet(media.handle, ptr, bytes.count, 0) == 0 ? 1 : -7
-                }
-                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 100) { buffer in
-                    let result = md_media_receive(clock, media.handle, ptr, bytes.count, Int64(arrivalUs), buffer.baseAddress)
-                    if result >= 0 && result & 2 != 0 { reply(buffer) }
-                    return result
+            let status: Int32
+            if !syncClock {
+                status = Self.openNonM2MediaPacket(media: media, datagram: &plain)
+            } else {
+                status = plain.withUnsafeMutableBytes { bytes -> Int32 in
+                    let ptr = bytes.bindMemory(to: UInt8.self).baseAddress
+                    return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 100) { buffer in
+                        let result = md_media_receive(clock, media.handle, ptr, bytes.count, Int64(arrivalUs), buffer.baseAddress)
+                        if result >= 0 && result & 2 != 0 { reply(buffer) }
+                        return result
+                    }
                 }
             }
-            guard status >= 0 else {
+            switch AudioMda2ReceiveDisposition.classify(status: status) {
+            case .accepted(let deliverAudio):
+                guard deliverAudio, let mda2Cb else { return }
+                lock.lock()
+                packetsReceived &+= 1
+                lock.unlock()
+                mda2Cb(plain, sourceShortId, Int64(arrivalUs))
+            case .authFailure:
                 lock.lock()
                 droppedAuthFailures &+= 1
+                let count = droppedAuthFailures
                 lock.unlock()
-                return
+                AudioDiagnosticsLog.throttledWarn(
+                    key: "udp::drop::mda2AuthFailed::\(knownPeer.hostId)",
+                    minInterval: 15.0
+                ) { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return String(
+                        format: "udpEngine MDA2 auth_failed hostId=%@ shortId=0x%08X totalAuthDrops=%llu%@",
+                        knownPeer.hostId, sourceShortId, count, suffix
+                    )
+                }
+            case .protocolError(let errStatus):
+                lock.lock()
+                droppedProtocolErrors &+= 1
+                let count = droppedProtocolErrors
+                lock.unlock()
+                AudioDiagnosticsLog.throttledWarn(
+                    key: "udp::drop::mda2ProtocolErr::\(knownPeer.hostId)::\(errStatus)",
+                    minInterval: 15.0
+                ) { suppressed in
+                    let suffix = suppressed > 0 ? " (suppressed \(suppressed) repeats)" : ""
+                    return String(
+                        format: "udpEngine MDA2 protocol/decode error hostId=%@ shortId=0x%08X status=%d totalProtocolErrors=%llu%@",
+                        knownPeer.hostId, sourceShortId, errStatus, count, suffix
+                    )
+                }
             }
-            guard status & 1 != 0, let mda2Cb else { return }
-            lock.lock()
-            packetsReceived &+= 1
-            lock.unlock()
-            mda2Cb(plain, sourceShortId, Int64(arrivalUs))
             return
         }
 
@@ -1582,6 +1985,7 @@ public final class AudioUdpMediaEngine {
         var streamChannels = 1
         var heartbeatCb: ((AudioStreamKey, UInt32) -> Void)?
         var decodedCb: ((AudioStreamKey, UInt32, Int) -> Void)?
+        var micDecodedCb: ((AudioStreamKey, [Float]) -> Void)?
         var verifiedDatagramCb: ((Data, UInt32, AudioStreamKind, Int64) -> Void)?
 
         lock.lock()
@@ -1637,6 +2041,7 @@ public final class AudioUdpMediaEngine {
         streamChannels = max(1, streamState.jitterBuffer.channels)
         heartbeatCb = _onHeartbeatReceived
         decodedCb = _onFrameDecoded
+        micDecodedCb = _onMicFrameDecoded
         lock.unlock()
 
         verifiedDatagramCb?(datagram, verifiedHeader.sourceHostShortId, verifiedHeader.streamKind, Int64(arrivalUs))
@@ -1648,13 +2053,22 @@ public final class AudioUdpMediaEngine {
                     _ = ring.write(interleavedSamples: samples)
                 }
                 decodedCb?(key, seq, samples.count / streamChannels)
+                if key.streamKind == .globalActiveMic {
+                    micDecodedCb?(key, samples)
+                }
             case .plc(let seq, _, let samples):
                 for ring in targetRings {
                     _ = ring.write(interleavedSamples: samples)
                 }
                 decodedCb?(key, seq, samples.count / streamChannels)
+                if key.streamKind == .globalActiveMic {
+                    micDecodedCb?(key, samples)
+                }
             case .dtxSilence:
                 heartbeatCb?(key, verifiedHeader.seq)
+                if key.streamKind == .globalActiveMic {
+                    micDecodedCb?(key, [])
+                }
             case .empty:
                 break
             }
@@ -1727,9 +2141,13 @@ public final class AudioUdpMediaEngine {
 
         var tos: Int32 = IPTOS_LOWDELAY
         if ipv6DualStack {
-            _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
+            if Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+                let err = errno
+                AudioDiagnosticsLog.warn(
+                    "udpEngine setsockopt(IPV6_V6ONLY=0) failed port=\(port) errno=\(err)(\(String(cString: strerror(err))))"
+                )
+            }
             _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, socklen_t(MemoryLayout<Int32>.size))
-            _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
         } else {
             _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
         }

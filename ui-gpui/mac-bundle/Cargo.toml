@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "midisplay-mac-bundle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../LICENSE"
+
+[lib]
+name = "midisplay_mac"
+crate-type = ["staticlib"]
+
+[features]
+default = ["bundled-aec3", "bundled-opus"]
+bundled-aec3 = ["midisplay-ffi-c/bundled-aec3"]
+bundled-opus = ["midisplay-ffi-c/bundled-opus"]
+snapshots = ["midisplay-gpui-probe/snapshots"]
+
+[dependencies]
+midisplay-ffi-c = { path = "../../core-rs/crates/midisplay-ffi-c", default-features = false }
+midisplay-gpui-probe = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "none"

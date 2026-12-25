@@ -481,6 +481,7 @@ enum Config {
     private static let showDockIconKey = "MonitorSwitch.showDockIcon"
     private static let onboardingCompletedKey = "MonitorSwitch.onboardingCompleted"
     static let showMonitorVolumeOsdKey = "MiDisplay.showMonitorVolumeOsd"
+    static let showScreenHudOverlayKey = "MiDisplay.showScreenHudOverlay"
     static let showPictureControlsInPanelKey = "MiDisplay.panel.showPictureControls"
     static let showDisplayPowerInPanelKey = "MiDisplay.panel.showDisplayPower"
     static let showTopologyRebuildInPanelKey = "MiDisplay.panel.showTopologyRebuild"
@@ -723,6 +724,23 @@ enum Config {
     static var showMonitorVolumeOsd: Bool {
         get { showMonitorVolumeOsd() }
         set { setShowMonitorVolumeOsd(newValue) }
+    }
+
+    static func showScreenHudOverlay(in defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: showScreenHudOverlayKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: showScreenHudOverlayKey)
+    }
+
+    static func setShowScreenHudOverlay(_ show: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(show, forKey: showScreenHudOverlayKey)
+    }
+
+    /// 默认开启（显示 MiDisplay 屏幕亮度/音量 HUD 浮层），与显示器原厂绿色 BLE OSD (`showMonitorVolumeOsd`) 彻底分离
+    static var showScreenHudOverlay: Bool {
+        get { showScreenHudOverlay() }
+        set { setShowScreenHudOverlay(newValue) }
     }
 
     static func showPictureControlsInPanel(in defaults: UserDefaults = .standard) -> Bool {

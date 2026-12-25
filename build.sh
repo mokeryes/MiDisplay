@@ -31,24 +31,39 @@ fi
 
 ROOT_DIR="$PWD"
 # 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
-ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-core-macos.sh"
+ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-mac-bundle.sh"
 ARCHS=(${=ARCHS:-arm64 x86_64})
 CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 APP_SOURCES=("${(@f)$(find macos/Sources/App -name '*.swift' | sort)}")
+GPUI_SOURCES=("${(@f)$(find macos/Sources/GPUI -name '*.swift' | sort)}")
 SLICE_DIR="$(mktemp -d build/slices.XXXXXX)"
 trap 'rm -rf "$SLICE_DIR"' EXIT
 SLICES=()
 for arch in "${ARCHS[@]}"; do
-  swiftc -O -swift-version 5 -parse-as-library \
+  swiftc -O -whole-module-optimization -swift-version 5 \
+    -module-name MiDisplay \
     "${SDK_ARGS[@]}" \
     -target "${arch}-apple-macos13.0" \
     -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
     -I "${ROOT_DIR}/core-rs/include" \
-    -L "${ROOT_DIR}/build/rust-core" \
-    -lmidisplay_core \
-    -lc++ \
+    -import-objc-header "${ROOT_DIR}/macos/Sources/GPUI/midisplay_mac_bridge.h" \
+    -L "${ROOT_DIR}/build/rust-mac" \
+    -lmidisplay_mac \
+    -lc++ -liconv \
+    -framework ApplicationServices \
+    -framework CoreVideo \
+    -framework Carbon \
+    -framework AppKit \
+    -framework CoreText \
+    -framework Security \
+    -framework UserNotifications \
+    -framework QuartzCore \
+    -framework CoreGraphics \
+    -framework UniformTypeIdentifiers \
+    -framework Metal \
     "${CORE_SOURCES[@]}" \
     "${APP_SOURCES[@]}" \
+    "${GPUI_SOURCES[@]}" \
     -o "$SLICE_DIR/MiDisplay-$arch"
   SLICES+=("$SLICE_DIR/MiDisplay-$arch")
 done
@@ -105,6 +120,13 @@ if [ -f Assets/AppIcon.icns ]; then
   cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 fi
 
+# 主仓库根路径（Worktree 下兜底查找主仓 android/build 产物，避免漏打 APK/JAR）
+GIT_COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+MAIN_REPO_ROOT=""
+if [[ -n "$GIT_COMMON_DIR" && -d "$GIT_COMMON_DIR" ]]; then
+  MAIN_REPO_ROOT="$(cd "$GIT_COMMON_DIR/.." && pwd)"
+fi
+
 # 设备端工具（寄存器直写来自 Mimonitor_Toolbox/MIT；音量直写与 HPD 原子租约为本项目自研）
 for jar in MtkDirectTool VolDirectTool HpdDirectTool; do
   if [ -f "android/build/${jar}.jar" ]; then
@@ -113,18 +135,39 @@ for jar in MtkDirectTool VolDirectTool HpdDirectTool; do
   elif [ -f "Assets/${jar}.jar" ]; then
     mkdir -p "$APP/Contents/Resources"
     cp "Assets/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
+  elif [[ -n "$MAIN_REPO_ROOT" && -f "${MAIN_REPO_ROOT}/android/build/${jar}.jar" ]]; then
+    mkdir -p "$APP/Contents/Resources"
+    cp "${MAIN_REPO_ROOT}/android/build/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
   elif [ "$jar" = "HpdDirectTool" ]; then
     echo "⚠️ 未找到 android/build/HpdDirectTool.jar 或 Assets/HpdDirectTool.jar（可先运行 ./android/build-apk.sh 生成）"
   fi
 done
 
 # 显示器端蓝牙 APK：有构建产物时一并内置，供「通过 ADB 一键启用蓝牙」直接安装
-if [ -f android/build/MiDisplayBLE.apk ]; then
+BLE_APK_SRC=""
+if [[ -n "${MIDISPLAY_BLE_APK_PATH:-}" ]]; then
+  if [[ ! -f "$MIDISPLAY_BLE_APK_PATH" ]]; then
+    echo "❌ MIDISPLAY_BLE_APK_PATH 指定的 APK 不存在: $MIDISPLAY_BLE_APK_PATH" >&2
+    exit 1
+  fi
+  BLE_APK_SRC="$MIDISPLAY_BLE_APK_PATH"
+elif [[ -f "android/build/MiDisplayBLE.apk" ]]; then
+  BLE_APK_SRC="android/build/MiDisplayBLE.apk"
+elif [[ -f "Assets/MiDisplayBLE.apk" ]]; then
+  BLE_APK_SRC="Assets/MiDisplayBLE.apk"
+elif [[ -n "$MAIN_REPO_ROOT" && -f "${MAIN_REPO_ROOT}/android/build/MiDisplayBLE.apk" ]]; then
+  BLE_APK_SRC="${MAIN_REPO_ROOT}/android/build/MiDisplayBLE.apk"
+elif [[ -f "android/build/MonitorSwitchBLE.apk" ]]; then
+  BLE_APK_SRC="android/build/MonitorSwitchBLE.apk"
+elif [[ -f "Assets/MonitorSwitchBLE.apk" ]]; then
+  BLE_APK_SRC="Assets/MonitorSwitchBLE.apk"
+elif [[ -n "$MAIN_REPO_ROOT" && -f "${MAIN_REPO_ROOT}/android/build/MonitorSwitchBLE.apk" ]]; then
+  BLE_APK_SRC="${MAIN_REPO_ROOT}/android/build/MonitorSwitchBLE.apk"
+fi
+
+if [[ -n "$BLE_APK_SRC" ]]; then
   mkdir -p "$APP/Contents/Resources"
-  cp android/build/MiDisplayBLE.apk "$APP/Contents/Resources/MiDisplayBLE.apk"
-elif [ -f android/build/MonitorSwitchBLE.apk ]; then
-  mkdir -p "$APP/Contents/Resources"
-  cp android/build/MonitorSwitchBLE.apk "$APP/Contents/Resources/MiDisplayBLE.apk"
+  cp "$BLE_APK_SRC" "$APP/Contents/Resources/MiDisplayBLE.apk"
 else
   echo "⚠️ 未找到 android/build/MiDisplayBLE.apk，本次构建不含一键蓝牙配置所需的 APK（先运行 ./android/build-apk.sh 即可内置）"
 fi

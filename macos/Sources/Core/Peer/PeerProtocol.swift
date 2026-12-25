@@ -1,3 +1,4 @@
+import CoreFoundation
 import CoreGraphics
 import Foundation
 
@@ -51,6 +52,8 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case ddcRelayAck = 0x13
     case calibrationStateSync = 0x14
     case calibrationCursorSync = 0x15
+    case displayBrightnessStep = 0x16
+    case displayBrightnessHud = 0x17
 
     // Phase 3: Unified Clipboard, Index-Based File/Folder Streaming & Cross-Device Drag (0x20..0x2C)
     case clipboardText = 0x20
@@ -752,15 +755,25 @@ struct PeerSmartMonitorBinding: Equatable, Sendable {
     let displayId: CGDirectDisplayID
     let smartMonitorId: String?
     let isVisiblyOnOtherHost: Bool
+    let displayName: String?
+    let isOnline: Bool
+    let brightnessPercent: Int?
 
     init(
         displayId: CGDirectDisplayID,
         smartMonitorId: String? = nil,
-        isVisiblyOnOtherHost: Bool = false
+        isVisiblyOnOtherHost: Bool = false,
+        displayName: String? = nil,
+        isOnline: Bool = false,
+        brightnessPercent: Int? = nil
     ) {
         self.displayId = displayId
         self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
         self.isVisiblyOnOtherHost = isVisiblyOnOtherHost
+        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.displayName = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.isOnline = isOnline
+        self.brightnessPercent = PeerDisplayDescriptor.normalizeBrightnessPercent(brightnessPercent)
     }
 }
 
@@ -786,8 +799,45 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
     let supportsDdcInput: Bool
     let anchoredVcp60: UInt16
     let smartMonitorId: String?
+    var manufactureWeek: Int?
+    var manufactureYear: Int?
+    var transportFamily: String?
+    let refreshRateHz: Int?
+    let brightnessPercent: Int?
 
     var id: String { displayKey }
+
+    static func normalizeBrightnessPercent(_ raw: Int?) -> Int? {
+        guard let raw, raw >= 0 else { return nil }
+        return min(100, raw)
+    }
+
+    static func normalizeRefreshRateHz(_ raw: Int?) -> Int? {
+        guard let raw, raw > 0 else { return nil }
+        return raw
+    }
+
+    static func normalizeManufactureWeek(_ raw: Int?) -> Int? {
+        guard let raw, (1...54).contains(raw) else { return nil }
+        return raw
+    }
+
+    static func normalizeManufactureYear(_ raw: Int?) -> Int? {
+        guard let raw, (1990...2245).contains(raw) else { return nil }
+        return raw
+    }
+
+    static func normalizeTransportFamily(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "hdmi":
+            return "hdmi"
+        case "dp", "displayport":
+            return "dp"
+        default:
+            return nil
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case displayKey
@@ -811,6 +861,11 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         case supportsDdcInput
         case anchoredVcp60
         case smartMonitorId
+        case manufactureWeek
+        case manufactureYear
+        case transportFamily
+        case refreshRateHz
+        case brightnessPercent
     }
 
     init(
@@ -834,7 +889,12 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         isSmartMonitor: Bool,
         supportsDdcInput: Bool,
         anchoredVcp60: UInt16,
-        smartMonitorId: String? = nil
+        smartMonitorId: String? = nil,
+        manufactureWeek: Int? = nil,
+        manufactureYear: Int? = nil,
+        transportFamily: String? = nil,
+        refreshRateHz: Int? = nil,
+        brightnessPercent: Int? = nil
     ) {
         self.displayKey = displayKey
         self.name = name
@@ -857,6 +917,11 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.supportsDdcInput = supportsDdcInput
         self.anchoredVcp60 = anchoredVcp60
         self.smartMonitorId = Config.normalizeDeviceId(smartMonitorId)
+        self.manufactureWeek = Self.normalizeManufactureWeek(manufactureWeek)
+        self.manufactureYear = Self.normalizeManufactureYear(manufactureYear)
+        self.transportFamily = Self.normalizeTransportFamily(transportFamily)
+        self.refreshRateHz = Self.normalizeRefreshRateHz(refreshRateHz)
+        self.brightnessPercent = Self.normalizeBrightnessPercent(brightnessPercent)
     }
 
     init(from decoder: Decoder) throws {
@@ -882,6 +947,11 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.supportsDdcInput = try c.decodeIfPresent(Bool.self, forKey: .supportsDdcInput) ?? false
         self.anchoredVcp60 = try c.decodeIfPresent(UInt16.self, forKey: .anchoredVcp60) ?? 0
         self.smartMonitorId = Config.normalizeDeviceId(try c.decodeIfPresent(String.self, forKey: .smartMonitorId))
+        self.manufactureWeek = Self.normalizeManufactureWeek(try c.decodeIfPresent(Int.self, forKey: .manufactureWeek))
+        self.manufactureYear = Self.normalizeManufactureYear(try c.decodeIfPresent(Int.self, forKey: .manufactureYear))
+        self.transportFamily = Self.normalizeTransportFamily(try c.decodeIfPresent(String.self, forKey: .transportFamily))
+        self.refreshRateHz = Self.normalizeRefreshRateHz(try c.decodeIfPresent(Int.self, forKey: .refreshRateHz))
+        self.brightnessPercent = Self.normalizeBrightnessPercent(try c.decodeIfPresent(Int.self, forKey: .brightnessPercent))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -908,6 +978,21 @@ struct PeerDisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
         try c.encode(anchoredVcp60, forKey: .anchoredVcp60)
         if let normalizedSmartId = Config.normalizeDeviceId(smartMonitorId) {
             try c.encode(normalizedSmartId, forKey: .smartMonitorId)
+        }
+        if let week = Self.normalizeManufactureWeek(manufactureWeek) {
+            try c.encode(week, forKey: .manufactureWeek)
+        }
+        if let year = Self.normalizeManufactureYear(manufactureYear) {
+            try c.encode(year, forKey: .manufactureYear)
+        }
+        if let tf = Self.normalizeTransportFamily(transportFamily) {
+            try c.encode(tf, forKey: .transportFamily)
+        }
+        if let hz = Self.normalizeRefreshRateHz(refreshRateHz) {
+            try c.encode(hz, forKey: .refreshRateHz)
+        }
+        if let pct = Self.normalizeBrightnessPercent(brightnessPercent) {
+            try c.encode(pct, forKey: .brightnessPercent)
         }
     }
 }
@@ -1323,19 +1408,31 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
     var updatedByHostId: String
     var applyToSystem: Bool
     var displays: [UnifiedDisplayPlacement]
+    var physicalTopology: PhysicalTopologyConfig?
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case updatedAtMs
+        case updatedByHostId
+        case applyToSystem
+        case displays
+        case physicalTopology
+    }
 
     init(
         v: Int = PeerWireConstants.protocolVersion,
         updatedAtMs: Int64,
         updatedByHostId: String,
         applyToSystem: Bool = false,
-        displays: [UnifiedDisplayPlacement]
+        displays: [UnifiedDisplayPlacement],
+        physicalTopology: PhysicalTopologyConfig? = nil
     ) {
         self.v = v
         self.updatedAtMs = updatedAtMs
         self.updatedByHostId = updatedByHostId
         self.applyToSystem = applyToSystem
         self.displays = displays
+        self.physicalTopology = (physicalTopology?.isDefaultEmpty ?? true) ? nil : physicalTopology
     }
 
     init(from decoder: Decoder) throws {
@@ -1345,6 +1442,20 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         self.updatedByHostId = try c.decode(String.self, forKey: .updatedByHostId)
         self.applyToSystem = try c.decodeIfPresent(Bool.self, forKey: .applyToSystem) ?? false
         self.displays = try c.decode([UnifiedDisplayPlacement].self, forKey: .displays)
+        let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
+        self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(v, forKey: .v)
+        try c.encode(updatedAtMs, forKey: .updatedAtMs)
+        try c.encode(updatedByHostId, forKey: .updatedByHostId)
+        try c.encode(applyToSystem, forKey: .applyToSystem)
+        try c.encode(displays, forKey: .displays)
+        if let physicalTopology, !physicalTopology.isDefaultEmpty {
+            try c.encode(physicalTopology, forKey: .physicalTopology)
+        }
     }
 }
 
@@ -1455,6 +1566,164 @@ struct DdcRelayAck: Codable, Equatable, Sendable {
         self.error = error
         self.matchedDisplayKey = matchedDisplayKey
         self.appliedInputCode = appliedInputCode
+    }
+}
+
+// MARK: - 5.2b 跨机亮度协同与目标屏 HUD（0x16 DisplayBrightnessStep & 0x17 DisplayBrightnessHud）
+
+struct PeerDisplayBrightnessStep: Codable, Equatable, Sendable {
+    let senderHostId: String
+    let direction: Int
+    let isRepeat: Bool
+    let released: Bool
+    let targetDisplayKey: String?
+    let physicalGroupId: String?
+    let targetPercent: Int?
+    let relayExecutionOnly: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case senderHostId
+        case direction
+        case isRepeat
+        case released
+        case targetDisplayKey
+        case physicalGroupId
+        case targetPercent
+        case relayExecutionOnly
+    }
+
+    init(
+        senderHostId: String,
+        direction: Int,
+        isRepeat: Bool = false,
+        released: Bool = false,
+        targetDisplayKey: String? = nil,
+        physicalGroupId: String? = nil,
+        targetPercent: Int? = nil,
+        relayExecutionOnly: Bool? = nil
+    ) {
+        self.senderHostId = senderHostId
+        self.direction = direction
+        self.isRepeat = isRepeat
+        self.released = released
+        let trimmedKey = targetDisplayKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetDisplayKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
+        let trimmedGroup = physicalGroupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.physicalGroupId = (trimmedGroup?.isEmpty == false) ? trimmedGroup : nil
+        if let targetPercent, targetPercent >= 0 {
+            self.targetPercent = min(100, targetPercent)
+        } else {
+            self.targetPercent = nil
+        }
+        self.relayExecutionOnly = relayExecutionOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let senderHostId = try c.decodeIfPresent(String.self, forKey: .senderHostId) ?? ""
+        let direction = try c.decodeIfPresent(Int.self, forKey: .direction) ?? 0
+        let isRepeat = try c.decodeIfPresent(Bool.self, forKey: .isRepeat) ?? false
+        let released = try c.decodeIfPresent(Bool.self, forKey: .released) ?? false
+        let targetDisplayKey = try c.decodeIfPresent(String.self, forKey: .targetDisplayKey)
+        let physicalGroupId = try c.decodeIfPresent(String.self, forKey: .physicalGroupId)
+        let targetPercent = try c.decodeIfPresent(Int.self, forKey: .targetPercent)
+        let relayExecutionOnly = try c.decodeIfPresent(Bool.self, forKey: .relayExecutionOnly)
+        self.init(
+            senderHostId: senderHostId,
+            direction: direction,
+            isRepeat: isRepeat,
+            released: released,
+            targetDisplayKey: targetDisplayKey,
+            physicalGroupId: physicalGroupId,
+            targetPercent: targetPercent,
+            relayExecutionOnly: relayExecutionOnly
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(senderHostId, forKey: .senderHostId)
+        try c.encode(direction, forKey: .direction)
+        try c.encode(isRepeat, forKey: .isRepeat)
+        try c.encode(released, forKey: .released)
+        try c.encodeIfPresent(targetDisplayKey, forKey: .targetDisplayKey)
+        try c.encodeIfPresent(physicalGroupId, forKey: .physicalGroupId)
+        try c.encodeIfPresent(targetPercent, forKey: .targetPercent)
+        try c.encodeIfPresent(relayExecutionOnly, forKey: .relayExecutionOnly)
+    }
+}
+
+struct PeerDisplayBrightnessHud: Codable, Equatable, Sendable {
+    let senderHostId: String
+    let targetDisplayKey: String
+    let physicalGroupId: String?
+    let monitorName: String
+    let percent: Int
+    let holdRemainingSec: Int?
+    let holdProgress: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case senderHostId
+        case targetDisplayKey
+        case physicalGroupId
+        case monitorName
+        case percent
+        case holdRemainingSec
+        case holdProgress
+    }
+
+    init(
+        senderHostId: String,
+        targetDisplayKey: String,
+        physicalGroupId: String? = nil,
+        monitorName: String,
+        percent: Int,
+        holdRemainingSec: Int? = nil,
+        holdProgress: Double? = nil
+    ) {
+        self.senderHostId = senderHostId
+        self.targetDisplayKey = targetDisplayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGroup = physicalGroupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.physicalGroupId = (trimmedGroup?.isEmpty == false) ? trimmedGroup : nil
+        self.monitorName = monitorName
+        self.percent = min(max(percent, 0), 100)
+        self.holdRemainingSec = holdRemainingSec
+        if let holdProgress, holdProgress.isFinite {
+            self.holdProgress = min(max(holdProgress, 0.0), 1.0)
+        } else {
+            self.holdProgress = nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let senderHostId = try c.decodeIfPresent(String.self, forKey: .senderHostId) ?? ""
+        let targetDisplayKey = try c.decodeIfPresent(String.self, forKey: .targetDisplayKey) ?? ""
+        let physicalGroupId = try c.decodeIfPresent(String.self, forKey: .physicalGroupId)
+        let monitorName = try c.decodeIfPresent(String.self, forKey: .monitorName) ?? ""
+        let percent = try c.decodeIfPresent(Int.self, forKey: .percent) ?? 0
+        let holdRemainingSec = try c.decodeIfPresent(Int.self, forKey: .holdRemainingSec)
+        let holdProgress = try c.decodeIfPresent(Double.self, forKey: .holdProgress)
+        self.init(
+            senderHostId: senderHostId,
+            targetDisplayKey: targetDisplayKey,
+            physicalGroupId: physicalGroupId,
+            monitorName: monitorName,
+            percent: percent,
+            holdRemainingSec: holdRemainingSec,
+            holdProgress: holdProgress
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(senderHostId, forKey: .senderHostId)
+        try c.encode(targetDisplayKey, forKey: .targetDisplayKey)
+        try c.encodeIfPresent(physicalGroupId, forKey: .physicalGroupId)
+        try c.encode(monitorName, forKey: .monitorName)
+        try c.encode(percent, forKey: .percent)
+        try c.encodeIfPresent(holdRemainingSec, forKey: .holdRemainingSec)
+        try c.encodeIfPresent(holdProgress, forKey: .holdProgress)
     }
 }
 
@@ -1985,9 +2254,11 @@ enum PeerLayoutEngine {
         peerTopology: PeerHostTopology?,
         updatedByHostId: String,
         updatedAtMs: Int64,
-        rememberedOrigins: [String: CGPoint] = [:]
+        rememberedOrigins: [String: CGPoint] = [:],
+        physicalTopology: PhysicalTopologyConfig? = nil
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
+        let effectivePhysicalTopology = physicalTopology ?? existingLayout?.physicalTopology
 
         // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则以存活参考屏/历史记忆坐标平移对齐）
         let localActive = localTopology.displays.filter(\.isActive)
@@ -2027,14 +2298,15 @@ enum PeerLayoutEngine {
             rememberedOrigins: rememberedOrigins
         )
 
-        // 3. 共享物理显示器去重：无论对端拓扑是否已知，只要本机真实活跃屏中已存在同一物理屏，即剔除对端重复条目
-        let deduplicatedPeers = deduplicateSharedPeerDisplays(
+        // 3. 共享物理显示器去重（尊重权威 physicalTopology.mergedGroups 与 activePortId，以及 splitPairs 拆分声明）
+        let dedup = deduplicateSharedPeerDisplays(
             localPlacements: localPlacements,
-            peerPlacements: peerPlacements
+            peerPlacements: peerPlacements,
+            physicalTopology: effectivePhysicalTopology
         )
         let shiftedPeers = pushOverlappingDisplaysOutward(
-            moving: deduplicatedPeers,
-            fixed: localPlacements
+            moving: dedup.peers,
+            fixed: dedup.locals
         )
 
         return UnifiedWorkspaceLayout(
@@ -2042,7 +2314,8 @@ enum PeerLayoutEngine {
             updatedAtMs: updatedAtMs,
             updatedByHostId: updatedByHostId,
             applyToSystem: false,
-            displays: localPlacements + shiftedPeers
+            displays: dedup.locals + shiftedPeers,
+            physicalTopology: effectivePhysicalTopology
         )
     }
 
@@ -2053,9 +2326,11 @@ enum PeerLayoutEngine {
         localTopology: PeerHostTopology,
         peerTopology: PeerHostTopology? = nil,
         updatedAtMs: Int64,
-        rememberedOrigins: [String: CGPoint] = [:]
+        rememberedOrigins: [String: CGPoint] = [:],
+        physicalTopology: PhysicalTopologyConfig? = nil
     ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
+        let effectivePhysicalTopology = physicalTopology ?? existingLayout?.physicalTopology
         let existingLocalByKey = Dictionary(
             existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -2080,18 +2355,20 @@ enum PeerLayoutEngine {
             rememberedOrigins: rememberedOrigins
         )
 
-        let dedupPeers = deduplicateSharedPeerDisplays(
+        let dedup = deduplicateSharedPeerDisplays(
             localPlacements: updatedLocals,
-            peerPlacements: peerPlacements
+            peerPlacements: peerPlacements,
+            physicalTopology: effectivePhysicalTopology
         )
-        let adjustedPeers = pushOverlappingDisplaysOutward(moving: dedupPeers, fixed: updatedLocals)
+        let adjustedPeers = pushOverlappingDisplaysOutward(moving: dedup.peers, fixed: dedup.locals)
 
         return UnifiedWorkspaceLayout(
             v: PeerWireConstants.protocolVersion,
             updatedAtMs: updatedAtMs,
             updatedByHostId: localTopology.hostId,
             applyToSystem: false,
-            displays: updatedLocals + adjustedPeers
+            displays: dedup.locals + adjustedPeers,
+            physicalTopology: effectivePhysicalTopology
         )
     }
 
@@ -2213,14 +2490,58 @@ enum PeerLayoutEngine {
 
     private static func deduplicateSharedPeerDisplays(
         localPlacements: [UnifiedDisplayPlacement],
-        peerPlacements: [UnifiedDisplayPlacement]
-    ) -> [UnifiedDisplayPlacement] {
-        guard !localPlacements.isEmpty, !peerPlacements.isEmpty else { return peerPlacements }
-        return peerPlacements.filter { peerDisp in
-            !localPlacements.contains(where: { localDisp in
-                isSamePhysicalDisplay(localDisp, peerDisp)
-            })
+        peerPlacements: [UnifiedDisplayPlacement],
+        physicalTopology: PhysicalTopologyConfig? = nil
+    ) -> (locals: [UnifiedDisplayPlacement], peers: [UnifiedDisplayPlacement]) {
+        guard !localPlacements.isEmpty, !peerPlacements.isEmpty else {
+            return (localPlacements, peerPlacements)
         }
+        var droppedLocalIds = Set<String>()
+        var droppedPeerIds = Set<String>()
+
+        for peerDisp in peerPlacements {
+            let peerEp = PhysicalTopologyConfig.endpointKey(hostId: peerDisp.hostId, displayKey: peerDisp.displayKey)
+            for localDisp in localPlacements {
+                let localEp = PhysicalTopologyConfig.endpointKey(hostId: localDisp.hostId, displayKey: localDisp.displayKey)
+                if let mergedGroup = physicalTopology?.mergedGroup(containingEndpointA: localEp, endpointB: peerEp) {
+                    // Authoritative merged group:
+                    // When activePortId is nil/empty (unconfirmed dual-active), keep BOTH displays
+                    // and do NOT fall through to isSamePhysicalDisplay.
+                    if let activeId = mergedGroup.activePortId, !activeId.isEmpty,
+                       let activePort = mergedGroup.ports.first(where: { $0.portId == activeId }) {
+                        let bindsPeer: Bool = {
+                            if let ep = activePort.endpointKey, !ep.isEmpty {
+                                return ep == peerEp
+                            }
+                            return activePort.hostId == peerDisp.hostId
+                        }()
+                        let bindsLocal: Bool = {
+                            if let ep = activePort.endpointKey, !ep.isEmpty {
+                                return ep == localEp
+                            }
+                            return activePort.hostId == localDisp.hostId
+                        }()
+                        if bindsPeer {
+                            droppedLocalIds.insert(localDisp.id)
+                        } else if bindsLocal {
+                            droppedPeerIds.insert(peerDisp.id)
+                        }
+                    }
+                    break
+                } else if isSamePhysicalDisplay(localDisp, peerDisp) {
+                    // Respect explicit splitPairs override
+                    if physicalTopology?.containsSplitPair(localEp, peerEp) == true {
+                        continue
+                    }
+                    droppedPeerIds.insert(peerDisp.id)
+                    break
+                }
+            }
+        }
+
+        let keptLocals = localPlacements.filter { !droppedLocalIds.contains($0.id) }
+        let keptPeers = peerPlacements.filter { !droppedPeerIds.contains($0.id) }
+        return (keptLocals, keptPeers)
     }
 
     private static func resolveInternalOverlaps(_ items: [UnifiedDisplayPlacement]) -> [UnifiedDisplayPlacement] {
@@ -3504,17 +3825,53 @@ public struct AudioGlobalVolumeStepPacket: Codable, Equatable, Sendable {
     public let action: String       // "up" | "down" | "mute"
     public let deltaPct: Int
     public let eventId: UInt64
+    public let targetHostId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case senderHostId
+        case action
+        case deltaPct
+        case eventId
+        case targetHostId
+    }
+
+    private static func normalizeTargetHostId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     public init(
         senderHostId: String,
         action: String,
         deltaPct: Int,
-        eventId: UInt64
+        eventId: UInt64,
+        targetHostId: String? = nil
     ) {
         self.senderHostId = senderHostId
         self.action = action
         self.deltaPct = deltaPct
         self.eventId = eventId
+        self.targetHostId = Self.normalizeTargetHostId(targetHostId)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.senderHostId = try c.decode(String.self, forKey: .senderHostId)
+        self.action = try c.decode(String.self, forKey: .action)
+        self.deltaPct = try c.decode(Int.self, forKey: .deltaPct)
+        self.eventId = try c.decode(UInt64.self, forKey: .eventId)
+        let rawTarget = try c.decodeIfPresent(String.self, forKey: .targetHostId)
+        self.targetHostId = Self.normalizeTargetHostId(rawTarget)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(senderHostId, forKey: .senderHostId)
+        try c.encode(action, forKey: .action)
+        try c.encode(deltaPct, forKey: .deltaPct)
+        try c.encode(eventId, forKey: .eventId)
+        try c.encodeIfPresent(Self.normalizeTargetHostId(targetHostId), forKey: .targetHostId)
     }
 }
 
@@ -3523,17 +3880,57 @@ public struct AudioStreamSubscriptionPacket: Codable, Equatable, Sendable {
     public let wantSystemAudio: Bool
     public let wantActiveMic: Bool
     public let targetUdpPort: UInt16
+    public let maxActiveHwLatencyUs: UInt32?
+
+    private enum CodingKeys: String, CodingKey {
+        case subscriberHostId
+        case wantSystemAudio
+        case wantActiveMic
+        case targetUdpPort
+        case maxActiveHwLatencyUs
+    }
 
     public init(
         subscriberHostId: String,
         wantSystemAudio: Bool,
         wantActiveMic: Bool,
-        targetUdpPort: UInt16 = 49530
+        targetUdpPort: UInt16 = 49530,
+        maxActiveHwLatencyUs: UInt32? = nil
     ) {
         self.subscriberHostId = subscriberHostId
         self.wantSystemAudio = wantSystemAudio
         self.wantActiveMic = wantActiveMic
         self.targetUdpPort = targetUdpPort
+        self.maxActiveHwLatencyUs = maxActiveHwLatencyUs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.subscriberHostId = try container.decode(String.self, forKey: .subscriberHostId)
+        self.wantSystemAudio = try container.decode(Bool.self, forKey: .wantSystemAudio)
+        self.wantActiveMic = try container.decode(Bool.self, forKey: .wantActiveMic)
+        self.targetUdpPort = try container.decodeIfPresent(UInt16.self, forKey: .targetUdpPort) ?? 49530
+
+        let maxLatencyCap: UInt64 = 350_000
+        if !container.contains(.maxActiveHwLatencyUs)
+            || ((try? container.decodeNil(forKey: .maxActiveHwLatencyUs)) == true) {
+            self.maxActiveHwLatencyUs = nil
+        } else if let intVal = try? container.decode(Int64.self, forKey: .maxActiveHwLatencyUs) {
+            self.maxActiveHwLatencyUs = UInt32(max(0, min(Int64(maxLatencyCap), intVal)))
+        } else if let uintVal = try? container.decode(UInt64.self, forKey: .maxActiveHwLatencyUs) {
+            self.maxActiveHwLatencyUs = UInt32(min(maxLatencyCap, uintVal))
+        } else if let doubleVal = try? container.decode(Double.self, forKey: .maxActiveHwLatencyUs),
+                  doubleVal.isFinite {
+            if doubleVal <= 0 {
+                self.maxActiveHwLatencyUs = 0
+            } else if doubleVal >= Double(maxLatencyCap) {
+                self.maxActiveHwLatencyUs = UInt32(maxLatencyCap)
+            } else {
+                self.maxActiveHwLatencyUs = UInt32(doubleVal.rounded())
+            }
+        } else {
+            self.maxActiveHwLatencyUs = nil
+        }
     }
 }
 
@@ -3603,4 +4000,105 @@ private func readBE64(_ data: Data, offset: Int) -> UInt64 {
     let hi = UInt64(readBE32(data, offset: offset))
     let lo = UInt64(readBE32(data, offset: offset + 4))
     return (hi << 32) | lo
+}
+
+// MARK: - Soft KVM Unlock / Lock / SecureEventInput Gating (Fix 3 · P1, pure & unit-testable)
+
+public enum SoftKvmSessionUnlockGate {
+    public static let defaultRecentUnlockLocalFocusWindowMs: Int64 = 2_000
+
+    public enum Decision: Equatable, Sendable {
+        case allow
+        case reject(wireReason: String, diagnosticReason: String)
+    }
+
+    /// 锁屏、休眠、会话非活跃，或 `.locked` 态下 `IsSecureEventInputEnabled()` 时禁止自动入池。
+    public static func shouldBlockAutoPool(
+        isScreenLockedOrSessionInactive: Bool,
+        isSecureEventInputEnabled: Bool,
+        isStateLocked: Bool
+    ) -> Bool {
+        if isScreenLockedOrSessionInactive {
+            return true
+        }
+        if isStateLocked && isSecureEventInputEnabled {
+            return true
+        }
+        return false
+    }
+
+    /// 入站 `crossing_mode_sync(active=true)` 在锁屏 / SecureEventInput / 刚解锁 2000ms 本地焦点保护窗内的门控判定。
+    /// - 锁屏 / 休眠 / 会话非活跃：一律拒绝，防止锁屏期间原地吞没光标；
+    /// - `.locked` 态且 `IsSecureEventInputEnabled()`：拒绝，防止密码输入/系统安全输入态被远端接管；
+    /// - `.locked` 态且处于刚解锁 2000ms 保护窗内，收到对端非主动请求的 `auto_pool` 且 `activeFocusHostId` 指向对端：
+    ///   拒绝，防止解锁瞬间进入 `.pooledRemoteFocus` 并在 `entry=nil` 处原地隐藏本机光标。
+    public static func evaluateIncomingCrossingModeSync(
+        crossingActive: Bool,
+        isStateLocked: Bool,
+        isScreenLockedOrSessionInactive: Bool,
+        isSecureEventInputEnabled: Bool,
+        nowMs: Int64,
+        recentUnlockLocalFocusUntilMs: Int64,
+        localHostId: String,
+        activeFocusHostId: String?,
+        reason: String?
+    ) -> Decision {
+        guard crossingActive else {
+            return .allow
+        }
+        if isScreenLockedOrSessionInactive {
+            return .reject(
+                wireReason: "screen_locked",
+                diagnosticReason: "screen_locked_or_session_inactive"
+            )
+        }
+        if isStateLocked && isSecureEventInputEnabled {
+            return .reject(
+                wireReason: "secure_input",
+                diagnosticReason: "secure_event_input_enabled"
+            )
+        }
+        if isStateLocked && nowMs < recentUnlockLocalFocusUntilMs {
+            let normalizedReason = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normalizedFocus = (activeFocusHostId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normalizedLocal = localHostId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let focusIsPeer = !normalizedFocus.isEmpty && normalizedFocus != normalizedLocal
+            if normalizedReason == "auto_pool" && focusIsPeer {
+                return .reject(
+                    wireReason: "recent_unlock_local_focus",
+                    diagnosticReason: "recent_unlock_local_focus_guard"
+                )
+            }
+        }
+        return .allow
+    }
+}
+
+// MARK: - Non-blocking Main RunLoop Dispatcher (avoids holding DispatchQueue.main serial lock)
+
+public enum MainRunLoopDispatcher {
+    /// 在主线程 `defaultMode` RunLoop 上调度执行（不持有 `DispatchQueue.main` 串行队列执行锁）。
+    /// 当回调内运行 `NSAlert.runModal()` 等模态事件循环时，`DispatchQueue.main.async` 与挂载在
+    /// `commonModes` 的 `DispatchSourceTimer(queue: .main)` 仍可流畅流转，不阻塞 `0x32` 保活与心跳；
+    /// 同时后续排队的 `defaultMode` 命令会自然等待模态循环结束后再串行执行，避免 UI 命令重入竞争。
+    public static func performOnMainRunLoop(_ body: @escaping @MainActor () -> Void) {
+        let runLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) {
+            MainActor.assumeIsolated {
+                body()
+            }
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    /// 供 `async` / `Task { @MainActor ... }` 脱离 `DispatchQueue.main` 执行器锁后再同步弹窗并返回结果。
+    public static func performOnMainRunLoopAsync<T: Sendable>(
+        _ body: @escaping @MainActor () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            performOnMainRunLoop {
+                continuation.resume(returning: body())
+            }
+        }
+    }
 }

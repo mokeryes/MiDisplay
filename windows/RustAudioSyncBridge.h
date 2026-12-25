@@ -403,6 +403,27 @@ namespace AudioMixer
             return md_audio_update_endpoint_latency(m_handle, slot, hwLatencyUs);
         }
 
+        MdStatus ReleaseLocalEndpoint(uint32_t endpointSlot) noexcept
+        {
+            if (m_handle == nullptr)
+            {
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_release_local_endpoint(m_handle, endpointSlot);
+        }
+
+        MdStatus ReadEndpointTelemetry(
+            uint32_t endpointSlot,
+            MdAudioEndpointTelemetry& out) const noexcept
+        {
+            out = MdAudioEndpointTelemetry{};
+            if (m_handle == nullptr)
+            {
+                return MD_ERR_NOT_INITIALIZED;
+            }
+            return md_audio_read_endpoint_telemetry(m_handle, endpointSlot, &out);
+        }
+
         MdStatus SetEndpointUserOffsetUs(uint32_t slot, int32_t offsetUs) noexcept
         {
             if (m_handle == nullptr)

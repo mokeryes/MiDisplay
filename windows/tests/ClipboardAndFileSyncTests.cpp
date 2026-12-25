@@ -2168,6 +2168,180 @@ namespace
             EXPECT_EQ(readText(freshDir / "new.txt"), "NEW_DIR");
         }
     }
+
+    // 23. Wave 2: ClipboardHistoryStore 最近 10 条环形缓冲、2 MiB 上限、UTF-8 安全截断、owner/开关清空与 FindPayload 往返
+    void TestClipboardHistoryStore()
+    {
+        auto isValidUtf8 = [](std::string_view s) {
+            size_t i = 0u;
+            while (i < s.size())
+            {
+                unsigned char c = static_cast<unsigned char>(s[i]);
+                if (c < 0x80u)
+                {
+                    ++i;
+                }
+                else if ((c & 0xE0u) == 0xC0u)
+                {
+                    if (c < 0xC2u || s.size() - i < 2u) return false;
+                    if ((static_cast<unsigned char>(s[i + 1u]) & 0xC0u) != 0x80u) return false;
+                    i += 2u;
+                }
+                else if ((c & 0xF0u) == 0xE0u)
+                {
+                    if (s.size() - i < 3u) return false;
+                    unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+                    unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+                    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+                    if ((c == 0xE0u && b1 < 0xA0u) || (c == 0xEDu && b1 >= 0xA0u)) return false;
+                    i += 3u;
+                }
+                else if ((c & 0xF8u) == 0xF0u)
+                {
+                    if (c > 0xF4u || s.size() - i < 4u) return false;
+                    unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+                    unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+                    unsigned char b3 = static_cast<unsigned char>(s[i + 3u]);
+                    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+                    if ((c == 0xF0u && b1 < 0x90u) || (c == 0xF4u && b1 >= 0x90u)) return false;
+                    i += 4u;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        ClipboardAndFileSync::ClipboardHistoryStore store;
+
+        // 空载荷与超过 2 MiB 的载荷必须被拒绝且返回 0
+        EXPECT_EQ(store.RecordText("", "peer-a", "MacBook", 100u), 0u);
+        EXPECT_EQ(store.RecordImagePng({}, "peer-a", "MacBook", 100u), 0u);
+        std::string oversizedText(ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes + 1u, 'x');
+        std::vector<uint8_t> oversizedPng(ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes + 1u, 0xABu);
+        EXPECT_EQ(store.RecordText(oversizedText, "peer-a", "MacBook", 100u), 0u);
+        EXPECT_EQ(store.RecordImagePng(oversizedPng, "peer-a", "MacBook", 100u), 0u);
+        EXPECT_TRUE(store.Summaries().empty());
+
+        // 恰好 2 MiB 的载荷允许入队
+        std::string exactText(ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes, 'z');
+        uint32_t exactId = store.RecordText(exactText, "peer-a", "MacBook", 101u);
+        EXPECT_TRUE(exactId != 0u);
+        auto exactPayload = store.FindPayload(exactId);
+        EXPECT_TRUE(exactPayload.has_value());
+        EXPECT_TRUE(!exactPayload->isImage);
+        EXPECT_EQ(exactPayload->utf8Text.size(), ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes);
+
+        // 超限载荷不得破坏已有历史或切换 owner
+        EXPECT_EQ(store.RecordText(oversizedText, "peer-b", "OtherMac", 102u), 0u);
+        EXPECT_EQ(store.Summaries().size(), 1u);
+        EXPECT_EQ(store.Summaries()[0].id, exactId);
+
+        // 换行规范化 + ASCII 与多字节中文/Emoji UTF-8 边界安全截断
+        std::string multiline = "line1\r\nline2\nline3\rline4";
+        uint32_t multiId = store.RecordText(multiline, "peer-a", "MacBook", 103u);
+        EXPECT_TRUE(multiId > exactId);
+        auto multiSummaries = store.Summaries();
+        EXPECT_EQ(multiSummaries[0].textPreview, "line1 line2 line3 line4");
+        EXPECT_EQ(multiSummaries[0].peerName, "MacBook");
+        EXPECT_EQ(multiSummaries[0].receivedEpochSec, 103u);
+        auto multiPayload = store.FindPayload(multiId);
+        EXPECT_TRUE(multiPayload.has_value());
+        EXPECT_EQ(multiPayload->utf8Text, multiline); // 原始载荷保留换行
+
+        std::string longAscii(130u, 'A');
+        uint32_t asciiId = store.RecordText(longAscii, "peer-a", "MacBook", 104u);
+        EXPECT_EQ(store.Summaries()[0].textPreview.size(), 96u);
+        EXPECT_EQ(store.FindPayload(asciiId)->utf8Text.size(), 130u);
+
+        std::string zhChar = "\xE4\xBD\xA0"; // "你" (3 bytes)
+        std::string longZh = "a"; // 1 byte + 32 * 3 bytes = 97 bytes
+        for (int i = 0; i < 40; ++i) longZh += zhChar;
+        uint32_t zhId = store.RecordText(longZh, "peer-a", "MacBook", 105u);
+        auto zhPreview = store.Summaries()[0].textPreview;
+        EXPECT_TRUE(isValidUtf8(zhPreview));
+        EXPECT_EQ(zhPreview.size(), 94u); // 1 + 31 * 3 = 94，绝不腰斩第 32 个汉字
+        EXPECT_EQ(store.FindPayload(zhId)->utf8Text, longZh);
+
+        std::string emoji = "\xF0\x9F\x98\x80"; // 4-byte UTF-8
+        std::string longEmoji(94u, 'x');
+        longEmoji += emoji; // 98 bytes -> 必须停在 94 bytes
+        store.RecordText(longEmoji, "peer-a", "MacBook", 106u);
+        auto emojiPreview = store.Summaries()[0].textPreview;
+        EXPECT_TRUE(isValidUtf8(emojiPreview));
+        EXPECT_EQ(emojiPreview.size(), 94u);
+
+        // 含非法游离字节的输入也不会输出损坏 UTF-8
+        std::string malformed = std::string("ok") + char(0xE4) + char(0xB8) + "end";
+        store.RecordText(malformed, "peer-a", "MacBook", 107u);
+        auto malformedPreview = store.Summaries()[0].textPreview;
+        EXPECT_TRUE(isValidUtf8(malformedPreview));
+        EXPECT_EQ(malformedPreview, "okend");
+
+        // 图片 PNG 写入：摘要 preview 固定为 "图片"，FindPayload 可完整往返
+        std::vector<uint8_t> png = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au, 0x42u };
+        uint32_t imgId = store.RecordImagePng(png, "peer-a", "MacBook", 108u);
+        EXPECT_TRUE(imgId != 0u);
+        auto imgSummary = store.Summaries()[0];
+        EXPECT_TRUE(imgSummary.isImage);
+        EXPECT_EQ(imgSummary.textPreview, "\xE5\x9B\xBE\xE7\x89\x87");
+        auto imgPayload = store.FindPayload(imgId);
+        EXPECT_TRUE(imgPayload.has_value());
+        EXPECT_TRUE(imgPayload->isImage);
+        EXPECT_EQ(imgPayload->pngBytes, png);
+        EXPECT_TRUE(!store.FindPayload(0u).has_value());
+
+        // 10 条 FIFO 上限（最新在前，最老条目被淘汰）
+        store.Clear();
+        EXPECT_TRUE(store.Summaries().empty());
+        std::vector<uint32_t> ids;
+        for (uint32_t i = 0; i < 12u; ++i)
+        {
+            uint32_t id = store.RecordText("item-" + std::to_string(i), "peer-a", "MacBook", 200u + i);
+            EXPECT_TRUE(id != 0u);
+            if (!ids.empty()) EXPECT_TRUE(id > ids.back());
+            ids.push_back(id);
+        }
+        auto capped = store.Summaries();
+        EXPECT_EQ(capped.size(), ClipboardAndFileSync::kMaxClipboardHistoryEntries);
+        EXPECT_EQ(capped.front().textPreview, "item-11");
+        EXPECT_EQ(capped.back().textPreview, "item-2");
+        EXPECT_TRUE(!store.FindPayload(ids[0]).has_value());
+        EXPECT_TRUE(!store.FindPayload(ids[1]).has_value());
+        EXPECT_TRUE(store.FindPayload(ids[2]).has_value());
+
+        // 同 owner 且 syncEnabled=true 时保留历史；owner 变更或 syncEnabled=false 时立即清空
+        store.SyncOwner("peer-a", true);
+        EXPECT_EQ(store.Summaries().size(), 10u);
+
+        store.SyncOwner("peer-b", true);
+        EXPECT_TRUE(store.Summaries().empty());
+
+        uint32_t bId = store.RecordText("from-b", "peer-b", "MacMini", 300u);
+        EXPECT_TRUE(bId != 0u);
+        EXPECT_EQ(store.Summaries().size(), 1u);
+
+        // 直接以不同 peerHostId 写入新条目时自动清掉旧 owner 历史
+        uint32_t cId = store.RecordText("from-c", "peer-c", "MacStudio", 301u);
+        EXPECT_TRUE(cId > bId);
+        EXPECT_EQ(store.Summaries().size(), 1u);
+        EXPECT_EQ(store.Summaries()[0].id, cId);
+        EXPECT_TRUE(!store.FindPayload(bId).has_value());
+
+        // syncEnabled=false 立即清空
+        store.SyncOwner("peer-c", false);
+        EXPECT_TRUE(store.Summaries().empty());
+        EXPECT_TRUE(!store.FindPayload(cId).has_value());
+
+        // Portable Manager stub 也可安全查询/同步/清空历史
+        ClipboardAndFileSync::Manager mgr;
+        EXPECT_TRUE(mgr.GetClipboardHistorySummaries().empty());
+        EXPECT_TRUE(!mgr.CopyClipboardHistoryEntry(1u));
+        mgr.SyncClipboardHistoryOwner("peer-a", true);
+        mgr.ClearClipboardHistory();
+    }
 } // namespace
 
 int main()
@@ -2196,6 +2370,7 @@ int main()
     RunTest("FileTransferReceiver Subdir/Case-Folded/Top-Level Collision Safety (No Overwrite)", TestReceiverSubdirAndTopLevelCollisionSafety);
     RunTest("Desensitized [XFER] Extension Stats, Rate Format & Zero-Filename-Leak Logs", TestXferLogPrivacyAndExtensionStats);
     RunTest("M8: Atomic No-Overwrite Rename Collision Bounded Retry (16x) & Native Guard", TestAtomicRenameNoOverwriteCollisionRetryAndBounds);
+    RunTest("Wave 2: ClipboardHistoryStore 10-Entry Ring, 2 MiB Cap, UTF-8 Truncation & Owner Clear", TestClipboardHistoryStore);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

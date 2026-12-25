@@ -165,10 +165,17 @@ final class SoftKvmController: ObservableObject {
 
     private var effectiveEnabled: Bool { isEnabled || isCalibrationSessionActive }
     private var lastOutboundCrossingEpochMs: Int64 = 0
+    private var lastSyntheticHidPostNowMs: Int64 = 0
     private var lastRemoteFocusInboundBatchWarnMs: Int64 = 0
     private var canonicalWallEpochOffsetMs: Int64 = PeerLayoutEngine.currentEpochMs() - Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
     private var lastStateMachineNowMs: Int64 = 0
     private var autoPoolBackoffUntilMs: Int64 = 0
+    private var calibrationAbortCooldownUntilMs: Int64 = 0
+    private var calibrationAbortReevalWorkItem: DispatchWorkItem?
+    private var isScreenLockedOrSessionInactive: Bool = false
+    private var recentUnlockLocalFocusUntilMs: Int64 = 0
+    private var isInCursorSafetyFallback: Bool = false
+    private var lastPooledAxCheckUptime: TimeInterval = 0
     private var hasActiveCrossDeviceDrag: Bool {
         deferredDragSM.hasActiveSession
             || reverseInboundDragSM.isActive
@@ -389,6 +396,9 @@ final class SoftKvmController: ObservableObject {
     private var coalesceTimer: DispatchSourceTimer?
     private var coalesceTimerDeadlineMs: Double?
     private var heartbeatTimer: DispatchSourceTimer?
+    private var heartbeatTimerIntervalMs: Int = 0
+    private let transportKeepaliveTracker = SoftKvmTransportKeepaliveTracker()
+    private var heartbeatStallGuard = SoftKvmHeartbeatStallGuard()
     private var backgroundKeepaliveTimer: DispatchSourceTimer?
     private let keepalivePumpQueue = DispatchQueue(label: "com.midisplay.softkvm.keepalive", qos: .userInteractive)
     private let keepalivePumpBox: OutboundKeepalivePumpBox
@@ -435,6 +445,8 @@ final class SoftKvmController: ObservableObject {
     private var lastObservedCrossedCursorLocation: CGPoint?
     private var nonDragDriftReassertCount: Int = 0
     private var droppedPostWarpFrameCount: Int = 0
+    private var hadPriorPeerLeaseDissociationInSession: Bool = false
+    private var loggedPostEnterSpikeDropCountInSession: Int = 0
 
     // 本地物理输入追踪（Toggle 快捷键主键吞并 + 防粘键记账）
     private var localModifierFlags: CGEventFlags = []
@@ -442,8 +454,13 @@ final class SoftKvmController: ObservableObject {
     private var localHeldMouseButtons: Set<KvmMouseButton> = []
     /// 在本地态未消费（已放行给 macOS 内核）的按键集合；跨屏后收到其抬起事件时必须放行，防止 macOS 粘键
     private var keysPassedToLocalOs: Set<UInt16> = []
+    /// 跨机焦点态（`isPooledRemoteFocus`）下，是否放行裸/Shift F14/F15 给下层 `VolumeKeyInterceptor` 转为 `0x16`
+    var shouldPassThroughCrossedBrightnessFunctionKeys: () -> Bool = { false }
+
     /// 命中 Toggle 跨屏快捷键的主键集合；吞掉其 keyDown/repeat 与随后匹配的 keyUp，严禁透传给被控端或本机应用
     private var suppressedToggleKeyCodes: Set<UInt16> = []
+    /// 跨机焦点态下已放行给 `VolumeKeyInterceptor` 的 F14/F15 亮度键集合（确保 keyDown/keyUp 成对透传不进 0x32）
+    private var passedThroughBrightnessKeyCodes: Set<UInt16> = []
     /// 当前 `CrossedToPeer` 会话内实际已向对端发送过 `keyDown` 的键码集合（用于精确补发 `keyUp` 防粘键）
     private var forwardedRemoteKeyCodes: Set<UInt16> = []
     private var lastLocalCursorPoint: CGPoint = .zero
@@ -477,6 +494,7 @@ final class SoftKvmController: ObservableObject {
     private var cachedNaturalScrolling: Bool = SoftKvmController.queryNaturalScrollingSetting()
     private var lastNaturalScrollingRefreshMs: Int64 = 0
     private var defaultsObserver: NSObjectProtocol?
+    private var appDidBecomeActiveObserver: NSObjectProtocol?
     private var injectedCursorPos: CGPoint = CGPoint(x: 640, y: 360)
     private var heldRemoteHidModifiers: Set<UInt16> = []
     private var heldRemoteMouseButtons: Set<KvmMouseButton> = []
@@ -630,10 +648,11 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func syncSecureEventInputBoundary(forceNotify: Bool = false) {
-        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
         let isSecure = IsSecureEventInputEnabled()
-        guard forceNotify || isSecure != lastSecureEventInputEnabled else { return }
+        let changed = (isSecure != lastSecureEventInputEnabled)
         lastSecureEventInputEnabled = isSecure
+        guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
+        guard forceNotify || changed else { return }
         let kind = isSecure ? MdSensitiveBoundaryKind.secureEventInput : MdSensitiveBoundaryKind.cleared
         let detail = isSecure ? "IsSecureEventInputEnabled=true" : "IsSecureEventInputEnabled=false"
         bridge.notifySensitiveBoundary(kind: kind, detail: detail, nowMonoUs: PeerClockSync.monotonicNowUs())
@@ -733,6 +752,14 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func postSyntheticHidEvent(_ event: CGEvent) {
+        let nowMs = currentStateMachineNowMs()
+        if nowMs > lastSyntheticHidPostNowMs {
+            lastSyntheticHidPostNowMs = nowMs
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
     private func drainRustInjectBatch() {
         guard kvmEngineBackend == .rustCoreV3, let bridge = rustSynergyBridge else { return }
         let batch = bridge.popInjectBatch(maxCount: 128)
@@ -749,7 +776,7 @@ final class SoftKvmController: ObservableObject {
                 } else if let keyCode = HidKeyMap.cgKeyCode(for: ev.hid_usage),
                           let cg = CGEvent(keyboardEventSource: injectedEventSource, virtualKey: keyCode, keyDown: true) {
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             case MdInjectKind.keyUpSweep:
                 executeLocalKeyUpSweep(keys: [], buttons: [])
@@ -769,7 +796,7 @@ final class SoftKvmController: ObservableObject {
                     cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(ev.param1))
                     cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(ev.param2))
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             case MdInjectKind.moveAbsWarp:
                 let target = clampToActiveLocalDisplays(CGPoint(x: CGFloat(ev.param1), y: CGFloat(ev.param2)))
@@ -794,7 +821,7 @@ final class SoftKvmController: ObservableObject {
                 ) {
                     cg.setIntegerValueField(.mouseEventButtonNumber, value: button.cgButtonNumber)
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             case MdInjectKind.wheel:
                 let isSmooth = (ev.flags & MdLocalHidFlag.touchpadSmooth) != 0
@@ -807,7 +834,7 @@ final class SoftKvmController: ObservableObject {
                     wheel3: 0
                 ) {
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             default:
                 break
@@ -996,8 +1023,12 @@ final class SoftKvmController: ObservableObject {
         rustSynergyBridge?.shutdown()
         cursorReassertWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem?.cancel()
+        calibrationAbortReevalWorkItem?.cancel()
         statusNoticeClearWorkItem?.cancel()
         if let obs = defaultsObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = appDidBecomeActiveObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let obs = screenParametersObserver {
@@ -1116,6 +1147,7 @@ final class SoftKvmController: ObservableObject {
         }
 
         autoPoolBackoffUntilMs = 0
+        calibrationAbortCooldownUntilMs = 0
         let effects = stateMachine.toggleCrossingMode(
             context: buildContext(),
             cursor: cursor,
@@ -1139,15 +1171,24 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    func readCoreSnapshotPod() -> MdCoreSnapshotPod? {
+        rustSynergyBridge?.readSnapshotPod()
+    }
+
     func refreshAccessibilityStatus() {
+        recheckAccessibilityStatus(trigger: "manual_refresh")
+    }
+
+    private func recheckAccessibilityStatus(trigger: String) {
         let trusted = AXIsProcessTrusted()
         let newlyTrusted = trusted && !isAccessibilityTrusted
         if trusted != isAccessibilityTrusted {
             isAccessibilityTrusted = trusted
         }
+        reconcilePermissionRefreshTimer()
         reconcileEventTap()
-        if newlyTrusted {
-            evaluateAutoPoolIfNeeded(trigger: "ax_granted")
+        if trusted && (newlyTrusted || desiredTapMode != currentTapMode) {
+            evaluateAutoPoolIfNeeded(trigger: newlyTrusted ? "ax_granted" : trigger)
         }
     }
 
@@ -1222,30 +1263,63 @@ final class SoftKvmController: ObservableObject {
         calibrationDonePillMouseDownActive = false
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem = nil
+        calibrationAbortReevalWorkItem?.cancel()
+        calibrationAbortReevalWorkItem = nil
         calibrationEscInterceptor.reset()
         overlay.hideAll()
         setCalibrationFreeCrossActive(asDriver)
     }
 
     /// 退出实屏校准会话：平滑保留在途合体态或安全恢复独立态。
-    func exitCalibrationSession(preserveActiveSession: Bool = false) {
+    /// - 正常提交（`preserveActiveSession == true`）：保留在途会话并允许立即自动入池；
+    /// - 异常退出 / `abort_safety`（`preserveActiveSession == false`）：禁止立即重入并设置 2.0s 退避与入站滞后 sync 抑制窗口，防止 3ms 瞬时吸回。
+    func exitCalibrationSession(preserveActiveSession: Bool = false, reason: String = "calibration_end") {
         let wasActive = isCalibrationSessionActive
-        let shouldPreserve = SoftKvmCalibrationPolicy.shouldPreserveSessionOnCalibrationExit(
+        let plan = SoftKvmCalibrationPolicy.resolveCalibrationExitPoolPlan(
             preserveRequested: preserveActiveSession,
             isKvmEnabled: isEnabled
         )
+        let nowMs = currentStateMachineNowMs()
         finishCalibrationSeamDragVisualIfNeeded(warpTo: nil)
         isCalibrationSessionActive = false
         calibrationIsDriver = false
         calibrationDonePillMouseDownActive = false
-        if !shouldPreserve && hasActiveSessionOrReverseDragState {
-            emergencyReleaseAndReset(reason: "calibration_end")
+        if !plan.shouldPreserveSession {
+            if plan.autoPoolBackoffMs > 0 {
+                autoPoolBackoffUntilMs = max(autoPoolBackoffUntilMs, nowMs + plan.autoPoolBackoffMs)
+            }
+            if plan.suppressIncomingPoolSyncMs > 0 {
+                calibrationAbortCooldownUntilMs = max(
+                    calibrationAbortCooldownUntilMs,
+                    nowMs + plan.suppressIncomingPoolSyncMs
+                )
+            }
+            if hasActiveSessionOrReverseDragState {
+                emergencyReleaseAndReset(reason: "calibration_end")
+            }
         }
         setCalibrationFreeCrossActive(false)
         if wasActive {
             overlay.hideAll()
         }
-        evaluateAutoPoolIfNeeded(trigger: "calibration_end")
+        calibrationAbortReevalWorkItem?.cancel()
+        calibrationAbortReevalWorkItem = nil
+        if plan.shouldEvaluateAutoPoolImmediately {
+            evaluateAutoPoolIfNeeded(trigger: "calibration_end")
+        } else if plan.autoPoolBackoffMs > 0 {
+            AppLogger.shared.info(
+                "Soft KVM 实屏校准异常退出(\(reason))，已禁止立即重入自动合池并设置 \(plan.autoPoolBackoffMs)ms 冷却窗口",
+                category: .peer
+            )
+            let delaySec = Double(plan.autoPoolBackoffMs + 50) / 1000.0
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isCalibrationSessionActive else { return }
+                self.calibrationAbortReevalWorkItem = nil
+                self.evaluateAutoPoolIfNeeded(trigger: "calibration_abort_backoff_end")
+            }
+            calibrationAbortReevalWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: work)
+        }
     }
 
     /// 蓝缝拖拽开始：独立平衡隐藏本机系统光标（避开高频 CGWarp 导致的 macOS 27 coupled stall 与 Sidecar 抖动）。
@@ -1316,6 +1390,8 @@ final class SoftKvmController: ObservableObject {
     func stop() {
         calibrationEscPendingUpFallbackWorkItem?.cancel()
         calibrationEscPendingUpFallbackWorkItem = nil
+        calibrationAbortReevalWorkItem?.cancel()
+        calibrationAbortReevalWorkItem = nil
         calibrationEscInterceptor.reset()
         pendingSwitchFocusHandoff = nil
         finishCalibrationSeamDragVisualIfNeeded(warpTo: nil)
@@ -1335,6 +1411,10 @@ final class SoftKvmController: ObservableObject {
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
             screenParametersObserver = nil
+        }
+        if let obs = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appDidBecomeActiveObserver = nil
         }
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
@@ -1373,8 +1453,10 @@ final class SoftKvmController: ObservableObject {
             }
         }
 
-        peerLink.connection.registerControlHandler(for: .kvmInputBatch) { [weak self] _, payload in
+        peerLink.connection.registerControlHandler(for: .kvmInputBatch) { [weak self, transportKeepaliveTracker] _, payload in
             guard (8...(28 + 16 * SoftKvmWireConstants.maxBatchEvents)).contains(payload.count) else { return }
+            let recvMonoMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+            transportKeepaliveTracker.recordValidRawBatchPayload(payload, monoMs: recvMonoMs)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let decoded = self.kvmEngineBackend == .rustCoreV3
@@ -1416,14 +1498,18 @@ final class SoftKvmController: ObservableObject {
                     if newlyConnected {
                         self.stateMachine.clearEmergencyReclaimPause()
                         self.autoPoolBackoffUntilMs = 0
+                        self.calibrationAbortCooldownUntilMs = 0
                         self.syncPeerRegistrationToRustBridge(connected: true)
                         self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
                     }
                     self.evaluateAutoPoolIfNeeded(trigger: newlyConnected ? "peer_connected" : "peer_status")
                 } else {
                     self.wasPeerConnected = false
+                    self.transportKeepaliveTracker.reset()
+                    self.heartbeatStallGuard.reset()
                     self.stateMachine.clearEmergencyReclaimPause()
                     self.autoPoolBackoffUntilMs = 0
+                    self.calibrationAbortCooldownUntilMs = 0
                     self.pollingController.reset()
                     self.remoteAuthoritativePollingHz = nil
                     self.lastBroadcastControllerPollingHz = 0
@@ -1495,6 +1581,8 @@ final class SoftKvmController: ObservableObject {
             let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.isScreenLockedOrSessionInactive = true
+                    self.clearLocalHeldInputState()
                     if self.kvmEngineBackend == .rustCoreV3 {
                         self.rustSynergyBridge?.notifySensitiveBoundary(
                             kind: MdSensitiveBoundaryKind.sessionLocked,
@@ -1503,6 +1591,20 @@ final class SoftKvmController: ObservableObject {
                         )
                     }
                     self.emergencyReleaseAndReset(reason: "system_sleep")
+                }
+            }
+            workspaceObservers.append(obs)
+        }
+
+        let wakeNames: [(NSNotification.Name, String)] = [
+            (NSWorkspace.screensDidWakeNotification, "screens_did_wake"),
+            (NSWorkspace.didWakeNotification, "system_did_wake"),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "session_did_become_active"),
+        ]
+        for (name, trigger) in wakeNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSessionUnlockedOrWoke(trigger: trigger)
                 }
             }
             workspaceObservers.append(obs)
@@ -1539,6 +1641,8 @@ final class SoftKvmController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.isScreenLockedOrSessionInactive = true
+                self.clearLocalHeldInputState()
                 if self.kvmEngineBackend == .rustCoreV3 {
                     self.rustSynergyBridge?.notifySensitiveBoundary(
                         kind: MdSensitiveBoundaryKind.sessionLocked,
@@ -1557,7 +1661,7 @@ final class SoftKvmController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.syncSecureEventInputBoundary(forceNotify: true)
+                self?.handleSessionUnlockedOrWoke(trigger: "screen_unlocked")
             }
         }
         distributedObservers.append(unlockObs)
@@ -1571,12 +1675,45 @@ final class SoftKvmController: ObservableObject {
                 self?.handleLocalDisplayTopologyChanged(trigger: "screen_parameters")
             }
         }
+
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.recheckAccessibilityStatus(trigger: "app_became_active")
+            }
+        }
     }
 
     private func handleWorkspaceContextChange(reason: String, detail: String?) {
         // 应用切换 / 空间切换时低频同步 SecureEventInput 敏感边界（绝不在 1000Hz 鼠标热路径同步调 Carbon IPC）
         syncSecureEventInputBoundary()
         guard case .crossedToPeer(let sessionId) = stateMachine.state else {
+            return
+        }
+        let axTrusted = AXIsProcessTrusted()
+        let hasTap = (eventTap != nil)
+        if axTrusted != isAccessibilityTrusted {
+            isAccessibilityTrusted = axTrusted
+        }
+        guard SoftKvmCursorCaptureGate.canReassertOnWorkspaceContextChange(
+            axTrusted: axTrusted,
+            hasActiveEventTap: hasTap,
+            activatedBundleId: detail
+        ) else {
+            cursorReassertWorkItem?.cancel()
+            cursorReassertWorkItem = nil
+            let detailPart = detail.map { ", app=\($0)" } ?? ""
+            AppLogger.shared.warning(
+                "Soft KVM 系统上下文变更(\(reason)\(detailPart)) 触发光标捕获安全铁闸 (axTrusted=\(axTrusted), hasEventTap=\(hasTap))，跳过重申并立即安全释放光标 (session=#\(sessionId))",
+                category: .peer
+            )
+            triggerCursorCaptureSafetyFallback(
+                reason: !axTrusted ? "ax_untrusted" : "event_tap_unavailable",
+                fromEventTap: false
+            )
             return
         }
         if let tap = eventTap, !CGEvent.tapIsEnabled(tap: tap) {
@@ -1586,7 +1723,9 @@ final class SoftKvmController: ObservableObject {
             lastParkingPoint: lastParkingPoint,
             hasActiveDeferredDrag: deferredDragSM.hasActiveSession
         )
-        reassertCrossedCursorCapture(warpTo: contextWarpTarget)
+        guard reassertCrossedCursorCapture(warpTo: contextWarpTarget) else {
+            return
+        }
 
         let detailPart = detail.map { ", app=\($0)" } ?? ""
         AppLogger.shared.info(
@@ -1601,6 +1740,24 @@ final class SoftKvmController: ObservableObject {
                 self.cursorReassertWorkItem = nil
                 guard case .crossedToPeer(let currentSessionId) = self.stateMachine.state,
                       currentSessionId == sessionId else {
+                    return
+                }
+                let delayedAxTrusted = AXIsProcessTrusted()
+                let delayedHasTap = (self.eventTap != nil)
+                guard SoftKvmCursorCaptureGate.canReassertOnWorkspaceContextChange(
+                    axTrusted: delayedAxTrusted,
+                    hasActiveEventTap: delayedHasTap,
+                    activatedBundleId: detail
+                ) else {
+                    self.isAccessibilityTrusted = delayedAxTrusted
+                    AppLogger.shared.warning(
+                        "Soft KVM 延迟重申触发安全铁闸 (axTrusted=\(delayedAxTrusted), hasEventTap=\(delayedHasTap)\(detailPart))，立即释放光标",
+                        category: .peer
+                    )
+                    self.triggerCursorCaptureSafetyFallback(
+                        reason: !delayedAxTrusted ? "ax_untrusted" : "event_tap_unavailable",
+                        fromEventTap: false
+                    )
                     return
                 }
                 if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
@@ -1763,7 +1920,9 @@ final class SoftKvmController: ObservableObject {
             }
             lastParkingPoint = hiddenParkingPoint
 
-            reassertCrossedCursorCapture(warpTo: topoWarpTarget)
+            guard reassertCrossedCursorCapture(warpTo: topoWarpTarget) else {
+                return
+            }
             AppLogger.shared.info(
                 "Soft KVM 显示拓扑变更(\(trigger))，已重申跨屏光标捕获 (session=#\(sessionId), parking=(\(Int(hiddenParkingPoint.x.rounded())),\(Int(hiddenParkingPoint.y.rounded()))))",
                 category: .peer
@@ -1834,6 +1993,17 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func handleSessionUnlockedOrWoke(trigger: String) {
+        isScreenLockedOrSessionInactive = false
+        syncSecureEventInputBoundary(forceNotify: true)
+        restoreLocalCursorSafely(warpTo: nil)
+        clearLocalHeldInputState()
+        let nowMs = currentStateMachineNowMs()
+        recentUnlockLocalFocusUntilMs = nowMs + SoftKvmSessionUnlockGate.defaultRecentUnlockLocalFocusWindowMs
+        reconcileEventTap()
+        evaluateAutoPoolIfNeeded(trigger: trigger)
+    }
+
     private func evaluateAutoPoolIfNeeded(trigger: String) {
         guard !isCalibrationSessionActive,
               !isRecordingCustomTrigger,
@@ -1842,6 +2012,15 @@ final class SoftKvmController: ObservableObject {
               AXIsProcessTrusted(),
               stateMachine.state == .locked,
               !stateMachine.emergencyReclaimPausedAutoPool else {
+            return
+        }
+        let isSecureInput = IsSecureEventInputEnabled()
+        lastSecureEventInputEnabled = isSecureInput
+        if SoftKvmSessionUnlockGate.shouldBlockAutoPool(
+            isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
+            isSecureEventInputEnabled: isSecureInput,
+            isStateLocked: stateMachine.state == .locked
+        ) {
             return
         }
         let nowMs = currentStateMachineNowMs()
@@ -1859,16 +2038,29 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func startPermissionRefreshTimer() {
-        permissionPollTimer?.invalidate()
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        reconcilePermissionRefreshTimer()
+    }
+
+    private func reconcilePermissionRefreshTimer() {
+        // 一旦辅助功能已授权，立即停掉 3s 轮询定时器（0 Hz 后台唤醒）；
+        // 后续由 NSApplication.didBecomeActiveNotification 与 CGEvent.tapCreate 失败按需复核。
+        if isAccessibilityTrusted {
+            permissionPollTimer?.invalidate()
+            permissionPollTimer = nil
+            return
+        }
+        guard permissionPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let trusted = AXIsProcessTrusted()
                 let newlyTrusted = trusted && !self.isAccessibilityTrusted
                 if trusted != self.isAccessibilityTrusted {
                     self.isAccessibilityTrusted = trusted
+                    self.reconcilePermissionRefreshTimer()
                     self.reconcileEventTap()
                 } else if trusted && self.desiredTapMode != self.currentTapMode {
+                    self.reconcilePermissionRefreshTimer()
                     self.reconcileEventTap()
                 }
                 if trusted {
@@ -1876,6 +2068,9 @@ final class SoftKvmController: ObservableObject {
                 }
             }
         }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        permissionPollTimer = timer
     }
 
     // MARK: - 全对称 CGEventTap 启停（Locked 态仅键盘热键 0 鼠标开销；合体态双端全量 .cghidEventTap）
@@ -1896,10 +2091,20 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func reconcileEventTap() {
-        isAccessibilityTrusted = AXIsProcessTrusted()
+        let axTrusted = AXIsProcessTrusted()
+        if axTrusted != isAccessibilityTrusted {
+            isAccessibilityTrusted = axTrusted
+        }
         let targetMode = desiredTapMode
         if targetMode == .none {
             stopEventTap(clearKeyState: true)
+            reconcilePermissionRefreshTimer()
+            if !isInCursorSafetyFallback && (stateMachine.state.isPooledRemoteFocus || isMouseDissociated) {
+                triggerCursorCaptureSafetyFallback(
+                    reason: axTrusted ? "event_tap_unavailable" : "ax_untrusted",
+                    fromEventTap: false
+                )
+            }
             return
         }
         if eventTap != nil && currentTapMode == targetMode {
@@ -1910,6 +2115,12 @@ final class SoftKvmController: ObservableObject {
             stopEventTap(clearKeyState: !preserveKeysAcrossModeSwitch)
         }
         startEventTap(mode: targetMode)
+        if eventTap == nil && !isInCursorSafetyFallback && (stateMachine.state.isPooledRemoteFocus || isMouseDissociated) {
+            triggerCursorCaptureSafetyFallback(
+                reason: AXIsProcessTrusted() ? "event_tap_unavailable" : "ax_untrusted",
+                fromEventTap: false
+            )
+        }
     }
 
     private func startEventTap(mode: TapMode) {
@@ -1983,7 +2194,12 @@ final class SoftKvmController: ObservableObject {
         guard let tap = createdTap else {
             isTapActive = false
             currentTapMode = .none
-            AppLogger.shared.warning("Soft KVM CGEventTap 创建失败（mode=\(modeLabel)，返回 nil）", category: .peer)
+            let trustedNow = AXIsProcessTrusted()
+            if trustedNow != isAccessibilityTrusted {
+                isAccessibilityTrusted = trustedNow
+            }
+            reconcilePermissionRefreshTimer()
+            AppLogger.shared.warning("Soft KVM CGEventTap 创建失败（mode=\(modeLabel)，返回 nil，axTrusted=\(trustedNow)）", category: .peer)
             return
         }
 
@@ -2019,6 +2235,7 @@ final class SoftKvmController: ObservableObject {
             localHeldMouseButtons.removeAll()
             keysPassedToLocalOs.removeAll()
             suppressedToggleKeyCodes.removeAll()
+            passedThroughBrightnessKeyCodes.removeAll()
             forwardedRemoteKeyCodes.removeAll()
             nativePassthroughDownSet.removeAll()
             physicalLeftHeldInRemoteSession = false
@@ -2057,6 +2274,20 @@ final class SoftKvmController: ObservableObject {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
+            let axTrusted = AXIsProcessTrusted()
+            if axTrusted != isAccessibilityTrusted {
+                isAccessibilityTrusted = axTrusted
+            }
+            let tapEnabled = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+            if (!axTrusted || !tapEnabled) && (stateMachine.state.isPooledRemoteFocus || isMouseDissociated) {
+                let fallbackReason = !axTrusted ? "ax_untrusted" : "event_tap_disabled_\(reason)"
+                AppLogger.shared.warning(
+                    "Soft KVM CGEventTap 恢复失败（reason=\(reason), axTrusted=\(axTrusted), tapEnabled=\(tapEnabled)），立即执行光标捕获安全回退",
+                    category: .peer
+                )
+                triggerCursorCaptureSafetyFallback(reason: fallbackReason, fromEventTap: true)
+                return Unmanaged.passUnretained(event)
+            }
             reconcileModifiersAfterTapRecovery()
             AppLogger.shared.warning("Soft KVM CGEventTap 被系统暂停（\(reason)），已自动恢复", category: .peer)
             return Unmanaged.passUnretained(event)
@@ -2065,6 +2296,17 @@ final class SoftKvmController: ObservableObject {
         // CRITICAL: 无条件放行由本应用注入的事件（magic tag 0x4D494453 "MIDS"），杜绝自反馈循环
         if event.getIntegerValueField(.eventSourceUserData) == SoftKvmWireConstants.selfInjectedMagicTag {
             return Unmanaged.passUnretained(event)
+        }
+
+        // 记录真实本地物理键鼠输入时间戳，供 `.locked` 态下防对端 `auto_pool` 无故抢焦点使用
+        switch type {
+        case .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+             .scrollWheel, .keyDown, .keyUp, .flagsChanged:
+            stateMachine.recordLocalPhysicalInput(nowMs: currentStateMachineNowMs())
+        default:
+            break
         }
 
         // 最高优先级前置拦截：实屏校准态（及刚退出校准等待配对 keyUp 期间）单按 ESC 100% 截停，零泄漏给本机或对端
@@ -2104,6 +2346,29 @@ final class SoftKvmController: ObservableObject {
 
         guard effectiveEnabled, !isRecordingCustomTrigger else {
             return Unmanaged.passUnretained(event)
+        }
+
+        // 跨机焦点态下：若亮度键接管已启用，将裸/Shift F14/F15 放行给下层 CGSessionEventTap (VolumeKeyInterceptor)，
+        // 避免 .cghidEventTap 将其当普通 0x32 HID 键发往对端而绕过 0x16 DisplayBrightnessStep。
+        if !isCalibrationSessionActive && (type == .keyDown || type == .keyUp) {
+            let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            if rawKeyCode == BrightnessKeyMapper.keyCodeF14 || rawKeyCode == BrightnessKeyMapper.keyCodeF15 {
+                let keyCode16 = UInt16(truncatingIfNeeded: rawKeyCode)
+                if type == .keyUp {
+                    if passedThroughBrightnessKeyCodes.remove(keyCode16) != nil {
+                        localModifierFlags = event.flags
+                        localHeldKeyCodes.remove(keyCode16)
+                        return Unmanaged.passUnretained(event)
+                    }
+                } else if stateMachine.state.isPooledRemoteFocus && shouldPassThroughCrossedBrightnessFunctionKeys() {
+                    let mods = BrightnessKeyMapper.extractModifiers(from: event.flags)
+                    if !mods.contains(.option) && !mods.contains(.command) && !mods.contains(.control) {
+                        passedThroughBrightnessKeyCodes.insert(keyCode16)
+                        localModifierFlags = event.flags
+                        return Unmanaged.passUnretained(event)
+                    }
+                }
+            }
         }
 
         // Phase 3 RustSynergyBridge: 转发真实物理 HID 事件至 Rust 对称引擎（置于校准 ESC 拦截与录制门禁之后，杜绝误触发 3×Esc）。
@@ -2571,14 +2836,16 @@ final class SoftKvmController: ObservableObject {
             let location = event.location
             lastObservedCrossedCursorLocation = location
             let nowUptime = ProcessInfo.processInfo.systemUptime
+            let isDeferredDragActive = deferredDragSM.hasActiveSession
             if case .crossedToPeer(let expectedSessionId) = stateMachine.state,
                KvmCursorDriftGuard.shouldExecuteDriftReassert(
-                   hasActiveDeferredDrag: deferredDragSM.hasActiveSession,
+                   hasActiveDeferredDrag: isDeferredDragActive,
                    nonDragReassertCount: nonDragDriftReassertCount
                ),
                cursorDriftGuard.shouldReassert(
                    eventLocation: location,
-                   nowUptime: nowUptime
+                   nowUptime: nowUptime,
+                   hasActiveDeferredDrag: isDeferredDragActive
                ) {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
@@ -2602,7 +2869,9 @@ final class SoftKvmController: ObservableObject {
                         lastParkingPoint: self.lastParkingPoint,
                         hasActiveDeferredDrag: isDeferredDrag
                     )
-                    self.reassertCrossedCursorCapture(warpTo: warpTarget)
+                    guard self.reassertCrossedCursorCapture(warpTo: warpTarget) else {
+                        return
+                    }
                     let logNow = ProcessInfo.processInfo.systemUptime
                     if (logNow - self.lastCursorDriftLogUptime) >= 1.0 {
                         self.lastCursorDriftLogUptime = logNow
@@ -2638,6 +2907,21 @@ final class SoftKvmController: ObservableObject {
             }
             if postWarpDeltaFilter.shouldDrop(dx: dx, dy: dy, eventTimestampNs: eventNs) {
                 droppedPostWarpFrameCount += 1
+                if loggedPostEnterSpikeDropCountInSession < 2 {
+                    loggedPostEnterSpikeDropCountInSession += 1
+                    let dropIdx = loggedPostEnterSpikeDropCountInSession
+                    let priorDissoc = hadPriorPeerLeaseDissociationInSession
+                    let dtMs: Double = (enterWarpTimestampNs > 0 && eventNs >= enterWarpTimestampNs)
+                        ? Double(eventNs - enterWarpTimestampNs) / 1_000_000.0
+                        : 0.0
+                    let sid = stateMachine.activeSessionId ?? 0
+                    DispatchQueue.main.async {
+                        AppLogger.shared.info(
+                            "Soft KVM 熔断丢弃跨入伪跳变帧 (session=#\(sid), dropIdx=\(dropIdx), dt=+\(String(format: "%.1f", dtMs))ms, d=(\(dx),\(dy)), priorPeerDissoc=\(priorDissoc))",
+                            category: .peer
+                        )
+                    }
+                }
                 return nil
             }
             if dx != 0 || dy != 0 {
@@ -3067,7 +3351,7 @@ final class SoftKvmController: ObservableObject {
             ) {
                 cg.setIntegerValueField(.mouseEventButtonNumber, value: btn.cgButtonNumber)
                 cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
         }
     }
@@ -3077,6 +3361,12 @@ final class SoftKvmController: ObservableObject {
     private func dissociateLocalMouseForPeerLeaseIfNeeded() {
         guard stateMachine.state.isPooledLocalFocus else { return }
         guard !isLocalCursorDissociatedForPeerLease else { return }
+        guard SoftKvmCursorCaptureGate.canCaptureCursor(
+            axTrusted: AXIsProcessTrusted(),
+            hasActiveEventTap: eventTap != nil
+        ) else {
+            return
+        }
         let livePos = CGEvent(source: nil)?.location ?? (lastLocalCursorPoint != .zero ? lastLocalCursorPoint : injectedCursorPos)
         injectedCursorPos = clampToActiveLocalDisplays(livePos)
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
@@ -3096,6 +3386,7 @@ final class SoftKvmController: ObservableObject {
         CGWarpMouseCursorPosition(handoffPos)
         let warpNs = DispatchTime.now().uptimeNanoseconds
         postWarpDeltaFilter.arm(from: origin, to: handoffPos, warpTimestampNs: warpNs)
+        postWarpDeltaFilter.disarmPostEnterSpikeGuard()
         returnWarpTimestampNs = warpNs
         CGAssociateMouseAndMouseCursorPosition(1)
         isMouseDissociated = false
@@ -3381,7 +3672,7 @@ final class SoftKvmController: ObservableObject {
                     forKeyCode: keyCode
                 )
                 cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
             return
         }
@@ -3405,7 +3696,7 @@ final class SoftKvmController: ObservableObject {
                 cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
             }
             cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            cg.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(cg)
         }
     }
 
@@ -3485,6 +3776,26 @@ final class SoftKvmController: ObservableObject {
         }
 
         let nowMs = currentStateMachineNowMs()
+        if SoftKvmCalibrationPolicy.shouldSuppressIncomingPoolSyncDuringAbortCooldown(
+            crossingActive: true,
+            nowMs: nowMs,
+            cooldownUntilMs: calibrationAbortCooldownUntilMs
+        ) {
+            AppLogger.shared.info(
+                "Soft KVM 校准异常退出冷却期内拒收并发滞后远端跨入 (#\(payload.sessionId))，回发 emergency_reclaim 收敛",
+                category: .peer
+            )
+            enqueueOutboundControlJSON(
+                msgType: .kvmControlSync,
+                value: KvmControlSyncPayload(
+                    sessionId: payload.sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: "",
+                    reason: "calibration_end"
+                )
+            )
+            return
+        }
         let wasRemoteFocus = stateMachine.state.isPooledRemoteFocus
         let leavingSessionId = stateMachine.activeSessionId ?? 0
 
@@ -3607,7 +3918,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
             AppLogger.shared.info(
                 "Path A 收到 0x30 CrossEnter，已无缝恢复挂起的反向拖拽会话 (session=#\(payload.sessionId))",
@@ -3950,28 +4261,125 @@ final class SoftKvmController: ObservableObject {
         if payload.action == KvmControlSyncPayload.actionPollingRateSync {
             return
         }
-        // 本机关闭了跨屏键鼠时，收到对端开启同步立即回发 crossing_mode_reject(peer_disabled)
+        // Fix 1：入站 crossing_mode_sync(active=true) 开关与辅助功能权限门控
+        // 严禁在 !AXIsProcessTrusted() 时调用 stateMachine.handleIncomingControlSync 进入 .pooledRemoteFocus；
+        // 线上传输 reason 必须为 "peer_disabled"（兼容 Windows 端防重试风暴门控），本地日志记录 ax_untrusted。
         if payload.action == KvmControlSyncPayload.actionCrossingModeSync,
-           !effectiveEnabled,
            payload.crossingActive == true {
-            enqueueOutboundControlJSON(
-                msgType: .kvmControlSync,
-                value: KvmControlSyncPayload(
-                    sessionId: payload.sessionId,
-                    action: KvmControlSyncPayload.actionCrossingModeReject,
-                    targetDisplayKey: "",
-                    crossingActive: false,
-                    cursorLockedOnPeer: false,
-                    reason: SoftKvmToggleRejectReason.peerDisabled.rawValue,
-                    epochMs: payload.epochMs,
-                    kvmSymVer: 2,
-                    writerHostId: localHostId
+            let axTrusted = AXIsProcessTrusted()
+            if axTrusted != isAccessibilityTrusted {
+                isAccessibilityTrusted = axTrusted
+            }
+            if case .reject(let wireReason, let diagnosticReason) = SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                effectiveEnabled: effectiveEnabled,
+                axTrusted: axTrusted
+            ) {
+                if !axTrusted {
+                    reconcilePermissionRefreshTimer()
+                    if stateMachine.state.isPooled || isMouseDissociated {
+                        triggerCursorCaptureSafetyFallback(reason: "ax_untrusted", fromEventTap: false)
+                    }
+                    AppLogger.shared.warning(
+                        "Soft KVM 拒收对端 crossing_mode_sync(active=true): diagnosticReason=\(diagnosticReason), wireReason=\(wireReason)，保持 .locked 并等待辅助功能权限",
+                        category: .peer
+                    )
+                }
+                enqueueOutboundControlJSON(
+                    msgType: .kvmControlSync,
+                    value: KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: KvmControlSyncPayload.actionCrossingModeReject,
+                        targetDisplayKey: "",
+                        crossingActive: false,
+                        cursorLockedOnPeer: false,
+                        reason: wireReason,
+                        epochMs: payload.epochMs,
+                        kvmSymVer: 2,
+                        writerHostId: localHostId
+                    )
                 )
-            )
-            return
+                return
+            }
+
+            // Fix 3：abort_safety（preserveKvm=false）异常退出冷却期内，抑制并发滞后的对端入池 sync 包防 3ms 瞬时重入
+            let nowMs = currentStateMachineNowMs()
+            if SoftKvmCalibrationPolicy.shouldSuppressIncomingPoolSyncDuringAbortCooldown(
+                crossingActive: true,
+                nowMs: nowMs,
+                cooldownUntilMs: calibrationAbortCooldownUntilMs
+            ) {
+                AppLogger.shared.info(
+                    "Soft KVM 实屏校准异常退出冷却期内抑制并发滞后 crossing_mode_sync(active=true) (remainingMs=\(calibrationAbortCooldownUntilMs - nowMs))，回发 emergency_reclaim 收敛对端",
+                    category: .peer
+                )
+                enqueueOutboundControlJSON(
+                    msgType: .kvmControlSync,
+                    value: KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: KvmControlSyncPayload.actionEmergencyReclaim,
+                        targetDisplayKey: "",
+                        reason: "calibration_end"
+                    )
+                )
+                return
+            }
+
+            // Fix 3 (P1)：锁屏 / 会话非活跃 / SecureEventInput / 刚解锁 2000ms 本地焦点保护窗拦截，
+            // 防止解锁瞬间被对端 unsolicited auto_pool 强行带入 .pooledRemoteFocus 并在 entry=nil 处吞没本地光标
+            let isSecureInput = IsSecureEventInputEnabled()
+            lastSecureEventInputEnabled = isSecureInput
+            if case .reject(let wireReason, let diagnosticReason) = SoftKvmSessionUnlockGate.evaluateIncomingCrossingModeSync(
+                crossingActive: true,
+                isStateLocked: stateMachine.state == .locked,
+                isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
+                isSecureEventInputEnabled: isSecureInput,
+                nowMs: nowMs,
+                recentUnlockLocalFocusUntilMs: recentUnlockLocalFocusUntilMs,
+                localHostId: localHostId,
+                activeFocusHostId: payload.activeFocusHostId,
+                reason: payload.reason
+            ) {
+                AppLogger.shared.info(
+                    "Soft KVM 拦截入站 crossing_mode_sync(active=true): diagnosticReason=\(diagnosticReason), wireReason=\(wireReason)",
+                    category: .peer
+                )
+                enqueueOutboundControlJSON(
+                    msgType: .kvmControlSync,
+                    value: KvmControlSyncPayload(
+                        sessionId: payload.sessionId,
+                        action: KvmControlSyncPayload.actionCrossingModeReject,
+                        targetDisplayKey: "",
+                        crossingActive: false,
+                        cursorLockedOnPeer: false,
+                        reason: wireReason,
+                        epochMs: payload.epochMs,
+                        kvmSymVer: 2,
+                        writerHostId: localHostId
+                    )
+                )
+                if wireReason == "recent_unlock_local_focus" {
+                    evaluateAutoPoolIfNeeded(trigger: "screen_unlocked_reclaim")
+                }
+                return
+            }
+
+            // `.locked` 态下 eventTap 仅监听热键（不监听鼠标），收到对端 `auto_pool` 时补充一次零轮询开销的硬件空闲时间探查
+            if stateMachine.state == .locked,
+               (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto_pool" {
+                let anyInputType = CGEventType(rawValue: ~0) ?? .mouseMoved
+                let idleSec = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInputType)
+                if idleSec >= 0 && idleSec.isFinite && idleSec * 1000.0 <= Double(SoftKvmWireConstants.autoPoolLocalFocusGuardMs) {
+                    let idleMs = Int64((idleSec * 1000.0).rounded())
+                    let candidateMs = max(1, nowMs - idleMs)
+                    if candidateMs > lastSyntheticHidPostNowMs + 50 {
+                        stateMachine.recordLocalPhysicalInput(nowMs: candidateMs)
+                    }
+                }
+            }
         }
         let prevArmedOnRemote = stateMachine.isCrossingArmedOnRemote
-        let ctx = buildContext()
+        let ctx = buildContext(refreshSecureEventInput: payload.action == KvmControlSyncPayload.actionCrossingModeSync)
         var preferredReturnPoint: CGPoint?
         var hadActiveDrag = false
         if payload.action == KvmControlSyncPayload.actionEmergencyReclaim {
@@ -3999,6 +4407,9 @@ final class SoftKvmController: ObservableObject {
             localCursor: currentCursorCGPoint(),
             hasActiveDrag: hadActiveDrag
         )
+        if stateMachine.lastCrossingSyncEpochMs > lastOutboundCrossingEpochMs {
+            lastOutboundCrossingEpochMs = stateMachine.lastCrossingSyncEpochMs
+        }
         applyEffects(effects)
 
         // 若 crossing_mode_sync 携带了租约持有者，顺带对账镜像
@@ -4088,7 +4499,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
 
             if isCalibrationSessionActive {
@@ -4282,7 +4693,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
 
         case .mouseWheel:
@@ -4307,7 +4718,7 @@ final class SoftKvmController: ObservableObject {
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
 
         case .keyEvent:
@@ -4336,7 +4747,7 @@ final class SoftKvmController: ObservableObject {
                     forKeyCode: keyCode
                 )
                 cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.post(tap: .cghidEventTap)
+                postSyntheticHidEvent(cg)
             }
         }
         if clearAllTrackers {
@@ -4363,7 +4774,7 @@ final class SoftKvmController: ObservableObject {
                 ) {
                     cg.setIntegerValueField(.mouseEventButtonNumber, value: button.cgButtonNumber)
                     cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                    cg.post(tap: .cghidEventTap)
+                    postSyntheticHidEvent(cg)
                 }
             }
         }
@@ -4387,6 +4798,10 @@ final class SoftKvmController: ObservableObject {
         let stateChanged = (oldState != newState)
         let enteredCrossed = !oldState.isCrossedToPeer && newState.isCrossedToPeer
         let exitedCrossed = oldState.isCrossedToPeer && !newState.isCrossedToPeer
+
+        if enteredCrossed || exitedCrossed || newState != oldState {
+            reconcileStaleHeldKeyCodes()
+        }
 
         if enteredCrossed || exitedCrossed {
             recentlyAppearedLocalDisplayKeyInCrossed = nil
@@ -4523,6 +4938,18 @@ final class SoftKvmController: ObservableObject {
             }
         }
 
+        let containsCaptureLocalInput = effects.contains {
+            if case .captureLocalInput = $0 { return true }
+            return false
+        }
+        if containsCaptureLocalInput && !fromEventTap {
+            // Fix 1：必须在执行 captureLocalCursor 之前同步拉起 .pooledFull CGEventTap，严禁无 tap 先藏死光标
+            reconcileEventTap()
+            if !stateMachine.state.isPooledRemoteFocus {
+                return
+            }
+        }
+
         for effect in effects {
             switch effect {
             case .updateOverlay(let mode):
@@ -4561,10 +4988,13 @@ final class SoftKvmController: ObservableObject {
 
             case .captureLocalInput(let anchorCenter):
                 capturedAnchorCenter = anchorCenter
-                captureLocalCursor(
+                guard captureLocalCursor(
                     anchorCenter: anchorCenter,
-                    useMenuBarSafeParking: (promotedDragCandidate != nil || suspendedReverseSourceDragSM.isSuspended)
-                )
+                    useMenuBarSafeParking: (promotedDragCandidate != nil || suspendedReverseSourceDragSM.isSuspended),
+                    fromEventTap: fromEventTap
+                ) else {
+                    return
+                }
 
             case .releaseLocalInput(let warpTo):
                 let preserveDrag = preserveLocalDragOnNextRestore
@@ -4605,6 +5035,7 @@ final class SoftKvmController: ObservableObject {
                     let baseEpoch = payload.epochMs ?? currentStateMachineNowMs()
                     let monotonicWall = max(baseEpoch, lastOutboundCrossingEpochMs + 1)
                     lastOutboundCrossingEpochMs = monotonicWall
+                    stateMachine.advancePoolEpochWatermark(monotonicWall)
                     let activeLease = motionLease.activeHolder(atMonoUs: PeerClockSync.monotonicNowUs())
                     wirePayload = KvmControlSyncPayload(
                         sessionId: payload.sessionId,
@@ -4750,7 +5181,7 @@ final class SoftKvmController: ObservableObject {
             currentState = newState
             AppLogger.shared.info("Soft KVM 状态切换: \(oldState.logLabel) -> \(newState.logLabel)", category: .peer)
         }
-        let targetPooledHighRate = newState.isPooled
+        let targetPooledHighRate = newState.isCrossedToPeer || newState.isControlledByPeer
         if targetPooledHighRate != lastBroadcastedPooledHighRate {
             lastBroadcastedPooledHighRate = targetPooledHighRate
             peerLink.setClockSyncHighRate(targetPooledHighRate)
@@ -4768,7 +5199,32 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    private func captureLocalCursor(anchorCenter: CGPoint, useMenuBarSafeParking: Bool = false) {
+    @discardableResult
+    private func captureLocalCursor(
+        anchorCenter: CGPoint,
+        useMenuBarSafeParking: Bool = false,
+        fromEventTap: Bool = false
+    ) -> Bool {
+        // Fix 1 绝对安全铁闸：严禁在 !AXIsProcessTrusted() 或 eventTap == nil 时解耦/隐藏光标
+        let axTrusted = AXIsProcessTrusted()
+        let hasTap = (eventTap != nil)
+        guard SoftKvmCursorCaptureGate.canCaptureCursor(axTrusted: axTrusted, hasActiveEventTap: hasTap) else {
+            if axTrusted != isAccessibilityTrusted {
+                isAccessibilityTrusted = axTrusted
+            }
+            let reason = !axTrusted ? "ax_untrusted" : "event_tap_unavailable"
+            let warnMsg = "Soft KVM 光标捕获安全铁闸拦截 captureLocalCursor: axTrusted=\(axTrusted), hasEventTap=\(hasTap)，拒绝隐藏光标并立即安全回退"
+            if fromEventTap {
+                DispatchQueue.main.async {
+                    AppLogger.shared.warning(warnMsg, category: .peer)
+                }
+            } else {
+                AppLogger.shared.warning(warnMsg, category: .peer)
+            }
+            triggerCursorCaptureSafetyFallback(reason: reason, fromEventTap: fromEventTap)
+            return false
+        }
+
         cursorReassertWorkItem?.cancel()
         cursorReassertWorkItem = nil
 
@@ -4797,12 +5253,15 @@ final class SoftKvmController: ObservableObject {
         postWarpDeltaFilter.reset()
         nonDragDriftReassertCount = 0
         droppedPostWarpFrameCount = 0
+        loggedPostEnterSpikeDropCountInSession = 0
         cursorDriftGuard.markCaptured(atUptime: ProcessInfo.processInfo.systemUptime)
         lastCursorDriftLogUptime = 0
+        lastPooledAxCheckUptime = ProcessInfo.processInfo.systemUptime
 
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
+        hadPriorPeerLeaseDissociationInSession = isLocalCursorDissociatedForPeerLease || isMouseDissociated
         lastAssociateErrorRaw = CGAssociateMouseAndMouseCursorPosition(0).rawValue
         isMouseDissociated = true
         isLocalCursorDissociatedForPeerLease = false
@@ -4811,11 +5270,14 @@ final class SoftKvmController: ObservableObject {
         } else {
             enterWarpTimestampNs = DispatchTime.now().uptimeNanoseconds
         }
+        // Fix 3：无论是否菜单栏安全停泊，统一武装跨入首帧巨幅伪跳变熔断护栏（600ms 内单轴 > 250 静默吞掉）
+        postWarpDeltaFilter.armPostEnterSpikeGuard(enterTimestampNs: enterWarpTimestampNs)
         if cursorHideBalanceCount == 0 {
             if CGDisplayHideCursor(CGMainDisplayID()) == .success {
                 cursorHideBalanceCount = 1
             }
         }
+        return true
     }
 
     private func warpCrossedCursorSafely(to target: CGPoint, from preWarpPoint: CGPoint?) {
@@ -4828,7 +5290,26 @@ final class SoftKvmController: ObservableObject {
         lastObservedCrossedCursorLocation = target
     }
 
-    private func reassertCrossedCursorCapture(warpTo: CGPoint?) {
+    @discardableResult
+    private func reassertCrossedCursorCapture(warpTo: CGPoint?) -> Bool {
+        // Fix 1 绝对安全铁闸：严禁在 !AXIsProcessTrusted() 或 eventTap == nil 时重申解耦/隐藏光标
+        let axTrusted = AXIsProcessTrusted()
+        let hasTap = (eventTap != nil)
+        guard SoftKvmCursorCaptureGate.canCaptureCursor(axTrusted: axTrusted, hasActiveEventTap: hasTap) else {
+            if axTrusted != isAccessibilityTrusted {
+                isAccessibilityTrusted = axTrusted
+            }
+            AppLogger.shared.warning(
+                "Soft KVM 光标捕获安全铁闸拦截 reassertCrossedCursorCapture: axTrusted=\(axTrusted), hasEventTap=\(hasTap)，拒绝隐藏光标并立即安全回退",
+                category: .peer
+            )
+            triggerCursorCaptureSafetyFallback(
+                reason: !axTrusted ? "ax_untrusted" : "event_tap_unavailable",
+                fromEventTap: false
+            )
+            return false
+        }
+
         combinedSessionEventSource?.localEventsSuppressionInterval = 0
         hidSystemEventSource?.localEventsSuppressionInterval = 0
         MacBackgroundCursorBridge.enableBackgroundCursorControl()
@@ -4847,6 +5328,27 @@ final class SoftKvmController: ObservableObject {
         if CGDisplayHideCursor(CGMainDisplayID()) == .success {
             cursorHideBalanceCount = min(cursorHideBalanceCount + 1, 16)
         }
+        return true
+    }
+
+    /// 光标捕获安全铁闸触发后的统一防递归回退恢复入口：立即解除鼠标解耦/隐藏并将状态机收敛至 `.locked`。
+    private func triggerCursorCaptureSafetyFallback(reason: String, fromEventTap: Bool) {
+        restoreLocalCursorSafely(warpTo: nil)
+        guard !isInCursorSafetyFallback else { return }
+        let performReset: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.isInCursorSafetyFallback else { return }
+            self.isInCursorSafetyFallback = true
+            defer { self.isInCursorSafetyFallback = false }
+            self.reconcilePermissionRefreshTimer()
+            self.emergencyReleaseAndReset(reason: reason)
+        }
+        if fromEventTap {
+            DispatchQueue.main.async {
+                performReset()
+            }
+        } else {
+            performReset()
+        }
     }
 
     /// CRITICAL CURSOR SAFETY：无论任何原因离开跨屏态，无条件恢复鼠标与光标位置绑定并解除隐藏。
@@ -4857,6 +5359,8 @@ final class SoftKvmController: ObservableObject {
         postWarpDeltaFilter.reset()
         lastObservedCrossedCursorLocation = nil
         nonDragDriftReassertCount = 0
+        hadPriorPeerLeaseDissociationInSession = false
+        loggedPostEnterSpikeDropCountInSession = 0
 
         mouseCoalescer.reset()
         wheelCoalescer.reset()
@@ -4864,6 +5368,7 @@ final class SoftKvmController: ObservableObject {
         disarmCoalesceTimer()
         suppressedToggleKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
+        reconcileStaleHeldKeyCodes()
         if !preservingActiveLocalDrag {
             localDragStartPoint = nil
             localDragThresholdMet = false
@@ -4894,11 +5399,46 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func clearLocalHeldInputState() {
+        localHeldKeyCodes.removeAll()
+        localModifierFlags = []
+        keysPassedToLocalOs.removeAll()
+        localHeldMouseButtons.removeAll()
+        suppressedToggleKeyCodes.removeAll()
+        forwardedRemoteKeyCodes.removeAll()
+    }
+
+    /// 以 `.combinedSessionState` 实时硬件按键状态清理已抬起但漏掉 keyUp 的陈旧按住键码，消除 `heldKeys=1` 泄漏。
+    private func reconcileStaleHeldKeyCodes() {
+        guard !localHeldKeyCodes.isEmpty || !keysPassedToLocalOs.isEmpty else { return }
+        if !localHeldKeyCodes.isEmpty {
+            let staleHeld = localHeldKeyCodes.filter { code in
+                !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            }
+            for code in staleHeld {
+                localHeldKeyCodes.remove(code)
+                keysPassedToLocalOs.remove(code)
+                forwardedRemoteKeyCodes.remove(code)
+            }
+        }
+        if !keysPassedToLocalOs.isEmpty {
+            let stalePassed = keysPassedToLocalOs.filter { code in
+                !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            }
+            for code in stalePassed {
+                keysPassedToLocalOs.remove(code)
+            }
+        }
+    }
+
     private func emergencyReleaseAndReset(reason: String) {
+        transportKeepaliveTracker.reset()
+        heartbeatStallGuard.reset()
         pendingSwitchFocusHandoff = nil
         abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
         abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
         abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: reason == "app_terminate")
+        clearLocalHeldInputState()
         keyMergeQueue.reset()
         disarmKeyMergeTimer()
         if perSourceKeys.hasAnyHeldKeys {
@@ -5123,12 +5663,12 @@ final class SoftKvmController: ObservableObject {
         if let escDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: true) {
             escDown.flags = []
             escDown.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            escDown.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(escDown)
         }
         if let escUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Escape), keyDown: false) {
             escUp.flags = []
             escUp.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            escUp.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(escUp)
         }
     }
 
@@ -5143,7 +5683,7 @@ final class SoftKvmController: ObservableObject {
             upEvent.flags = []
             upEvent.setIntegerValueField(.mouseEventButtonNumber, value: 0)
             upEvent.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-            upEvent.post(tap: .cghidEventTap)
+            postSyntheticHidEvent(upEvent)
         }
     }
 
@@ -5167,16 +5707,28 @@ final class SoftKvmController: ObservableObject {
 
     private func reconcileActiveSessionTimers() {
         let needsCoalesce = stateMachine.state.isCrossedToPeer
-        let needsHeartbeat = (stateMachine.state != .locked)
+        let needsFastHeartbeat = stateMachine.state.isCrossedToPeer
+            || stateMachine.state.isControlledByPeer
+            || stateMachine.remoteSessionWatchdogArmed
             || suspendedReverseSourceDragSM.isSuspended
             || reverseInboundDragSM.hasPendingSession
+        let desiredHeartbeatIntervalMs: Int
+        if needsFastHeartbeat {
+            desiredHeartbeatIntervalMs = 50
+        } else if stateMachine.state != .locked {
+            // 空闲 .armedLocal 态（未跨屏、无远端控制/看门狗、无拖拽）：断连与拓扑变更均为事件驱动，
+            // 降频为可合并的 2s 轻巡检并释放 .latencyCritical，避免静置期产生 20Hz 严格定时器中断唤醒。
+            desiredHeartbeatIntervalMs = 2_000
+        } else {
+            desiredHeartbeatIntervalMs = 0
+        }
 
-        if needsHeartbeat && sessionActivityToken == nil {
+        if needsFastHeartbeat && sessionActivityToken == nil {
             sessionActivityToken = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .latencyCritical],
                 reason: "MiDisplay Soft KVM Active Session"
             )
-        } else if !needsHeartbeat, let token = sessionActivityToken {
+        } else if !needsFastHeartbeat, let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil
         }
@@ -5202,19 +5754,29 @@ final class SoftKvmController: ObservableObject {
             backgroundKeepaliveTimer = nil
         }
 
-        if needsHeartbeat && heartbeatTimer == nil {
-            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(5))
-            timer.setEventHandler { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleSessionHeartbeatTick()
-                }
-            }
-            timer.resume()
-            heartbeatTimer = timer
-        } else if !needsHeartbeat, let timer = heartbeatTimer {
-            timer.cancel()
+        if desiredHeartbeatIntervalMs != heartbeatTimerIntervalMs {
+            heartbeatTimer?.cancel()
             heartbeatTimer = nil
+            heartbeatTimerIntervalMs = desiredHeartbeatIntervalMs
+            let isFastTimer = desiredHeartbeatIntervalMs > 0 && desiredHeartbeatIntervalMs <= 50
+            heartbeatStallGuard.reset(nowMonoMs: isFastTimer ? currentUptimeMs() : 0)
+            if desiredHeartbeatIntervalMs > 0 {
+                let flags: DispatchSource.TimerFlags = desiredHeartbeatIntervalMs <= 50 ? .strict : []
+                let leewayMs = desiredHeartbeatIntervalMs <= 50 ? 5 : 500
+                let timer = DispatchSource.makeTimerSource(flags: flags, queue: .main)
+                timer.schedule(
+                    deadline: .now() + .milliseconds(desiredHeartbeatIntervalMs),
+                    repeating: .milliseconds(desiredHeartbeatIntervalMs),
+                    leeway: .milliseconds(leewayMs)
+                )
+                timer.setEventHandler { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.handleSessionHeartbeatTick()
+                    }
+                }
+                timer.resume()
+                heartbeatTimer = timer
+            }
         }
     }
 
@@ -5230,6 +5792,8 @@ final class SoftKvmController: ObservableObject {
         backgroundKeepaliveTimer = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        heartbeatTimerIntervalMs = 0
+        heartbeatStallGuard.reset()
         if let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
             sessionActivityToken = nil
@@ -5331,9 +5895,54 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func handleSessionHeartbeatTick() {
+        let nowMonoMs = currentUptimeMs()
         let nowMs = currentStateMachineNowMs()
+        if stateMachine.state.isPooledRemoteFocus || isMouseDissociated {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let needsAxCheck = (nowUptime - lastPooledAxCheckUptime) >= 0.5
+            let axTrusted = needsAxCheck ? AXIsProcessTrusted() : isAccessibilityTrusted
+            if needsAxCheck {
+                lastPooledAxCheckUptime = nowUptime
+                if axTrusted != isAccessibilityTrusted {
+                    isAccessibilityTrusted = axTrusted
+                }
+            }
+            let hasActiveEventTap = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+            if !SoftKvmCursorCaptureGate.canCaptureCursor(
+                axTrusted: axTrusted,
+                hasActiveEventTap: hasActiveEventTap
+            ) {
+                let reason = !axTrusted ? "ax_untrusted" : "event_tap_unavailable"
+                AppLogger.shared.warning(
+                    "Soft KVM 跨屏/对端租约态检测到权限或事件钩子失效 (axTrusted=\(axTrusted), hasActiveEventTap=\(hasActiveEventTap), dissociated=\(isMouseDissociated))，立即安全回退恢复光标",
+                    category: .peer
+                )
+                triggerCursorCaptureSafetyFallback(reason: reason, fromEventTap: false)
+                return
+            }
+        }
         let prevState = stateMachine.state
-        let effects = stateMachine.tick(nowMs: nowMs, context: buildContext())
+        let isArmedWatchdog = stateMachine.state.isPooledLocalFocus && stateMachine.remoteSessionWatchdogArmed
+        let transportFresh: Bool
+        let stallRecovered: Bool
+        if isArmedWatchdog {
+            let activeSid = stateMachine.activeSessionId ?? 0
+            transportFresh = transportKeepaliveTracker.hasFreshActivity(
+                forSessionId: activeSid,
+                nowMonoMs: nowMonoMs
+            )
+            stallRecovered = heartbeatStallGuard.observeFastWatchdogTick(nowMonoMs: nowMonoMs)
+        } else {
+            heartbeatStallGuard.reset()
+            transportFresh = false
+            stallRecovered = false
+        }
+        let effects = stateMachine.tick(
+            nowMs: nowMs,
+            context: buildContext(),
+            transportFreshForActiveSession: transportFresh,
+            mainThreadStallRecovered: stallRecovered
+        )
         if !effects.isEmpty {
             let newState = stateMachine.state
             if prevState.isPooled && !newState.isPooled {
@@ -5385,6 +5994,7 @@ final class SoftKvmController: ObservableObject {
         guard !isCalibrationSessionActive else { return }
         switch effect {
         case .notifyCrossingModeChanged(let active, let cursorLockedOnPeer, let reason):
+            let normalizedReason = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if active && cursorLockedOnPeer {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
                     title: "共享光标已锁定",
@@ -5392,14 +6002,14 @@ final class SoftKvmController: ObservableObject {
                     active: true,
                     isWarning: false
                 )
-            } else if active && reason == "cursor_unlock" {
+            } else if active && normalizedReason == "cursor_unlock" {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
                     title: "跨屏接缝已解锁",
                     subtitle: "可自由推过屏幕边缘",
                     active: true,
                     isWarning: false
                 )
-            } else if active && reason == "auto_pool" {
+            } else if active && (normalizedReason == "auto_pool" || normalizedReason == "auto_pool_keep_focus") {
                 return
             } else if active {
                 InputSwitchHUD.shared.showKvmCrossingStatus(
@@ -5724,6 +6334,7 @@ final class SoftKvmController: ObservableObject {
         let sessionFlags = CGEventSource.flagsState(.combinedSessionState)
         let cursor = stateMachine.state.isCrossedToPeer ? capturedAnchorCenter : currentCursorCGPoint()
         reconcileModifiers(against: sessionFlags, cursor: cursor, fromEventTap: true)
+        reconcileStaleHeldKeyCodes()
     }
 
     private func reconcileModifiers(against referenceFlags: CGEventFlags, cursor _: CGPoint, fromEventTap _: Bool) {
@@ -6120,7 +6731,7 @@ final class SoftKvmController: ObservableObject {
         return "transport=\(transportPart) ip=\(ipPart) rtt=\(diag.rttSummary) awdl=\(awdlPart)"
     }
 
-    private func buildContext() -> SoftKvmContext {
+    private func buildContext(refreshSecureEventInput: Bool = false) -> SoftKvmContext {
         let localTopo = peerLink.localTopology
         let peerTopo = peerLink.peerTopology
         let localActiveKeys = Set((localTopo?.displays ?? []).filter(\.isActive).map(\.displayKey))
@@ -6133,6 +6744,9 @@ final class SoftKvmController: ObservableObject {
             localTopology: localTopo
         )
         let peerName = peerTopo?.hostName ?? peerLink.pairedPeer?.peerHostName ?? "对端设备"
+        if refreshSecureEventInput {
+            lastSecureEventInputEnabled = IsSecureEventInputEnabled()
+        }
 
         return SoftKvmContext(
             isEnabled: effectiveEnabled,
@@ -6147,6 +6761,8 @@ final class SoftKvmController: ObservableObject {
             portHostAllSharedDisplaysOnLocal: portHostEval.allSharedOnLocal,
             peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount,
             isCalibrationFreeCrossActive: stateMachine.isCalibrationFreeCrossActive || (isCalibrationSessionActive && calibrationIsDriver),
+            isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
+            isSecureEventInputEnabled: lastSecureEventInputEnabled,
             localOs: "macos",
             peerOs: peerTopo?.os ?? peerLink.pairedPeer?.peerOs
         )
@@ -6315,5 +6931,51 @@ private enum MacBackgroundCursorBridge {
         if let suppFn = symbols.setSuppressionInterval {
             _ = suppFn(0.0)
         }
+    }
+}
+
+enum KvmShortcutRules {
+    static func cgEventFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {
+        let relevant = flags.intersection(.deviceIndependentFlagsMask)
+        var out: CGEventFlags = []
+        if relevant.contains(.control) { out.insert(.maskControl) }
+        if relevant.contains(.option) { out.insert(.maskAlternate) }
+        if relevant.contains(.shift) { out.insert(.maskShift) }
+        if relevant.contains(.command) { out.insert(.maskCommand) }
+        return out
+    }
+
+    static func detectConflict(for candidate: SoftKvmToggleHotkeyConfig) -> String? {
+        let mods = CGEventFlags(rawValue: candidate.modifierFlagsRaw)
+        let onlyCmd = (mods == .maskCommand)
+        let reservedCmdKeyCodes: Set<UInt16> = [
+            UInt16(kVK_ANSI_Q),
+            UInt16(kVK_ANSI_W),
+            UInt16(kVK_ANSI_H),
+            UInt16(kVK_ANSI_M),
+            UInt16(kVK_Tab),
+            UInt16(kVK_Space),
+        ]
+        if onlyCmd && reservedCmdKeyCodes.contains(candidate.keyCode) {
+            return "与系统常用快捷键 \(candidate.displayString) 冲突，请更换组合"
+        }
+
+        let carbonMods = carbonModifiers(from: mods)
+        let inputBindings = InputHotkeyStore().allBindings()
+        for (source, binding) in inputBindings {
+            if binding.keyCode == UInt32(candidate.keyCode) && binding.carbonModifiers == carbonMods {
+                return "与切源快捷键（\(source.displayName)）冲突，请更换组合"
+            }
+        }
+        return nil
+    }
+
+    static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
+        var mask: UInt32 = 0
+        if flags.contains(.maskControl) { mask |= HotkeyBinding.controlMask }
+        if flags.contains(.maskAlternate) { mask |= HotkeyBinding.optionMask }
+        if flags.contains(.maskShift) { mask |= HotkeyBinding.shiftMask }
+        if flags.contains(.maskCommand) { mask |= HotkeyBinding.commandMask }
+        return mask
     }
 }

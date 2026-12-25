@@ -17,3 +17,10 @@ for suite in RustCoreSmokeTests RustClipboardFileBridgeTests RustSynergyBridgeTe
         -framework Security -framework CoreFoundation -o "$work/$suite"
     "$work/$suite"
 done
+for test_src in ui-gpui/windows/tests/bridge_protocol_tests.cpp ui-gpui/windows/tests/test_wave*.cpp(N); do
+    [[ -f "$test_src" ]] || continue
+    test_name="${${test_src:t}:r}"
+    clang++ -std=c++20 -Wall -Wextra -Werror -O2 -Iui-gpui/windows -Iwindows \
+        "$test_src" -o "$work/gpui-$test_name"
+    "$work/gpui-$test_name"
+done

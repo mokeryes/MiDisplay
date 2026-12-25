@@ -53,6 +53,54 @@ namespace SoftKvm
     bool AllowFirewallRules(std::wstring* outError = nullptr);
     bool InstallInputServiceAndAllowFirewall(std::wstring* outError = nullptr, bool* outCancelled = nullptr);
 
+    // 便携虚拟键码常量（供跨平台热键匹配与单测，零 <windows.h> 依赖）
+    inline constexpr uint32_t kVkF14 = 0x7Du;
+    inline constexpr uint32_t kVkF15 = 0x7Eu;
+
+    // PooledRemoteFocus 下需要本地拦截并转为 0x16 DisplayBrightnessStep 转发的亮度热键配置
+    // upMods / downMods 使用 SoftKvm::kTriggerMod* 位掩码（kTriggerModCtrl/Alt/Shift/Win）
+    struct BrightnessHotkeyMatcher
+    {
+        bool enabled{ false };
+        uint32_t upVk{ 0u };
+        uint32_t upMods{ 0u };
+        uint32_t downVk{ 0u };
+        uint32_t downMods{ 0u };
+        bool defaultF14F15{ true };
+
+        bool operator==(BrightnessHotkeyMatcher const&) const = default;
+    };
+
+    // 纯判定函数：返回 +1（加亮）、-1（减亮）或 0（不匹配）。
+    // 严格精确匹配修饰键掩码（例如 Ctrl+F14 绝不误触裸 F14）。
+    inline constexpr int MatchRemoteBrightnessHotkey(
+        BrightnessHotkeyMatcher const& matcher,
+        uint32_t vk,
+        uint32_t currentMods) noexcept
+    {
+        if (!matcher.enabled || vk == 0u)
+        {
+            return 0;
+        }
+        uint32_t const normMods = currentMods & kTriggerModMask;
+        bool const hasCustomUp = (matcher.upVk != 0u);
+        bool const hasCustomDown = (matcher.downVk != 0u);
+        if (hasCustomUp && vk == matcher.upVk && normMods == (matcher.upMods & kTriggerModMask))
+        {
+            return 1;
+        }
+        if (hasCustomDown && vk == matcher.downVk && normMods == (matcher.downMods & kTriggerModMask))
+        {
+            return -1;
+        }
+        if (!hasCustomUp && !hasCustomDown && matcher.defaultF14F15 && normMods == 0u)
+        {
+            if (vk == kVkF15) return 1;
+            if (vk == kVkF14) return -1;
+        }
+        return 0;
+    }
+
     struct EngineCallbacks
     {
         std::function<bool(PeerProtocol::PeerMessageType, uint8_t const*, size_t)> sendControlBinary;
@@ -94,6 +142,12 @@ namespace SoftKvm
         std::function<PeerProtocol::PeerClockSync()> getClockSyncSnapshot;
         std::function<bool()> getPeerSupportsSymmetricV2;
         std::function<void(bool /*pooledActive*/)> onPooledModeForClockSync;
+
+        // PooledRemoteFocus 下拦截亮度热键后的远端转发回调（无锁上下文：direction=+1/-1，转发 0x16 DisplayBrightnessStep）
+        std::function<void(int /*direction*/, bool /*isRepeat*/, bool /*released*/)> onRemoteBrightnessKey;
+
+        // PooledRemoteFocus 或本地双盘合并窗口下拦截音量键后的回调（无锁上下文：vk=0xAD/0xAE/0xAF，isRemoteFocus 区分远端/本地目标主机）
+        std::function<void(uint32_t /*vk*/, bool /*isRepeat*/, bool /*isRemoteFocus*/)> onRemoteVolumeKey;
     };
 
     class Engine
@@ -115,6 +169,8 @@ namespace SoftKvm
         void Stop();
 
         void UpdateConfig(SoftKvmConfig const& config);
+        void SetBrightnessHotkeyMatcher(BrightnessHotkeyMatcher const& matcher);
+        void SetCaptureVolumeKeys(bool enabled);
 
         // 本机角色切换（用户在设置页点击 [主控 | 被控] 或本机裁决后调用）：
         // 非 Locked 时先 OnAbortOrDisconnect("role_changed") 清理粘键/解锁光标，再切换角色并重载钩子。

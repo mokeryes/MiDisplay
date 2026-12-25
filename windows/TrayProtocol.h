@@ -12,6 +12,7 @@ using ULONG_PTR = uintptr_t;
 struct RECT { long left; long top; long right; long bottom; };
 #endif
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -27,6 +28,10 @@ namespace TrayProtocol
     constexpr ULONG_PTR PeerConnectIpId = 2;
     constexpr ULONG_PTR PeerApplyLayoutId = 3;
     inline constexpr ULONG_PTR AudioMixerCommandId = 4;
+    inline constexpr ULONG_PTR GpuiSnapshotJsonId = 0x47505501u;
+    inline constexpr ULONG_PTR GpuiCommandJsonId  = 0x47505502u;
+    inline constexpr size_t kMaxGpuiSnapshotJsonBytes = 131072u; // 128 KiB
+    inline constexpr size_t kMaxGpuiCommandJsonBytes  = 4096u;   // 4 KiB
     constexpr int MaxMonitors = 8;
     constexpr int MaxDdcInputs = 8;
     constexpr int MaxPeerDiscoveredHosts = 6;
@@ -57,7 +62,7 @@ namespace TrayProtocol
         return static_cast<uint16_t>(static_cast<uint32_t>(param) & 0xFFFFu);
     }
 
-    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, SettingsAudio, Hud, PreviewHud };
+    enum class View { TogglePanel, Panel, ContextMenu, Settings, SettingsSynergy, SettingsAudio, Hud, PreviewHud, Notice };
 
     // 托盘跨机音频路由视图模式（与 macOS AudioRouterViewMode 一一对应）
     enum class AudioRouterViewMode : int
@@ -312,6 +317,7 @@ namespace TrayProtocol
         SetMasterOutputVolume = 13,
         ToggleMasterOutputMute = 14,
         BeginMasterOutputDrag = 15,
+        SelectFocusedMic = 16,
     };
 
     struct AudioMixerCommandPayload
@@ -319,6 +325,7 @@ namespace TrayProtocol
         AudioUiOp op{ AudioUiOp::SelectActiveMic };
         int value{ 0 };
         bool isPreview{ false };
+        bool suppressHud{ false };
         char targetId[128]{};
         char secondaryId[48]{};
     };
@@ -383,6 +390,8 @@ namespace TrayProtocol
 
     struct MonitorTabItem
     {
+        int liveLight{-1};
+        int liveInput{-1};
         char id[40]{};
         wchar_t name[40]{};
         bool online{};
@@ -430,6 +439,7 @@ namespace TrayProtocol
         double orientedWidthMm{ 0.0 };
         double orientedHeightMm{ 0.0 };
         double manualDiagonalInches{ 0.0 };
+        int refreshRateHz{ 0 };
     };
 
     // 单条跨机文件传输多槽摘要（严格定长 POD，零动态容器）
@@ -667,6 +677,10 @@ namespace TrayProtocol
         bool audioRouterExpanded{ false };
         bool audioMicExpanded{ true };
         char audioFocusedOutputId[128]{};
+        char focusedMicGlobalId[128]{};
+        uint16_t audioActiveMicLevelPermille{ 0 };
+        char audioMicHint[96]{};
+        char audioSyncHint[96]{};
         char localVirtualMicName[64]{};
         int audioMicCount{ 0 };
         int audioHostCount{ 0 };

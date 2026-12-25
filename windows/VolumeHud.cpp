@@ -1,4 +1,3 @@
-#include "pch.h"
 #include "VolumeHud.h"
 
 #include <algorithm>
@@ -20,8 +19,8 @@ namespace
     // 四周预留 20 DIP 纯透明阴影羽化边距，确保底部偏移投影在位图边界前衰减至 0 Alpha，绝不出现硬切边
     constexpr float kShadowInsetDip = 20.0f;
 
-    // 1:1 对齐 macOS VolumeHUD.swift (288 × 68 pt, r = 34 pt 半圆胶囊)
-    constexpr double kCapsuleWidthDip = 288.0;
+    // 1:1 对齐 macOS VolumeHUD.swift 与 GPUI Role 3 HUD (356 × 68 pt, r = 34 pt 半圆胶囊)
+    constexpr double kCapsuleWidthDip = 356.0;
     constexpr double kCapsuleHeightDip = 68.0;
     constexpr double kIdentifyWidthDip = 360.0;
     constexpr double kIdentifyHeightDip = 118.0;
@@ -56,7 +55,7 @@ namespace
                badge.find(L"错误") != std::wstring::npos;
     }
 
-    D2D1_COLOR_F ToD2DColor(winrt::Windows::UI::Color const& c, float extraAlphaScale = 1.0f) noexcept
+    D2D1_COLOR_F ToD2DColor(UiColor const& c, float extraAlphaScale = 1.0f) noexcept
     {
         float a = (static_cast<float>(c.A) / 255.0f) * std::clamp(extraAlphaScale, 0.0f, 1.0f);
         return D2D1::ColorF(
