@@ -1318,6 +1318,22 @@ namespace
                 EXPECT_EQ(dUp.event.code, leftBtn);
                 EXPECT_EQ(dUp.event.flags, 0u);
 
+                // A2 + PeerLease 并发：CrossedToPeer 同时置位 0x0004 | 0x0002 时，拖拽左键释放仍必须上报，防拖拽卡死
+                pol.mode = CaptureMode::CrossingArmed;
+                pol.clipEnabled = false;
+                eng.ApplyPolicy(pol, 0u);
+                EXPECT_FALSE(EvaluateMouseHookDecision(eng, makeBtn(leftBtn, true, 170u)).consume);
+
+                pol.mode = CaptureMode::CrossedToPeer;
+                pol.clipEnabled = true;
+                eng.ApplyPolicy(pol, kPolicyFlagSwallowLocalLeftForDrag | kPolicyFlagSwallowLocalMouseForPeerLease);
+                auto dUpLease = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, false, 180u));
+                EXPECT_TRUE(dUpLease.consume);
+                EXPECT_TRUE(dUpLease.emitEvent);
+                EXPECT_EQ(dUpLease.event.kind, HookEventKind::MouseButton);
+                EXPECT_EQ(dUpLease.event.code, leftBtn);
+                EXPECT_EQ(dUpLease.event.flags, 0u);
+
                 // 清零标志位后，普通跨屏窗口拖拽松手维持 consume=false && emitEvent=true
                 pol.mode = CaptureMode::CrossingArmed;
                 pol.clipEnabled = false;

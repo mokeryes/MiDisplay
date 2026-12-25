@@ -118,6 +118,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
         $InstallDir = $localProgramsDir
     }
 }
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
 
 Write-Host "目标安装目录: $InstallDir" -ForegroundColor Cyan
 

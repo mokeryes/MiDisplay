@@ -1540,7 +1540,8 @@ namespace MiDisplay::InputService
                 {
                     decision.consume = true;
                 }
-                if (!swallowForPeerLease)
+                if (!swallowForPeerLease
+                    || (validBtn && !isBtnDown && IsLeftMouseButtonIndex(btnIdx) && SwallowLocalLeftForDrag()))
                 {
                     decision.emitEvent = true;
                     decision.event = MakeMouseEvent(input);

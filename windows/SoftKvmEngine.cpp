@@ -1115,6 +1115,10 @@ namespace SoftKvm
         };
         PendingShieldClipAction shieldClipAction{};
         bool shieldClipMsgPosted{ false };
+        // 独立叶子锁：串行保护主程序侧 ::ClipCursor（严禁与 stateMutex 嵌套持有）
+        std::mutex localClipDesktopMutex;
+        std::atomic<uint64_t> atomicLocalClipGen{ 0ULL };
+        std::atomic<bool> atomicLocalClipDesired{ false };
         HANDLE coalesceTimerHandle{ nullptr }; // 仅在 workerThread 创建、武装、等待与销毁的高精尾包定时器
         bool coalesceTimerArmed{ false };      // 仅在 workerThread 访问
         HANDLE keyMergeTimerHandle{ nullptr }; // 仅在 workerThread 创建、武装、等待与销毁的 1ms 双盘定序出队定时器
@@ -2851,9 +2855,14 @@ namespace SoftKvm
                 warpOp.enqueueUs = MonotonicNowUs();
                 EnqueueRemoteInject(warpOp);
             }
-            RECT clipRect{ safePt.x, safePt.y, safePt.x + 1, safePt.y + 1 };
-            ClipCursor(&clipRect);
-            g_cursorClippedByKvm.store(true, std::memory_order_release);
+            if (!ShouldUseServiceHookRelayLocked())
+            {
+                QueueReverseParkLocalClipLocked(safePt);
+            }
+            else
+            {
+                g_cursorClippedByKvm.store(true, std::memory_order_release);
+            }
             PostSyncServicePolicy();
         }
 
@@ -2864,8 +2873,7 @@ namespace SoftKvm
             atomicReverseSourceCursorParked.store(false, std::memory_order_release);
             if (!localCursorLocked)
             {
-                g_cursorClippedByKvm.store(false, std::memory_order_release);
-                ClipCursor(nullptr);
+                QueueShieldClipUnlockLocked(/*allowClearLocalClip=*/true);
             }
             PostSyncServicePolicy();
             if (workerHwnd)
@@ -3917,14 +3925,10 @@ namespace SoftKvm
                 pendingLockState.store(*effectiveLock, std::memory_order_release);
                 if (!(*effectiveLock) && !fx.warpLocalCursor.has_value())
                 {
-                    // 不带 warpLocalCursor 的纯解锁（3xEsc / Toggle OFF / 异常收敛）：立即清围栏并解除 ClipCursor
+                    // 不带 warpLocalCursor 的纯解锁（3xEsc / Toggle OFF / 异常收敛）：立即清围栏并登记锁外解除 ClipCursor
                     returnWarpFence.Reset();
                     returnWarpGate.Reset();
-                    if (!reverseSourceCursorParked)
-                    {
-                        g_cursorClippedByKvm.store(false, std::memory_order_release);
-                        ::ClipCursor(nullptr);
-                    }
+                    QueueShieldClipUnlockLocked(!reverseSourceCursorParked);
                 }
                 if (workerHwnd && !callerAppliesLockOnWorkerThread)
                 {
@@ -3973,21 +3977,13 @@ namespace SoftKvm
                     {
                         pendingWarpQueue.pop_back();
                         returnWarpFence.Ack(armedReturnWarpSeq);
-                        if (!reverseSourceCursorParked)
-                        {
-                            g_cursorClippedByKvm.store(false, std::memory_order_release);
-                            ::ClipCursor(nullptr);
-                        }
+                        QueueShieldClipUnlockLocked(!reverseSourceCursorParked);
                     }
                 }
                 else
                 {
                     returnWarpFence.Ack(armedReturnWarpSeq);
-                    if (!reverseSourceCursorParked)
-                    {
-                        g_cursorClippedByKvm.store(false, std::memory_order_release);
-                        ::ClipCursor(nullptr);
-                    }
+                    QueueShieldClipUnlockLocked(!reverseSourceCursorParked);
                 }
             }
             if (fx.updatePortalVisual.has_value())
@@ -4571,7 +4567,10 @@ namespace SoftKvm
                     {
                         if (!atomicReverseSourceCursorParked.load(std::memory_order_acquire))
                         {
+                            atomicLocalClipDesired.store(false, std::memory_order_release);
+                            atomicLocalClipGen.fetch_add(1ULL, std::memory_order_acq_rel);
                             g_cursorClippedByKvm.store(false, std::memory_order_release);
+                            std::lock_guard<std::mutex> clipLk(localClipDesktopMutex);
                             ::ClipCursor(nullptr);
                         }
                         bool recordReturnWarpGate = true;
@@ -5675,14 +5674,39 @@ namespace SoftKvm
 
         void QueueShieldClipLockLocked(POINT anchorPt) noexcept
         {
+            bool const wantLocalClip = !ShouldUseServiceHookRelayLocked();
             cursorShieldVisible = (cursorShieldHwnd != nullptr);
             shieldClipAction.pending = true;
             shieldClipAction.desiredShieldVisible = true;
             shieldClipAction.desiredShieldPt = anchorPt;
-            shieldClipAction.desiredLocalClipActive = true;
+            shieldClipAction.desiredLocalClipActive = wantLocalClip;
             shieldClipAction.desiredLocalClipRect = RECT{ anchorPt.x, anchorPt.y, anchorPt.x + 1, anchorPt.y + 1 };
             shieldClipAction.clearLocalClip = false;
-            ++shieldClipAction.generation;
+            uint64_t const gen = atomicLocalClipGen.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+            shieldClipAction.generation = gen;
+            atomicLocalClipDesired.store(wantLocalClip, std::memory_order_release);
+            g_cursorClippedByKvm.store(true, std::memory_order_release);
+            if (!shieldClipMsgPosted && workerHwnd != nullptr)
+            {
+                if (PostMessageW(workerHwnd, kMsgSyncCursorShield, 0, 0) != FALSE)
+                {
+                    shieldClipMsgPosted = true;
+                }
+            }
+        }
+
+        void QueueReverseParkLocalClipLocked(POINT anchorPt) noexcept
+        {
+            bool const wantLocalClip = !ShouldUseServiceHookRelayLocked();
+            shieldClipAction.pending = true;
+            shieldClipAction.desiredShieldVisible = false;
+            shieldClipAction.desiredShieldPt = anchorPt;
+            shieldClipAction.desiredLocalClipActive = wantLocalClip;
+            shieldClipAction.desiredLocalClipRect = RECT{ anchorPt.x, anchorPt.y, anchorPt.x + 1, anchorPt.y + 1 };
+            shieldClipAction.clearLocalClip = false;
+            uint64_t const gen = atomicLocalClipGen.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+            shieldClipAction.generation = gen;
+            atomicLocalClipDesired.store(wantLocalClip, std::memory_order_release);
             g_cursorClippedByKvm.store(true, std::memory_order_release);
             if (!shieldClipMsgPosted && workerHwnd != nullptr)
             {
@@ -5700,9 +5724,11 @@ namespace SoftKvm
             shieldClipAction.desiredShieldVisible = false;
             shieldClipAction.desiredLocalClipActive = false;
             shieldClipAction.clearLocalClip = allowClearLocalClip;
-            ++shieldClipAction.generation;
+            uint64_t const gen = atomicLocalClipGen.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+            shieldClipAction.generation = gen;
             if (allowClearLocalClip)
             {
+                atomicLocalClipDesired.store(false, std::memory_order_release);
                 g_cursorClippedByKvm.store(false, std::memory_order_release);
             }
             if (!shieldClipMsgPosted && workerHwnd != nullptr)
@@ -5715,8 +5741,8 @@ namespace SoftKvm
         }
 
         // 仅在 workerThread 且【严禁持有 stateMutex】时调用：
-        // 1) 加锁/隐形（Hide-Before-Clip）：先显示 16x16 停泊盾窗，再复核代次执行本地 ClipCursor(&clipRect)；
-        // 2) 解锁：先解除本地 ClipCursor(nullptr)，再隐藏停泊盾窗。
+        // 1) 加锁/隐形（Hide-Before-Clip）：先显示 16x16 停泊盾窗，再持独立叶子锁 localClipDesktopMutex 复核原子代次执行本地 ClipCursor(&clipRect)；
+        // 2) 解锁：先持 localClipDesktopMutex 解除本地 ClipCursor(nullptr)，再隐藏停泊盾窗。
         void SyncCursorShieldAndClipOnWorkerThreadUnlocked() noexcept
         {
             for (int attempt = 0; attempt < 4; ++attempt)
@@ -5762,7 +5788,12 @@ namespace SoftKvm
                         if (action.desiredLocalClipActive)
                         {
                             RECT clipRect = action.desiredLocalClipRect;
-                            ::ClipCursor(&clipRect);
+                            std::lock_guard<std::mutex> clipLk(localClipDesktopMutex);
+                            if (atomicLocalClipDesired.load(std::memory_order_acquire)
+                                && atomicLocalClipGen.load(std::memory_order_acquire) == action.generation)
+                            {
+                                ::ClipCursor(&clipRect);
+                            }
                         }
                         return;
                     }
@@ -5777,12 +5808,32 @@ namespace SoftKvm
                     }
                     // 有更新的待决动作：继续下一轮立即同步最新快照
                 }
+                else if (action.desiredLocalClipActive)
+                {
+                    // 反向源端拖拽纯本地停泊（非服务中继模式）：隐藏盾窗并持 localClipDesktopMutex 复核代次夹持
+                    if (cursorShieldHwnd != nullptr)
+                    {
+                        ::ShowWindow(cursorShieldHwnd, SW_HIDE);
+                    }
+                    RECT clipRect = action.desiredLocalClipRect;
+                    std::lock_guard<std::mutex> clipLk(localClipDesktopMutex);
+                    if (atomicLocalClipDesired.load(std::memory_order_acquire)
+                        && atomicLocalClipGen.load(std::memory_order_acquire) == action.generation)
+                    {
+                        ::ClipCursor(&clipRect);
+                    }
+                    return;
+                }
                 else
                 {
-                    // 解锁顺序：先解除本地 ClipCursor(nullptr)，再隐藏 16x16 停泊盾窗
+                    // 解锁顺序：先持 localClipDesktopMutex 解除本地 ClipCursor(nullptr)，再隐藏 16x16 停泊盾窗
                     if (action.clearLocalClip)
                     {
-                        ::ClipCursor(nullptr);
+                        std::lock_guard<std::mutex> clipLk(localClipDesktopMutex);
+                        if (!atomicLocalClipDesired.load(std::memory_order_acquire))
+                        {
+                            ::ClipCursor(nullptr);
+                        }
                     }
                     if (cursorShieldHwnd != nullptr)
                     {
@@ -8774,6 +8825,8 @@ namespace SoftKvm
                                 out = self->CollectOutboundPayloadsLocked(false);
                             }
                         }
+                        // 无论探测命中或落空（inFlight 结束需立即清除 0x0004），均即时刷新服务侧策略
+                        self->EnqueueCapturePolicyToServiceLocked();
                     }
                     else if (result->gestureId == self->remoteDragGestureId && self->remoteInjectedLeftDown)
                     {
@@ -10034,6 +10087,8 @@ namespace SoftKvm
             m_impl->cursorShieldVisible = false;
             m_impl->shieldClipAction = {};
             m_impl->shieldClipMsgPosted = false;
+            m_impl->atomicLocalClipDesired.store(false, std::memory_order_release);
+            m_impl->atomicLocalClipGen.fetch_add(1ULL, std::memory_order_acq_rel);
             m_impl->hasLastRelayedCursor = false;
             m_impl->pendingParkSourceDisplay.reset();
             m_impl->pendingParkExitEdge.reset();
