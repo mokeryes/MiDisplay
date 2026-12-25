@@ -86,9 +86,25 @@ pub enum Op {
     Refresh,
     Confirm,
     Cancel,
-    Flush(u32, u64),
-    Timeout(u32, u64),
+    Flush(PendingKey, u64),
+    Timeout(PendingKey, u64),
     Sync,
+}
+// Host handles are local to their respective catalogues. Preserve mutual
+// exclusion for physical screen operations, including input and power.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PendingKey {
+    Screen(u32),
+    Command(u32, &'static str),
+}
+impl PendingKey {
+    fn new(key: u32, op: &'static str) -> Self {
+        if key != 0 && !op.starts_with("layout.") && !op.starts_with("audio.") {
+            Self::Screen(key)
+        } else {
+            Self::Command(key, op)
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 struct Request {
@@ -99,6 +115,14 @@ struct Request {
     request: u64,
     op: &'static str,
     value: u32,
+}
+impl Request {
+    fn debounced(&self) -> bool {
+        matches!(
+            self.op,
+            "light" | "contrast" | "audio.volume" | "layout.topo.light"
+        )
+    }
 }
 #[derive(Default)]
 pub struct State {
@@ -111,8 +135,8 @@ pub struct State {
     remote: bool,
     hud: u32,
     seq: u64,
-    pending: HashMap<u32, Request>,
-    queued: HashMap<u32, u64>,
+    pending: HashMap<PendingKey, Request>,
+    queued: HashMap<PendingKey, u64>,
     confirm: Option<Op>,
     tools: Option<u32>,
     options: Option<(u32, Option<u32>)>,
@@ -212,7 +236,12 @@ impl State {
             _ => "操作失败，请检查连接与权限",
         }
     }
-    fn timeout(&mut self, k: u32, id: u64) {
+    fn pending_for(&self, key: u32, op: &'static str) -> Option<&Request> {
+        self.pending
+            .get(&PendingKey::new(key, op))
+            .filter(|r| r.op == op)
+    }
+    fn timeout(&mut self, k: PendingKey, id: u64) {
         if self.pending.get(&k).is_some_and(|r| r.request == id) {
             self.pending.remove(&k);
             self.timed_out_req = id;
@@ -322,9 +351,8 @@ impl State {
         if s.ack != 0 {
             if let Some(k) = self
                 .pending
-                .values()
-                .find(|r| r.request == s.ack)
-                .map(|r| r.key)
+                .iter()
+                .find_map(|(&k, r)| (r.request == s.ack).then_some(k))
             {
                 self.pending.remove(&k);
                 if self.timed_out_req == s.ack {
@@ -408,15 +436,11 @@ impl State {
         }
     }
     fn light(&self, s: &Screen) -> i32 {
-        self.pending
-            .get(&s.key)
-            .filter(|p| p.op == "light")
+        self.pending_for(s.key, "light")
             .map_or(s.light, |p| p.value as i32)
     }
     fn topo_remote_light(&self, mon: &topology::TopoMonitor) -> i32 {
-        self.pending
-            .get(&mon.id)
-            .filter(|p| p.op == "layout.topo.light")
+        self.pending_for(mon.id, "layout.topo.light")
             .map_or(mon.remote_light, |p| p.value as i32)
     }
     fn translate_op_light(k: u32, v: u32) -> (u32, &'static str, u32) {
@@ -438,9 +462,34 @@ impl State {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(9))
                 .await;
-            dispatch(Device(Op::Timeout(req.key, req.request)));
+            dispatch(Device(Op::Timeout(
+                PendingKey::new(req.key, req.op),
+                req.request,
+            )));
         })
         .detach();
+    }
+    fn queue_flush(&mut self, req: Request) -> Option<PendingKey> {
+        let key = PendingKey::new(req.key, req.op);
+        let std::collections::hash_map::Entry::Vacant(e) = self.queued.entry(key) else {
+            return None;
+        };
+        e.insert(req.request);
+        Some(key)
+    }
+    fn take_flush(&mut self, key: PendingKey, id: u64) -> Option<Request> {
+        if self.queued.get(&key) != Some(&id) {
+            return None;
+        }
+        self.queued.remove(&key);
+        let req = self.pending.get_mut(&key).filter(|r| r.debounced())?;
+        // Both hosts reject non-increasing request IDs per *numeric* key.
+        // Another catalogue may have sent an immediate command during the delay.
+        if req.request < self.seq {
+            self.seq += 1;
+            req.request = self.seq;
+        }
+        Some(*req)
     }
     fn command(&mut self, op: Op, callback: Event, cx: &mut AsyncApp, model: &mut model::Model) {
         let confirmed = op == Op::Confirm;
@@ -551,18 +600,10 @@ impl State {
                 return;
             }
             Op::Flush(k, id) => {
-                if self.queued.get(&k) == Some(&id) {
-                    self.queued.remove(&k);
-                    if let Some(&r) = self.pending.get(&k)
-                        && matches!(
-                            r.op,
-                            "light" | "contrast" | "audio.volume" | "layout.topo.light"
-                        )
-                    {
-                        self.send(r, callback, cx);
-                        if r.op == "light" && model.on(9) && self.snapshot.preferences.is_none() {
-                            md_request(HUD, 0);
-                        }
+                if let Some(r) = self.take_flush(k, id) {
+                    self.send(r, callback, cx);
+                    if r.op == "light" && model.on(9) && self.snapshot.preferences.is_none() {
+                        md_request(HUD, 0);
                     }
                 }
                 return;
@@ -576,30 +617,23 @@ impl State {
         let Some(req) = self.resolve_device_request(key, kind, value, op, confirmed) else {
             return;
         };
-        if matches!(
-            kind,
-            "light" | "contrast" | "audio.volume" | "layout.topo.light"
-        ) {
+        if req.debounced() {
             if kind == "light" {
                 self.hud = key;
                 model.volume_hud = false;
             }
-            if let std::collections::hash_map::Entry::Vacant(e) = self.queued.entry(key) {
-                e.insert(req.request);
+            if let Some(slot) = self.queue_flush(req) {
                 cx.spawn(async move |cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(45))
                         .await;
-                    dispatch(Device(Op::Flush(key, req.request)));
+                    dispatch(Device(Op::Flush(slot, req.request)));
                 })
                 .detach();
             }
         } else {
             self.send(req, callback, cx)
         }
-    }
-    fn requires_screen(key: u32, kind: &str) -> bool {
-        key != 0 && !kind.starts_with("layout.") && !kind.starts_with("audio.")
     }
     fn resolve_device_request(
         &mut self,
@@ -609,11 +643,14 @@ impl State {
         op: Op,
         confirmed: bool,
     ) -> Option<Request> {
-        if Self::requires_screen(key, kind) {
+        let slot = PendingKey::new(key, kind);
+        if let PendingKey::Screen(_) = slot {
             let s = self.screen(key)?;
-            if self.pending.get(&key).is_some_and(|r| {
-                r.op != kind || !matches!(kind, "light" | "contrast" | "audio.volume")
-            }) {
+            if self
+                .pending
+                .get(&slot)
+                .is_some_and(|r| r.op != kind || !matches!(kind, "light" | "contrast"))
+            {
                 self.error = "请等待当前操作完成";
                 return None;
             }
@@ -641,7 +678,7 @@ impl State {
             op: kind,
             value,
         };
-        self.pending.insert(key, req);
+        self.pending.insert(slot, req);
         Some(req)
     }
 }
@@ -914,11 +951,7 @@ fn build_fallback_v27_card(
     power_enabled: bool,
     light_enabled: bool,
 ) -> panel::V27Card {
-    let pending_input = l
-        .pending
-        .get(&s.key)
-        .filter(|r| r.op == "input")
-        .map(|r| r.value);
+    let pending_input = l.pending_for(s.key, "input").map(|r| r.value);
     let shape = if s.builtin {
         panel::V27Shape::Book
     } else if s.has_mode() && s.height > s.width {
@@ -1283,7 +1316,7 @@ pub fn confirm(k: &Kit) -> Option<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, Screen, Snapshot, State, md_live_snapshot};
+    use super::{PendingKey, Request, Screen, Snapshot, State, md_live_snapshot};
     fn snapshot(count: u32) -> Snapshot {
         Snapshot {
             session: 9,
@@ -1355,7 +1388,7 @@ mod tests {
         state.apply(s);
         assert_eq!(state.selected, 2);
         state.pending.insert(
-            2,
+            PendingKey::Screen(2),
             Request {
                 session: 9,
                 generation: 2,
@@ -1475,7 +1508,7 @@ mod tests {
         let mut state = State::default();
         state.apply(snapshot(1));
         state.pending.insert(
-            1,
+            PendingKey::Screen(1),
             Request {
                 version: 1,
                 session: 9,
@@ -1486,7 +1519,7 @@ mod tests {
                 value: 50,
             },
         );
-        state.timeout(1, 7);
+        state.timeout(PendingKey::Screen(1), 7);
         assert!(state.pending.is_empty());
         assert_eq!(state.timed_out_req, 7);
         assert_eq!(state.error, "设备未确认，请刷新核对");
@@ -1509,7 +1542,7 @@ mod tests {
 
         // Late error ack replaces timeout error with the real outcome.
         state.pending.insert(
-            1,
+            PendingKey::Screen(1),
             Request {
                 version: 1,
                 session: 9,
@@ -1520,7 +1553,7 @@ mod tests {
                 value: 0,
             },
         );
-        state.timeout(1, 8);
+        state.timeout(PendingKey::Screen(1), 8);
         let mut late_err = snapshot(1);
         late_err.ack = 8;
         late_err.result = "protected".into();
@@ -1529,6 +1562,105 @@ mod tests {
         assert_eq!(state.error, "请保留至少一块开启的屏幕");
     }
 
+    #[test]
+    fn same_numbered_screen_audio_and_topology_requests_do_not_clobber_each_other() {
+        let mut state = State::default();
+        state.apply(snapshot(1));
+        let mut issue = |op, value| {
+            state
+                .resolve_device_request(1, op, value, super::Op::Setting(1, op, value), false)
+                .unwrap()
+        };
+        let local = issue("light", 62);
+        let audio = issue("audio.volume", 45);
+        let remote = issue("layout.topo.light", 77);
+        let input = issue("layout.topo.activate", 1);
+        assert_eq!(state.pending.len(), 4);
+        assert_eq!(state.light(state.screen(1).unwrap()), 62);
+        assert_eq!(state.status_label(), "正在切换信号源…");
+        for req in [audio, remote, local, input] {
+            assert!(state.pending.values().any(|p| p.request == req.request));
+            let mut ack = snapshot(1);
+            ack.ack = req.request;
+            ack.result = "ok".into();
+            state.apply(ack);
+            assert!(!state.pending.values().any(|p| p.request == req.request));
+        }
+        assert!(state.pending.is_empty());
+    }
+    #[test]
+    fn overlapping_sliders_flush_once_per_target_in_wire_order() {
+        use super::Op;
+        let mut state = State::default();
+        state.apply(snapshot(1));
+        let mut issue = |kind, value| {
+            let req = state
+                .resolve_device_request(1, kind, value, Op::Setting(1, kind, value), false)
+                .unwrap();
+            (state.queue_flush(req), req.request)
+        };
+        let (screen, first) = issue("light", 60);
+        let (audio, second) = issue("audio.volume", 40);
+        let (remote, third) = issue("layout.topo.light", 20);
+        assert!(issue("light", 65).0.is_none());
+        let switch = state
+            .resolve_device_request(
+                1,
+                "layout.topo.activate",
+                1,
+                Op::Setting(1, "layout.topo.activate", 1),
+                false,
+            )
+            .unwrap();
+        let mut last = switch.request;
+        for (slot, id, op, value) in [
+            (audio.unwrap(), second, "audio.volume", 40),
+            (screen.unwrap(), first, "light", 65),
+            (remote.unwrap(), third, "layout.topo.light", 20),
+        ] {
+            assert!(state.take_flush(slot, id + 100).is_none());
+            let req = state.take_flush(slot, id).unwrap();
+            assert_eq!((req.key, req.op, req.value), (1, op, value));
+            assert!(req.request > last);
+            last = req.request;
+            assert!(state.take_flush(slot, id).is_none());
+            state.timeout(slot, id);
+            assert_eq!(state.pending_for(1, op).unwrap().request, req.request);
+            let mut ack = snapshot(1);
+            ack.ack = req.request;
+            ack.result = "ok".into();
+            state.apply(ack);
+            assert!(state.pending_for(1, op).is_none());
+        }
+        assert!(state.queued.is_empty());
+        assert_eq!(state.pending.len(), 1);
+        assert!(state.pending_for(1, "layout.topo.activate").is_some());
+    }
+    #[test]
+    fn audio_does_not_block_screen_but_screen_commands_still_serialize() {
+        use super::Op;
+        let mut state = State::default();
+        state.apply(snapshot(1));
+        state
+            .resolve_device_request(
+                1,
+                "audio.volume",
+                30,
+                Op::Setting(1, "audio.volume", 30),
+                false,
+            )
+            .unwrap();
+        state
+            .resolve_device_request(1, "input", 17, Op::QuickInput(1, 17), false)
+            .unwrap();
+        assert!(
+            state
+                .resolve_device_request(1, "light", 40, Op::Light(1, 40), false)
+                .is_none()
+        );
+        assert_eq!(state.pending_for(1, "input").unwrap().value, 17);
+        assert_eq!(state.pending_for(1, "audio.volume").unwrap().value, 30);
+    }
     #[test]
     fn layout_topo_commands_bypass_screen_lookup_with_nonzero_key() {
         let mut state = State::default();
@@ -1553,7 +1685,7 @@ mod tests {
             assert_eq!(req.key, key);
             assert_eq!(req.op, op);
             assert_eq!(req.value, value);
-            assert_eq!(state.pending.get(&key).map(|r| r.op), Some(op));
+            assert_eq!(state.pending_for(key, op).map(|r| r.op), Some(op));
         }
 
         // Non-layout, non-audio commands with unknown key are still rejected.

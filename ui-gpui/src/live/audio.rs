@@ -107,9 +107,7 @@ impl Mixer {
         m.routes = [[0; 30]; 2];
         m.gains = [[0; 30]; 2];
         let volume = |t: &Track| {
-            s.pending
-                .get(&t.id)
-                .filter(|p| p.op == "audio.volume")
+            s.pending_for(t.id, "audio.volume")
                 .map_or(t.volume, |p| p.value)
         };
         for (i, t) in self.hosts.iter().enumerate() {

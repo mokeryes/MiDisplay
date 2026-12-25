@@ -39,9 +39,7 @@ impl State {
     pub(crate) fn quick_output(&self) -> Option<(&audio::Track, u32)> {
         let track = self.quick_outputs().iter().find(|t| t.active)?;
         let volume = self
-            .pending
-            .get(&track.id)
-            .filter(|r| r.op == "audio.volume")
+            .pending_for(track.id, "audio.volume")
             .map_or(track.volume, |r| r.value)
             .min(100);
         Some((track, volume))
@@ -150,14 +148,11 @@ impl ScreenRow {
         } else {
             active.map(|p| p.label.as_str()).unwrap_or("")
         };
-        let pending = mon.ports.iter().any(|p| {
-            l.pending
-                .get(&p.id)
-                .is_some_and(|r| r.op == "layout.topo.activate")
-        }) || l
-            .pending
-            .get(&mon.display_key)
-            .is_some_and(|r| r.op == "input");
+        let pending = mon
+            .ports
+            .iter()
+            .any(|p| l.pending_for(p.id, "layout.topo.activate").is_some())
+            || l.pending_for(mon.display_key, "input").is_some();
         let frame = mon.desktop_um.and_then(Rect::calibrated);
         let millimetres = frame
             .map(|f| (f.w, f.h))
@@ -206,7 +201,7 @@ impl ScreenRow {
             select: Device(Op::Select(s.key)),
             local: Some(s.key),
             selected: l.selected_topo == 0 && l.selected == s.key,
-            pending: l.pending.get(&s.key).is_some_and(|r| r.op == "input"),
+            pending: l.pending_for(s.key, "input").is_some(),
             number: 0,
             host: host.to_owned(),
             port: port.to_owned(),

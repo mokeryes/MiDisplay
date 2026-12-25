@@ -175,7 +175,7 @@ impl Kit {
     // never described as detected cables in the topology or the workbench.
     fn hardware_options(&self, l: &State, s: &Screen) -> Div {
         let key = s.key;
-        let pending = l.pending.contains_key(&key);
+        let pending = l.pending.contains_key(&PendingKey::Screen(key));
         let mut body = col()
             .gap(ui(5.))
             .mt(ui(8.))
@@ -311,9 +311,7 @@ impl Kit {
         if d.ddc {
             if d.contrast >= 0 && !s.off {
                 let v = l
-                    .pending
-                    .get(&key)
-                    .filter(|r| r.op == "contrast")
+                    .pending_for(key, "contrast")
                     .map_or(d.contrast as u32, |r| r.value);
                 body = body.child(
                     self.option_row(
