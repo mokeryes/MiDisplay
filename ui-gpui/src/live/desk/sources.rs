@@ -30,6 +30,7 @@ struct Menu {
     anchor: Bounds<Pixels>,
     viewport: Size<Pixels>,
     items: Rc<[V27Route]>,
+    preferred_width: f32,
     epoch: u64,
     present: bool,
     hot: usize,
@@ -126,6 +127,7 @@ impl SourcePicker {
         picker.menu = Some(Menu {
             trigger: trigger.to_owned(),
             anchor,
+            preferred_width: menu_width(&routes, w),
             items: routes,
             hot,
             scroll,
@@ -232,11 +234,48 @@ struct Placement {
     height: f32,
 }
 
-fn place(anchor: Bounds<Pixels>, viewport: Size<Pixels>, scale: f32, rows: usize) -> Placement {
+// Measure once on open with the platform font. A long host can use more
+// space than the closed control, without widening the table or moving a row.
+fn menu_width(routes: &[V27Route], w: &Window) -> f32 {
+    let scale = layout::scale(w);
+    let mut style = w.text_style();
+    style.font_family = crate::scene::UI_FONT.into();
+    style.font_weight = FontWeight::SEMIBOLD;
+    let measure = |text: &str, size: f32| {
+        text.lines()
+            .map(|line| {
+                let run = style.to_run(line.len());
+                let shaped = w.text_system().shape_line(
+                    line.to_owned().into(),
+                    px(size * scale),
+                    &[run],
+                    None,
+                );
+                f32::from(shaped.width) / scale
+            })
+            .fold(0., f32::max)
+    };
+    // Card padding, row insets, checkmark, gaps and rounding allowance.
+    let chrome = 2. * PAD + 9. + 12. + 16. + 2. * 8. + 4.;
+    routes
+        .iter()
+        .map(|r| chrome + measure(&r.host, 13.) + measure(&r.label, 12.))
+        .fold(312., f32::max)
+        .ceil()
+        .min(440.)
+}
+
+fn place(
+    anchor: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    scale: f32,
+    rows: usize,
+    preferred_width: f32,
+) -> Placement {
     let vw = f32::from(viewport.width) / scale;
     let vh = f32::from(viewport.height) / scale;
     let width = (f32::from(anchor.size.width) / scale)
-        .max(312.)
+        .max(preferred_width)
         .min((vw - 20.).max(1.));
     let x =
         (f32::from(anchor.center().x) / scale - width / 2.).clamp(10., (vw - width - 10.).max(10.));
@@ -314,7 +353,8 @@ impl Kit {
                     .min_w_0()
                     .whitespace_normal()
                     .line_height(ui(15.))
-                    .line_clamp(2),
+                    .line_clamp(2)
+                    .text_ellipsis(),
             )
             .when(!port.is_empty(), |d| {
                 d.child(txt(port.to_owned(), 12.).flex_none().text_color(self.sub))
@@ -360,7 +400,13 @@ impl Kit {
             state.menu = None;
             return None;
         }
-        let pos = place(m.anchor, m.viewport, layout::scale(w), m.items.len());
+        let pos = place(
+            m.anchor,
+            m.viewport,
+            layout::scale(w),
+            m.items.len(),
+            m.preferred_width,
+        );
         let mut list = col()
             .id("desk-source-options")
             .w_full()
@@ -382,7 +428,8 @@ impl Kit {
                     .id(SharedString::from(id.clone()))
                     .relative()
                     .w_full()
-                    .h(ui(ITEM))
+                    .min_h(ui(ITEM))
+                    .py(ui(1.))
                     .flex_none()
                     .rounded(ui(14.))
                     .pl(ui(9.))
@@ -404,8 +451,7 @@ impl Kit {
                                 FontWeight::MEDIUM
                             })
                             .whitespace_normal()
-                            .line_height(ui(16.))
-                            .line_clamp(2),
+                            .line_height(ui(16.)),
                     )
                     .child(
                         txt(item.label.clone(), 12.)
@@ -481,7 +527,7 @@ mod tests {
                     origin: point(logical(x), logical(y)),
                     size: size(logical(210.), logical(38.)),
                 };
-                let p = place(anchor, viewport, scale, rows);
+                let p = place(anchor, viewport, scale, rows, 440.);
                 assert!(p.x >= 9.99 && p.x + p.width <= 950.01);
                 assert!(p.top >= 47.99 && p.top + p.height <= 560.01);
                 assert!(p.top + p.height <= y - GAP + 0.01 || p.top >= y + 38. + GAP - 0.01);
@@ -512,6 +558,7 @@ mod tests {
             trigger: id.to_owned(),
             anchor: Default::default(),
             viewport: Default::default(),
+            preferred_width: 312.,
             items: items.clone(),
             epoch: gesture::epoch(),
             present: true,

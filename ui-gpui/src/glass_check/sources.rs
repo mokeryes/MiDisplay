@@ -3,26 +3,34 @@
 use super::*;
 
 pub(super) const MENU: usize = 9;
+pub(super) const LONG_MENU: usize = 10;
 
-pub(super) fn configure(topo: &mut serde_json::Value) {
+pub(super) fn configure(topo: &mut serde_json::Value, long: bool) {
     topo["hosts"] = json!([
         {"id":1,"name":"设计室的 MacBook Pro","local":true,"online":true},
         {"id":0,"name":"Windows","online":true}
     ]);
-    // Two hosts can each use multiple ports. A fifth configured port is not detected.
+    if long {
+        topo["hosts"][0]["name"] = json!("设计工作室的 MacBook Pro 16 英寸 · 主力工作电脑");
+        topo["hosts"][1]["name"] = json!("Windows 11 Pro · Rendering Workstation 02");
+    }
+    // Only the first four ports are detected in the short fixture.
     topo["monitors"][1]["ports"] = json!(
         [
             ("DP", 1),
             ("HDMI 1", 0),
             ("HDMI 2", 0),
             ("USB-C", 1),
-            ("DP 2", 0)
+            ("DP 2", 0),
+            ("USB-C 2", 1),
+            ("DP 3", 1),
+            ("HDMI 3", 0)
         ]
         .into_iter()
         .enumerate()
         .map(|(i, (label, host))| json!({
             "id":21+i, "kind":"other", "label":label, "host":host,
-            "detected":i<4, "confirmed":true, "active":i==1, "canActivate":true
+            "detected":long || i<4, "confirmed":true, "active":i==1, "canActivate":true
         }))
         .collect::<Vec<_>>()
     );
@@ -124,7 +132,7 @@ pub(super) fn verify(
     assert_eq!(commands(rx), [activate(3)]);
 }
 
-pub(super) fn open_four(gestures: &gesture::Gestures, w: &mut Window, cx: &mut App) {
+pub(super) fn open_menu(gestures: &gesture::Gestures, w: &mut Window, cx: &mut App, long: bool) {
     let button = gestures.test_target("desk-trigger-topo-2").unwrap();
     drag(w, cx, button.center(), button.center());
     assert_eq!(
@@ -132,6 +140,16 @@ pub(super) fn open_four(gestures: &gesture::Gestures, w: &mut Window, cx: &mut A
         Some(button),
         "menu must not reflow the workbench"
     );
+    if long {
+        key(w, cx, "home");
+        key(w, cx, "end");
+        draw(w, cx);
+        let end = gestures.test_target("desk-route-topo-2-28").unwrap();
+        assert!(end.size.width > button.size.width && end.size.height > px(0.));
+        assert!(end.top() >= px(0.) && end.bottom() <= button.top());
+        assert!(end.left() >= px(0.) && end.right() <= w.viewport_size().width);
+        return;
+    }
     let mut last = None;
     for id in 21..=24 {
         let row = gestures
@@ -153,16 +171,21 @@ pub(super) fn open_four(gestures: &gesture::Gestures, w: &mut Window, cx: &mut A
     assert!(gestures.test_target("desk-route-topo-1-2").is_none());
 }
 
-pub(super) fn select_fourth(
+pub(super) fn select_last(
     gestures: &gesture::Gestures,
     w: &mut Window,
     cx: &mut App,
     rx: &async_channel::Receiver<Message>,
+    long: bool,
 ) {
     assert_eq!(commands(rx), []);
-    let id = "desk-route-topo-2-24";
+    let (id, port) = if long {
+        ("desk-route-topo-2-28", 28)
+    } else {
+        ("desk-route-topo-2-24", 24)
+    };
     let p = gestures.test_target(id).unwrap().center();
     drag(w, cx, p, p);
-    assert_eq!(commands(rx), [activate(24)]);
+    assert_eq!(commands(rx), [activate(port)]);
     assert!(gestures.test_target(id).is_none());
 }

@@ -64,8 +64,11 @@ fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
     let mut sample: serde_json::Value = serde_json::from_slice(&fixture()).unwrap();
     sample["generation"] = json!(kind);
     let monitors = &mut sample["layout"]["topology"]["monitors"];
-    if kind == sources::MENU {
-        sources::configure(&mut sample["layout"]["topology"]);
+    if matches!(kind, sources::MENU | sources::LONG_MENU) {
+        sources::configure(
+            &mut sample["layout"]["topology"],
+            kind == sources::LONG_MENU,
+        );
     } else if kind == 5 {
         for (index, (name, w, h, x, y)) in [
             ("宽屏", 1024, 288, 0, 0),
@@ -312,6 +315,8 @@ pub fn run() {
                 (CENTER, 2, 8, true),
                 (CENTER, 0, sources::MENU, false),
                 (CENTER, 0, sources::MENU, true),
+                (CENTER, 0, sources::LONG_MENU, false),
+                (CENTER, 0, sources::LONG_MENU, true),
             ]);
             let count = jobs.len();
             for (role, page, tab, dark) in jobs {
@@ -337,7 +342,7 @@ pub fn run() {
                 let mut opts =
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
-                if role == CENTER && page == 0 && tab == 4 {
+                if role == CENTER && page == 0 && matches!(tab, 4 | sources::LONG_MENU) {
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(60.), px(60.)),
                         size: size(px(962.), px(570.)),
@@ -359,8 +364,8 @@ pub fn run() {
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
                         draw(w, cx);
-                        if tab == sources::MENU {
-                            sources::open_four(&gestures, w, cx);
+                        if matches!(tab, sources::MENU | sources::LONG_MENU) {
+                            sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
                         }
                     })
                 })
@@ -385,8 +390,8 @@ pub fn run() {
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
                             check_controls(&gestures, role, page, w, cx, &rx);
                         }
-                        if tab == sources::MENU {
-                            sources::select_fourth(&gestures, w, cx, &rx);
+                        if matches!(tab, sources::MENU | sources::LONG_MENU) {
+                            sources::select_last(&gestures, w, cx, &rx, tab == sources::LONG_MENU);
                         }
                         if role == PANEL && (tab == 0 || tab == 2) {
                             mixer::verify(w, cx, &rx, tab);
