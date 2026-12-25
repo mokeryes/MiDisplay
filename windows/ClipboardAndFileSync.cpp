@@ -2029,7 +2029,15 @@ namespace ClipboardAndFileSync
                 ? "desktop"
                 : ((dropTarget.kind == DropTargetKind::Explorer) ? "explorer" : "fallback_default");
 
-            if (StartReceiveSession(
+            MiDisplay::AppLogger::Shared().Info(
+                "[DRAG-DROP] pull_start dragId=" + drag.dragId
+                + " target=" + kindTag
+                + " dest=" + Util::WideToUtf8(dropTarget.destDir)
+                + " count=" + std::to_string((std::max)(1, drag.itemCount))
+                + " knownBytes=" + std::to_string(drag.knownBytes),
+                MiDisplay::LogCategory::App);
+
+            if (!StartReceiveSession(
                     drag.token,
                     headlineW,
                     pasteKind,
@@ -2041,12 +2049,10 @@ namespace ClipboardAndFileSync
                     isFallback,
                     "drag:" + drag.dragId))
             {
-                MiDisplay::AppLogger::Shared().Info(
-                    "[DRAG-DROP] pull_start dragId=" + drag.dragId
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[DRAG-DROP] pull_start_failed dragId=" + drag.dragId
                     + " target=" + kindTag
-                    + " dest=" + Util::WideToUtf8(dropTarget.destDir)
-                    + " count=" + std::to_string((std::max)(1, drag.itemCount))
-                    + " knownBytes=" + std::to_string(drag.knownBytes),
+                    + " dest=" + Util::WideToUtf8(dropTarget.destDir),
                     MiDisplay::LogCategory::App);
             }
         }
