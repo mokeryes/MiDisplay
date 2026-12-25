@@ -26,7 +26,7 @@ namespace MiDisplay::InputService
     // =========================================================================
 
     inline constexpr uint32_t kFrameMagic = 0x5344494Du;          // "MIDS"
-    inline constexpr uint16_t kProtocolVersion = 1u;
+    inline constexpr uint16_t kProtocolVersion = 2u;
     inline constexpr size_t kFrameHeaderBytes = 20u;
     inline constexpr uint32_t kMaxPayloadBytes = 16u * 1024u;
     inline constexpr uint32_t kMaxInjectOpsPerBatch = 32u;
@@ -67,7 +67,19 @@ namespace MiDisplay::InputService
     // FrameHeader::flags 对称 KVM v2 策略位与微秒时间戳指示位（保持 UpdateCapturePolicy 29+16*M 载荷长度 100% 不变）
     inline constexpr uint16_t kPolicyFlagSwallowLocalKeysForMerge = 0x0001u;
     inline constexpr uint16_t kPolicyFlagSwallowLocalMouseForPeerLease = 0x0002u;
+    inline constexpr uint16_t kPolicyFlagSwallowLocalLeftForDrag = 0x0004u;
+    inline constexpr uint16_t kPolicyFlagsMask =
+        kPolicyFlagSwallowLocalKeysForMerge
+        | kPolicyFlagSwallowLocalMouseForPeerLease
+        | kPolicyFlagSwallowLocalLeftForDrag;
     inline constexpr uint16_t kFrameFlagMicrosecondTimestamps = 0x0100u;
+
+    // HookEvent 主键索引约定（兼容 InputHelperRuntime 传入的 1u 与历史单测传入的 0u；Right..Forward 为 2..5）
+    inline constexpr uint32_t kHookMouseBtnLeft = 1u;
+    inline constexpr bool IsLeftMouseButtonIndex(uint32_t btnIdx) noexcept
+    {
+        return btnIdx <= kHookMouseBtnLeft;
+    }
 
     // CapabilityFlags 位掩码
     inline constexpr uint32_t kCapInject = 1u << 0;
@@ -1436,6 +1448,10 @@ namespace MiDisplay::InputService
         {
             return (policyFlags_ & kPolicyFlagSwallowLocalMouseForPeerLease) != 0u;
         }
+        bool SwallowLocalLeftForDrag() const noexcept
+        {
+            return (policyFlags_ & kPolicyFlagSwallowLocalLeftForDrag) != 0u;
+        }
         bool UsesMicrosecondTimestamps() const noexcept
         {
             return (policyFlags_ & kFrameFlagMicrosecondTimestamps) != 0u;
@@ -1501,9 +1517,18 @@ namespace MiDisplay::InputService
                     }
                     else if (btnPassedLocal_[btnIdx])
                     {
-                        // 本地态按住鼠标键跨屏后松开：放行配对 Up 还给本机 OS，避免窗口拖拽/框选卡死
                         btnPassedLocal_[btnIdx] = false;
-                        decision.consume = false;
+                        if (SwallowLocalLeftForDrag() && IsLeftMouseButtonIndex(btnIdx))
+                        {
+                            // 跨屏携文件拖出：吞掉物理 LMB_UP 防止本机 Explorer 在停泊点误投，同时保持上报触发 OnPhysicalLeftUpWhileCrossed
+                            btnConsumedRemote_[btnIdx] = false;
+                            decision.consume = true;
+                        }
+                        else
+                        {
+                            // 普通跨屏窗口拖拽松手：放行配对 Up 还给本机 OS，避免窗口拖拽/框选卡死
+                            decision.consume = false;
+                        }
                     }
                     else
                     {
@@ -1523,8 +1548,79 @@ namespace MiDisplay::InputService
                 break;
 
             case CaptureMode::CrossingArmed:
-            case CaptureMode::CalibrationActive:
+                // B1 / B1-late（必须在 swallowForPeerLease 之前判定，防止返屏 50ms returnWarpFence 误丢 LMB_UP）：
+                if (validBtn && IsLeftMouseButtonIndex(btnIdx) && SwallowLocalLeftForDrag())
+                {
+                    if (!isBtnDown)
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        btnConsumedRemote_[btnIdx] = false;
+                        decision.consume = true;
+                        decision.emitEvent = true;
+                        decision.event = MakeMouseEvent(input);
+                        return decision;
+                    }
+                    btnPassedLocal_[btnIdx] = false;
+                    decision.consume = true;
+                    decision.emitEvent = false;
+                    return decision;
+                }
+                if (validBtn && !isBtnDown && btnConsumedRemote_[btnIdx])
+                {
+                    btnPassedLocal_[btnIdx] = false;
+                    btnConsumedRemote_[btnIdx] = false;
+                    decision.consume = true;
+                    if (IsLeftMouseButtonIndex(btnIdx))
+                    {
+                        decision.emitEvent = true;
+                        decision.event = MakeMouseEvent(input);
+                    }
+                    else
+                    {
+                        decision.emitEvent = false;
+                    }
+                    return decision;
+                }
+
                 // 真值表行 2：PooledLocalFocus 且对端鼠标持锁（kPolicyFlagSwallowLocalMouseForPeerLease）-> return 1 100% 吞掉物理鼠及第三方注入鼠
+                if (swallowForPeerLease)
+                {
+                    if (validBtn && !isBtnDown && btnPassedLocal_[btnIdx])
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        decision.consume = false;
+                        decision.emitEvent = false;
+                        return decision;
+                    }
+                    decision.consume = true;
+                    decision.emitEvent = false;
+                    return decision;
+                }
+
+                // 真值表行 3：空闲或本机持锁 -> 放行本机物理鼠与第三方驱动宏并上报引擎
+                if (validBtn)
+                {
+                    if (isBtnDown)
+                    {
+                        btnPassedLocal_[btnIdx] = true;
+                        decision.consume = false;
+                    }
+                    else
+                    {
+                        btnPassedLocal_[btnIdx] = false;
+                        decision.consume = false;
+                    }
+                }
+                else
+                {
+                    decision.consume = false;
+                }
+                decision.emitEvent = true;
+                decision.event = MakeMouseEvent(input);
+                break;
+
+            case CaptureMode::CalibrationActive:
+                // 真值表行 2：对端鼠标持锁（kPolicyFlagSwallowLocalMouseForPeerLease）-> return 1 100% 吞掉物理鼠及第三方注入鼠
                 if (swallowForPeerLease)
                 {
                     if (validBtn && !isBtnDown && btnPassedLocal_[btnIdx])
@@ -1984,6 +2080,13 @@ namespace MiDisplay::InputService
         std::array<bool, 6> btnPassedLocal_{};
         std::array<bool, 6> btnConsumedRemote_{};
     };
+
+    inline HookDecision EvaluateMouseHookDecision(
+        ControllerHookPolicyEngine& engine,
+        RawMouseInput const& input) noexcept
+    {
+        return engine.OnMouse(input);
+    }
 
     // =========================================================================
     // 8. DesktopSwitchPolicy（安全桌面回退抑制 & 锁屏动作裁决）

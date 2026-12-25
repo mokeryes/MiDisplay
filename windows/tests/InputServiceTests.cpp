@@ -44,7 +44,7 @@ namespace
     void TestConstantsAndEnums()
     {
         EXPECT_EQ(kFrameMagic, 0x5344494Du);
-        EXPECT_EQ(kProtocolVersion, 1u);
+        EXPECT_EQ(kProtocolVersion, 2u);
         EXPECT_EQ(kFrameHeaderBytes, 20u);
         EXPECT_EQ(kMaxPayloadBytes, 16u * 1024u);
         EXPECT_EQ(kMaxInjectOpsPerBatch, 32u);
@@ -53,6 +53,21 @@ namespace
         EXPECT_EQ(kSelfInjectedExtraInfo, 0x4D494453ULL);
         EXPECT_EQ(kEmergencyEscTapCount, 3u);
         EXPECT_EQ(kEmergencyEscWindowMs, 800u);
+
+        EXPECT_EQ(kPolicyFlagSwallowLocalKeysForMerge, 0x0001u);
+        EXPECT_EQ(kPolicyFlagSwallowLocalMouseForPeerLease, 0x0002u);
+        EXPECT_EQ(kPolicyFlagSwallowLocalLeftForDrag, 0x0004u);
+        EXPECT_EQ(
+            kPolicyFlagsMask,
+            static_cast<uint16_t>(
+                kPolicyFlagSwallowLocalKeysForMerge
+                | kPolicyFlagSwallowLocalMouseForPeerLease
+                | kPolicyFlagSwallowLocalLeftForDrag));
+        EXPECT_EQ(kHookMouseBtnLeft, 1u);
+        EXPECT_TRUE(IsLeftMouseButtonIndex(0u));
+        EXPECT_TRUE(IsLeftMouseButtonIndex(1u));
+        EXPECT_FALSE(IsLeftMouseButtonIndex(2u));
+        EXPECT_FALSE(IsLeftMouseButtonIndex(5u));
 
         EXPECT_EQ(kModCtrl, 0x01u);
         EXPECT_EQ(kModAlt, 0x02u);
@@ -150,10 +165,18 @@ namespace
         EXPECT_FALSE(DecodeFrameHeader(badVerZero, hdr, false));
 
         auto futureVer = frame;
-        WriteLe16(futureVer.data() + 4, 2u);
+        uint16_t const nextVer = static_cast<uint16_t>(kProtocolVersion + 1u);
+        WriteLe16(futureVer.data() + 4, nextVer);
         EXPECT_FALSE(DecodeFrameHeader(futureVer, hdr, true));
         EXPECT_TRUE(DecodeFrameHeader(futureVer, hdr, false));
-        EXPECT_EQ(hdr.version, 2u);
+        EXPECT_EQ(hdr.version, nextVer);
+
+        // 旧协议版本 1u 在 requireCurrentVersion = true 时拒绝，false 时可解析头
+        auto oldVer = frame;
+        WriteLe16(oldVer.data() + 4, 1u);
+        EXPECT_FALSE(DecodeFrameHeader(oldVer, hdr, true));
+        EXPECT_TRUE(DecodeFrameHeader(oldVer, hdr, false));
+        EXPECT_EQ(hdr.version, 1u);
 
         // 非法 MessageType 拒绝
         auto badType = frame;
@@ -1253,6 +1276,145 @@ namespace
         EXPECT_EQ(esc4Ok.event.kind, HookEventKind::EmergencyEscTriggered);
         EXPECT_EQ(eng.Mode(), CaptureMode::Idle);
     }
+
+    // 16. 跨屏文件拖拽左键吞并与双向协同（A2 + B1 + B1-late）
+    void TestDragLeftButtonSwallowForwardAndReverse()
+    {
+        auto makeBtn = [](uint32_t btnIdx, bool down, uint64_t ts) {
+            RawMouseInput m{};
+            m.kind = HookEventKind::MouseButton;
+            m.x = 320;
+            m.y = 240;
+            m.buttonOrWheel = btnIdx;
+            m.flags = down ? 1u : 0u;
+            m.timestampMs = ts;
+            return m;
+        };
+
+        // 覆盖 InputHelperRuntime 传入的 1u 与历史单测传入的 0u 两种主键索引
+        for (uint32_t leftBtn : { 1u, 0u })
+        {
+            // A2 正向携文件跨出：CrossingArmed 按下 LMB -> 切 CrossedToPeer + 0x0004 -> LMB_UP 必须 consume=true && emitEvent=true
+            {
+                ControllerHookPolicyEngine eng;
+                UpdateCapturePolicyPayload pol{};
+                pol.hookRelayEnabled = true;
+                pol.mode = CaptureMode::CrossingArmed;
+                eng.ApplyPolicy(pol, 0u);
+
+                auto dDown = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, true, 100u));
+                EXPECT_FALSE(dDown.consume);
+                EXPECT_TRUE(dDown.emitEvent);
+
+                pol.mode = CaptureMode::CrossedToPeer;
+                pol.clipEnabled = true;
+                eng.ApplyPolicy(pol, kPolicyFlagSwallowLocalLeftForDrag);
+                EXPECT_TRUE(eng.SwallowLocalLeftForDrag());
+
+                auto dUp = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, false, 150u));
+                EXPECT_TRUE(dUp.consume);
+                EXPECT_TRUE(dUp.emitEvent);
+                EXPECT_EQ(dUp.event.kind, HookEventKind::MouseButton);
+                EXPECT_EQ(dUp.event.code, leftBtn);
+                EXPECT_EQ(dUp.event.flags, 0u);
+
+                // 清零标志位后，普通跨屏窗口拖拽松手维持 consume=false && emitEvent=true
+                pol.mode = CaptureMode::CrossingArmed;
+                pol.clipEnabled = false;
+                eng.ApplyPolicy(pol, 0u);
+                EXPECT_FALSE(eng.SwallowLocalLeftForDrag());
+                EXPECT_FALSE(EvaluateMouseHookDecision(eng, makeBtn(leftBtn, true, 200u)).consume);
+
+                pol.mode = CaptureMode::CrossedToPeer;
+                pol.clipEnabled = true;
+                eng.ApplyPolicy(pol, 0u);
+                auto dNormalUp = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, false, 250u));
+                EXPECT_FALSE(dNormalUp.consume);
+                EXPECT_TRUE(dNormalUp.emitEvent);
+            }
+
+            // B1 反向拖入激活（含叠加 0x0002 模拟返屏 50ms returnWarpFence）：
+            // CrossedToPeer 按下 LMB -> 切 CrossingArmed + 0x0004 | 0x0002 ->
+            // 期间误触 LMB_DOWN 必须 consume=true && emitEvent=false；物理 LMB_UP 必须 consume=true && emitEvent=true
+            {
+                ControllerHookPolicyEngine eng;
+                UpdateCapturePolicyPayload pol{};
+                pol.hookRelayEnabled = true;
+                pol.mode = CaptureMode::CrossedToPeer;
+                pol.clipEnabled = true;
+                eng.ApplyPolicy(pol, 0u);
+
+                auto dRemoteDown = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, true, 300u));
+                EXPECT_TRUE(dRemoteDown.consume);
+                EXPECT_TRUE(dRemoteDown.emitEvent);
+
+                pol.mode = CaptureMode::CrossingArmed;
+                pol.clipEnabled = false;
+                eng.ApplyPolicy(
+                    pol,
+                    static_cast<uint16_t>(
+                        kPolicyFlagSwallowLocalLeftForDrag | kPolicyFlagSwallowLocalMouseForPeerLease));
+                EXPECT_TRUE(eng.SwallowLocalLeftForDrag());
+                EXPECT_TRUE(eng.SwallowLocalMouseForPeerLease());
+
+                auto dSpuriousDown = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, true, 310u));
+                EXPECT_TRUE(dSpuriousDown.consume);
+                EXPECT_FALSE(dSpuriousDown.emitEvent);
+
+                auto dDragUp = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, false, 320u));
+                EXPECT_TRUE(dDragUp.consume);
+                EXPECT_TRUE(dDragUp.emitEvent);
+                EXPECT_EQ(dDragUp.event.kind, HookEventKind::MouseButton);
+                EXPECT_EQ(dDragUp.event.code, leftBtn);
+                EXPECT_EQ(dDragUp.event.flags, 0u);
+            }
+
+            // B1-late 零竞态协同（无 0x0004，同时覆盖不叠加与叠加 0x0002 两种场景）：
+            // CrossedToPeer 按下 LMB + RMB -> 切 CrossingArmed（无 0x0004）->
+            // LMB_UP 必须 consume=true && emitEvent=true，RMB_UP 保持 consume=true && emitEvent=false
+            for (uint16_t extraFlags : { static_cast<uint16_t>(0u), kPolicyFlagSwallowLocalMouseForPeerLease })
+            {
+                ControllerHookPolicyEngine eng;
+                UpdateCapturePolicyPayload pol{};
+                pol.hookRelayEnabled = true;
+                pol.mode = CaptureMode::CrossedToPeer;
+                pol.clipEnabled = true;
+                eng.ApplyPolicy(pol, 0u);
+
+                EXPECT_TRUE(EvaluateMouseHookDecision(eng, makeBtn(leftBtn, true, 400u)).consume);
+                EXPECT_TRUE(EvaluateMouseHookDecision(eng, makeBtn(2u, true, 405u)).consume);
+
+                pol.mode = CaptureMode::CrossingArmed;
+                pol.clipEnabled = false;
+                eng.ApplyPolicy(pol, extraFlags);
+                EXPECT_FALSE(eng.SwallowLocalLeftForDrag());
+
+                auto dLeftUp = EvaluateMouseHookDecision(eng, makeBtn(leftBtn, false, 410u));
+                EXPECT_TRUE(dLeftUp.consume);
+                EXPECT_TRUE(dLeftUp.emitEvent);
+                EXPECT_EQ(dLeftUp.event.kind, HookEventKind::MouseButton);
+                EXPECT_EQ(dLeftUp.event.code, leftBtn);
+                EXPECT_EQ(dLeftUp.event.flags, 0u);
+
+                auto dRightUp = EvaluateMouseHookDecision(eng, makeBtn(2u, false, 415u));
+                EXPECT_TRUE(dRightUp.consume);
+                EXPECT_FALSE(dRightUp.emitEvent);
+            }
+        }
+    }
+
+    // 17. ServiceVersionPolicy v1 -> v2 不兼容升级判定验证
+    void TestServiceVersionPolicyV2Incompatibility()
+    {
+        std::string_view const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        EXPECT_EQ(kProtocolVersion, 2u);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, 1u, kProtocolVersion, sha, sha),
+            ServiceUpdateState::IncompatibleUpdateRequired);
+        EXPECT_EQ(
+            ServiceVersionPolicy::EvaluateServiceVersion(true, kProtocolVersion, kProtocolVersion, sha, sha),
+            ServiceUpdateState::UpToDate);
+    }
 } // namespace
 
 int main()
@@ -1273,6 +1435,8 @@ int main()
     RunTest("FirewallAudioRuleConstantsAndMatching", TestFirewallAudioRuleConstantsAndMatching);
     RunTest("SymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos", TestSymmetricV2PeerLeaseMouseSwallowAndResidualSetCursorPos);
     RunTest("SymmetricV2DualKeyboardMergeZeroDoubleZeroDrop", TestSymmetricV2DualKeyboardMergeZeroDoubleZeroDrop);
+    RunTest("DragLeftButtonSwallowForwardAndReverse", TestDragLeftButtonSwallowForwardAndReverse);
+    RunTest("ServiceVersionPolicyV2Incompatibility", TestServiceVersionPolicyV2Incompatibility);
 
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
