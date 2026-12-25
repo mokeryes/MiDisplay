@@ -5546,6 +5546,10 @@ func runSoftKvmTests() {
         try kvmExpectEqual(winGlare.state, .pooledLocalFocus, "Glare loser Win must withdraw cross and show cursor")
         try kvmExpectEqual(winGlare.activeSessionId, macEnter.sessionId)
         try kvmExpect(winGlareRes.contains(.releaseLocalInput(warpTo: CGPoint(x: macEnter.entryX, y: macEnter.entryY))))
+        try kvmExpect(!winGlareRes.contains {
+            if case .warpLocalCursor = $0 { return true }
+            return false
+        }, "PooledRemoteFocus -> PooledLocalFocus 0x30 must not emit duplicate .warpLocalCursor")
 
         // 4. 场景 D：四象限 0x2B(enter) 零角色门控路由谓词（Mac/Win 鼠 × Mac→Win / Win→Mac）
         // 象限 1 & 2（正向跨入：对端鼠标拖对端文件进入本机 -> localPhysicalLeftDownInRemote == false）
@@ -7320,6 +7324,569 @@ func runSoftKvmTests() {
             "pendingWarp must still drop its expected warp jump after disarmPostEnterSpikeGuard"
         )
         try kvmExpect(!filter.isArmed)
+    }
+
+    // MARK: - Mission 2 (W / R / D) 全链路回归测试
+
+    test("Module W: SoftKvmScrollWheelLeasePolicy 区分远端回声/触控板惯性与真实本机物理滚轮，零误伤本机获锁") {
+        let tInject: Int64 = 10_000_000 // 10s in µs
+
+        // 1) 零增量帧归类为 zeroDeltaNonAction
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: false,
+                sourceUnixPid: 0,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                nowMonoUs: tInject + 50_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .zeroDeltaNonAction
+        )
+
+        // 2) 本机物理 USB/BT 鼠标滚轮（sourceUnixPid == 0 && momentumPhase == 0）即便在 50ms 内也返回 .evaluateAsPhysicalAction
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 0,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                nowMonoUs: tInject + 50_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .evaluateAsPhysicalAction
+        )
+
+        // 结合 MotionLeaseArbiter：对端停手 >= 150ms 后，本机物理滚轮 0ms 正常获锁
+        var lease = MotionLeaseArbiter()
+        lease.inheritLease(
+            holderHostId: "win-1",
+            holderOs: "windows",
+            leaseStartUnifiedTsUs: tInject,
+            nowMonoUs: tInject,
+            heldButtonsMask: 0
+        )
+        let localAcquireAfterIdle = lease.tryAcquireOrContinue(
+            candidateHostId: "mac-1",
+            candidateOs: "macos",
+            otherHostId: "win-1",
+            otherOs: "windows",
+            eventUnifiedTsUs: tInject + 160_000,
+            nowMonoUs: tInject + 160_000,
+            buttonsMaskAfter: 0,
+            isPhysicalAction: true,
+            epsilonUs: 300,
+            raceWindowUs: 150_000
+        )
+        if case .granted(let isNew, _, _) = localAcquireAfterIdle {
+            try kvmExpect(isNew, "local physical wheel must acquire lease immediately after 150ms peer idle")
+        } else {
+            throw SoftKvmTestError(description: "expected local physical wheel to acquire lease")
+        }
+
+        // 3) 触控板主动双指手势（scrollPhase != 0）始终返回 .evaluateAsPhysicalAction（即便 momentumPhase != 0）
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 0,
+                scrollPhase: 2,
+                momentumPhase: 0,
+                nowMonoUs: tInject + 20_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .evaluateAsPhysicalAction
+        )
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 0,
+                scrollPhase: 2,
+                momentumPhase: 2,
+                nowMonoUs: tInject + 20_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .evaluateAsPhysicalAction
+        )
+
+        // 4) 触控板脱手惯性尾帧（momentumPhase != 0 && scrollPhase == 0）归类为 .inertialMomentumCoasting
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 0,
+                scrollPhase: 0,
+                momentumPhase: 2,
+                nowMonoUs: tInject + 200_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .inertialMomentumCoasting
+        )
+        // 验证控制器不拿 inertialMomentumCoasting 续期本机租约，也不抢夺对端租约
+        var coastLease = MotionLeaseArbiter()
+        coastLease.inheritLease(
+            holderHostId: "mac-1",
+            holderOs: "macos",
+            leaseStartUnifiedTsUs: 1_000_000,
+            nowMonoUs: 1_000_000,
+            heldButtonsMask: 0
+        )
+        let savedLastActivity = coastLease.lastActivityMonoUs
+        // 惯性尾帧放行但不调用 tryAcquireOrContinue -> lastActivityMonoUs 不刷新，150ms 后对端可正常接管
+        try kvmExpectEqual(coastLease.lastActivityMonoUs, savedLastActivity)
+        let peerTakeover = coastLease.tryAcquireOrContinue(
+            candidateHostId: "win-1",
+            candidateOs: "windows",
+            otherHostId: "mac-1",
+            otherOs: "macos",
+            eventUnifiedTsUs: 1_160_000,
+            nowMonoUs: 1_160_000,
+            buttonsMaskAfter: 0,
+            isPhysicalAction: true,
+            epsilonUs: 300,
+            raceWindowUs: 150_000
+        )
+        if case .granted = peerTakeover {
+            try kvmExpectEqual(coastLease.holderHostId, "win-1")
+        } else {
+            throw SoftKvmTestError(description: "peer must take over once local lease expires without coasting renewal")
+        }
+
+        // 5) 第三方平滑工具（sourceUnixPid != 0 && scrollPhase == 0 && momentumPhase == 0）：
+        //    <= 450ms 回声窗内防自杀，> 450ms 正常参与获锁（不误伤 Logi Options+ / Mac Mouse Fix 等）
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 4321,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                nowMonoUs: tInject + 450_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .passthroughSyntheticEchoWithoutLease
+        )
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 4321,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                nowMonoUs: tInject + 450_001,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .evaluateAsPhysicalAction
+        )
+        // 无远端滚轮注入记录（lastRemoteWheelInjectMonoUs == 0）时正常作为本机物理动作
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 4321,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                nowMonoUs: tInject,
+                lastRemoteWheelInjectMonoUs: 0
+            ),
+            .evaluateAsPhysicalAction
+        )
+
+        // 6) KvmScrollWheelAccumulator.decodeIncoming 对 Windows ±120 离散与亚格增量输出 .pixel 且精确符号
+        var wheelAcc = KvmScrollWheelAccumulator()
+        let down = wheelAcc.decodeIncoming(wireX: 0, wireY: -120, isContinuous: false)
+        try kvmExpectEqual(down?.deltaX, 0)
+        try kvmExpectEqual(down?.deltaY, -30)
+        try kvmExpectEqual(down?.usePixelUnits, true)
+
+        let up = wheelAcc.decodeIncoming(wireX: 0, wireY: 120, isContinuous: false)
+        try kvmExpectEqual(up?.deltaX, 0)
+        try kvmExpectEqual(up?.deltaY, 30)
+        try kvmExpectEqual(up?.usePixelUnits, true)
+
+        // 亚格增量累加：2 个 -2（共 -4 = -1px）不吞零
+        try kvmExpect(wheelAcc.decodeIncoming(wireX: 0, wireY: -2, isContinuous: true) == nil)
+        let subNotch = wheelAcc.decodeIncoming(wireX: 0, wireY: -2, isContinuous: true)
+        try kvmExpectEqual(subNotch?.deltaY, -1)
+        try kvmExpectEqual(subNotch?.usePixelUnits, true)
+    }
+
+    test("Module R: handleIncomingCrossEnter 消除双重 Warp（PooledRemoteFocus 仅发 releaseLocalInput，Locked/LocalFocus 仅发 warpLocalCursor）") {
+        let macId = "mac-host"
+        let winId = "win-host"
+        let localDisp = makeDisplay(key: "mac-main", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let peerDisp = makeDisplay(key: "win-main", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [localDisp])
+        let peerTopo = PeerHostTopology(hostId: winId, hostName: "WinPC", os: "windows", activeDisplayCount: 1, displays: [peerDisp])
+        let layout = PeerLayoutEngine.defaultLayout(
+            anchorHostId: macId,
+            anchorDisplay: localDisp,
+            peerHostId: winId,
+            peerDisplay: peerDisp,
+            updatedAtMs: 1
+        )
+        let ctx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: macId,
+            peerHostName: "WinPC",
+            localTopology: macTopo,
+            peerTopology: peerTopo,
+            sharedLayout: layout,
+            localOs: "macos",
+            peerOs: "windows"
+        )
+
+        // 场景 A：.pooledRemoteFocus(sessionId: 1) 收到 0x30 -> 恰好 1 条 .releaseLocalInput 且不含 .warpLocalCursor
+        var smRemote = SoftKvmStateMachine()
+        _ = smRemote.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 2540, y: 720), nowMs: 1000)
+        _ = smRemote.handleLocalCursorMove(
+            to: CGPoint(x: 2559.5, y: 720),
+            delta: CGVector(dx: 12, dy: 0),
+            context: ctx,
+            nowMs: 1010,
+            unifiedTsUs: 1_010_000,
+            leaseOwnerHostId: "mac-host"
+        )
+        try kvmExpect(smRemote.state.isPooledRemoteFocus)
+        let enterFromRemote = KvmCrossEnterPayload(
+            sessionId: 2,
+            fromHostId: "win-host",
+            targetDisplayKey: "mac-main",
+            entryX: 2558,
+            entryY: 720,
+            swapCmdCtrl: false,
+            tsMs: 1200,
+            unifiedTsUs: 1_200_000,
+            leaseOwnerHostId: "win-host",
+            heldButtonsMask: 0,
+            prevSessionId: 1
+        )
+        let remoteFx = smRemote.handleIncomingCrossEnter(enterFromRemote, context: ctx, nowMs: 1200)
+        let releaseCountA = remoteFx.filter { if case .releaseLocalInput = $0 { return true }; return false }.count
+        let warpCountA = remoteFx.filter { if case .warpLocalCursor = $0 { return true }; return false }.count
+        try kvmExpectEqual(releaseCountA, 1, "PooledRemoteFocus 0x30 must emit exactly one .releaseLocalInput")
+        try kvmExpectEqual(warpCountA, 0, "PooledRemoteFocus 0x30 must not emit duplicate .warpLocalCursor")
+
+        // 场景 B1：.locked 收到 0x30 -> 不含 .releaseLocalInput 且恰好 1 条 .warpLocalCursor
+        var smLocked = SoftKvmStateMachine()
+        let enterFromLocked = KvmCrossEnterPayload(
+            sessionId: 3,
+            fromHostId: "win-host",
+            targetDisplayKey: "mac-main",
+            entryX: 2558,
+            entryY: 500,
+            swapCmdCtrl: false,
+            tsMs: 2000,
+            unifiedTsUs: 2_000_000,
+            leaseOwnerHostId: "win-host",
+            heldButtonsMask: 0
+        )
+        let lockedFx = smLocked.handleIncomingCrossEnter(enterFromLocked, context: ctx, nowMs: 2000)
+        let releaseCountB1 = lockedFx.filter { if case .releaseLocalInput = $0 { return true }; return false }.count
+        let warpCountB1 = lockedFx.filter { if case .warpLocalCursor = $0 { return true }; return false }.count
+        try kvmExpectEqual(releaseCountB1, 0, "Locked 0x30 must not emit .releaseLocalInput")
+        try kvmExpectEqual(warpCountB1, 1, "Locked 0x30 must emit exactly one .warpLocalCursor")
+
+        // 场景 B2：.pooledLocalFocus 收到 0x30 -> 不含 .releaseLocalInput 且恰好 1 条 .warpLocalCursor
+        var smLocalFocus = SoftKvmStateMachine()
+        _ = smLocalFocus.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1200, y: 500), nowMs: 3000)
+        try kvmExpectEqual(smLocalFocus.state, .pooledLocalFocus)
+        let localFx = smLocalFocus.handleIncomingCrossEnter(enterFromLocked, context: ctx, nowMs: 3050)
+        let releaseCountB2 = localFx.filter { if case .releaseLocalInput = $0 { return true }; return false }.count
+        let warpCountB2 = localFx.filter { if case .warpLocalCursor = $0 { return true }; return false }.count
+        try kvmExpectEqual(releaseCountB2, 0, "PooledLocalFocus 0x30 must not emit .releaseLocalInput")
+        try kvmExpectEqual(warpCountB2, 1, "PooledLocalFocus 0x30 must emit exactly one .warpLocalCursor")
+    }
+
+    test("Module R: KvmPostWarpDeltaFilter 跨屏返回 restoreLocalCursorSafely 武装吸收旧残帧与 Warp 跳变且放行真实手移") {
+        let origins = [
+            CGPoint(x: 626, y: 1),
+            CGPoint(x: 2559.5, y: 900),
+        ]
+        let clampedTarget = CGPoint(x: 2554, y: 320)
+        let warpNs: UInt64 = 90_000_000_000
+
+        for origin in origins {
+            var filter = KvmPostWarpDeltaFilter()
+            filter.arm(from: origin, to: clampedTarget, warpTimestampNs: warpNs)
+            try kvmExpect(filter.isArmed)
+
+            // 1) 早于 warpNs 的旧管线残帧被丢弃
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: 3, dy: -2, eventTimestampNs: warpNs - 1_500_000),
+                true,
+                "stale pre-warp frame (< warpNs) must be dropped"
+            )
+            try kvmExpect(filter.isArmed)
+
+            // 2) 等于 (clamped - origin) 的 Warp 污染首帧被单次吸收并立即撤防
+            let pollutedDx = Int32((clampedTarget.x - origin.x).rounded())
+            let pollutedDy = Int32((clampedTarget.y - origin.y).rounded())
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: pollutedDx, dy: pollutedDy, eventTimestampNs: warpNs + 2_000_000),
+                true,
+                "post-warp polluted jump frame must be absorbed"
+            )
+            try kvmExpect(!filter.isArmed, "filter must immediately disarm after absorbing warp jump")
+
+            // 3) 紧随其后的真实手移 (-6, 2) 100% 零延迟放行
+            try kvmExpectEqual(
+                filter.shouldDrop(dx: -6, dy: 2, eventTimestampNs: warpNs + 3_000_000),
+                false,
+                "normal local movement (-6, 2) immediately after warp absorption must pass"
+            )
+        }
+    }
+
+    test("Module D-A4: MotionLeaseArbiter.releaseHeldButtonsMask 与 clearHeldControlledMouseButton 释放跨屏投放/取消继承左键") {
+        let tEnter: Int64 = 5_000_000
+        var lease = MotionLeaseArbiter()
+        lease.inheritLease(
+            holderHostId: "win-1",
+            holderOs: "windows",
+            leaseStartUnifiedTsUs: tEnter,
+            nowMonoUs: tEnter,
+            heldButtonsMask: 0x01
+        )
+
+        // 未清理 heldButtonsMask 前，即便超过 150ms（+300ms）租约依然被 0x01 锁死
+        try kvmExpectEqual(lease.activeHolder(atMonoUs: tEnter + 300_000), "win-1")
+        let blockedLocal = lease.tryAcquireOrContinue(
+            candidateHostId: "mac-1",
+            candidateOs: "macos",
+            otherHostId: "win-1",
+            otherOs: "windows",
+            eventUnifiedTsUs: tEnter + 300_000,
+            nowMonoUs: tEnter + 300_000,
+            buttonsMaskAfter: 0,
+            isPhysicalAction: true,
+            epsilonUs: 300,
+            raceWindowUs: 150_000
+        )
+        if case .swallowIgnore(let holder, _) = blockedLocal {
+            try kvmExpectEqual(holder, "win-1", "held left button 0x01 must keep peer lease active before release")
+        } else {
+            throw SoftKvmTestError(description: "expected local acquire to be blocked while peer left button mask is 0x01")
+        }
+
+        // 模拟 0x2C / 0x2B(cancel) 终结拖拽：释放租约 0x01 掩码并刷新活动时间戳
+        let tDrop: Int64 = tEnter + 400_000
+        lease.releaseHeldButtonsMask(0x01, nowMonoUs: tDrop)
+        try kvmExpectEqual(lease.holderButtonsMask, 0)
+        try kvmExpectEqual(lease.lastActivityMonoUs, tDrop)
+
+        // tDrop + 100ms 处于 150ms 释放冷静窗，仍由 win-1 持有
+        try kvmExpectEqual(lease.activeHolder(atMonoUs: tDrop + 100_000), "win-1")
+
+        // tDrop + 150ms 租约正常空闲到期，本机 Mac 鼠标立即 0ms 获锁
+        try kvmExpect(lease.activeHolder(atMonoUs: tDrop + 150_000) == nil)
+        let acquiredLocal = lease.tryAcquireOrContinue(
+            candidateHostId: "mac-1",
+            candidateOs: "macos",
+            otherHostId: "win-1",
+            otherOs: "windows",
+            eventUnifiedTsUs: tDrop + 150_000,
+            nowMonoUs: tDrop + 150_000,
+            buttonsMaskAfter: 0,
+            isPhysicalAction: true,
+            epsilonUs: 300,
+            raceWindowUs: 150_000
+        )
+        if case .granted(let isNew, _, _) = acquiredLocal {
+            try kvmExpect(isNew)
+            try kvmExpectEqual(lease.holderHostId, "mac-1")
+        } else {
+            throw SoftKvmTestError(description: "local Mac mouse must acquire lease immediately at tDrop + 150ms")
+        }
+
+        // 状态机 clearHeldControlledMouseButton 清理受控左键记账，断连 Sweep 不产生幽灵 leftMouseUp
+        let localDisp = makeDisplay(key: "mac-main", name: "Mac", boundsW: 1920, boundsH: 1080, widthMm: 527, heightMm: 296)
+        let peerDisp = makeDisplay(key: "win-main", name: "Win", boundsW: 1920, boundsH: 1080, widthMm: 527, heightMm: 296)
+        let macTopo = PeerHostTopology(hostId: "mac-1", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [localDisp])
+        let winTopo = PeerHostTopology(hostId: "win-1", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [peerDisp])
+        let layout = PeerLayoutEngine.defaultLayout(
+            anchorHostId: "mac-1",
+            anchorDisplay: localDisp,
+            peerHostId: "win-1",
+            peerDisplay: peerDisp,
+            updatedAtMs: 1
+        )
+        let ctx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "mac-1",
+            peerHostName: "Win",
+            localTopology: macTopo,
+            peerTopology: winTopo,
+            sharedLayout: layout,
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        var sm = SoftKvmStateMachine()
+        _ = sm.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(
+                sessionId: 7,
+                fromHostId: "win-1",
+                targetDisplayKey: "mac-main",
+                entryX: 1910,
+                entryY: 540,
+                swapCmdCtrl: false,
+                tsMs: 5_000,
+                unifiedTsUs: tEnter,
+                leaseOwnerHostId: "win-1",
+                heldButtonsMask: 0x01
+            ),
+            context: ctx,
+            nowMs: 5_000
+        )
+        sm.restoreHeldControlledMouseButton(KvmMouseButton.left.rawValue, atMs: 5_001)
+        sm.clearHeldControlledMouseButton(KvmMouseButton.left.rawValue, atMs: 5_400)
+        let disconnectFx = sm.handleDisconnectOrSystemInterrupt(reason: "peer_disconnected", nowMs: 5_500)
+        let sweptButtons = disconnectFx.flatMap { fx -> [UInt16] in
+            if case .executeLocalKeyUpSweep(_, let buttons) = fx { return buttons }
+            return []
+        }
+        try kvmExpect(sweptButtons.isEmpty, "cleared controlled left button must not emit phantom leftMouseUp sweep")
+    }
+
+    test("Module D-B2a: safeMenuBarParkingPoint 刘海/热区/Apple菜单全规避与多屏选屏优先级（SeparateSpaces 开/关 + 全屏副屏）") {
+        // 1) 多分辨率与刘海区/热区安全校验
+        let mbAir1470 = CGRect(x: 0, y: 0, width: 1470, height: 956)
+        let mbPro1512 = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let mbPro1728 = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let qhd2560 = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let wxga1280 = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let narrow400 = CGRect(x: 0, y: 0, width: 400, height: 300)
+
+        // 显式 notchLeftMaxX（刘海左翼右界）
+        let pNotch1470 = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: mbAir1470, notchLeftMaxX: 635)
+        try kvmExpectEqual(pNotch1470, CGPoint(x: 611, y: 1))
+        let pNotch1512 = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: mbPro1512, notchLeftMaxX: 650)
+        try kvmExpectEqual(pNotch1512, CGPoint(x: 626, y: 1))
+        let pNotch1728 = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: mbPro1728, notchLeftMaxX: 760)
+        try kvmExpectEqual(pNotch1728, CGPoint(x: 736, y: 1))
+
+        // 纯几何回退（无 notchLeftMaxX）
+        for rect in [mbAir1470, mbPro1512, mbPro1728, qhd2560, wxga1280] {
+            let p = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: rect)
+            try kvmExpectEqual(p.y, rect.minY + 1.0)
+            try kvmExpect(p.x >= rect.minX + 96.0 && p.x <= rect.maxX - 96.0, "must stay away from corners/menus for \(rect)")
+            try kvmExpect(p.x <= rect.midX - 110.0 || p.x >= rect.midX + 110.0, "must avoid center notch band for \(rect)")
+        }
+        // 窄测试屏边界安全（不越界、y == minY + 1）
+        let pNarrow = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: narrow400)
+        try kvmExpectEqual(pNarrow.y, 1.0)
+        try kvmExpect(pNarrow.x >= narrow400.minX + 16.0 && pNarrow.x <= narrow400.maxX - 16.0)
+
+        // 2) 多屏选屏策略
+        let primary = SafeMenuBarDisplayCandidate(
+            cgBounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            isPrimary: true,
+            hasVisibleMenuBar: true,
+            notchLeftMaxX: 650
+        )
+        let secondary = SafeMenuBarDisplayCandidate(
+            cgBounds: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            isPrimary: false,
+            hasVisibleMenuBar: true,
+            notchLeftMaxX: nil
+        )
+        let fullscreenSecondary = SafeMenuBarDisplayCandidate(
+            cgBounds: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            isPrimary: false,
+            hasVisibleMenuBar: false,
+            notchLeftMaxX: nil
+        )
+        let expectedPrimaryPark = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: primary.cgBounds, notchLeftMaxX: 650)
+        let expectedSecondaryPark = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: secondary.cgBounds)
+
+        // SeparateSpaces == false：即便从副屏起拖并经副屏跨出，也强制选主屏
+        let parkNoSeparate = DeferredSourceDragStateMachine.resolveSafeMenuBarParkingPoint(
+            dragOriginPoint: CGPoint(x: 2200, y: 500),
+            fallbackPoint: CGPoint(x: 4070, y: 500),
+            screensHaveSeparateSpaces: false,
+            candidates: [primary, secondary]
+        )
+        try kvmExpectEqual(parkNoSeparate, expectedPrimaryPark, "separateSpaces=false must always park on primary")
+
+        // SeparateSpaces == true：主屏起拖经副屏跨出 -> 仍停在主屏（绝不误激活副屏应用）
+        let parkOriginPrimary = DeferredSourceDragStateMachine.resolveSafeMenuBarParkingPoint(
+            dragOriginPoint: CGPoint(x: 400, y: 400),
+            fallbackPoint: CGPoint(x: 4070, y: 400),
+            screensHaveSeparateSpaces: true,
+            candidates: [primary, secondary]
+        )
+        try kvmExpectEqual(parkOriginPrimary, expectedPrimaryPark, "drag originating on primary must park on primary")
+
+        // SeparateSpaces == true：有菜单栏副屏起拖 -> 保持停在该副屏
+        let parkOriginSecondary = DeferredSourceDragStateMachine.resolveSafeMenuBarParkingPoint(
+            dragOriginPoint: CGPoint(x: 2100, y: 600),
+            fallbackPoint: CGPoint(x: 4070, y: 600),
+            screensHaveSeparateSpaces: true,
+            candidates: [primary, secondary]
+        )
+        try kvmExpectEqual(parkOriginSecondary, expectedSecondaryPark, "drag originating on secondary with menu bar must park on secondary")
+
+        // SeparateSpaces == true：起拖屏全屏无菜单栏 -> 自动回退有菜单栏的主屏
+        let parkFullscreenSecondary = DeferredSourceDragStateMachine.resolveSafeMenuBarParkingPoint(
+            dragOriginPoint: CGPoint(x: 2100, y: 600),
+            fallbackPoint: CGPoint(x: 4070, y: 600),
+            screensHaveSeparateSpaces: true,
+            candidates: [primary, fullscreenSecondary]
+        )
+        try kvmExpectEqual(parkFullscreenSecondary, expectedPrimaryPark, "fullscreen origin display without menu bar must fall back to primary")
+
+        // 3) KvmCursorDriftGuard.reassertWarpTarget 在 deferredDragSM 或 suspendedReverseSourceDragSM 活跃时均返回安全菜单栏停泊点
+        let driftPark = KvmCursorDriftGuard.reassertWarpTarget(
+            lastParkingPoint: expectedPrimaryPark,
+            hasActiveDeferredDrag: true
+        )
+        try kvmExpectEqual(driftPark, expectedPrimaryPark)
+        let driftNoDrag = KvmCursorDriftGuard.reassertWarpTarget(
+            lastParkingPoint: expectedPrimaryPark,
+            hasActiveDeferredDrag: false
+        )
+        try kvmExpect(driftNoDrag == nil, "without active parked source drag, reassertWarpTarget must stay nil")
+    }
+
+    test("Module D-B2b: SourceDragEscapeCancelPolicy 前台非源进程与 Ghostty/终端/编辑器黑名单 100% 零 Esc 泄漏") {
+        let finder = SourceDragAppIdentity(pid: 400, bundleId: "com.apple.finder")
+        let ghostty = SourceDragAppIdentity(pid: 900, bundleId: "com.mitchellh.ghostty")
+        let otherApp = SourceDragAppIdentity(pid: 901, bundleId: "com.apple.Safari")
+
+        // 1) 前台与源同为 com.apple.finder -> 允许定向 postToPid(400)
+        try kvmExpectEqual(
+            SourceDragEscapeCancelPolicy.targetPidForCancelEscape(sourceOwner: finder, frontmostOwner: finder),
+            400
+        )
+
+        // 2) 背景桌面访达起拖，前台为 Ghostty -> nil（零 Esc）
+        try kvmExpect(
+            SourceDragEscapeCancelPolicy.targetPidForCancelEscape(sourceOwner: finder, frontmostOwner: ghostty) == nil
+        )
+
+        // 3) 跨屏中途前台切为其他 PID -> nil
+        try kvmExpect(
+            SourceDragEscapeCancelPolicy.targetPidForCancelEscape(sourceOwner: finder, frontmostOwner: otherApp) == nil
+        )
+
+        // 4) 源与前台同为终端或模态编辑器（Ghostty / Terminal / iTerm2 / VSCode）-> nil
+        let denylistedBundles = [
+            "com.mitchellh.ghostty",
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "com.microsoft.VSCode",
+            "dev.zed.zed",
+            "com.apple.dt.Xcode",
+        ]
+        for (idx, bundle) in denylistedBundles.enumerated() {
+            let identity = SourceDragAppIdentity(pid: Int32(1000 + idx), bundleId: bundle)
+            try kvmExpect(
+                SourceDragEscapeCancelPolicy.targetPidForCancelEscape(sourceOwner: identity, frontmostOwner: identity) == nil,
+                "must never inject Esc into denylisted bundle \(bundle)"
+            )
+        }
+
+        // 5) sourceOwner == nil（未知源窗口）-> 失败关闭返回 nil
+        try kvmExpect(
+            SourceDragEscapeCancelPolicy.targetPidForCancelEscape(sourceOwner: nil, frontmostOwner: finder) == nil
+        )
     }
 
     if failed > 0 {

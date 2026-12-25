@@ -1098,7 +1098,9 @@ func runClipboardAndFileSyncTests() {
     test("延迟取消三路径（A 拖回续接 / B 提前松快捷键反悔吞 up / C 正式投放取消源端）与菜单栏安全停泊点") {
         let displayRect = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
         let parkPt = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: displayRect)
-        try cfExpectEqual(parkPt, CGPoint(x: 1922, y: 0), "safe parking must stay on menu bar top edge")
+        try cfExpectEqual(parkPt, CGPoint(x: 3070, y: 1), "safe parking must stay in menu bar dead zone left of center")
+        try cfExpect(parkPt.x >= displayRect.minX + 96.0 && parkPt.x <= displayRect.maxX - 96.0, "safe parking must avoid corner hot zones and menu items")
+        try cfExpectEqual(parkPt.y, displayRect.minY + 1.0, "safe parking y must sit 1pt below menu bar top edge")
 
         let fileURL = URL(fileURLWithPath: "/tmp/Deck.pptx")
         let entry = RemoteFileTopEntry(name: "Deck.pptx", isDir: false, sizeBytes: 8192)

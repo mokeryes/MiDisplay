@@ -240,6 +240,16 @@ public struct MotionLeaseArbiter: Sendable, Equatable {
         }
     }
 
+    /// 跨设备入站文件拖拽以 0x2C(drop) / 0x2B(cancel) 终结（源端吞并物理 LeftUp 不发 0x32）时，
+    /// 同步清除租约持有的鼠标按键位并刷新最后活动时间戳以正常进入 150ms 释放冷静窗。
+    public mutating func releaseHeldButtonsMask(_ maskToClear: UInt8, nowMonoUs: Int64) {
+        guard maskToClear != 0 else { return }
+        holderButtonsMask &= ~maskToClear
+        if !holderHostId.isEmpty {
+            lastActivityMonoUs = nowMonoUs
+        }
+    }
+
     public mutating func reset() {
         holderHostId = ""
         holderOs = ""
