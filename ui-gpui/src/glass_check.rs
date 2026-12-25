@@ -1,6 +1,7 @@
 //! Off-screen integration runner. Built only by the snapshots feature.
 //! No native host is started and the command sink is deliberately disconnected.
 mod mixer;
+mod sources;
 use super::*;
 use serde_json::json;
 use std::time::Duration;
@@ -63,7 +64,9 @@ fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
     let mut sample: serde_json::Value = serde_json::from_slice(&fixture()).unwrap();
     sample["generation"] = json!(kind);
     let monitors = &mut sample["layout"]["topology"]["monitors"];
-    if kind == 5 {
+    if kind == sources::MENU {
+        sources::configure(&mut sample["layout"]["topology"]);
+    } else if kind == 5 {
         for (index, (name, w, h, x, y)) in [
             ("宽屏", 1024, 288, 0, 0),
             ("方屏", 390, 390, -390, -65),
@@ -230,21 +233,7 @@ fn check_controls(
             events.contains(&Action::Device(live::Op::Light(3, 100))),
             "{events:?}"
         );
-        let start = bounds("desk-route-topo-1-2").center();
-        let end = bounds("desk-route-topo-1-3").center();
-        drag(win, cx, start, end);
-        let commands: Vec<_> = actions()
-            .into_iter()
-            .filter(|a| !matches!(a, Action::Device(live::Op::DeskHover(..))))
-            .collect();
-        assert_eq!(
-            commands,
-            [Action::Device(live::Op::Setting(
-                3,
-                "layout.topo.activate",
-                1
-            ))]
-        );
+        sources::verify(gestures, win, cx, rx);
         let volume = bounds("desk-level-13");
         drag(
             win,
@@ -321,6 +310,8 @@ pub fn run() {
                 (PANEL, 0, 7, false),
                 (CENTER, 0, 8, true),
                 (CENTER, 2, 8, true),
+                (CENTER, 0, sources::MENU, false),
+                (CENTER, 0, sources::MENU, true),
             ]);
             let count = jobs.len();
             for (role, page, tab, dark) in jobs {
@@ -365,8 +356,15 @@ pub fn run() {
                     .await
                     .unwrap();
                 let gestures = window.update(cx, |s, _, _| s.gestures.clone()).unwrap();
-                cx.update(|cx| cx.update_window(window.into(), |_, w, cx| draw(w, cx)))
-                    .unwrap();
+                cx.update(|cx| {
+                    cx.update_window(window.into(), |_, w, cx| {
+                        draw(w, cx);
+                        if tab == sources::MENU {
+                            sources::open_four(&gestures, w, cx);
+                        }
+                    })
+                })
+                .unwrap();
                 cx.background_executor()
                     .timer(Duration::from_millis(125))
                     .await;
@@ -386,6 +384,9 @@ pub fn run() {
                         frame.save(out.join(format!("{name}.png"))).unwrap();
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
                             check_controls(&gestures, role, page, w, cx, &rx);
+                        }
+                        if tab == sources::MENU {
+                            sources::select_fourth(&gestures, w, cx, &rx);
                         }
                         if role == PANEL && (tab == 0 || tab == 2) {
                             mixer::verify(w, cx, &rx, tab);

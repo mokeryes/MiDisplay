@@ -2,7 +2,9 @@
 //! Keep native commands and their guards shared with the tray and display manager.
 use super::*;
 mod manager;
+mod sources;
 use panel::{V27Brightness, V27Card, V27LightTarget, V27Power, V27Routes};
+pub(crate) use sources::SourcePicker;
 use topology::{TopoMonitor, Topology};
 
 impl State {
@@ -239,7 +241,21 @@ fn collect_rows(l: &State) -> Vec<ScreenRow> {
     let mut rows = all_rows(l, true, true);
     if let Some(topo) = l.topo() {
         let local = overview_local_monitors(topo);
-        rows.retain(|r| local.iter().any(|m| m.id == r.key));
+        rows.retain_mut(|r| {
+            let Some(mon) = local.iter().find(|m| m.id == r.key) else {
+                return false;
+            };
+            // After merging two live reports the host needs an explicit choice.
+            // Neither provisional active flag is an authoritative checkmark.
+            if mon.needs_active_choice
+                && let V27Routes::Switch(routes) = &mut r.card.routes
+            {
+                for route in routes {
+                    route.active = false;
+                }
+            }
+            true
+        });
     }
     rows
 }
@@ -645,16 +661,12 @@ impl Columns {
             },
         }
     }
-    fn height(&self, r: &ScreenRow) -> f32 {
-        let lines = match &r.card.routes {
-            V27Routes::Switch(v) if !r.card.asleep => v.len().div_ceil(2).max(1),
-            _ => 1,
-        };
-        let rails = lines as f32 * 42. - 4.;
+    // The pop-up floats over the table. Extra ports never resize the desk.
+    fn height(&self) -> f32 {
         if self.stacked {
-            70. + rails + if self.narrow { 38. } else { 0. }
+            70. + 38. + if self.narrow { 38. } else { 0. }
         } else {
-            self.base.max(rails + 18.)
+            self.base
         }
     }
 }
@@ -694,71 +706,17 @@ impl Kit {
     }
 
     fn desk_routes(&self, r: &ScreenRow, width: f32) -> Div {
-        let mut cell = col().flex_none().w(ui(width)).gap(ui(4.)).justify_center();
+        let cell = col().flex_none().w(ui(width)).justify_center();
         if r.card.asleep {
             return cell.child(txt(r.host.clone(), 12.).text_center().text_color(self.sub));
         }
         if let V27Routes::Switch(routes) = &r.card.routes
             && !routes.is_empty()
         {
-            for (index, line) in routes.chunks(2).enumerate() {
-                let group = format!("desk-routes-{}-{index}", r.card.id);
-                let mut rail = self.track().w_full().h(ui(38.)).flex_none();
-                let part = (width - 6.) / line.len() as f32;
-                for item in line {
-                    let id = format!("desk-{}", item.id);
-                    let action = if r.pending { None } else { item.action };
-                    let label = item.label.clone();
-                    let host = item.host.clone();
-                    let two_lines = !host.is_empty()
-                        && !label.is_empty()
-                        && (part < 116. || host.chars().count() + label.chars().count() > 12);
-                    let mut segment = self
-                        .choice(&group, &id, action, item.active)
-                        .min_w_0()
-                        .gap(ui(3.))
-                        .px(ui(4.))
-                        .when(item.active, |d| {
-                            d.child(icon("check", 13.).text_color(self.accent))
-                        });
-                    if two_lines {
-                        segment = segment.child(
-                            col()
-                                .min_w_0()
-                                .items_center()
-                                .child(
-                                    bold(host, 11.5)
-                                        .line_height(ui(14.))
-                                        .max_w_full()
-                                        .truncate(),
-                                )
-                                .child(
-                                    txt(label, 10.5)
-                                        .line_height(ui(13.))
-                                        .max_w_full()
-                                        .truncate(),
-                                ),
-                        );
-                    } else {
-                        segment = segment
-                            .when(!host.is_empty(), |d| {
-                                d.child(bold(host, 12.).min_w_0().truncate())
-                            })
-                            .child(
-                                txt(label, 11.5)
-                                    .text_color(if item.active { self.accent } else { self.sub })
-                                    .min_w_0()
-                                    .truncate(),
-                            );
-                    }
-                    rail = rail.child(segment);
-                }
-                if line.len() == 1 && routes.len() > 1 {
-                    rail = rail.child(div().flex_1());
-                }
-                cell = cell.child(rail);
+            let fixed = routes.len() == 1 && routes[0].action.is_none();
+            if !fixed || r.pending {
+                return cell.child(self.source_trigger(r, routes));
             }
-            return cell;
         }
         let label = if r.port.is_empty() {
             r.host.clone()
@@ -900,7 +858,7 @@ impl Kit {
                     .relative()
                     .flex_none()
                     .w_full()
-                    .h(ui(c.height(r)))
+                    .h(ui(c.height()))
                     .px(ui(c.inset))
                     .border_t_1()
                     .border_color(self.line)
@@ -912,7 +870,7 @@ impl Kit {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(ui((c.height(r) - 30.) / 2.))
+                                .top(ui((c.height() - 30.) / 2.))
                                 .h(ui(30.))
                                 .w(ui(3.))
                                 .rounded_full()
@@ -1135,7 +1093,7 @@ impl Kit {
         let table = if rows.is_empty() {
             0.
         } else {
-            c.header + rows.iter().map(|r| c.height(r)).sum::<f32>() + gap
+            c.header + rows.len() as f32 * c.height() + gap
         };
         let status = l.status_label();
         let header = if width < 575. { 62. } else { 36. };

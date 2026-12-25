@@ -1,0 +1,511 @@
+//! Window-local pop-up for the workbench. The tray keeps its direct switches.
+//! Only a completed choice emits an existing host action. The check always
+//! follows the host snapshot, including while a switch is awaiting an ack.
+use super::*;
+use crate::{gesture, layout, panel::V27Route};
+use std::rc::Rc;
+
+const PAD: f32 = 7.;
+const ITEM: f32 = 35.;
+const GAP: f32 = 6.;
+
+#[derive(Clone, Default)]
+pub(crate) struct SourcePicker(Rc<RefCell<Picker>>);
+
+#[derive(Default)]
+struct Picker {
+    // Painted bounds include the scroll mask. A release must hit a visible row.
+    targets: HashMap<String, Bounds<Pixels>>,
+    menu: Option<Menu>,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Press {
+    Trigger,
+    Row(usize),
+}
+
+struct Menu {
+    trigger: String,
+    anchor: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    items: Rc<[V27Route]>,
+    epoch: u64,
+    present: bool,
+    hot: usize,
+    press: Option<Press>,
+    scroll: ScrollHandle,
+}
+
+impl Menu {
+    fn valid(&self) -> bool {
+        self.epoch == gesture::epoch()
+    }
+
+    fn move_to(&mut self, key: &str) {
+        let len = self.items.len();
+        let forward = matches!(key, "down" | "home");
+        let start = match key {
+            "home" => len - 1,
+            "end" => 0,
+            _ => self.hot,
+        };
+        for step in 1..=len {
+            let i = (start + if forward { step } else { len - step }) % len;
+            let item = &self.items[i];
+            if item.action.is_some() || item.active {
+                self.hot = i;
+                self.scroll.scroll_to_item(i);
+                break;
+            }
+        }
+    }
+
+    fn hit(&self, targets: &HashMap<String, Bounds<Pixels>>, p: Point<Pixels>) -> Option<usize> {
+        self.items.iter().position(|item| {
+            targets
+                .get(&format!("desk-{}", item.id))
+                .is_some_and(|rect| rect.contains(&p))
+        })
+    }
+}
+
+impl SourcePicker {
+    pub(crate) fn begin(&self) {
+        let mut picker = self.0.borrow_mut();
+        picker.targets.clear();
+        if let Some(menu) = &mut picker.menu {
+            menu.present = false;
+        }
+    }
+
+    pub(crate) fn dismiss(&self) -> bool {
+        self.0.borrow_mut().menu.take().is_some()
+    }
+
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn test_target(&self, id: &str) -> Option<Bounds<Pixels>> {
+        self.0.borrow().targets.get(id).copied()
+    }
+
+    fn measure(&self, id: String) -> impl IntoElement + use<> {
+        let picker = self.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let clip = bounds.intersect(&w.content_mask().bounds);
+                let mut state = picker.0.borrow_mut();
+                if state
+                    .menu
+                    .as_ref()
+                    .is_some_and(|m| m.trigger == id && m.anchor != clip)
+                {
+                    state.menu = None;
+                    w.request_animation_frame();
+                }
+                state.targets.insert(id, clip);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
+    fn open(&self, trigger: &str, routes: Rc<[V27Route]>, pointer: bool, w: &mut Window) {
+        let mut picker = self.0.borrow_mut();
+        let Some(&anchor) = picker.targets.get(trigger) else {
+            return;
+        };
+        let hot = routes
+            .iter()
+            .position(|r| r.active)
+            .or_else(|| routes.iter().position(|r| r.action.is_some()))
+            .unwrap_or(0);
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(hot);
+        picker.menu = Some(Menu {
+            trigger: trigger.to_owned(),
+            anchor,
+            items: routes,
+            hot,
+            scroll,
+            viewport: w.viewport_size(),
+            epoch: gesture::epoch(),
+            present: true,
+            press: pointer.then_some(Press::Trigger),
+        });
+        w.refresh();
+    }
+
+    // Reconcile by screen and complete port identity on every render, never
+    // by row number. A hot-plug or capability change invalidates a held press.
+    fn reconcile(&self, id: &str, routes: &[V27Route]) -> bool {
+        let mut picker = self.0.borrow_mut();
+        if let Some(m) = &mut picker.menu
+            && m.trigger == id
+        {
+            m.present = m.valid() && m.items.as_ref() == routes;
+            return m.present;
+        }
+        false
+    }
+
+    fn commit(&self, index: usize) {
+        if let Some(menu) = self.0.borrow_mut().menu.take()
+            && menu.valid()
+            && menu.present
+            && let Some(action) = menu.items.get(index).and_then(|item| item.action)
+        {
+            dispatch(action);
+        }
+    }
+
+    pub(crate) fn key(&self, e: &KeyDownEvent) -> bool {
+        let key = e.keystroke.key.as_str();
+        let md = e.keystroke.modifiers;
+        if md.control || md.platform || md.alt {
+            return false;
+        }
+        let mut picker = self.0.borrow_mut();
+        let Some(m) = &mut picker.menu else {
+            return false;
+        };
+        match key {
+            "up" | "down" | "home" | "end" => m.move_to(key),
+            "enter" | "space" | " " => {
+                if e.is_held {
+                    return true;
+                }
+                let i = m.hot;
+                drop(picker);
+                self.commit(i);
+            }
+            "escape" | "tab" => picker.menu = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn pointer(&self, p: Point<Pixels>, down: bool, release: bool, w: &mut Window) {
+        let mut picker = self.0.borrow_mut();
+        let Picker { targets, menu } = &mut *picker;
+        let Some(m) = menu else {
+            return;
+        };
+        let hit = m.hit(targets, p);
+        if let Some(i) = hit
+            && m.hot != i
+        {
+            m.hot = i;
+            w.refresh();
+        }
+        if down {
+            if let Some(i) = hit {
+                m.press = Some(Press::Row(i));
+            } else {
+                picker.menu = None;
+                w.refresh();
+            }
+        } else if release && let Some(press) = m.press.take() {
+            // A simple click leaves the list open. Holding and dragging across
+            // the menu commits once, only at the actual release position.
+            if press == Press::Trigger && m.anchor.contains(&p) {
+                return;
+            }
+            if let Some(i) = hit
+                && (press == Press::Trigger || press == Press::Row(i))
+            {
+                drop(picker);
+                self.commit(i);
+            } else {
+                picker.menu = None;
+            }
+            w.refresh();
+        }
+    }
+}
+
+struct Placement {
+    x: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+fn place(anchor: Bounds<Pixels>, viewport: Size<Pixels>, scale: f32, rows: usize) -> Placement {
+    let vw = f32::from(viewport.width) / scale;
+    let vh = f32::from(viewport.height) / scale;
+    let width = (f32::from(anchor.size.width) / scale)
+        .max(312.)
+        .min((vw - 20.).max(1.));
+    let x =
+        (f32::from(anchor.center().x) / scale - width / 2.).clamp(10., (vw - width - 10.).max(10.));
+    let need = rows as f32 * ITEM + 2. * PAD;
+    let below = f32::from(anchor.bottom()) / scale + GAP;
+    let above = f32::from(anchor.top()) / scale - GAP;
+    let room = vh - 10. - below;
+    let up = need > room && above - 48. > room;
+    let height = need.min(if up { above - 48. } else { room }.max(ITEM + 2. * PAD));
+    Placement {
+        x,
+        top: if up { above - height } else { below },
+        width,
+        height,
+    }
+}
+
+impl Kit {
+    pub(super) fn source_trigger(&self, r: &ScreenRow, routes: &[V27Route]) -> Button {
+        let picker = &self.gestures.sources;
+        let id = format!("desk-trigger-{}", r.card.id);
+        let expanded = !r.pending && picker.reconcile(&id, routes);
+        let active = routes.iter().find(|item| item.active);
+        let (host, port) = if r.pending {
+            ("正在切换…", "")
+        } else if let Some(item) = active {
+            (item.host.as_str(), item.label.as_str())
+        } else {
+            ("选择当前输入", "")
+        };
+        let accent = self.accent;
+        let glass = self.glass(3);
+        let button = row()
+            .id(SharedString::from(id.clone()))
+            .relative()
+            .w_full()
+            .h(ui(38.))
+            .flex_none()
+            .rounded(ui(19.))
+            .pl(ui(14.))
+            .pr(ui(10.))
+            .gap(ui(8.))
+            .border_1()
+            .border_color(if expanded { self.jade } else { self.line })
+            .shadow(vec![shade(2., 6., 0x102d241c)])
+            .bg(if expanded { glass } else { self.glass(0) })
+            .child(
+                bold(host.to_owned(), 12.5)
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .line_height(ui(15.))
+                    .line_clamp(2),
+            )
+            .when(!port.is_empty(), |d| {
+                d.child(txt(port.to_owned(), 12.).flex_none().text_color(self.sub))
+            })
+            .child(icon(if r.pending { "reset" } else { "swap" }, 16.).text_color(accent))
+            .child(picker.measure(id.clone()));
+        if r.pending {
+            return button;
+        }
+        let items: Rc<[V27Route]> = routes.into();
+        let (mouse, keys) = (picker.clone(), picker.clone());
+        let (key_id, key_items) = (id.clone(), items.clone());
+        button
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_color(accent))
+            .hover(move |s| s.bg(glass))
+            .on_mouse_down(MouseButton::Left, move |_, w, _| {
+                mouse.open(&id, items.clone(), true, w);
+            })
+            .on_key_down(move |e, w, cx| {
+                if matches!(
+                    e.keystroke.key.as_str(),
+                    "enter" | "space" | " " | "up" | "down"
+                ) {
+                    if e.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    if !e.is_held {
+                        keys.open(&key_id, key_items.clone(), false, w);
+                    }
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+    }
+
+    pub(crate) fn source_overlay(&self, w: &Window) -> Option<Stateful<Div>> {
+        let picker = &self.gestures.sources;
+        let mut state = picker.0.borrow_mut();
+        let m = state.menu.as_ref()?;
+        if !m.present || !m.valid() || m.viewport != w.viewport_size() || self.m.modal != 0 {
+            state.menu = None;
+            return None;
+        }
+        let pos = place(m.anchor, m.viewport, layout::scale(w), m.items.len());
+        let mut list = col()
+            .id("desk-source-options")
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&m.scroll);
+        for (i, item) in m.items.iter().enumerate() {
+            let id = format!("desk-{}", item.id);
+            let enabled = item.active || item.action.is_some();
+            let ink = if item.active {
+                self.accent
+            } else if enabled {
+                self.ink
+            } else {
+                self.sub
+            };
+            list = list.child(
+                row()
+                    .id(SharedString::from(id.clone()))
+                    .relative()
+                    .w_full()
+                    .h(ui(ITEM))
+                    .flex_none()
+                    .rounded(ui(14.))
+                    .pl(ui(9.))
+                    .pr(ui(12.))
+                    .gap(ui(8.))
+                    .text_color(ink)
+                    .when(enabled, |d| d.cursor_pointer())
+                    .when(m.hot == i && enabled, |d| d.bg(self.glass(9)))
+                    .child(div().w(ui(16.)).flex_none().when(item.active, |d| {
+                        d.child(icon("check", 15.).text_color(self.accent))
+                    }))
+                    .child(
+                        txt(item.host.clone(), 13.)
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(if item.active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .whitespace_normal()
+                            .line_height(ui(16.))
+                            .line_clamp(2),
+                    )
+                    .child(
+                        txt(item.label.clone(), 12.)
+                            .flex_none()
+                            .text_color(if item.active { self.accent } else { self.sub }),
+                    )
+                    .child(picker.measure(id)),
+            );
+        }
+        let card = col()
+            .absolute()
+            .left(ui(pos.x))
+            .top(ui(pos.top))
+            .w(ui(pos.width))
+            .h(ui(pos.height))
+            .p(ui(PAD))
+            .rounded(ui(21.))
+            .bg(self.glass(6))
+            .shadow(haze())
+            .child(list);
+        let outside = picker.clone();
+        let (down, hover, up, cancel) = (
+            picker.clone(),
+            picker.clone(),
+            picker.clone(),
+            picker.clone(),
+        );
+        Some(
+            div()
+                .id("desk-source-shield")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |e, w, cx| {
+                    down.pointer(e.position, true, false, w);
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                    cancel.dismiss();
+                    w.refresh();
+                    cx.stop_propagation();
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, w, _| {
+                    outside.dismiss();
+                    w.refresh();
+                })
+                .on_mouse_move(move |e, w, _| hover.pointer(e.position, false, false, w))
+                .on_mouse_up(MouseButton::Left, move |e, w, cx| {
+                    up.pointer(e.position, false, true, w);
+                    cx.stop_propagation();
+                })
+                .child(card),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Bounds, Device, GAP, ITEM, Menu, Op, Rc, ScrollHandle, SourcePicker, V27Route, gesture,
+        place, point, px, size,
+    };
+
+    #[test]
+    fn placement_respects_dpi_window_edges_and_title_bar() {
+        for scale in [0.75, 0.85, 1.] {
+            let logical = |x: f32| px(x * scale);
+            let viewport = size(logical(960.), logical(570.));
+            for (x, y, rows) in [(0., 90., 2), (660., 480., 4), (730., 290., 8)] {
+                let anchor = Bounds {
+                    origin: point(logical(x), logical(y)),
+                    size: size(logical(210.), logical(38.)),
+                };
+                let p = place(anchor, viewport, scale, rows);
+                assert!(p.x >= 9.99 && p.x + p.width <= 950.01);
+                assert!(p.top >= 47.99 && p.top + p.height <= 560.01);
+                assert!(p.top + p.height <= y - GAP + 0.01 || p.top >= y + 38. + GAP - 0.01);
+                if rows == 4 {
+                    assert!(p.top < y);
+                }
+                if rows == 8 {
+                    assert!(p.height < 8. * ITEM);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_never_reuses_an_index_after_hotplug_or_reordering() {
+        let source = SourcePicker::default();
+        let id = "desk-trigger-topo-2";
+        let items: Rc<[V27Route]> = [1, 2, 3]
+            .map(|n| V27Route {
+                id: format!("route-topo-2-{n}"),
+                host: "Win".into(),
+                label: format!("HDMI {n}"),
+                action: (n != 2).then_some(Device(Op::Setting(n, "layout.topo.activate", 1))),
+                active: false,
+            })
+            .into();
+        let mut menu = Menu {
+            trigger: id.to_owned(),
+            anchor: Default::default(),
+            viewport: Default::default(),
+            items: items.clone(),
+            epoch: gesture::epoch(),
+            present: true,
+            hot: 0,
+            press: None,
+            scroll: ScrollHandle::new(),
+        };
+        menu.move_to("down");
+        assert_eq!(menu.hot, 2);
+        menu.move_to("up");
+        assert_eq!(menu.hot, 0);
+        source.0.borrow_mut().menu = Some(menu);
+        source.begin();
+        assert!(source.reconcile(id, &items));
+        let mut changed = items.to_vec();
+        changed.swap(0, 2);
+        assert!(!source.reconcile(id, &changed));
+        gesture::cancel();
+        assert!(!source.reconcile(id, &items));
+    }
+}

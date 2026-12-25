@@ -340,6 +340,11 @@ fn md_run_inner(callback: Event) {
                 md_request(9, 0);
             }
             if e.keystroke.key == "tab" {
+                if let Some(view) = w.root::<Surface>().flatten()
+                    && view.read(cx).gestures.sources.dismiss()
+                {
+                    w.refresh();
+                }
                 if e.keystroke.modifiers.shift {
                     w.focus_prev(cx)
                 } else {
@@ -690,12 +695,22 @@ fn md_run_inner(callback: Event) {
                                     "MiDisplay · GPUI G2"
                                 });
                             }
-                            cx.new(|_| Surface {
-                                role,
-                                index,
-                                model,
-                                motion: Default::default(),
-                                gestures: Default::default(),
+                            cx.new(|cx: &mut Context<Surface>| {
+                                if role == CENTER {
+                                    cx.observe_window_activation(w, |s, w, cx| {
+                                        if !w.is_window_active() && s.gestures.sources.dismiss() {
+                                            cx.notify();
+                                        }
+                                    })
+                                    .detach();
+                                }
+                                Surface {
+                                    role,
+                                    index,
+                                    model,
+                                    motion: Default::default(),
+                                    gestures: Default::default(),
+                                }
                             })
                         })
                         .await;

@@ -174,7 +174,7 @@ fn keyboard_requires_connected_peer_and_real_cross_action() {
 }
 
 #[test]
-fn responsive_table_fits_all_columns_and_all_route_rows() {
+fn responsive_table_keeps_one_row_even_with_eight_inputs() {
     let ports = (1..=8)
         .map(|i| port(i, "DP", 1, i == 1))
         .collect::<Vec<_>>();
@@ -182,7 +182,17 @@ fn responsive_table_fits_all_columns_and_all_route_rows() {
     let rows = collect_rows(&l);
     for width in [380., 508., 705., 732., 810., 850., 1040., 1640.] {
         let c = Columns::for_width(width, true);
-        assert!(c.height(&rows[0]) >= 4. * 38.);
+        assert!(matches!(&rows[0].card.routes, V27Routes::Switch(v) if v.len() == 8));
+        assert_eq!(
+            c.height(),
+            if c.narrow {
+                146.
+            } else if c.stacked {
+                108.
+            } else {
+                60.
+            }
+        );
         assert!(c.light >= 130.);
         assert!(c.route >= 200.);
         if !c.stacked {
@@ -256,4 +266,24 @@ fn zero_or_single_observed_port_never_reveals_local_hardware_presets() {
             .is_none()
     );
     assert_eq!(l.confirm, Some(Op::Input(33, 17)));
+}
+
+#[test]
+fn provisional_sources_require_confirmation_and_retain_their_port_actions() {
+    let l = state(json!([{
+        "id":1,"displayKey":1,"name":"Multi","hardwareSwitchKind":"ddc",
+        "needsActiveChoice":true,
+        "ports":[port(71,"HDMI 1",0,true),port(72,"DP",1,true)]
+    }]));
+    let rows = collect_rows(&l);
+    let V27Routes::Switch(items) = &rows[0].card.routes else {
+        panic!("expected inputs")
+    };
+    assert!(items.iter().all(|item| !item.active));
+    for (item, id) in items.iter().zip([71, 72]) {
+        assert_eq!(
+            item.action,
+            Some(Device(Op::Setting(id, "layout.topo.activate", 1)))
+        );
+    }
 }

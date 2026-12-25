@@ -37,6 +37,7 @@ impl Render for Surface {
                 .into_any_element(),
             CENTER => k
                 .center(w)
+                .children(k.source_overlay(w))
                 .children(live::options(&k))
                 .children(live::confirm(&k))
                 .children(live::topology::menu_overlay(&k, w))
@@ -65,7 +66,17 @@ impl Render for Surface {
         if self.motion.finish() {
             w.request_animation_frame();
         }
+        let sources = self.gestures.sources.clone();
         div()
+            .when(self.role == CENTER, |d| {
+                d.capture_key_down(move |e, w, cx| {
+                    if sources.key(e) {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        w.refresh();
+                    }
+                })
+            })
             .relative()
             .size_full()
             .child(view)

@@ -155,19 +155,27 @@ impl Session {
     }
 }
 #[derive(Clone, Default)]
-pub struct Gestures(Rc<RefCell<Session>>);
+pub struct Gestures {
+    session: Rc<RefCell<Session>>,
+    pub(crate) sources: crate::live::SourcePicker,
+}
+pub(crate) fn epoch() -> u64 {
+    CANCEL.get()
+}
 impl Gestures {
     #[cfg(feature = "snapshots")]
     pub fn test_target(&self, id: &str) -> Option<Bounds<Pixels>> {
-        self.0
+        self.session
             .borrow()
             .items
             .iter()
             .find(|t| t.id.as_ref() == id)
             .map(|t| t.clip)
+            .or_else(|| self.sources.test_target(id))
     }
     pub fn begin(&self) {
-        let mut state = self.0.borrow_mut();
+        self.sources.begin();
+        let mut state = self.session.borrow_mut();
         state.items.clear();
         if state
             .press
@@ -178,7 +186,7 @@ impl Gestures {
         }
     }
     pub fn active(&self, group: &str) -> Option<(SharedString, Option<u32>)> {
-        let state = self.0.borrow();
+        let state = self.session.borrow();
         let p = state.press.as_ref()?;
         (p.source.group.as_ref() == group && !p.cancelled && p.epoch == CANCEL.get())
             .then_some((p.hot.clone()?, p.value))
@@ -221,7 +229,7 @@ impl Gestures {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, w, _| {
-                        me.0.borrow_mut().items.push(Target {
+                        me.session.borrow_mut().items.push(Target {
                             bounds,
                             clip: bounds.intersect(&w.content_mask().bounds),
                             ..target
@@ -233,7 +241,7 @@ impl Gestures {
                 .size_full(),
             )
             .on_mouse_down(MouseButton::Left, move |e, w, cx| {
-                if let Some(a) = down.0.borrow_mut().down(&g, &k, e.position) {
+                if let Some(a) = down.session.borrow_mut().down(&g, &k, e.position) {
                     dispatch(a);
                 }
                 w.refresh();
@@ -254,7 +262,7 @@ impl Gestures {
                 };
                 match kind {
                     Kind::Choice => {
-                        let entries = keys.0.borrow();
+                        let entries = keys.session.borrow();
                         let group_items: Vec<_> = entries
                             .items
                             .iter()
@@ -290,10 +298,10 @@ impl Gestures {
             move |_, _, w, _| {
                 let drag = me.clone();
                 w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, _| {
-                    if !phase.capture() || drag.0.borrow().press.is_none() {
+                    if !phase.capture() || drag.session.borrow().press.is_none() {
                         return;
                     }
-                    let mut state = drag.0.borrow_mut();
+                    let mut state = drag.session.borrow_mut();
                     if e.pressed_button != Some(MouseButton::Left) {
                         state.press = None;
                     } else if let Some(a) = state.update(e.position, layout::scale(w), false) {
@@ -304,11 +312,11 @@ impl Gestures {
                 w.on_mouse_event(move |e: &MouseUpEvent, phase, w, _| {
                     if !phase.capture()
                         || e.button != MouseButton::Left
-                        || me.0.borrow().press.is_none()
+                        || me.session.borrow().press.is_none()
                     {
                         return;
                     }
-                    let mut state = me.0.borrow_mut();
+                    let mut state = me.session.borrow_mut();
                     let action = state.update(e.position, layout::scale(w), true);
                     state.press = None;
                     if let Some(a) = action {
