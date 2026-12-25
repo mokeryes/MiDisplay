@@ -587,6 +587,81 @@ struct LocalDragProbeCoordinator: Equatable, Sendable {
     }
 }
 
+/// 多屏菜单栏安全停泊候选显示器描述（纯几何模型，便于核心策略单测覆盖）。
+public struct SafeMenuBarDisplayCandidate: Equatable, Sendable {
+    public let cgBounds: CGRect
+    public let isPrimary: Bool
+    public let hasVisibleMenuBar: Bool
+    public let notchLeftMaxX: CGFloat?
+
+    public init(
+        cgBounds: CGRect,
+        isPrimary: Bool,
+        hasVisibleMenuBar: Bool,
+        notchLeftMaxX: CGFloat? = nil
+    ) {
+        self.cgBounds = cgBounds
+        self.isPrimary = isPrimary
+        self.hasVisibleMenuBar = hasVisibleMenuBar
+        self.notchLeftMaxX = notchLeftMaxX
+    }
+}
+
+/// 跨屏挂起源端拖拽的应用身份快照（用于定向 `postToPid` 取消与终端/编辑器防误杀门控）。
+public struct SourceDragAppIdentity: Equatable, Sendable {
+    public let pid: Int32
+    public let bundleId: String?
+
+    public init(pid: Int32, bundleId: String?) {
+        self.pid = pid
+        self.bundleId = bundleId
+    }
+}
+
+/// 源端拖拽取消时的 `kVK_Escape` 零泄漏安全门控：
+/// 仅当起拖源进程与当前前台进程完全一致且不在终端/模态编辑器黑名单中时，才允许向源进程定向 `postToPid(Esc)`。
+public enum SourceDragEscapeCancelPolicy {
+    public static let terminalAndModalEditorBundleIds: Set<String> = [
+        "com.mitchellh.ghostty",
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.microsoft.vscode",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "dev.zed.zed",
+        "com.apple.dt.xcode",
+    ]
+
+    /// 返回允许定向发送 `postToPid` `kVK_Escape` 的目标 PID；返回 `nil` 表示严禁发送任何 `Esc`（仅用安全停泊区 `leftMouseUp` 收尾）。
+    public static func targetPidForCancelEscape(
+        sourceOwner: SourceDragAppIdentity?,
+        frontmostOwner: SourceDragAppIdentity?
+    ) -> Int32? {
+        guard let src = sourceOwner, let front = frontmostOwner,
+              src.pid > 0, src.pid == front.pid else {
+            return nil
+        }
+        let srcBundle = (src.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let frontBundle = (front.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !srcBundle.isEmpty && !frontBundle.isEmpty && srcBundle != frontBundle {
+            return nil
+        }
+        let checkBundle = !frontBundle.isEmpty ? frontBundle : srcBundle
+        if terminalAndModalEditorBundleIds.contains(checkBundle)
+            || checkBundle.contains("ghostty")
+            || checkBundle.contains("terminal")
+            || checkBundle.contains("iterm") {
+            return nil
+        }
+        return src.pid
+    }
+}
+
 /// 延迟取消（Deferred Source-Drag Cancellation）源端三路闭环纯逻辑状态机。
 struct DeferredSourceDragStateMachine: Equatable, Sendable {
     struct ActiveOutboundDragSession: Equatable, Sendable {
@@ -617,9 +692,80 @@ struct DeferredSourceDragStateMachine: Equatable, Sendable {
         activeSession != nil
     }
 
-    /// 跨屏挂起源端原生拖拽时的菜单栏顶边安全停泊点（防触发桌面/访达弹簧文件夹）。
-    static func safeMenuBarParkingPoint(for displayRect: CGRect) -> CGPoint {
-        CGPoint(x: displayRect.minX + 2.0, y: displayRect.minY)
+    /// 跨屏挂起源端原生拖拽时的菜单栏顶边安全停泊点（避开四角触发角、Apple/访达菜单、刘海区与右上状态栏图标）。
+    static func safeMenuBarParkingPoint(
+        for displayRect: CGRect,
+        notchLeftMaxX: CGFloat? = nil
+    ) -> CGPoint {
+        let y = displayRect.minY + 1.0
+        if let notchLeftMaxX,
+           notchLeftMaxX > displayRect.minX + 120.0,
+           notchLeftMaxX <= displayRect.midX {
+            let x = min(max((notchLeftMaxX - 24.0).rounded(), displayRect.minX + 96.0), displayRect.maxX - 96.0)
+            return CGPoint(x: x, y: y)
+        }
+        let margin = min(96.0, max(16.0, (displayRect.width * 0.25).rounded()))
+        let offsetLeftOfCenter = min(130.0, (displayRect.width * 0.12).rounded())
+        let rawX = (displayRect.midX - offsetLeftOfCenter).rounded()
+        let minSafeX = min(displayRect.midX.rounded(), displayRect.minX + margin)
+        let maxSafeX = max(displayRect.midX.rounded(), displayRect.maxX - margin)
+        let x = min(max(rawX, minSafeX), maxSafeX)
+        return CGPoint(x: x, y: y)
+    }
+
+    /// 多屏菜单栏安全停泊选屏策略：
+    /// 1. 关闭「显示器具有单独的空间」时强制停泊主屏菜单栏；
+    /// 2. 开启时优先停泊包含起拖点 `dragOriginPoint` 且存在可见菜单栏的屏幕（同 Space 零跨屏焦点切换），
+    ///    若起拖屏全屏无菜单栏则回退主屏可见菜单栏 -> 任意可见菜单栏屏 -> 主屏兜底。
+    static func resolveSafeMenuBarParkingPoint(
+        dragOriginPoint: CGPoint?,
+        fallbackPoint: CGPoint?,
+        screensHaveSeparateSpaces: Bool,
+        candidates: [SafeMenuBarDisplayCandidate]
+    ) -> CGPoint {
+        guard !candidates.isEmpty else {
+            if let fallback = fallbackPoint {
+                return CGPoint(x: fallback.x, y: fallback.y + 1.0)
+            }
+            if let origin = dragOriginPoint {
+                return CGPoint(x: origin.x, y: origin.y + 1.0)
+            }
+            return CGPoint(x: 96.0, y: 1.0)
+        }
+
+        func candidateContaining(_ point: CGPoint) -> SafeMenuBarDisplayCandidate? {
+            if let exact = candidates.first(where: { $0.cgBounds.contains(point) }) {
+                return exact
+            }
+            return candidates.first(where: { r in
+                point.x >= r.cgBounds.minX && point.x <= r.cgBounds.maxX
+                    && point.y >= r.cgBounds.minY && point.y <= r.cgBounds.maxY
+            })
+        }
+
+        let chosen: SafeMenuBarDisplayCandidate
+        if !screensHaveSeparateSpaces {
+            chosen = candidates.first(where: { $0.isPrimary }) ?? candidates[0]
+        } else if let origin = dragOriginPoint,
+                  let originCandidate = candidateContaining(origin),
+                  originCandidate.hasVisibleMenuBar {
+            chosen = originCandidate
+        } else if dragOriginPoint == nil,
+                  let fallback = fallbackPoint,
+                  let fallbackCandidate = candidateContaining(fallback),
+                  fallbackCandidate.hasVisibleMenuBar {
+            chosen = fallbackCandidate
+        } else if let primaryVisible = candidates.first(where: { $0.isPrimary && $0.hasVisibleMenuBar }) {
+            chosen = primaryVisible
+        } else if let anyVisible = candidates.first(where: { $0.hasVisibleMenuBar }) {
+            chosen = anyVisible
+        } else if let primary = candidates.first(where: { $0.isPrimary }) {
+            chosen = primary
+        } else {
+            chosen = candidates[0]
+        }
+
+        return safeMenuBarParkingPoint(for: chosen.cgBounds, notchLeftMaxX: chosen.notchLeftMaxX)
     }
 
     mutating func beginOutboundDrag(
