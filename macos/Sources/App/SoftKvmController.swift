@@ -782,15 +782,16 @@ final class SoftKvmController: ObservableObject {
         event.post(tap: .cghidEventTap)
     }
 
-    /// 专用合成滚轮投递入口：投递至 `.cgSessionEventTap`，100% 物理绕过挂在 `.cghidEventTap` 的 `Mos.app` 等鼠标平滑/反转拦截器，
-    /// 同时完整保留 WindowServer 基于 `cg.location` 的后台悬停窗口 Z-order 命中测试与进程标注。
+    /// 专用合成滚轮投递入口：投递至 `.cghidEventTap`（保留 `cg.location = injectedCursorPos` 与 `0x4D494453` magic tag，
+    /// 本应用顶层直接短路放行），确保 WindowServer 完整执行 HID 阶段目标窗口命中标注，并自然兼容 Mos 4.4.1 等挂在
+    /// `.cgAnnotatedSessionEventTap` 后回投 `.cghidEventTap` 的平滑滚轮工具（其 `sourceUnixPid != 0` 重投帧由策略免租约放行）。
     private func postSyntheticScrollWheelEvent(_ event: CGEvent) {
         let nowMs = currentStateMachineNowMs()
         if nowMs > lastSyntheticHidPostNowMs {
             lastSyntheticHidPostNowMs = nowMs
         }
         lastRemoteWheelInjectMonoUs = PeerClockSync.monotonicNowUs()
-        event.post(tap: .cgSessionEventTap)
+        event.post(tap: .cghidEventTap)
     }
 
     private func drainRustInjectBatch() {
@@ -3035,7 +3036,8 @@ final class SoftKvmController: ObservableObject {
             return Unmanaged.passUnretained(event)
 
         case .scrollWheel:
-            if stateMachine.state.isPooledLocalFocus || stateMachine.state == .blockedNoPeerDisplay {
+            if event.getIntegerValueField(.eventSourceUnixProcessID) == 0,
+               stateMachine.state.isPooledLocalFocus || stateMachine.state == .blockedNoPeerDisplay {
                 reconcileModifiersFromHardwareMouseEvent(event, cursor: event.location, fromEventTap: true)
             }
             return Unmanaged.passUnretained(event)
@@ -3338,6 +3340,9 @@ final class SoftKvmController: ObservableObject {
             return nil
 
         case .scrollWheel:
+            if event.getIntegerValueField(.eventSourceUnixProcessID) != 0 {
+                return Unmanaged.passUnretained(event)
+            }
             telemetryTracker.recordWheelEvent()
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             if nowMs - lastNaturalScrollingRefreshMs >= 3000 {
