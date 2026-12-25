@@ -687,14 +687,18 @@ impl Kit {
                         topo_action(is_live, topology.undo_merge_id, "layout.topo.split", 0),
                     )
                     .ml_auto()
-                    .bg(self.glass(8))
+                    .bg(self.surface(Finish::Primary))
                     .text_color(self.primary_ink())
                     .rounded_full()
                     .px(ui(12.))
                     .h(ui(28.))
                     .border_1()
                     .border_color(rgba(0))
-                    .hover(|s| s.opacity(0.86).border_color(self.sub))
+                    .when_else(
+                        self.m.soft,
+                        |b| self.primary_action(b),
+                        |b| b.hover(|s| s.opacity(0.86).border_color(self.sub)),
+                    )
                     .child(txt("撤销合并", 12.).font_weight(FontWeight::MEDIUM)),
                 )
             });
@@ -761,15 +765,18 @@ impl Kit {
                                     &format!("topo-sep-{group_id}"),
                                     topo_action(is_live, group_id, "layout.topo.separate", 0),
                                 )
-                                .bg(self.glass(0))
+                                .bg(self.surface(Finish::Control))
                                 .text_color(self.ink)
                                 .border_1()
                                 .border_color(self.line)
                                 .rounded_full()
                                 .px(ui(12.))
                                 .h(ui(28.))
-                                .shadow(self.shadow(false))
-                                .hover(|s| s.border_color(self.sub))
+                                .when_else(
+                                    self.m.soft,
+                                    |b| self.pressable(b, false),
+                                    |b| b.hover(|s| s.border_color(self.sub)),
+                                )
                                 .child(txt("两块屏幕", 12.).font_weight(FontWeight::MEDIUM)),
                             )
                             .child(
@@ -777,14 +784,18 @@ impl Kit {
                                     &format!("topo-merge-{group_id}"),
                                     topo_action(is_live, group_id, "layout.topo.merge", 0),
                                 )
-                                .bg(self.glass(8))
+                                .bg(self.surface(Finish::Primary))
                                 .text_color(self.primary_ink())
                                 .rounded_full()
                                 .px(ui(12.))
                                 .h(ui(28.))
                                 .border_1()
                                 .border_color(rgba(0))
-                                .hover(|s| s.opacity(0.86).border_color(self.sub))
+                                .when_else(
+                                    self.m.soft,
+                                    |b| self.primary_action(b),
+                                    |b| b.hover(|s| s.opacity(0.86).border_color(self.sub)),
+                                )
                                 .child(txt("合并为一块", 12.).font_weight(FontWeight::MEDIUM)),
                             ),
                     );
@@ -910,7 +921,11 @@ impl Kit {
                 .border_color(rgba(0))
                 .focus_visible(|s| s.border_color(self.sub))
                 .hover(|s| s.border_color(self.sub))
-                .active(|s| s.opacity(0.68))
+                .when_else(
+                    self.m.soft,
+                    |b| b.active(|s| s.bg(self.pad).shadow(self.shadow(true))),
+                    |b| b.active(|s| s.opacity(0.68)),
+                )
                 .child(
                     bold(display_name, 14.)
                         .text_color(self.ink)
@@ -957,7 +972,11 @@ impl Kit {
                     .py(ui(5.))
                     .border_1()
                     .border_color(rgba(0))
-                    .hover(|s| s.border_color(self.sub))
+                    .when_else(
+                        self.m.soft,
+                        |b| self.pressable(b.bg(self.surface(Finish::Control)), false),
+                        |b| b.hover(|s| s.border_color(self.sub)),
+                    )
                     .child(txt("已合并 · 拆分", 11.).font_weight(FontWeight::MEDIUM)),
                 )
             });
@@ -1043,7 +1062,6 @@ impl Kit {
             .border_1()
             .border_color(self.line)
             .min_w_0()
-            .when(self.m.soft, |d| d.shadow(self.shadow(false)))
             .child(title_bar)
             .child(specs)
             .child(meta)
@@ -1081,8 +1099,11 @@ impl Kit {
             .gap(ui(4.))
             .when_else(
                 port.active,
-                |r| r.bg(self.glass(9)).text_color(self.accent),
-                |r| r.bg(self.glass(0)).text_color(self.ink),
+                |r| {
+                    r.bg(self.surface(Finish::Highlight))
+                        .text_color(self.accent)
+                },
+                |r| r.bg(self.surface(Finish::Control)).text_color(self.ink),
             )
             .child(left_label)
             .child(right_label);
@@ -1104,8 +1125,14 @@ impl Kit {
             .border_1()
             .border_color(rgba(0))
             .focus_visible(|s| s.border_color(self.sub))
-            .hover(|s| s.border_color(self.sub))
-            .active(|s| s.opacity(0.74))
+            .when_else(
+                self.m.soft,
+                |b| self.pressable(b, port.active),
+                |b| {
+                    b.hover(|s| s.border_color(self.sub))
+                        .active(|s| s.opacity(0.74))
+                },
+            )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
@@ -1143,6 +1170,9 @@ fn menu_row(k: &Kit, id: &str, label: impl Into<SharedString>, action: Action) -
         .justify_start()
         .focus_visible(|s| s.bg(k.pad))
         .hover(|s| s.bg(k.pad))
+        .when(k.m.soft, |b| {
+            b.active(|s| s.bg(k.surface(Finish::Highlight)).shadow(k.shadow(true)))
+        })
         .child(txt(label, 12.).font_weight(FontWeight::MEDIUM).truncate())
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
@@ -1285,12 +1315,12 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
         .top(ui(top))
         .w(ui(menu_w))
         .rounded(ui(14.))
-        .bg(k.glass(6))
+        .bg(k.surface(Finish::Popover))
         .border_1()
         .border_color(k.line)
         .p(ui(6.))
         .gap(ui(2.))
-        .shadow(haze())
+        .shadow(k.floating())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
     for item in items.drain(..) {

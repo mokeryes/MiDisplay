@@ -2,10 +2,11 @@ use super::{
     dispatch, icons,
     model::{Action, Model},
 };
+pub(crate) use crate::material::Finish;
 use crate::{
     gesture::{Gestures, Kind},
     layout::ui,
-    material::Comfort,
+    material::{Comfort, Theme},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -101,6 +102,7 @@ pub struct Kit {
     >,
     pub gestures: Gestures,
     pub comfort: Comfort,
+    pub theme: Theme,
     pub jade: Rgba,
     pub accent: Rgba,
     pub motion: std::cell::RefCell<crate::motion::Motion>,
@@ -155,22 +157,11 @@ impl Kit {
     }
     pub fn new(m: Model) -> Self {
         let comfort = Comfort::current();
-        let [ink, sub, bg, pad, face, line, accent, jade] = match (m.dark, comfort.contrast) {
-            (false, false) => [
-                0x171b1d, 0x545f63, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
-            ],
-            (true, false) => [
-                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272c2f, 0x3d4547, 0x69efbf, 0x22ac7c,
-            ],
-            (false, true) => [
-                0x111114, 0x30383a, 0xeef1f2, 0xdce4e3, 0xffffff, 0x697575, 0x004a31, 0x006648,
-            ],
-            (true, true) => [
-                0xffffff, 0xf1f5f4, 0x0c1012, 0x23292b, 0x171b1e, 0xa7b9b3, 0x9ffed6, 0x60edb3,
-            ],
-        }
-        .map(rgb);
+        let theme = Theme::for_soft(m.soft);
+        let [ink, sub, bg, pad, face, line, accent, jade] =
+            theme.colors(m.dark, comfort.contrast).map(rgb);
         Self {
+            theme,
             rails: Default::default(),
             gestures: Default::default(),
             comfort,
@@ -190,62 +181,111 @@ impl Kit {
     pub fn still(&self) -> bool {
         self.m.on(12) || self.comfort.still
     }
+    /// Decorative depth belongs to controls. Content cards stay flat.
     pub fn shadow(&self, inset: bool) -> Vec<BoxShadow> {
         self.relief(inset, false)
     }
     fn relief(&self, inset: bool, lift: bool) -> Vec<BoxShadow> {
-        let z = self.m.depth as f32 / 100.;
-        if !self.m.soft || z == 0. || self.comfort.contrast {
+        let z = self.m.depth.min(100) as f32 / 100.;
+        if self.theme != Theme::Relief || z == 0. || self.comfort.contrast {
             return vec![];
         }
-        let (a, b, c) = if inset {
-            (2., 3., 5.)
+        let (x, y, radius) = if inset {
+            (2.5, 3., 5.)
         } else if lift {
-            (5., 6., 12.)
+            (4., 5., 9.)
         } else {
-            (3., 4., 7.)
+            (3., 4., 6.)
         };
         let (low, high, rim) = if self.m.dark {
-            (0x070b1199, 0x393f49ff, 0xffffff16)
+            (0x080a10de, 0x53607699, 0xffffff26)
         } else {
-            (0x96a4b575, 0xffffffff, 0xffffffcc)
+            (0x7184a080, 0xffffffff, 0xffffffdb)
+        };
+        let strength = (z * 1.6).min(1.);
+        let edge = |x: f32, y: f32, radius: f32, tint: u32, inner: bool| BoxShadow {
+            color: Hsla::from(rgba(tint)).opacity(strength),
+            offset: point(px(x * z), px(y * z)),
+            blur_radius: px((radius * z).max(0.5)),
+            inset: inner,
+            spread_radius: px(0.),
         };
         vec![
-            BoxShadow {
-                offset: point(px(a * z), px(b * z)),
-                inset,
-                ..shade(0., c * z, low)
-            },
-            BoxShadow {
-                offset: point(px(-a * z), px(-a * z)),
-                inset,
-                ..shade(0., c * z, high)
-            },
-            BoxShadow {
-                offset: point(px(if inset { 0. } else { 1. }), px(1.)),
-                inset: !inset,
-                ..shade(0., 1., rim)
-            },
+            edge(x, y, radius, low, inset),
+            edge(-x, -x, radius, high, inset),
+            edge(0.75, 1., 1.5, rim, !inset),
         ]
     }
-    pub fn card(&self) -> Div {
-        col()
-            .flex_none()
-            .rounded(ui(17.))
-            .bg(self
-                .face
-                .opacity(if self.comfort.opaque { 1. } else { 0.955 }))
+    pub fn floating(&self) -> Vec<BoxShadow> {
+        // Even at zero emboss a popover needs to separate from what it covers.
+        if self.theme == Theme::Glass {
+            return haze();
+        }
+        if self.comfort.contrast {
+            return vec![shade(1., 2., 0x070e1af0)];
+        }
+        vec![
+            shade(9., 23., if self.m.dark { 0x070a11a8 } else { 0x37496045 }),
+            shade(1., 3., 0x1b273326),
+        ]
+    }
+    pub fn pressable(&self, button: Button, inset: bool) -> Button {
+        if self.theme == Theme::Glass {
+            return button;
+        }
+        let hover = if inset {
+            self.surface(Finish::Selection)
+        } else {
+            self.face.into()
+        };
+        let down = self.surface(Finish::Pressed);
+        button
             .when(self.comfort.contrast, |d| {
                 d.border_1().border_color(self.line)
             })
-            .shadow(if self.m.soft {
-                self.relief(false, true)
+            .shadow(self.shadow(inset))
+            .hover(|s| s.bg(hover).shadow(self.relief(inset, true)))
+            .active(|s| s.bg(down).shadow(self.shadow(true)))
+    }
+    pub fn primary_action(&self, button: Button) -> Button {
+        if self.theme == Theme::Glass {
+            return button;
+        }
+        let down = crate::motion::mix(
+            self.surface(Finish::Primary).into(),
+            self.primary_ink(),
+            0.055,
+        );
+        button
+            .shadow(self.shadow(false))
+            .hover(|s| s.shadow(self.relief(false, true)))
+            .active(|s| s.bg(down).shadow(self.shadow(true)))
+    }
+    pub fn keycap(&self, id: &str, a: Action) -> Button {
+        if self.theme == Theme::Glass {
+            return act(id, a);
+        }
+        self.pressable(act_plain(id, a).bg(self.surface(Finish::Control)), false)
+    }
+    pub fn card(&self) -> Div {
+        let glass = self.theme == Theme::Glass;
+        col()
+            .flex_none()
+            .rounded(ui(17.))
+            .bg(self.face.opacity(if glass && !self.comfort.opaque {
+                0.955
             } else {
-                vec![shade(
+                1.
+            }))
+            .when(self.comfort.contrast, |d| {
+                d.border_1().border_color(self.line)
+            })
+            .when(glass, |d| {
+                d.shadow(vec![shade(
                     2.,
                     5.,
                     if self.m.dark { 0x10111622 } else { 0x181e2c0b },
-                )]
+                )])
             })
     }
     pub fn track(&self) -> Div {
@@ -253,7 +293,7 @@ impl Kit {
             .gap_0()
             .rounded_full()
             .p(ui(3.))
-            .bg(self.glass(1))
+            .bg(self.surface(Finish::Track))
             .shadow(self.shadow(true))
     }
     #[track_caller]
@@ -274,16 +314,23 @@ impl Kit {
         let mut b = if tab {
             self.segment("panel-tabs", id, a, active)
         } else {
-            let base = self.glass(if active { 8 } else { 0 });
-            act_plain(id, a)
-                .bg(base)
-                .shadow(if self.m.soft {
-                    self.shadow(false)
+            let base = self.surface(if active {
+                Finish::Primary
+            } else {
+                Finish::Control
+            });
+            let b = act_plain(id, a).bg(base);
+            if self.m.soft {
+                if active {
+                    self.primary_action(b)
                 } else {
-                    vec![shade(1., 4., 0x15262113)]
-                })
-                .hover(move |s| s.bg(base).opacity(0.88))
-                .active(move |s| s.bg(base).opacity(0.71))
+                    self.pressable(b, false)
+                }
+            } else {
+                b.shadow(vec![shade(1., 4., 0x15262113)])
+                    .hover(move |s| s.bg(base).opacity(0.88))
+                    .active(move |s| s.bg(base).opacity(0.71))
+            }
         }
         .h(ui(36.))
         .px(ui(13.))
@@ -364,23 +411,41 @@ impl Kit {
             b.opacity(0.61)
         };
         let shadows = if self.m.soft {
-            self.shadow(false)
+            self.shadow(true)
         } else {
             vec![shade(1., 4., 0x10252229)]
         };
-        self.thumb(b, group, t, self.glass(if lifted { 3 } else { 2 }), shadows)
-    }
-    // Use a pale lens even on a dark rail. A dark segment backing carries text,
-    // while the silhouette alone has to make this handle easy to find.
-    fn handle_material(&self, raised: bool) -> Hsla {
-        crate::material::surface(if raised { 3 } else { 2 }, false, self.comfort.opaque)
+        self.thumb(
+            b,
+            group,
+            t,
+            self.surface(if lifted && !self.m.soft {
+                Finish::Pressed
+            } else {
+                Finish::Selection
+            }),
+            shadows,
+        )
     }
     pub fn toggle(&self, id: &str, on: bool, a: Action) -> Button {
         let held = self.gestures.active(id);
         let t = self.selection(id, held.as_ref().and_then(|v| v.1).map_or(on, |n| n > 0));
-        let raised = held.is_some() && !self.still();
-        let w = if raised { 32. } else { 25. };
-        let h = if raised { 28. } else { 18. };
+        let pressed = held.is_some();
+        let raised = pressed && !self.still() && !self.m.soft;
+        let w = if self.m.soft {
+            19.
+        } else if raised {
+            32.
+        } else {
+            25.
+        };
+        let h = if self.m.soft {
+            19.
+        } else if raised {
+            28.
+        } else {
+            18.
+        };
         let bg = crate::motion::mix(
             if self.m.dark {
                 rgb(0x535d60)
@@ -402,6 +467,7 @@ impl Kit {
                     .h(ui(22.))
                     .rounded_full()
                     .bg(bg)
+                    .shadow(self.shadow(true))
                     .relative()
                     .child(
                         div()
@@ -411,8 +477,16 @@ impl Kit {
                             .w(ui(w))
                             .h(ui(h))
                             .rounded_full()
-                            .shadow(vec![shade(1., 3., 0x0f281f38)])
-                            .bg(self.handle_material(raised)),
+                            .shadow(if self.m.soft {
+                                self.shadow(pressed)
+                            } else {
+                                vec![shade(1., 3., 0x0f281f38)]
+                            })
+                            .bg(self.handle_material(raised))
+                            .when(
+                                self.m.soft && (self.comfort.contrast || self.m.depth == 0),
+                                |d| d.border_1().border_color(self.sub),
+                            ),
                     ),
             );
         self.gestures
@@ -429,8 +503,15 @@ impl Kit {
         let id = id.into();
         let hold = self.gestures.active(&id);
         let t = hold.as_ref().and_then(|(_, v)| *v).unwrap_or(v).min(100) as f32 / 100.;
-        let raised = hold.is_some() && !self.still();
-        let (w, h) = if raised { (38., 28.) } else { (28., 18.) };
+        let pressed = hold.is_some();
+        let raised = pressed && !self.still() && !self.m.soft;
+        let (w, h) = if self.m.soft {
+            (20., 20.)
+        } else if raised {
+            (38., 28.)
+        } else {
+            (28., 18.)
+        };
         // A fixed center range keeps the ends under the cursor even while the lens lifts.
         let b = row()
             .id(id.clone())
@@ -443,9 +524,12 @@ impl Kit {
                     .absolute()
                     .left(ui(7.))
                     .right(ui(7.))
-                    .h(ui(5.))
+                    .h(ui(if self.m.soft { 8. } else { 5. }))
                     .rounded_full()
-                    .bg(if self.m.dark {
+                    .shadow(self.shadow(true))
+                    .bg(if self.m.soft {
+                        self.pad
+                    } else if self.m.dark {
                         rgb(0x525c5c)
                     } else {
                         rgb(0xcdd5d4)
@@ -460,8 +544,16 @@ impl Kit {
                     .w(ui(w))
                     .h(ui(h))
                     .rounded_full()
-                    .shadow(vec![shade(1., if raised { 8. } else { 5. }, 0x102c2436)])
-                    .bg(self.handle_material(raised)),
+                    .shadow(if self.m.soft {
+                        self.shadow(pressed)
+                    } else {
+                        vec![shade(1., if raised { 8. } else { 5. }, 0x102c2436)]
+                    })
+                    .bg(self.handle_material(raised))
+                    .when(
+                        self.m.soft && (self.comfort.contrast || self.m.depth == 0),
+                        |d| d.border_1().border_color(self.sub),
+                    ),
             );
         self.gestures
             .bind(b, &id, &id, Some(f(0)), Kind::Range(Rc::new(f)))
@@ -513,7 +605,7 @@ impl Kit {
         })
         .flatten();
         let id = format!("gain-dial-{mic}-{endpoint}-{track:?}");
-        let pressed = self.gestures.active(&id).is_some() && !self.still();
+        let pressed = self.gestures.active(&id).is_some() && (self.m.soft || !self.still());
         let mut ticks = String::new();
         let muted = self.m.cut(endpoint + 2);
         for i in 0..=70 {
@@ -547,8 +639,16 @@ impl Kit {
                     .rounded_full()
                     .relative()
                     .text_color(self.ink)
-                    .bg(self.glass(if pressed { 3 } else { 0 }))
-                    .shadow(vec![shade(4., 8., 0x20233222), shade(0., 1., 0x11111424)])
+                    .bg(self.surface(if pressed {
+                        Finish::Pressed
+                    } else {
+                        Finish::Control
+                    }))
+                    .shadow(if self.m.soft {
+                        self.relief(pressed, true)
+                    } else {
+                        vec![shade(4., 8., 0x20233222), shade(0., 1., 0x11111424)]
+                    })
                     .items_center()
                     .justify_center()
                     .when_else(

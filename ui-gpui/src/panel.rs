@@ -15,14 +15,14 @@ const PREVIEW_OUTPUTS: &[&str] = &[
 ];
 pub const CORNER_RADIUS: f32 = 31.;
 
-struct PanelTip(SharedString);
+struct PanelTip(SharedString, Hsla);
 impl Render for PanelTip {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
         txt(self.0.clone(), 13.)
             .px(ui(10.))
             .py(ui(6.))
             .rounded(ui(9.))
-            .bg(rgb(0x28292d))
+            .bg(self.1)
             .text_color(rgb(0xffffff))
     }
 }
@@ -199,6 +199,11 @@ pub(crate) fn preview_v27_cards(m: &Model) -> Vec<V27Card> {
 }
 
 impl Kit {
+    fn panel_tip(&self, button: Button, label: impl Into<SharedString>) -> Button {
+        let label = label.into();
+        let surface = self.surface(Finish::Badge);
+        button.tooltip(move |_, cx| cx.new(|_| PanelTip(label.clone(), surface)).into())
+    }
     pub fn monitor(&self, s: Screen, w: f32) -> Div {
         let i = if w == 122. {
             6
@@ -288,14 +293,18 @@ impl Kit {
             .on_mouse_down(MouseButton::Left, move |_, _, _| dispatch(cancel_action))
             .child(
                 col()
-                    .bg(self.glass(6))
+                    .bg(self.surface(Finish::Popover))
                     .border_1()
                     .border_color(self.line)
                     .rounded(ui(24.))
                     .p(ui(18.))
                     .gap(ui(12.))
                     .w(ui(336.))
-                    .shadow(vec![shade(24., 64., 0x10122130)])
+                    .shadow(if self.m.soft {
+                        self.floating()
+                    } else {
+                        vec![shade(24., 64., 0x10122130)]
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         row()
@@ -417,13 +426,15 @@ impl Kit {
             }
             if !files {
                 r = r.child(
-                    act(title, Copy(i))
+                    self.keycap(title, Copy(i))
+                        .rounded_full()
                         .size(ui(26.))
                         .child(self.icon("right", 16.)),
                 );
             } else if i == 1 {
                 r = r.child(
-                    act(title, Modal(11))
+                    self.keycap(title, Modal(11))
+                        .rounded_full()
                         .on_click(|_, _, _| {
                             dispatch(Page(6));
                             dispatch(Modal(11));
@@ -513,7 +524,12 @@ impl Kit {
             .w(relative(value as f32 / 100.))
             .rounded(ui(12.))
             .bg(self.jade.opacity(if muted { 0.03 } else { 0.18 }));
-        let device_name = name.to_owned();
+        let instruction = match (i, m.mic, m.dial) {
+            (0..=1, _, true) => "点按切换路由，左右拖动调节音量",
+            (0..=1, _, false) => "左右拖动调节主机音量",
+            (_, 0, _) => "点按选中输出设备，左右拖动调节音量",
+            _ => "点按切换静音，左右拖动调节增益",
+        };
         let mut button = row()
             .id(("volume", i))
             .focusable()
@@ -522,26 +538,24 @@ impl Kit {
             .rounded(ui(12.))
             .relative()
             .overflow_hidden()
-            .bg(self.glass(1))
+            .bg(self.surface(Finish::Track))
             .focus_visible(|d| d.border_1().border_color(self.accent))
-            .hover(|d| d.opacity(0.91))
-            .active(|d| d.opacity(0.81))
+            .when_else(
+                m.soft,
+                |button| self.pressable(button, true),
+                |button| {
+                    button
+                        .hover(|d| d.opacity(0.91))
+                        .active(|d| d.opacity(0.81))
+                },
+            )
             .child(bg)
-            .tooltip(move |_, cx| {
-                cx.new(|_| {
-                    let instruction = match (i, m.mic, m.dial) {
-                        (0..=1, _, true) => "点按切换路由，左右拖动调节音量",
-                        (0..=1, _, false) => "左右拖动调节主机音量",
-                        (_, 0, _) => "点按选中输出设备，左右拖动调节音量",
-                        _ => "点按切换静音，左右拖动调节增益",
-                    };
-                    PanelTip(if i >= 2 {
-                        format!("{device_name} · {instruction}").into()
-                    } else {
-                        instruction.into()
-                    })
-                })
-                .into()
+            .map(|button| {
+                if i >= 2 {
+                    self.panel_tip(button, format!("{name} · {instruction}"))
+                } else {
+                    self.panel_tip(button, instruction)
+                }
             })
             .on_scroll(move |e, _, cx| {
                 dispatch(AdjustGain(
@@ -583,7 +597,7 @@ impl Kit {
                 .px(ui(10.))
                 .gap(ui(8.))
                 .text_color(fg)
-                .bg(self.glass(if on { 9 } else { 1 }))
+                .bg(self.surface(if on { Finish::Highlight } else { Finish::Track }))
                 .when(on, |d| d.child(self.signal(fg)))
                 .when(!on, |d| d.child(self.icon("silent", 18.)))
                 .child(self.logo(i, 24.).text_color(fg))
@@ -733,11 +747,27 @@ impl Kit {
                 .flex_1()
                 .rounded(ui(13.))
                 .h_full()
-                .bg(self.glass(if on { 9 } else { 0 }))
-                .hover(|d| d.bg(self.glass(if on { 9 } else { 0 })).opacity(0.87))
-                .active(|d| d.bg(self.glass(3)))
+                .bg(self.surface(if on {
+                    Finish::Highlight
+                } else {
+                    Finish::Control
+                }))
+                .when_else(
+                    m.soft,
+                    |b| self.pressable(b, on),
+                    |b| {
+                        b.hover(|d| {
+                            d.bg(self.surface(if on {
+                                Finish::Highlight
+                            } else {
+                                Finish::Control
+                            }))
+                            .opacity(0.87)
+                        })
+                        .active(|d| d.bg(self.surface(Finish::Pressed)))
+                    },
+                )
                 .text_color(fg)
-                .shadow(self.shadow(on))
                 .relative()
                 .when(on, |d| {
                     d.when_else(
@@ -792,7 +822,11 @@ impl Kit {
                 body = body.child(
                     row()
                         .justify_between()
-                        .child(act("prev", First(start.saturating_sub(4))).child("‹"))
+                        .child(
+                            self.keycap("prev", First(start.saturating_sub(4)))
+                                .rounded_full()
+                                .child("‹"),
+                        )
                         .child(txt(
                             format!(
                                 "{} – {} / {}",
@@ -802,7 +836,11 @@ impl Kit {
                             ),
                             12.,
                         ))
-                        .child(act("more", First((start + 4).min(names.len() - 5))).child("›")),
+                        .child(
+                            self.keycap("more", First((start + 4).min(names.len() - 5)))
+                                .rounded_full()
+                                .child("›"),
+                        ),
                 );
             }
             for (i, name) in names.iter().enumerate().skip(start).take(5) {
@@ -824,7 +862,11 @@ impl Kit {
                 .rounded(ui(14.))
                 .h(ui(56.))
                 .when(names.len() > 4, |d| {
-                    d.child(act("prev", First(start.saturating_sub(1))).child("‹"))
+                    d.child(
+                        self.keycap("prev", First(start.saturating_sub(1)))
+                            .rounded_full()
+                            .child("‹"),
+                    )
                 })
                 .children((start..(start + 4).min(names.len())).map(|i| {
                     let title = SharedString::from(names[i].to_owned());
@@ -835,7 +877,7 @@ impl Kit {
                         .flex_col()
                         .gap_0()
                         .rounded(ui(12.))
-                        .tooltip(move |_, cx| cx.new(|_| PanelTip(title.clone())).into())
+                        .map(|b| self.panel_tip(b, title))
                         .child(self.icon(symbol(i), 16.))
                         .relative()
                         .when(m.routes[mic][i] != 0 && !m.cut(i + 2), |d| {
@@ -868,7 +910,11 @@ impl Kit {
                         })
                 }))
                 .when(names.len() > 4, |d| {
-                    d.child(act("next", First((start + 1).min(names.len() - 4))).child("›"))
+                    d.child(
+                        self.keycap("next", First((start + 1).min(names.len() - 4)))
+                            .rounded_full()
+                            .child("›"),
+                    )
                 });
             body = body
                 .justify_between()

@@ -425,7 +425,7 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                 .occlude()
                 .child(
                     col()
-                        .bg(k.glass(6))
+                        .bg(k.surface(Finish::Popover))
                         .border_1()
                         .border_color(k.line)
                         .rounded(ui(28.))
@@ -434,7 +434,7 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                         .w(ui(458.))
                         .max_w(relative(0.94))
                         .max_h(relative(0.94))
-                        .shadow(vec![shade(30., 80., 0x10122130)])
+                        .shadow(k.live_modal_shadow())
                         .child(
                             row()
                                 .child(

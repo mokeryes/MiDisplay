@@ -140,6 +140,10 @@ final class GPUIHost: NSObject {
   weak var center: NSWindow?
   weak var hud: NSWindow?
   weak var noticeWindow: NSWindow?
+  private weak var hudContent: NSView?
+  private weak var noticeContent: NSView?
+  // Mirrors Model::prefs bit 7, including theme changes while an overlay is on screen.
+  private var softControls = false
   var openWindowRoles: UInt32 = 0
   var activeCenterPage: Int = 0
   var lastRustStatus: UInt32 = 0
@@ -376,6 +380,9 @@ final class GPUIHost: NSObject {
   }
   func startHost(_ count: Int) {
     expected = count
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(syncOverlayMaterials),
+      name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     MainActor.assumeIsolated {
       hardware = DisplaySession()
       hardware?.start()
@@ -409,7 +416,10 @@ final class GPUIHost: NSObject {
       prefs.removeObject(forKey: bootKey)
       if !automatic {
         configureMenu()
-        if let v = prefs.object(forKey: "appearance-v1") as? NSNumber { send(13, v.uint32Value) }
+        if let v = prefs.object(forKey: "appearance-v1") as? NSNumber {
+          softControls = v.uint32Value & 128 != 0
+          send(13, v.uint32Value)
+        }
       }
       item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
       item.button?.target = self
@@ -547,6 +557,35 @@ final class GPUIHost: NSObject {
       b.setFrameOrigin(NSPoint(x: pos.x - b.frame.width / 2, y: pos.y - b.frame.height / 2))
     }
   }
+  @objc private func syncOverlayMaterials() {
+    if let view = hudContent { syncOverlayMaterial(3, view) }
+    if let view = noticeContent { syncOverlayMaterial(16, view) }
+  }
+
+  private func syncOverlayMaterial(_ role: UInt32, _ view: NSView) {
+    guard let parent = view.superview else { return }
+    let existing = parent.subviews.first { $0.identifier?.rawValue == "MiDisplayGlass" }
+    let display = NSWorkspace.shared
+    guard !softControls, !display.accessibilityDisplayShouldReduceTransparency,
+          !display.accessibilityDisplayShouldIncreaseContrast else {
+      existing?.removeFromSuperview()
+      return
+    }
+    guard existing == nil else { return }
+    let size = role == 3 ? NSSize(width: 356, height: 68) : NSSize(width: 347, height: 77)
+    let blur = NSVisualEffectView(frame: NSRect(x: view.frame.midX - size.width / 2,
+      y: view.frame.midY - size.height / 2, width: size.width, height: size.height))
+    blur.identifier = NSUserInterfaceItemIdentifier("MiDisplayGlass")
+    blur.material = role == 3 ? .hudWindow : .popover
+    blur.blendingMode = .behindWindow
+    blur.state = .active
+    blur.wantsLayer = true
+    blur.layer?.cornerRadius = role == 3 ? 34 : 21
+    blur.layer?.masksToBounds = true
+    parent.addSubview(blur, positioned: .below, relativeTo: view)
+    log("glass role=\(role) size=\(size)")
+  }
+
   func configure(_ role: UInt32, _ view: NSView, _ index: UInt32) {
     guard let win = view.window else {
       check(false, "native view detached")
@@ -581,20 +620,9 @@ final class GPUIHost: NSObject {
       win.hidesOnDeactivate = false
       win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     }
-    if (role == 3 || role == 16), let parent = view.superview,
-       !parent.subviews.contains(where: { $0.identifier?.rawValue == "MiDisplayGlass" }) {
-      let size = role == 3 ? NSSize(width: 356, height: 68) : NSSize(width: 347, height: 77)
-      let blur = NSVisualEffectView(frame: NSRect(x: view.frame.midX - size.width / 2,
-        y: view.frame.midY - size.height / 2, width: size.width, height: size.height))
-      blur.identifier = NSUserInterfaceItemIdentifier("MiDisplayGlass")
-      blur.material = role == 3 ? .hudWindow : .popover
-      blur.blendingMode = .behindWindow
-      blur.state = .active
-      blur.wantsLayer = true
-      blur.layer?.cornerRadius = role == 3 ? 34 : 21
-      blur.layer?.masksToBounds = true
-      parent.addSubview(blur, positioned: .below, relativeTo: view)
-      log("glass role=\(role) size=\(size)")
+    if role == 3 || role == 16 {
+      if role == 3 { hudContent = view } else { noticeContent = view }
+      syncOverlayMaterial(role, view)
     }
     switch role {
     case 1:
@@ -962,6 +990,11 @@ final class GPUIHost: NSObject {
         center?.makeFirstResponder(center?.contentView?.subviews.first)
       }
     case 106:
+      let soft = value & 128 != 0
+      if softControls != soft {
+        softControls = soft
+        syncOverlayMaterials()
+      }
       if !automatic { prefs.set(Int(value), forKey: "appearance-v1") }
     case 107: updateIcon(value)
     case 108:

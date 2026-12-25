@@ -271,7 +271,11 @@ impl Kit {
                         .w(ui(84.))
                         .h(ui(64.))
                         .rounded(ui(20.))
-                        .bg(self.glass(if local || linked { 9 } else { 0 }))
+                        .bg(self.surface(if local || linked {
+                            Finish::Highlight
+                        } else {
+                            Finish::Control
+                        }))
                         .child(icon(glyph, 36.).text_color(if local || linked {
                             self.accent
                         } else {
@@ -283,7 +287,7 @@ impl Kit {
         let diagram = row()
             .h(ui(160.))
             .rounded(ui(19.))
-            .bg(self.glass(1))
+            .bg(self.surface(Finish::Track))
             .my(ui(14.))
             .gap(ui(10.))
             .child(device(true))

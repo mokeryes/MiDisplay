@@ -60,7 +60,7 @@ impl Kit {
                 .w(ui(w))
                 .h(ui(h))
                 .rounded(ui(4.))
-                .shadow(vec![shade(3., 7., 0x0e1f1b30)])
+                .when(!self.m.soft, |d| d.shadow(vec![shade(3., 7., 0x0e1f1b30)]))
                 .child(
                     div()
                         .absolute()
@@ -110,7 +110,8 @@ impl Kit {
             .py(ui(3.))
             .overflow_x_scroll()
             .children(rows.iter().map(|r| {
-                let mut b = act(&format!("mg-select-{}", r.card.id), r.select)
+                let mut b = self
+                    .desk_choice(&format!("mg-select-{}", r.card.id), r.select, r.selected)
                     .flex_col()
                     .flex_1()
                     .min_w(ui(148.))
@@ -120,8 +121,12 @@ impl Kit {
                     .rounded(ui(16.))
                     .border(ui(if r.selected { 1.5 } else { 1. }))
                     .border_color(if r.selected { self.jade } else { self.line })
-                    .bg(self.glass(if r.selected { 9 } else { 0 }))
-                    .shadow(vec![shade(1., 4., 0x142c210d)])
+                    .bg(self.surface(if r.selected {
+                        Finish::Highlight
+                    } else {
+                        Finish::Control
+                    }))
+                    .when(!self.m.soft, |d| d.shadow(vec![shade(1., 4., 0x142c210d)]))
                     .child(self.manager_thumbnail(r))
                     .child(
                         bold(r.card.name.clone(), 13.)

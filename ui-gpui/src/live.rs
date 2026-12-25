@@ -1233,6 +1233,14 @@ fn topo_info_rows(
 }
 
 impl Kit {
+    fn live_modal_shadow(&self) -> Vec<BoxShadow> {
+        if self.m.soft {
+            self.floating()
+        } else {
+            vec![shade(30., 80., 0x10122130)]
+        }
+    }
+
     fn live_status(&self, l: &State) -> Div {
         let label = l.status_label();
         col().when(!label.is_empty(), |d| {
@@ -1269,14 +1277,14 @@ pub fn confirm(k: &Kit) -> Option<Div> {
                 .occlude()
                 .child(
                     col()
-                        .bg(k.glass(6))
+                        .bg(k.surface(Finish::Popover))
                         .border_1()
                         .border_color(k.line)
                         .rounded(ui(28.))
                         .p(ui(20.))
                         .gap(ui(12.))
                         .w(ui(350.))
-                        .shadow(vec![shade(30., 80., 0x10122130)])
+                        .shadow(k.live_modal_shadow())
                         .child(
                             row()
                                 .child(bold(format!("{action}？"), 17.))

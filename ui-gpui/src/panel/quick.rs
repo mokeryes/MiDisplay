@@ -20,11 +20,6 @@ fn columns(count: usize) -> usize {
     }
 }
 
-fn tip(button: Button, text: impl Into<SharedString>) -> Button {
-    let text = text.into();
-    button.tooltip(move |_, cx| cx.new(|_| PanelTip(text.clone())).into())
-}
-
 fn status(screen: &QuickPanel) -> &str {
     let card = &screen.card;
     if screen.pending {
@@ -92,18 +87,20 @@ impl Kit {
             .when_some(
                 live::rebuild_target().filter(|_| self.m.enabled(3)),
                 |d, key| {
-                    d.child(tip(
-                        self.btn(
-                            "rebuild-topology",
-                            Device(live::Op::Setting(key, "rebuild", 0)),
-                            "reset",
-                            "",
-                            false,
-                        )
-                        .size(ui(32.))
-                        .p_0(),
-                        "重建显示拓扑",
-                    ))
+                    d.child(
+                        self.panel_tip(
+                            self.btn(
+                                "rebuild-topology",
+                                Device(live::Op::Setting(key, "rebuild", 0)),
+                                "reset",
+                                "",
+                                false,
+                            )
+                            .size(ui(32.))
+                            .p_0(),
+                            "重建显示拓扑",
+                        ),
+                    )
                 },
             )
     }
@@ -193,7 +190,7 @@ impl Kit {
             row()
                 .id(SharedString::from(id))
                 .justify_center()
-                .bg(self.glass(0))
+                .bg(self.surface(Finish::Control))
                 .rounded_full()
                 .opacity(0.46)
                 .cursor_default()
@@ -203,7 +200,7 @@ impl Kit {
                     |d| d.child(bold(label, 13.)),
                 )
         };
-        tip(
+        self.panel_tip(
             button.flex_none().h(ui(33.)).when_else(
                 label.is_empty(),
                 |b| b.w(ui(33.)).p_0(),
@@ -267,7 +264,7 @@ impl Kit {
                         } else {
                             "切换至"
                         };
-                        tip(b, format!("{what} · {} {}", r.host, r.label))
+                        self.panel_tip(b, format!("{what} · {} {}", r.host, r.label))
                     }))
             }))
     }
@@ -292,52 +289,53 @@ impl Kit {
         let card = &panel.card;
         let note = status(panel);
         let select = panel.select;
-        let details = act(
-            &format!("quick-info-{}", card.id),
-            select.unwrap_or(Page(1)),
-        )
-        .on_click(move |_, _, _| {
-            if select.is_some() {
-                dispatch(Page(1));
-            }
-            dispatch(Action::Window(CENTER))
-        })
-        .flex_1()
-        .min_w_0()
-        .h(ui(52.))
-        .rounded(ui(14.))
-        .px(ui(5.))
-        .gap(ui(7.))
-        .justify_start()
-        .border_1()
-        .border_color(self.line)
-        .child(self.quick_monitor(panel))
-        .child(
-            col()
-                .gap(ui(2.))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    row()
-                        .gap(ui(4.))
-                        .child(bold(card.name.clone(), 14.).min_w_0().truncate())
-                        .child(icon("right", 12.).text_color(self.sub))
-                        .when(!note.is_empty(), |d| {
-                            d.child(div().flex_1()).child(
-                                txt(note.to_owned(), 11.5)
-                                    .text_color(self.sub)
-                                    .flex_none()
-                                    .max_w(ui(88.))
-                                    .truncate(),
-                            )
-                        }),
-                )
-                .child(
-                    txt(card.subtitle.clone(), 11.5)
-                        .text_color(self.sub)
-                        .truncate(),
-                ),
-        );
+        let details = self
+            .keycap(
+                &format!("quick-info-{}", card.id),
+                select.unwrap_or(Page(1)),
+            )
+            .on_click(move |_, _, _| {
+                if select.is_some() {
+                    dispatch(Page(1));
+                }
+                dispatch(Action::Window(CENTER))
+            })
+            .flex_1()
+            .min_w_0()
+            .h(ui(52.))
+            .rounded(ui(14.))
+            .px(ui(5.))
+            .gap(ui(7.))
+            .justify_start()
+            .border_1()
+            .border_color(self.line)
+            .child(self.quick_monitor(panel))
+            .child(
+                col()
+                    .gap(ui(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        row()
+                            .gap(ui(4.))
+                            .child(bold(card.name.clone(), 14.).min_w_0().truncate())
+                            .child(icon("right", 12.).text_color(self.sub))
+                            .when(!note.is_empty(), |d| {
+                                d.child(div().flex_1()).child(
+                                    txt(note.to_owned(), 11.5)
+                                        .text_color(self.sub)
+                                        .flex_none()
+                                        .max_w(ui(88.))
+                                        .truncate(),
+                                )
+                            }),
+                    )
+                    .child(
+                        txt(card.subtitle.clone(), 11.5)
+                            .text_color(self.sub)
+                            .truncate(),
+                    ),
+            );
         let hint = if card.asleep {
             None
         } else {
@@ -351,7 +349,7 @@ impl Kit {
             .child(
                 row()
                     .gap(ui(7.))
-                    .child(tip(
+                    .child(self.panel_tip(
                         details,
                         format!(
                             "管理 {} · {}{}",
@@ -421,13 +419,14 @@ impl Kit {
             .px(ui(9.))
             .child(icon("right", 12.).text_color(self.sub))
             .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
-        let peer = act("quick-peer", Tab(1))
+        let peer = self
+            .keycap("quick-peer", Tab(1))
             .tab_index(-2)
             .h(ui(31.))
             .px(ui(8.))
             .gap(ui(5.))
             .rounded_full()
-            .bg(self.glass(0))
+            .bg(self.surface(Finish::Control))
             .min_w_0()
             .max_w(ui(156.));
         let d = row()
@@ -445,14 +444,15 @@ impl Kit {
                         .text_color(self.sub),
                 )
                 .child(icon("right", 12.).text_color(self.sub));
-            d.child(tip(peer, format!("设备协同 · {name}"))).child(tip(
-                self.live_switch("quick-kvm", on, command),
-                if on {
-                    "关闭键鼠共享"
-                } else {
-                    "开启键鼠共享"
-                },
-            ))
+            d.child(self.panel_tip(peer, format!("设备协同 · {name}")))
+                .child(self.panel_tip(
+                    self.live_switch("quick-kvm", on, command),
+                    if on {
+                        "关闭键鼠共享"
+                    } else {
+                        "开启键鼠共享"
+                    },
+                ))
         } else {
             d.child(
                 peer.child(self.icon("link", 15.))
@@ -492,10 +492,11 @@ impl Kit {
                 .collect();
             (list, Some((None, self.m.muted, self.m.volume)))
         });
-        let mixer = act("quick-mixer", Tab(2))
+        let mixer = self
+            .keycap("quick-mixer", Tab(2))
             .tab_index(-1)
             .rounded_full()
-            .bg(self.glass(0))
+            .bg(self.surface(Finish::Control))
             .h(ui(30.))
             .px(ui(9.))
             .gap(ui(4.))
@@ -515,13 +516,29 @@ impl Kit {
                         outputs.is_empty(),
                         |d| d.child(txt("暂无音频输出设备", 12.).text_color(self.sub)),
                         |d| {
+                            let name = outputs
+                                .iter()
+                                .find(|t| t.active)
+                                .map_or("选择输出设备", |t| t.name.as_str());
+                            let trigger = row()
+                                .id("quick-output-picker")
+                                .bg(self.surface(Finish::Control))
+                                .when_else(
+                                    self.m.soft,
+                                    |b| self.pressable(b, false),
+                                    |b| b.hover(|s| s.opacity(0.82)),
+                                )
+                                .child(bold(name.to_owned(), 12.5).min_w_0().truncate())
+                                .child(icon("chevron-down", 13.).text_color(self.sub));
                             d.child(OutputPicker {
+                                trigger: self
+                                    .panel_tip(trigger, format!("选择要调节的输出设备 · {name}")),
                                 outputs,
                                 accent: self.accent,
-                                sub: self.sub,
-                                button: self.glass(0),
-                                sheet: self.glass(6),
-                                selected: self.glass(9),
+                                sheet: self.surface(Finish::Popover),
+                                selected: self.surface(Finish::Highlight),
+                                floating: self.floating(),
+                                inset: self.m.soft.then(|| self.shadow(true)),
                             })
                         },
                     )
@@ -538,7 +555,8 @@ impl Kit {
             .child(top)
             .when_some(focused, |d, (id, muted, volume)| {
                 let mute = id.map_or(Mute, |id| Device(live::Op::Setting(id, "audio.mute", 0)));
-                let symbol = act("quick-mute", mute)
+                let symbol = self
+                    .keycap("quick-mute", mute)
                     .size(ui(25.))
                     .rounded_full()
                     .child(self.icon(if muted { "silent" } else { "sound" }, 18.));
@@ -548,7 +566,7 @@ impl Kit {
                     })
                 });
                 d.child(self.quick_level(
-                    tip(symbol, if muted { "取消静音" } else { "静音" }),
+                    self.panel_tip(symbol, if muted { "取消静音" } else { "静音" }),
                     slider,
                     volume,
                 ))
@@ -601,8 +619,13 @@ impl Kit {
             ("exit", "exit", "退出", Action::Window(QUIT)),
         ];
         row()
-            .bg(self.glass(0))
+            .bg(self.surface(if self.m.soft {
+                Finish::Track
+            } else {
+                Finish::Control
+            }))
             .rounded_full()
+            .shadow(self.shadow(true))
             .p(ui(3.))
             .h(ui(39.))
             .flex_none()
@@ -613,20 +636,22 @@ impl Kit {
                 let fg = if home { self.accent } else { self.ink };
                 // Keep the three main destinations first in keyboard order
                 // regardless of how many screens or ports are attached.
-                let b = act(id, a)
+                let b = if home { self.keycap(id, a) } else { act(id, a) }
                     .when(home && self.m.tab == 0, |b| b.tab_index(-3))
                     .h_full()
                     .px(ui(if home { 14. } else { 10. }))
                     .gap(ui(5.))
                     .rounded_full()
                     .text_color(fg)
-                    .when(home, |b| b.bg(self.glass(2)).shadow_sm())
+                    .when(home && !self.m.soft, |b| {
+                        b.bg(self.surface(Finish::Selection)).shadow_sm()
+                    })
                     .child(icon(sym, 15.).text_color(fg))
                     .child(bold(name, 12.5));
                 if matches!(a, Page(_)) {
                     b.on_click(|_, _, _| dispatch(Action::Window(CENTER)))
                 } else {
-                    tip(b, "退出 MiDisplay")
+                    self.panel_tip(b, "退出 MiDisplay")
                 }
             }))
     }
@@ -665,7 +690,7 @@ impl Kit {
                     .inset_0()
                     .size_full()
                     .rounded(ui(CORNER_RADIUS))
-                    .bg(self.glass(5)),
+                    .bg(self.surface(Finish::Toolbar)),
             )
             .child(head)
             .child(
@@ -700,10 +725,11 @@ struct Output {
 struct OutputPicker {
     outputs: Vec<Output>,
     accent: Rgba,
-    sub: Rgba,
-    button: Hsla,
+    trigger: Button,
     sheet: Hsla,
     selected: Hsla,
+    floating: Vec<BoxShadow>,
+    inset: Option<Vec<BoxShadow>>,
 }
 
 impl RenderOnce for OutputPicker {
@@ -721,32 +747,22 @@ impl RenderOnce for OutputPicker {
             })
         };
         let toggle = update.clone();
-        let name = self
-            .outputs
-            .iter()
-            .find(|t| t.active)
-            .map_or_else(|| "选择输出设备".to_owned(), |t| t.name.clone());
-        let button = row()
-            .id("quick-output-picker")
+        let button = self
+            .trigger
+            .when_some(self.inset.filter(|_| show), |b, shadows| {
+                b.bg(self.selected).shadow(shadows)
+            })
             .focusable()
             .tab_stop(true)
             .focus_visible(|b| b.border_1().border_color(self.accent))
             .cursor_pointer()
-            .bg(self.button)
-            .hover(|s| s.opacity(0.82))
             .rounded_full()
             .px(ui(9.))
             .gap(ui(6.))
             .h(ui(30.))
             .max_w_full()
-            .child(bold(name.clone(), 12.5).min_w_0().truncate())
-            .child(icon("chevron-down", 13.).text_color(self.sub))
             .on_click(move |_, _, cx| toggle(cx, !show));
-        let mut body = col()
-            .relative()
-            .min_w_0()
-            .max_w_full()
-            .child(tip(button, format!("选择要调节的输出设备 · {name}")));
+        let mut body = col().relative().min_w_0().max_w_full().child(button);
         if show {
             let close = update.clone();
             let list = col()
@@ -758,7 +774,7 @@ impl RenderOnce for OutputPicker {
                 .bg(self.sheet)
                 .p(ui(5.))
                 .rounded(ui(18.))
-                .shadow(haze())
+                .shadow(self.floating)
                 .on_mouse_down_out(move |_, _, cx| close(cx, false))
                 .children(self.outputs.into_iter().map(|t| {
                     let close = update.clone();

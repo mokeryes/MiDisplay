@@ -45,19 +45,34 @@ impl Kit {
         let (symbol, title, pages) = GROUPS[index];
         let t = self.selection(title, pages.contains(&self.m.page));
         let fg = motion::mix(self.ink, self.accent, t);
-        let b = act(&format!("nav-{index}"), Page(pages[0]))
-            .justify_start()
-            .gap(ui(10.))
-            .pl(ui(12.))
-            .rounded_full()
-            .flex_none()
-            .h(ui(36.));
+        let id = format!("nav-{index}");
+        let b = if self.m.soft {
+            act_plain(&id, Page(pages[0]))
+                .hover(|s| s.bg(self.face).shadow(self.shadow(false)))
+                .active(|s| s.bg(self.pad).shadow(self.shadow(true)))
+        } else {
+            act(&id, Page(pages[0]))
+        }
+        .justify_start()
+        .gap(ui(10.))
+        .pl(ui(12.))
+        .rounded_full()
+        .flex_none()
+        .h(ui(36.));
         self.thumb(
             b,
             "sidebar",
             t,
-            self.glass(2),
-            vec![shade(1., 4., 0x09271d1c)],
+            self.surface(if self.m.soft {
+                Finish::Highlight
+            } else {
+                Finish::Selection
+            }),
+            if self.m.soft {
+                self.shadow(true)
+            } else {
+                vec![shade(1., 4., 0x09271d1c)]
+            },
         )
         .text_color(fg)
         .child(icon(symbol, 17.).text_color(fg))
@@ -131,10 +146,14 @@ impl Kit {
             .my(ui(6.))
             .ml(ui(6.))
             .rounded(ui(21.))
-            .bg(self.glass(4))
+            .bg(self.surface(Finish::Sidebar))
             .border_1()
-            .border_color(self.ink.opacity(0.08))
-            .shadow(vec![shade(3., 18., 0x1435321a)])
+            .border_color(if self.m.soft || self.comfort.contrast {
+                self.line
+            } else {
+                self.ink.opacity(0.08)
+            })
+            .when(!self.m.soft, |d| d.shadow(vec![shade(3., 18., 0x1435321a)]))
             .px(ui(4.))
             .pb(ui(10.))
             .child(

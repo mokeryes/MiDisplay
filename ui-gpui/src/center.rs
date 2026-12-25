@@ -88,7 +88,6 @@ impl Kit {
             .rounded(ui(15.))
             .justify_center()
             .bg(self.pad)
-            .shadow(self.shadow(false))
     }
     fn device(&self, h: usize, summary: bool) -> Button {
         act(DEV[h], Modal(1 + h))
@@ -119,7 +118,7 @@ impl Kit {
     pub fn ports(&self, i: usize, quick: bool) -> Div {
         let m = self.m;
         let s = m.screens[i];
-        let height = if quick || m.soft { 40. } else { 38. };
+        let height = if quick { 40. } else { 38. };
         if s.off || s.internal() || s.ports.contains(&None) {
             let mut r = row().h(ui(height)).justify_center();
             if s.off {
@@ -460,6 +459,110 @@ impl Kit {
             .child(ctrl)
             .child(row().gap(ui(16.)).items_stretch().child(info).child(map))
     }
+    // The swatch follows the sample's palette, contrast and relief depth. When
+    // the app is in soft mode a static tint illustrates the other theme without
+    // requesting a glass pass from Metal or D3D11.
+    fn theme_swatch(&self, active_soft: bool) -> Div {
+        let soft = self.m.soft;
+        let static_glass = active_soft && !soft;
+        let tile: Hsla = if static_glass {
+            self.face
+                .opacity(if self.comfort.opaque || self.comfort.contrast {
+                    1.
+                } else {
+                    0.86
+                })
+                .into()
+        } else {
+            self.surface(if soft {
+                Finish::Control
+            } else {
+                Finish::Popover
+            })
+        };
+        let knob = if static_glass {
+            rgb(0xffffff).into()
+        } else {
+            self.handle_material(false)
+        };
+        let (w, h, track_height) = if soft { (20., 20., 8.) } else { (28., 18., 5.) };
+        let rail = div()
+            .flex_1()
+            .h(ui(track_height))
+            .rounded_full()
+            .bg(if soft {
+                self.pad
+            } else if self.m.dark {
+                rgb(0x525c5c)
+            } else {
+                rgb(0xcdd5d4)
+            })
+            .shadow(self.shadow(true))
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(0.66))
+                    .rounded_full()
+                    .bg(self.jade)
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(ui((track_height - h) * 0.5))
+                            .right(ui(-w * 0.5))
+                            .w(ui(w))
+                            .h(ui(h))
+                            .rounded_full()
+                            .bg(knob)
+                            .when(self.comfort.contrast || (soft && self.m.depth == 0), |d| {
+                                d.border_1().border_color(self.line)
+                            })
+                            .shadow(if soft {
+                                self.shadow(false)
+                            } else {
+                                vec![shade(1., 5., 0x102c2436)]
+                            }),
+                    ),
+            );
+        row()
+            .h(ui(127.))
+            .w_full()
+            .relative()
+            .justify_center()
+            .rounded(ui(14.))
+            .overflow_hidden()
+            .bg(self.bg)
+            .when(
+                !soft && !self.comfort.opaque && !self.comfort.contrast,
+                |d| {
+                    d.child(
+                        art(11)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .rounded(ui(14.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                },
+            )
+            .child(
+                row()
+                    .gap(ui(12.))
+                    .rounded_full()
+                    .w(ui(218.))
+                    .max_w_full()
+                    .h(ui(55.))
+                    .px(ui(16.))
+                    .bg(tile)
+                    .border_1()
+                    .border_color(self.line)
+                    .shadow(self.shadow(false))
+                    .child(self.icon("sun", 18.).text_color(self.accent))
+                    .child(rail)
+                    .child(self.icon("wave", 18.).text_color(self.sub)),
+            )
+    }
+
     fn themes(&self) -> Div {
         let m = self.m;
         let cards = row()
@@ -472,68 +575,13 @@ impl Kit {
                     "Liquid Glass"
                 };
                 let on = m.soft == soft;
-                let k = Kit::new(Model {
-                    soft,
-                    depth: 60,
-                    ..m
-                });
-                let swatch = row()
-                    .h(ui(127.))
-                    .w_full()
-                    .relative()
-                    .justify_center()
-                    .rounded(ui(14.))
-                    .overflow_hidden()
-                    .bg(k.pad)
-                    .shadow(k.shadow(true))
-                    .when(!soft, |d| {
-                        d.child(
-                            art(11)
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .rounded(ui(14.))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    })
-                    .child(
-                        row()
-                            .gap(ui(12.))
-                            .rounded_full()
-                            .w(ui(218.))
-                            .h(ui(55.))
-                            .px(ui(16.))
-                            .bg(if soft { Hsla::from(k.face) } else { k.glass(6) })
-                            .shadow(k.shadow(false))
-                            .child(k.icon("sun", 18.).text_color(k.accent))
-                            .child(
-                                div().flex_1().h(ui(6.)).rounded_full().bg(k.line).child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(0.66))
-                                        .rounded_full()
-                                        .bg(k.jade)
-                                        .relative()
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top(ui(-6.))
-                                                .right(ui(-13.))
-                                                .w(ui(26.))
-                                                .h(ui(18.))
-                                                .rounded_full()
-                                                .shadow_md()
-                                                .bg(crate::material::surface(
-                                                    2,
-                                                    false,
-                                                    k.comfort.opaque,
-                                                )),
-                                        ),
-                                ),
-                            )
-                            .child(k.icon("wave", 18.).text_color(k.sub)),
-                    );
-                act(name, Soft(soft))
+                let sample = Kit::new(Model { soft, ..m });
+                let choice = if m.soft {
+                    self.pressable(act_plain(name, Soft(soft)), on)
+                } else {
+                    act(name, Soft(soft))
+                };
+                choice
                     .flex_1()
                     .flex_col()
                     .p(ui(10.))
@@ -541,11 +589,14 @@ impl Kit {
                     .h(ui(185.))
                     .min_w_0()
                     .rounded(ui(20.))
-                    .bg(self.glass(if on { 9 } else { 0 }))
-                    .shadow(self.shadow(on))
+                    .bg(self.surface(if on {
+                        Finish::Highlight
+                    } else {
+                        Finish::Control
+                    }))
                     .border_1()
                     .border_color(if on { self.jade } else { self.line })
-                    .child(swatch)
+                    .child(sample.theme_swatch(m.soft))
                     .child(
                         row()
                             .w_full()
@@ -564,8 +615,9 @@ impl Kit {
                                     .border_1()
                                     .border_color(if on { self.jade } else { self.sub })
                                     .when(on, |d| {
-                                        d.bg(self.jade)
-                                            .child(icon("check", 12.).text_color(rgb(0xffffff)))
+                                        d.bg(self.jade).child(
+                                            icon("check", 12.).text_color(self.primary_ink()),
+                                        )
                                     }),
                             ),
                     )
@@ -581,18 +633,16 @@ impl Kit {
                 }));
         col()
             .gap(ui(16.))
-            .child(
-                self.group("内置主题")
-                    .pb(ui(18.))
-                    .child(cards)
-                    .when(self.comfort.opaque, |d| {
-                        d.child(
-                            txt("已按系统设置减少透明效果", 12.)
-                                .mt(ui(12.))
-                                .text_color(self.sub),
-                        )
-                    }),
-            )
+            .child(self.group("内置主题").pb(ui(18.)).child(cards).when(
+                !m.soft && self.comfort.opaque,
+                |d| {
+                    d.child(
+                        txt("已按系统设置减少透明效果", 12.)
+                            .mt(ui(12.))
+                            .text_color(self.sub),
+                    )
+                },
+            ))
             .child(
                 self.sheet()
                     .child(
@@ -604,7 +654,14 @@ impl Kit {
                     .when(m.soft, |d| {
                         d.child(
                             self.item(76., true)
-                                .child(self.line("浮雕强度", "调整按钮、旋钮和滑轨的阴影深浅"))
+                                .child(self.line(
+                                    "浮雕强度",
+                                    if self.comfort.contrast {
+                                        "高对比度已启用，暂不显示浮雕"
+                                    } else {
+                                        "调整按钮、旋钮和滑轨的阴影深浅"
+                                    },
+                                ))
                                 .child(
                                     row()
                                         .w(ui(300.))
@@ -1230,22 +1287,21 @@ impl Kit {
                     ),
             )
     }
+    fn overlay_edge(&self) -> Rgba {
+        if self.m.soft || self.comfort.opaque || self.comfort.contrast {
+            self.line
+        } else {
+            rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb })
+        }
+    }
     pub fn notice_box(&self, floating: bool) -> Button {
         let banner = floating
             .then(|| live::prefs(|p| p.banner.clone()).flatten())
             .flatten();
         let i = banner.as_ref().map_or(self.m.notice, |b| b.kind.min(2));
         let page = banner.as_ref().map_or([6, 3, 1][i], |b| b.page);
-        let ink = if self.m.dark {
-            rgb(0xf3f5f9)
-        } else {
-            rgb(0x1d222a)
-        };
-        let sub = if self.m.dark {
-            rgb(0xc5cbd6)
-        } else {
-            rgb(0x4e5662)
-        };
+        let ink = self.ink;
+        let sub = self.sub;
         act_plain("open-notice", Page(page))
             .when_some(
                 banner.as_ref().map(|b| b.screen).filter(|id| *id != 0),
@@ -1258,12 +1314,15 @@ impl Kit {
             .pl(ui(14.))
             .pr(ui(32.))
             .gap(ui(13.))
-            .bg(self.glass(10))
-            .hover(|d| d.bg(self.glass(10)))
+            .bg(self.surface(Finish::Overlay))
+            .when(self.m.soft, |b| {
+                b.hover(|s| s.bg(self.surface(Finish::Pressed)))
+                    .active(|s| s.bg(self.pad).shadow(self.shadow(true)))
+            })
             .border_1()
-            .border_color(rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb }))
+            .border_color(self.overlay_edge())
             .rounded(ui(21.))
-            .when(!cfg!(windows) || !floating, |d| d.shadow(haze()))
+            .when(!cfg!(windows) || !floating, |d| d.shadow(self.floating()))
             .child(
                 div()
                     .relative()
@@ -1280,9 +1339,13 @@ impl Kit {
                             .border_color(self.face)
                             .bg(if i == 2 { rgb(0xae4836) } else { self.accent })
                             .justify_center()
-                            .child(
-                                icon(["folder", "link", "monitor"][i], 12.).text_color(self.face),
-                            ),
+                            .child(icon(["folder", "link", "monitor"][i], 12.).text_color(
+                                if i == 2 {
+                                    rgb(0xffffff)
+                                } else {
+                                    self.primary_ink()
+                                },
+                            )),
                     ),
             )
             .child(
@@ -1329,7 +1392,11 @@ impl Kit {
                     .size(ui(23.))
                     .rounded_full()
                     .justify_center()
-                    .hover(|d| d.bg(self.line))
+                    .when_else(
+                        self.m.soft,
+                        |b| self.pressable(b.bg(self.surface(Finish::Control)), false),
+                        |b| b.hover(|d| d.bg(self.line)),
+                    )
                     .child(icon("x", 14.).text_color(sub))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -1391,13 +1458,13 @@ impl Kit {
             .pr(ui(22.))
             .gap(ui(14.))
             .rounded_full()
-            .bg(self.glass(10))
+            .bg(self.surface(Finish::Overlay))
             .border_1()
-            .border_color(rgba(if m.dark { 0xffffff24 } else { 0xffffffdb }))
-            .when(!cfg!(windows) || !hardware, |d| d.shadow(haze()))
+            .border_color(self.overlay_edge())
+            .when(!cfg!(windows) || !hardware, |d| d.shadow(self.floating()))
             .child(
                 self.bubble(42.)
-                    .bg(self.glass(9))
+                    .bg(self.surface(Finish::Highlight))
                     .rounded_full()
                     .child(icon(state.icon, 21.).text_color(self.accent)),
             )
@@ -1433,7 +1500,11 @@ impl Kit {
                     .child(
                         div()
                             .rounded_full()
-                            .bg(rgba(if m.dark { 0xffffff30 } else { 0x171e2b28 }))
+                            .bg(if m.soft || self.comfort.opaque {
+                                self.line
+                            } else {
+                                rgba(if m.dark { 0xffffff30 } else { 0x171e2b28 })
+                            })
                             .h(ui(6.))
                             .child(
                                 div()
@@ -1540,7 +1611,10 @@ impl Kit {
             .child(
                 row()
                     .child(
-                        act("light", ScreenLight(i, m.current().light))
+                        self.keycap("light", ScreenLight(i, m.current().light))
+                            .rounded(ui(10.))
+                            .px(ui(6.))
+                            .h(ui(28.))
                             .child(self.icon("sun", 17.))
                             .child(bold("亮度", 13.)),
                     )
@@ -1550,7 +1624,10 @@ impl Kit {
             .child(
                 row()
                     .child(
-                        act("mute", Mute)
+                        self.keycap("mute", Mute)
+                            .rounded(ui(10.))
+                            .px(ui(6.))
+                            .h(ui(28.))
                             .child(self.icon(if m.muted { "silent" } else { "sound" }, 17.))
                             .child(bold("音量", 13.)),
                     )
@@ -1568,12 +1645,12 @@ impl Kit {
         let m = self.m;
         let i = m.focus_screen;
         let s = m.screens[i];
-        let glass = || {
+        let plaque = || {
             col()
-                .bg(self.glass(7))
+                .bg(self.surface(Finish::Badge))
                 .border_1()
                 .border_color(rgba(0xffffff35))
-                .shadow(vec![shade(10., 60., 0x00000022)])
+                .shadow(self.floating())
         };
         col()
             .absolute()
@@ -1593,7 +1670,7 @@ impl Kit {
                     .on_mouse_down(MouseButton::Left, |_, _, _| dispatch(Modal(0))),
             )
             .child(
-                glass()
+                plaque()
                     .rounded(ui(36.))
                     .items_center()
                     .gap(ui(10.))
@@ -1607,7 +1684,7 @@ impl Kit {
                     ),
             )
             .child(
-                glass()
+                plaque()
                     .absolute()
                     .bottom(relative(0.06))
                     .rounded(ui(28.))
@@ -1640,14 +1717,14 @@ impl Kit {
         let m = self.m;
         let n = m.modal;
         let mut content = col()
-            .bg(self.glass(6))
+            .bg(self.surface(Finish::Popover))
             .border_1()
             .border_color(self.line)
             .rounded(ui(28.))
             .p(ui(20.))
             .gap(ui(12.))
             .w(ui(438.))
-            .shadow(vec![shade(30., 80., 0x10122130)])
+            .shadow(self.floating())
             .on_mouse_down_out(|_, _, _| dispatch(Modal(0)));
         let title = match n {
             1 | 2 => DEV[n - 1],
@@ -1739,13 +1816,11 @@ impl Kit {
                             host,
                             h == n - 40,
                         )
-                        .child(
-                            self.logo(h, 20.).text_color(if h == n - 40 {
-                                self.bg
-                            } else {
-                                self.ink
-                            }),
-                        ),
+                        .child(self.logo(h, 20.).text_color(if h == n - 40 {
+                            self.primary_ink()
+                        } else {
+                            self.ink
+                        })),
                     )
                 }
             }
@@ -1788,13 +1863,22 @@ impl Kit {
                             .justify_center()
                             .rounded(ui(11.))
                             .text_color(ink)
-                            .hover(move |d| {
-                                if symbol == "win-close" {
-                                    d.bg(ink.opacity(0.18))
-                                } else {
-                                    d.bg(ink.opacity(0.09))
-                                }
-                            })
+                            .when_else(
+                                self.m.soft,
+                                |b| {
+                                    b.hover(|d| d.bg(self.face).shadow(self.shadow(false)))
+                                        .active(|d| d.bg(self.pad).shadow(self.shadow(true)))
+                                },
+                                |b| {
+                                    b.hover(move |d| {
+                                        if symbol == "win-close" {
+                                            d.bg(ink.opacity(0.18))
+                                        } else {
+                                            d.bg(ink.opacity(0.09))
+                                        }
+                                    })
+                                },
+                            )
                             .child(self.icon(symbol, 18.))
                     }),
             )
@@ -1871,7 +1955,7 @@ impl Kit {
                                 .child(
                                     txt("滚轮或方向键调节 · Shift 加速 · Esc 退出", 13.)
                                         .text_color(rgb(0xffffff))
-                                        .bg(rgba(0x101217aa))
+                                        .bg(self.surface(Finish::Badge))
                                         .rounded_full()
                                         .py_2()
                                         .px_4(),
@@ -1891,8 +1975,9 @@ impl Kit {
                                 .rounded_full()
                                 .px_5()
                                 .py_3()
-                                .bg(self.ink)
-                                .text_color(self.bg),
+                                .bg(self.surface(Finish::Badge))
+                                .text_color(rgb(0xffffff))
+                                .shadow(self.floating()),
                         ),
                 )
             })

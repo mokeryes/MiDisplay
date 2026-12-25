@@ -332,7 +332,7 @@ impl Kit {
             ("选择当前输入", "")
         };
         let accent = self.accent;
-        let glass = self.glass(3);
+        let hover = self.surface(Finish::Pressed);
         let button = row()
             .id(SharedString::from(id.clone()))
             .relative()
@@ -345,8 +345,14 @@ impl Kit {
             .gap(ui(8.))
             .border_1()
             .border_color(if expanded { self.jade } else { self.line })
-            .shadow(vec![shade(2., 6., 0x102d241c)])
-            .bg(if expanded { glass } else { self.glass(0) })
+            .when(!self.m.soft, |d| d.shadow(vec![shade(2., 6., 0x102d241c)]))
+            .bg(if expanded && self.m.soft {
+                self.surface(Finish::Highlight)
+            } else if expanded {
+                hover
+            } else {
+                self.surface(Finish::Control)
+            })
             .child(
                 bold(host.to_owned(), 12.5)
                     .flex_1()
@@ -371,7 +377,11 @@ impl Kit {
             .tab_stop(true)
             .cursor_pointer()
             .focus_visible(move |s| s.border_color(accent))
-            .hover(move |s| s.bg(glass))
+            .when_else(
+                self.m.soft,
+                |b| self.pressable(b, expanded),
+                |b| b.hover(move |s| s.bg(hover)),
+            )
             .on_mouse_down(MouseButton::Left, move |_, w, _| {
                 mouse.open(&id, items.clone(), true, w);
             })
@@ -437,7 +447,10 @@ impl Kit {
                     .gap(ui(8.))
                     .text_color(ink)
                     .when(enabled, |d| d.cursor_pointer())
-                    .when(m.hot == i && enabled, |d| d.bg(self.glass(9)))
+                    .when(m.hot == i && enabled, |d| {
+                        d.bg(self.surface(Finish::Highlight))
+                            .shadow(self.shadow(true))
+                    })
                     .child(div().w(ui(16.)).flex_none().when(item.active, |d| {
                         d.child(icon("check", 15.).text_color(self.accent))
                     }))
@@ -469,8 +482,8 @@ impl Kit {
             .h(ui(pos.height))
             .p(ui(PAD))
             .rounded(ui(21.))
-            .bg(self.glass(6))
-            .shadow(haze())
+            .bg(self.surface(Finish::Popover))
+            .shadow(self.floating())
             .child(list);
         let outside = picker.clone();
         let (down, hover, up, cancel) = (

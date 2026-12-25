@@ -346,7 +346,7 @@ impl Kit {
                     .w(relative(if e.hor { len } else { 2.5 } / 804.))
                     .h(relative(if e.hor { 2.5 } else { len } / 505.))
                     .bg(rgb(GREEN))
-                    .shadow(glow())
+                    .when(!m.soft && !self.comfort.contrast, |d| d.shadow(glow()))
                     .rounded_full(),
             );
         }
@@ -359,7 +359,15 @@ impl Kit {
         let i = c.views[k];
         let p = c.draft;
         let (w, h) = (f32::from(size.width), f32::from(size.height));
+        // Keep the measurement field dark and the ruler geometry invariant.
+        // Only its handles, toolbar, readout and picker adopt control materials.
         let white = rgb(0xecfeff);
+        let chrome = if m.soft { self.ink } else { white };
+        let floating = self.surface(if m.soft {
+            Finish::Popover
+        } else {
+            Finish::Badge
+        });
         let mut root = col()
             .size_full()
             .relative()
@@ -427,7 +435,7 @@ impl Kit {
                 .child(
                     at(0., lo, if held { 9. } else { 6. }, len)
                         .bg(rgb(GREEN))
-                        .shadow(glow()),
+                        .when(!m.soft && !self.comfort.contrast, |d| d.shadow(glow())),
                 )
                 .child(at(2.2, lo, 1.6, len).bg(white))
                 .child(at(0., lo, 20., 2.).bg(white))
@@ -466,17 +474,27 @@ impl Kit {
                         94. * factor,
                     )
                     .rounded_full()
-                    .bg(rgba(0x131518ef))
+                    .bg(if held && m.soft {
+                        self.surface(Finish::Track)
+                    } else {
+                        floating
+                    })
                     .border_2()
                     .border_color(rgb(GREEN))
-                    .shadow(glow())
+                    .shadow(if m.soft {
+                        self.shadow(held)
+                    } else if self.comfort.contrast {
+                        vec![]
+                    } else {
+                        glow()
+                    })
                     .child(
                         div()
                             .size_full()
                             .rounded_full()
                             .border_1()
                             .border_color(rgba(0xffffff29))
-                            .child(icon),
+                            .child(icon.when(m.soft, |s| s.text_color(self.accent))),
                     ),
                 )
                 .child(
@@ -531,7 +549,8 @@ impl Kit {
                         108.,
                         32.,
                     )
-                    .bg(rgba(0x131518e8))
+                    .bg(floating)
+                    .text_color(chrome)
                     .border_1()
                     .border_color(rgb(GREEN))
                     .rounded_full()
@@ -554,22 +573,29 @@ impl Kit {
             .px(px(8.))
             .gap(px(12.))
             .rounded_full()
-            .bg(rgba(0x131518e6))
+            .bg(floating)
+            .text_color(chrome)
             .border_1()
-            .border_color(rgba(0xecfeff45))
-            .shadow(vec![shade(6., 24., 0x080a0e40)])
+            .border_color(if m.soft { self.line } else { rgba(0xecfeff45) })
+            .shadow(self.floating())
             .child(
-                act("screen-menu", Cal(Op::Menu(k)))
+                self.keycap("screen-menu", Cal(Op::Menu(k)))
+                    .rounded_full()
+                    .when(m.soft, |b| b.h(px(30.)).pr(px(6.)))
+                    .when(m.soft && c.menu == Some(k), |b| {
+                        b.bg(self.surface(Finish::Highlight))
+                            .shadow(self.shadow(true))
+                    })
                     .min_w_0()
                     .pl(px(6.))
                     .child(bold(name(i), 13.).max_w(px(156.)).truncate())
-                    .child(icon("chevron-down", 14.).text_color(white)),
+                    .child(icon("chevron-down", 14.).text_color(chrome)),
             )
             .when(w >= 800., |d| {
                 d.child(
                     row()
                         .border_l_1()
-                        .border_color(rgba(0xffffff32))
+                        .border_color(if m.soft { self.line } else { rgba(0xffffff32) })
                         .pl(px(13.))
                         .child(div().w(px(4.)).h(px(14.)).bg(rgb(GREEN)).rounded_full())
                         .child(txt("拖动对齐 · 方向键微调 · Shift 加速", 13.)),
@@ -577,23 +603,16 @@ impl Kit {
             })
             .child(div().flex_1())
             .child(
-                act("cancel", Cal(Op::Finish(false)))
+                self.btn("cancel", Cal(Op::Finish(false)), "", "取消", false)
                     .w(px(66.))
                     .h(px(30.))
-                    .rounded_full()
-                    .bg(rgba(0xecfeff1f))
-                    .border_1()
-                    .border_color(rgba(0xecfeff38))
-                    .child(bold("取消", 13.)),
+                    .px_0(),
             )
             .child(
-                act("save", Cal(Op::Finish(true)))
+                self.btn("save", Cal(Op::Finish(true)), "", "完成", true)
                     .w(px(66.))
                     .h(px(30.))
-                    .rounded_full()
-                    .bg(rgb(0xf6f7f8))
-                    .text_color(rgb(0x17181b))
-                    .child(bold("完成", 13.)),
+                    .px_0(),
             );
         root.when(!c.idle, |r| r.child(bar))
             .when(c.menu == Some(k), |r| {
@@ -603,15 +622,20 @@ impl Kit {
                         .left(px((w - width) / 2.))
                         .top(px(top + 50.))
                         .rounded(px(16.))
-                        .bg(rgb(0x17181b))
+                        .bg(self.surface(Finish::Popover))
+                        .text_color(self.ink)
                         .p(px(6.))
-                        .shadow(haze())
+                        .shadow(self.floating())
                         .children((0..5).filter(|&j| !m.screens[j].off).map(|j| {
                             act(&format!("pick{j}"), Cal(Op::Pick(k, j)))
                                 .w(px(205.))
                                 .h(px(34.))
                                 .rounded(px(12.))
-                                .when(i == j, |d| d.bg(rgba(0xffffff24)))
+                                .when(i == j, |d| {
+                                    d.bg(self.surface(Finish::Highlight))
+                                        .text_color(self.accent)
+                                        .shadow(self.shadow(true))
+                                })
                                 .child(txt(name(j), 13.).truncate())
                         })),
                 )

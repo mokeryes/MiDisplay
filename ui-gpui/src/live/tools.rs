@@ -80,13 +80,17 @@ struct Binding {
     value: u32,
     label: String,
 }
-impl Render for Binding {
+struct BindingBadge {
+    label: String,
+    fill: Hsla,
+}
+impl Render for BindingBadge {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         bold(self.label.clone(), 13.)
             .rounded_full()
             .px(ui(16.))
             .py(ui(8.))
-            .bg(rgb(0x202124))
+            .bg(self.fill)
             .text_color(rgb(0xffffff))
     }
 }
@@ -109,6 +113,23 @@ impl State {
 }
 
 impl Kit {
+    fn address_drag(&self, label: Button, binding: Binding) -> Button {
+        let fill = self.surface(Finish::Badge);
+        label
+            .cursor_move()
+            .when(self.m.soft, |b| {
+                b.rounded(ui(5.))
+                    .hover(|s| s.bg(self.pad))
+                    .active(|s| s.shadow(self.shadow(true)))
+            })
+            .on_drag(binding, move |d, _, _, cx| {
+                cx.new(|_| BindingBadge {
+                    label: d.label.clone(),
+                    fill,
+                })
+            })
+    }
+
     fn tool_btn(&self, key: u32, label: &str, name: &'static str, value: u32) -> Button {
         self.btn(
             &format!("tool-{key}-{name}-{value}"),
@@ -256,20 +277,18 @@ impl Kit {
                 value: key,
                 label: t.address.clone(),
             };
-            items = items.child(
-                row()
-                    .child(
-                        bold(t.address.clone(), 13.)
-                            .truncate()
-                            .id("address")
-                            .cursor_move()
-                            .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone())),
-                    )
-                    .child(div().flex_1())
-                    .child(b("测试", "test", 0))
-                    .child(b("编辑", "address", 0))
-                    .when(s.physical(), |r| r.child(b("解绑", "unbind", 0))),
-            );
+            items =
+                items.child(
+                    row()
+                        .child(self.address_drag(
+                            bold(t.address.clone(), 13.).truncate().id("address"),
+                            drag,
+                        ))
+                        .child(div().flex_1())
+                        .child(b("测试", "test", 0))
+                        .child(b("编辑", "address", 0))
+                        .when(s.physical(), |r| r.child(b("解绑", "unbind", 0))),
+                );
         } else {
             items = items.child(b("输入地址", "address", 0));
         }
@@ -303,11 +322,12 @@ impl Kit {
                 items = items.child(
                     row()
                         .child(
-                            txt(entry.label.clone(), 13.)
-                                .truncate()
-                                .id(("ip", entry.id as usize))
-                                .cursor_move()
-                                .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone())),
+                            self.address_drag(
+                                txt(entry.label.clone(), 13.)
+                                    .truncate()
+                                    .id(("ip", entry.id as usize)),
+                                drag,
+                            ),
                         )
                         .child(div().flex_1())
                         .child(b("绑定", "bind", entry.id)),
@@ -342,7 +362,7 @@ impl Kit {
             items = items.child(
                 col()
                     .rounded(ui(14.))
-                    .bg(self.glass(9))
+                    .bg(self.surface(Finish::Highlight))
                     .p(ui(12.))
                     .gap(ui(10.))
                     .child(txt(guidance, 12.).text_color(self.sub).whitespace_normal())
@@ -499,7 +519,7 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
         .occlude()
         .child(
             col()
-                .bg(k.glass(6))
+                .bg(k.surface(Finish::Popover))
                 .border_1()
                 .border_color(k.line)
                 .rounded(ui(28.))
@@ -508,7 +528,7 @@ pub(super) fn editor(k: &Kit, l: &State, key: u32) -> Div {
                 .w(ui(542.))
                 .max_w(relative(0.94))
                 .max_h(relative(0.9))
-                .shadow(vec![shade(30., 80., 0x10122130)])
+                .shadow(k.live_modal_shadow())
                 .child(
                     row()
                         .child(bold(

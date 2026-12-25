@@ -303,6 +303,7 @@ pub fn run() {
                 }
                 jobs.push((HUD, 0, 0, dark));
                 jobs.push((NOTICE, 0, 0, dark));
+                jobs.push((RULERS, 0, 0, dark));
             }
             jobs.extend([
                 (CENTER, 0, 5, false),
@@ -318,8 +319,11 @@ pub fn run() {
                 (CENTER, 0, sources::LONG_MENU, false),
                 (CENTER, 0, sources::LONG_MENU, true),
             ]);
-            let count = jobs.len();
-            for (role, page, tab, dark) in jobs {
+            let count = 2 * jobs.len();
+            // Render the same snapshot in both materials, never just the settings swatch.
+            for ((role, page, tab, dark), soft) in
+                jobs.into_iter().flat_map(|job| [(job, false), (job, true)])
+            {
                 if tab >= 5 {
                     change_fixture(tab, &rx);
                 }
@@ -333,7 +337,12 @@ pub fn run() {
                     layout_tab: usize::from(page == 2 && tab != 0),
                     settings_tab: if page == 10 { tab } else { 0 },
                     sidebar_hidden: role == CENTER && tab == 3,
-                    soft: page == 8 && tab == 1,
+                    soft,
+                    depth: if page == 8 && tab == 1 {
+                        if dark { 100 } else { 0 }
+                    } else {
+                        60
+                    },
                     dial: role == PANEL && tab == 3,
                     mic: usize::from(role == PANEL && tab == 4),
                     dark,
@@ -342,7 +351,9 @@ pub fn run() {
                 let mut opts =
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
-                if role == CENTER && page == 0 && matches!(tab, 4 | sources::LONG_MENU) {
+                if role == RULERS
+                    || (role == CENTER && page == 0 && matches!(tab, 4 | sources::LONG_MENU))
+                {
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(60.), px(60.)),
                         size: size(px(962.), px(570.)),
@@ -375,12 +386,20 @@ pub fn run() {
                     .await;
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
+                        material::take_glass_requests();
                         draw(w, cx);
                         let name = format!(
-                            "{}-{role}-{page}-{tab}",
+                            "{}{}-{role}-{page}-{tab}",
+                            if soft { "soft-" } else { "" },
                             if dark { "dark" } else { "light" }
                         );
                         let frame = w.render_to_image().unwrap();
+                        let requests = material::take_glass_requests();
+                        if soft || material::Comfort::current().opaque {
+                            assert_eq!(requests, 0, "unexpected glass in {name}");
+                        } else if role == CENTER && page == 0 && tab == 0 {
+                            assert!(requests > 0, "missing glass in {name}");
+                        }
                         assert!(
                             frame.width() > 100
                                 && frame.height() > 50
@@ -411,13 +430,13 @@ pub fn run() {
                                 "dragging in from the ring must not mute"
                             );
                         }
-                        println!("ok {name}");
+                        println!("ok {name} requests={requests}");
                         w.remove_window();
                     })
                 })
                 .unwrap();
             }
-            println!("{count} glass captures and input checks passed");
+            println!("{count} theme captures and input checks passed");
             cx.update(|cx| cx.quit());
         })
         .detach();

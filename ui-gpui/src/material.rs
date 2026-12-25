@@ -85,32 +85,145 @@ impl Comfort {
     }
 }
 
-pub(crate) fn surface(kind: u8, dark: bool, opaque: bool) -> Hsla {
+/// Semantic roles shared by the two themes. Only the glass backend interprets
+/// the per-role discriminant as an optics index (third_party/glass/optics.inc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Finish {
+    Control = 0,
+    Track = 1,
+    Selection = 2,
+    Pressed = 3,
+    Sidebar = 4,
+    Toolbar = 5,
+    Popover = 6,
+    Badge = 7,
+    Primary = 8,
+    Highlight = 9,
+    Overlay = 10,
+}
+
+// Keep the persisted bit and the two render paths separate. Only Glass can
+// produce the reserved shader values shared by Metal and Direct3D.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Theme {
+    Glass,
+    Relief,
+}
+
+impl Theme {
+    pub fn for_soft(soft: bool) -> Self {
+        if soft { Self::Relief } else { Self::Glass }
+    }
+
+    // ink, secondary ink, window, recessed surface, content, separator, accent, fill
+    pub fn colors(self, dark: bool, contrast: bool) -> [u32; 8] {
+        match (self, dark, contrast) {
+            (Self::Relief, false, false) => [
+                0x222e3a, 0x485565, 0xe6ebf1, 0xd8dfe8, 0xeff3f7, 0xc8d1da, 0x056046, 0x0a7959,
+            ],
+            (Self::Relief, true, false) => [
+                0xf3f6fa, 0xb6c0ce, 0x252931, 0x1d222a, 0x2c313b, 0x414a58, 0x75ecc1, 0x31c594,
+            ],
+            (Self::Glass, false, false) => [
+                0x171b1d, 0x545f63, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
+            ],
+            (Self::Glass, true, false) => [
+                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272c2f, 0x3d4547, 0x69efbf, 0x22ac7c,
+            ],
+            (_, false, true) => [
+                0x111114, 0x30383a, 0xeef1f2, 0xdce4e3, 0xffffff, 0x697575, 0x004a31, 0x076648,
+            ],
+            (_, true, true) => [
+                0xffffff, 0xf1f5f4, 0x0c1012, 0x23292b, 0x171b1e, 0xa7b9b3, 0x8fffd7, 0x67edbc,
+            ],
+        }
+    }
+
+    fn resolve(self, kind: Finish, dark: bool, comfort: Comfort) -> Hsla {
+        if self == Self::Glass {
+            return glass_surface(kind, dark, comfort.opaque || comfort.contrast);
+        }
+        // The soft theme never depends on the user's transparency preference.
+        // High contrast uses hard edges rather than relying on a shadow pair.
+        let [_, _, canvas, pad, face, _, _, _] = self.colors(dark, comfort.contrast);
+        let tone = |light, night| if dark { night } else { light };
+        rgb(match kind {
+            Finish::Control => {
+                if comfort.contrast {
+                    face
+                } else {
+                    tone(0xe7ecf2, 0x323945)
+                }
+            }
+            Finish::Track => pad,
+            Finish::Selection | Finish::Highlight => tone(0xc9e7de, 0x163f36),
+            Finish::Pressed => tone(0xd7e0eb, 0x222832),
+            Finish::Sidebar => {
+                if comfort.contrast {
+                    canvas
+                } else {
+                    tone(0xdde4ed, 0x20242d)
+                }
+            }
+            Finish::Toolbar => canvas,
+            Finish::Popover | Finish::Overlay => face,
+            Finish::Badge => tone(0x223832, 0x172b26),
+            Finish::Primary => tone(0x076648, 0x67edbc),
+        })
+        .into()
+    }
+}
+
+#[cfg(feature = "snapshots")]
+thread_local! { static GLASS_REQUESTS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+#[cfg(feature = "snapshots")]
+pub(crate) fn take_glass_requests() -> usize {
+    GLASS_REQUESTS.replace(0)
+}
+
+fn glass_surface(kind: Finish, dark: bool, opaque: bool) -> Hsla {
     // Same kind numbers as third_party/glass. Fractions are exactly representable
     // and remain stable through GPUI opacity multiplication and clipping.
     if opaque {
         let (light, night) = match kind {
-            1 => (0xe2e9e7, 0x13181a),
-            2 | 3 => (0xffffff, 0x41534e),
-            4 | 5 => (0xeaf2f0, 0x20292a),
-            7 => (0x11372e, 0x0a2822),
-            8 => (0x076648, 0x67edbc),
-            9 => (0xd5f5e9, 0x1b4538),
-            _ => (0xffffff, 0x303638),
+            Finish::Track => (0xe2e9e7, 0x13181a),
+            Finish::Selection | Finish::Pressed => (0xffffff, 0x41534e),
+            Finish::Sidebar | Finish::Toolbar => (0xeaf2f0, 0x20292a),
+            Finish::Badge => (0x11372e, 0x0a2822),
+            Finish::Primary => (0x076648, 0x67edbc),
+            Finish::Highlight => (0xd5f5e9, 0x1b4538),
+            Finish::Control | Finish::Popover | Finish::Overlay => (0xffffff, 0x303638),
         };
         return rgb(if dark { night } else { light }).into();
     }
-    debug_assert!(kind <= 10);
+    #[cfg(feature = "snapshots")]
+    GLASS_REQUESTS.set(GLASS_REQUESTS.get() + 1);
     hsla(
-        (432. + kind as f32) / 1024.,
+        (432. + kind as u8 as f32) / 1024.,
         137. / 1024.,
         if dark { 0.16 } else { 0.94 },
         0.999,
     )
 }
 impl Kit {
-    pub fn glass(&self, kind: u8) -> Hsla {
-        surface(kind, self.m.dark, self.comfort.opaque)
+    pub fn surface(&self, kind: Finish) -> Hsla {
+        self.theme.resolve(kind, self.m.dark, self.comfort)
+    }
+    pub(crate) fn handle_material(&self, raised: bool) -> Hsla {
+        if self.theme == Theme::Relief {
+            // The light face remains legible on both a graphite groove and a green track.
+            return rgb(if self.m.dark { 0xd2dbe5 } else { 0xf8fbff }).into();
+        }
+        self.theme.resolve(
+            if raised {
+                Finish::Pressed
+            } else {
+                Finish::Selection
+            },
+            false,
+            self.comfort,
+        )
     }
     pub fn primary_ink(&self) -> Rgba {
         rgb(if self.m.dark { 0x07291e } else { 0xffffff })
@@ -128,7 +241,7 @@ impl Kit {
             .rounded(ui(radius))
             .overflow_hidden()
             .bg(self.bg);
-        if !self.comfort.opaque {
+        if self.theme == Theme::Glass && !self.comfort.opaque && !self.comfort.contrast {
             d = d.child(
                 img(ambient(self.m.dark, panel))
                     .size_full()
@@ -207,18 +320,58 @@ fn ambient(dark: bool, panel: bool) -> Arc<Image> {
 
 #[cfg(test)]
 mod tests {
-    use super::surface;
+    use super::{Comfort, Finish, Theme, glass_surface};
+    const ROLES: [Finish; 11] = [
+        Finish::Control,
+        Finish::Track,
+        Finish::Selection,
+        Finish::Pressed,
+        Finish::Sidebar,
+        Finish::Toolbar,
+        Finish::Popover,
+        Finish::Badge,
+        Finish::Primary,
+        Finish::Highlight,
+        Finish::Overlay,
+    ];
     #[test]
     fn material_keys_survive_nested_opacity_and_fallback_is_opaque() {
-        for k in 0..=10 {
+        for (index, k) in ROLES.into_iter().enumerate() {
             for d in [false, true] {
-                let key = surface(k, d, false).opacity(0.5);
-                assert_eq!(key.h * 1024., 432. + k as f32);
+                let key = glass_surface(k, d, false).opacity(0.5);
+                assert_eq!(key.h * 1024., 432. + index as f32);
                 assert_eq!(key.s * 1024., 137.);
-                assert!(surface(k, d, true).is_opaque());
+                assert!(glass_surface(k, d, true).is_opaque());
             }
         }
     }
+    #[test]
+    fn relief_never_requests_a_backdrop_or_shader() {
+        for dark in [false, true] {
+            for kind in ROLES {
+                let normal = Theme::Relief.resolve(kind, dark, Comfort::default());
+                assert!(normal.is_opaque());
+                assert_ne!(normal.s, 137. / 1024.);
+                for opaque in [false, true] {
+                    for contrast in [false, true] {
+                        let c = Comfort {
+                            opaque,
+                            contrast,
+                            still: false,
+                        };
+                        let soft = Theme::Relief.resolve(kind, dark, c);
+                        assert!(soft.is_opaque());
+                        if !contrast {
+                            assert_eq!(soft, normal);
+                        }
+                        let glass = Theme::Glass.resolve(kind, dark, c);
+                        assert_eq!(glass.is_opaque(), opaque || contrast);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn text_contrast() {
         let luma = |c: u32| {
@@ -240,6 +393,10 @@ mod tests {
             (0xadb9bc, 0x282d30),
             (0x69efbf, 0x1b4538),
             (0x07291e, 0x67edbc),
+            (0x485565, 0xd8dfe8),
+            (0xb6c0ce, 0x323945),
+            (0x056046, 0xc9e7de),
+            (0x75ecc1, 0x163f36),
         ] {
             let (a, b) = (luma(fg), luma(bg));
             assert!(

@@ -303,6 +303,7 @@ impl Kit {
                     .when_some(badge, |d, b| d.child(b))
                     .when(!l.active, |d| {
                         d.cursor_pointer()
+                            .map(|b| self.pressable(b, drag.is_some_and(|drag| drag.key == id)))
                             .on_mouse_down(MouseButton::Left, move |e, window, _| {
                                 let (x, y) = point(e.position / crate::layout::scale(window));
                                 dispatch(Device(Op::Arrange(Drag::Start(id, x, y))))
@@ -314,11 +315,11 @@ impl Kit {
             );
         }
         for seam_geom in cross_host_seams(&tiles) {
-            let seam = div()
-                .absolute()
-                .bg(rgb(0x34d399))
-                .rounded_full()
-                .shadow(vec![shade(0., 8., 0x34d399aa)]);
+            let seam = div().absolute().rounded_full().when_else(
+                self.m.soft,
+                |d| d.bg(self.jade),
+                |d| d.bg(rgb(0x34d399)).shadow(vec![shade(0., 8., 0x34d399aa)]),
+            );
             stage = stage.child(match seam_geom {
                 Seam::Vertical { x, top, height } => seam
                     .left(relative(x / width))
@@ -399,7 +400,11 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(ui(14.)).h(ui(4.)).bg(rgb(0x34d399)))
+                            .child(div().w(ui(14.)).h(ui(4.)).bg(if self.m.soft {
+                                self.jade
+                            } else {
+                                rgb(0x34d399)
+                            }))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(

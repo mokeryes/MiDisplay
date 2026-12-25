@@ -349,6 +349,26 @@ fn dots(width: f32, height: f32, tint: Rgba) -> Svg {
 }
 
 impl Kit {
+    fn desk_choice(&self, id: &str, action: Action, selected: bool) -> Button {
+        if self.m.soft && selected {
+            self.pressable(act_plain(id, action), true)
+        } else {
+            self.keycap(id, action)
+        }
+    }
+
+    // Navigation labels and menu rows stay flat until pressed.
+    fn desk_link(&self, id: &str, action: Action) -> Button {
+        if self.m.soft {
+            act_plain(id, action).hover(|s| s.bg(self.pad)).active(|s| {
+                s.bg(self.surface(Finish::Highlight))
+                    .shadow(self.shadow(true))
+            })
+        } else {
+            act(id, action)
+        }
+    }
+
     fn desk_header(&self, l: &State, count: usize, width: f32) -> Div {
         let label = row()
             .flex_none()
@@ -452,17 +472,20 @@ impl Kit {
             let compact = w < 130. || h < 86.;
             let radius = 6.0_f32.min(w.min(h) * 0.12);
             let key = r.key;
-            let mut tile = act(&format!("desk-map-{}", r.card.id), r.select)
+            let mut tile = self
+                .keycap(&format!("desk-map-{}", r.card.id), r.select)
                 .absolute()
                 .left(ui(x))
                 .top(ui(y))
                 .w(ui(w))
                 .h(ui(h))
                 .rounded(ui(radius))
-                .shadow(if lit {
-                    vec![shade(3., 14., 0x03b08050), shade(2., 5., 0x0e191433)]
-                } else {
-                    vec![shade(3., 8., 0x0d171640)]
+                .when(!self.m.soft, |d| {
+                    d.shadow(if lit {
+                        vec![shade(3., 14., 0x03b08050), shade(2., 5., 0x0e191433)]
+                    } else {
+                        vec![shade(3., 8., 0x0d171640)]
+                    })
                 })
                 .on_hover(move |v, _, _| dispatch(Device(Op::DeskHover(key, *v))))
                 .on_click(|e, _, _| {
@@ -509,11 +532,11 @@ impl Kit {
                         .items_center()
                         .max_w(ui((w - 12.).max(40.)))
                         .text_color(rgb(0xffffff))
-                        .bg(self.glass(7))
+                        .bg(self.surface(Finish::Badge))
                         .rounded(ui(if compact { 11. } else { 15. }))
                         .px(ui(if tight { 5. } else { 13. }))
                         .py(ui(if tight { 3. } else { 6. }))
-                        .shadow(vec![shade(1., 3., 0x10181822)])
+                        .when(!self.m.soft, |d| d.shadow(vec![shade(1., 3., 0x10181822)]))
                         .child(
                             bold(r.host.clone(), if tight { 11. } else { 14. })
                                 .max_w_full()
@@ -542,7 +565,7 @@ impl Kit {
                         .bg(if lit {
                             rgb(0xd0ffee).into()
                         } else {
-                            self.glass(7)
+                            self.surface(Finish::Badge)
                         })
                         .border_1()
                         .border_color(rgba(0xffffff50))
@@ -581,7 +604,7 @@ impl Kit {
                         .bg(rgb(0x9ca8ab))
                         .border_t_1()
                         .border_color(rgb(0xd8dcde))
-                        .shadow_sm(),
+                        .when(!self.m.soft, |d| d.shadow_sm()),
                 );
             }
             canvas = canvas.child(tile);
@@ -753,7 +776,8 @@ impl Kit {
     }
 
     fn desk_name(&self, r: &ScreenRow, width: f32) -> Div {
-        let mut name = act(&format!("desk-name-{}", r.card.id), r.select)
+        let mut name = self
+            .keycap(&format!("desk-name-{}", r.card.id), r.select)
             .on_click(|_, _, _| dispatch(Page(1)))
             .justify_start()
             .flex_1()
@@ -761,7 +785,7 @@ impl Kit {
             .h(ui(50.))
             .px(ui(8.))
             .rounded(ui(13.))
-            .bg(self.glass(0))
+            .bg(self.surface(Finish::Control))
             .child(
                 col()
                     .gap(ui(1.))
@@ -784,13 +808,18 @@ impl Kit {
                 dispatch(Device(Op::Options(key, None)))
             });
         }
-        let number = act(&format!("desk-number-{}", r.card.id), r.select)
+        let number = self
+            .desk_choice(&format!("desk-number-{}", r.card.id), r.select, r.selected)
             .flex_none()
             .size(ui(26.))
             .rounded_full()
             .border_1()
             .border_color(self.line)
-            .bg(self.glass(if r.selected { 9 } else { 0 }))
+            .bg(self.surface(if r.selected {
+                Finish::Highlight
+            } else {
+                Finish::Control
+            }))
             .text_color(if r.selected { self.accent } else { self.sub })
             .child(bold(r.number.to_string(), 12.));
         row().w(ui(width)).flex_none().child(number).child(name)
@@ -847,7 +876,11 @@ impl Kit {
                     .border_t_1()
                     .border_color(self.line)
                     .when(r.selected || hover == Some(key), |d| {
-                        d.bg(self.jade.opacity(if self.m.dark { 0.11 } else { 0.055 }))
+                        if self.m.soft {
+                            d.bg(self.surface(Finish::Highlight))
+                        } else {
+                            d.bg(self.jade.opacity(if self.m.dark { 0.11 } else { 0.055 }))
+                        }
                     })
                     .when(r.selected, |d| {
                         d.child(
@@ -887,7 +920,7 @@ impl Kit {
             .px(ui(16.))
             .child(icon("mouse", 19.).text_color(self.sub))
             .child(
-                act("desk-keyboard-page", Page(destination))
+                self.desk_link("desk-keyboard-page", Page(destination))
                     .min_w_0()
                     .justify_start()
                     .flex_1()
@@ -959,7 +992,7 @@ impl Kit {
             .flex_none()
             .items_start()
             .child(
-                act("desk-audio-page", Page(7))
+                self.desk_link("desk-audio-page", Page(7))
                     .gap(ui(3.))
                     .h(ui(24.))
                     .rounded_full()
@@ -977,10 +1010,10 @@ impl Kit {
                     .child(txt(title.to_owned(), 11.5).text_color(self.sub).truncate())
             } else {
                 row().max_w_full().child(
-                    act("desk-output-picker", Device(Op::DeskOutputs(!show)))
+                    self.desk_choice("desk-output-picker", Device(Op::DeskOutputs(!show)), show)
                         .max_w_full()
                         .rounded_full()
-                        .bg(self.glass(0))
+                        .bg(self.surface(Finish::Control))
                         .gap(ui(4.))
                         .px(ui(8.))
                         .h(ui(25.))
@@ -1031,8 +1064,8 @@ impl Kit {
                 .overflow_y_scroll()
                 .rounded(ui(16.))
                 .p(ui(5.))
-                .bg(self.glass(6))
-                .shadow(haze())
+                .bg(self.surface(Finish::Popover))
+                .shadow(self.floating())
                 .on_mouse_down_out(|_, _, _| dispatch(Device(Op::DeskOutputs(false))))
                 .children(outputs.iter().map(|track| {
                     let action = if track.active {
@@ -1040,14 +1073,17 @@ impl Kit {
                     } else {
                         Device(Op::Setting(track.id, "audio.focus", 0))
                     };
-                    act(&format!("desk-output-{}", track.id), action)
+                    self.desk_link(&format!("desk-output-{}", track.id), action)
                         .on_click(|_, _, _| dispatch(Device(Op::DeskOutputs(false))))
                         .justify_start()
                         .flex_none()
                         .h(ui(35.))
                         .px(ui(10.))
                         .rounded(ui(11.))
-                        .when(track.active, |d| d.bg(self.glass(9)))
+                        .when(track.active, |d| {
+                            d.bg(self.surface(Finish::Highlight))
+                                .shadow(self.shadow(true))
+                        })
                         .child(icon(&track.icon, 15.).text_color(self.sub))
                         .child(txt(track.name.clone(), 12.5).min_w_0().flex_1().truncate())
                         .when(track.active, |d| {
@@ -1096,11 +1132,11 @@ impl Kit {
                                 .absolute()
                                 .top_0()
                                 .rounded_full()
-                                .bg(self.glass(6))
+                                .bg(self.surface(Finish::Popover))
                                 .px(ui(12.))
                                 .py(ui(5.))
                                 .text_color(self.ink)
-                                .shadow_sm(),
+                                .when(!self.m.soft, |d| d.shadow_sm()),
                         )
                     }),
             )
