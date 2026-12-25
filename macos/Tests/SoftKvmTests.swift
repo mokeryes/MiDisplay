@@ -7450,41 +7450,66 @@ func runSoftKvmTests() {
             throw SoftKvmTestError(description: "peer must take over once local lease expires without coasting renewal")
         }
 
-        // 5) 第三方平滑工具（sourceUnixPid != 0 && scrollPhase == 0 && momentumPhase == 0）：
-        //    <= 450ms 回声窗内防自杀，> 450ms 正常参与获锁（不误伤 Logi Options+ / Mac Mouse Fix 等）
+        // 5) Mos 4.4.1 / 用户态平滑工具重投帧（sourceUnixPid != 0）：
+        //    无论 mayBegin(0x80)/ended 零增量、scrollPhase=1/2/4/8、momentumPhase=3、超 450ms（如 2s / 4.35s 长滑行）
+        //    或无远端滚轮注入记录，均必须无条件返回 .passthroughSyntheticEchoWithoutLease（不抢锁、不自杀）
         try kvmExpectEqual(
             SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
-                hasNonZeroDelta: true,
-                sourceUnixPid: 4321,
-                scrollPhase: 0,
+                hasNonZeroDelta: false,
+                sourceUnixPid: 1211,
+                scrollPhase: 0x80, // NSEvent.Phase.mayBegin
                 momentumPhase: 0,
-                nowMonoUs: tInject + 450_000,
+                nowMonoUs: tInject + 10_000,
                 lastRemoteWheelInjectMonoUs: tInject
             ),
             .passthroughSyntheticEchoWithoutLease
         )
         try kvmExpectEqual(
             SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
-                hasNonZeroDelta: true,
-                sourceUnixPid: 4321,
-                scrollPhase: 0,
+                hasNonZeroDelta: false,
+                sourceUnixPid: 1211,
+                scrollPhase: 8, // ended (zero delta)
                 momentumPhase: 0,
-                nowMonoUs: tInject + 450_001,
+                nowMonoUs: tInject + 4_350_000,
                 lastRemoteWheelInjectMonoUs: tInject
             ),
-            .evaluateAsPhysicalAction
+            .passthroughSyntheticEchoWithoutLease
         )
-        // 无远端滚轮注入记录（lastRemoteWheelInjectMonoUs == 0）时正常作为本机物理动作
+        for phase: Int64 in [0, 1, 2, 4, 8, 0x80] {
+            try kvmExpectEqual(
+                SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                    hasNonZeroDelta: true,
+                    sourceUnixPid: 1211,
+                    scrollPhase: phase,
+                    momentumPhase: 0,
+                    nowMonoUs: tInject + 2_000_000,
+                    lastRemoteWheelInjectMonoUs: tInject
+                ),
+                .passthroughSyntheticEchoWithoutLease
+            )
+        }
         try kvmExpectEqual(
             SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
                 hasNonZeroDelta: true,
-                sourceUnixPid: 4321,
+                sourceUnixPid: 1211,
                 scrollPhase: 0,
+                momentumPhase: 3,
+                nowMonoUs: tInject + 2_000_000,
+                lastRemoteWheelInjectMonoUs: tInject
+            ),
+            .passthroughSyntheticEchoWithoutLease
+        )
+        // 无远端滚轮注入记录（lastRemoteWheelInjectMonoUs == 0）时，sourceUnixPid != 0 仍为平滑工具回投帧，不抢租约
+        try kvmExpectEqual(
+            SoftKvmScrollWheelLeasePolicy.classifyInPooledLocalFocus(
+                hasNonZeroDelta: true,
+                sourceUnixPid: 1211,
+                scrollPhase: 2,
                 momentumPhase: 0,
                 nowMonoUs: tInject,
                 lastRemoteWheelInjectMonoUs: 0
             ),
-            .evaluateAsPhysicalAction
+            .passthroughSyntheticEchoWithoutLease
         )
 
         // 6) KvmScrollWheelAccumulator.decodeIncoming 对 Windows ±120 离散与亚格增量输出 .pixel 且精确符号
