@@ -469,10 +469,10 @@ namespace SoftKvm
         bool operator==(ParkPointI32 const&) const = default;
     };
 
-    // 计算远离显示器四边外边界的工作区内区中心安全停泊点：
-    // - 默认取 workRect 几何中心（天然避开底部/侧边任务栏与四角热区）；
+    // 计算远离显示器四边外边界的外围安全内区停泊点：
+    // - 默认取 workRect 右下外围安全内区（避开屏幕中央窗口与常见热区）；
     // - 同时以 minBorderMarginPx（默认 256px，窄屏自动折半退让）向 monitorRect 内区钳制，
-    //   确保 1080p/2K/4K 下单帧 ±500px 级极速甩鼠绝不触碰虚拟桌面边界钳制。
+    //   确保 1080p/2K/4K 下单帧 ±256px 级物理甩鼠跑道不触碰虚拟桌面边界钳制。
     inline constexpr ParkPointI32 ComputeSafeParkPointForMonitorRects(
         int32_t workLeft, int32_t workTop, int32_t workRight, int32_t workBottom,
         int32_t monLeft, int32_t monTop, int32_t monRight, int32_t monBottom,
@@ -488,9 +488,6 @@ namespace SoftKvm
         int64_t const mR = (monRight > monLeft) ? monRight : wR;
         int64_t const mB = (monBottom > monTop) ? monBottom : wB;
 
-        int64_t const cx = wL + (wR - wL) / 2;
-        int64_t const cy = wT + (wB - wT) / 2;
-
         int64_t const monW = (std::max<int64_t>)(1, mR - mL);
         int64_t const monH = (std::max<int64_t>)(1, mB - mT);
         int64_t const margin = (std::max<int64_t>)(1, minBorderMarginPx);
@@ -502,32 +499,36 @@ namespace SoftKvm
         int64_t const minY = mT + effMarginY;
         int64_t const maxY = (std::max<int64_t>)(minY, mB - 1 - effMarginY);
 
+        int64_t const targetX = wR - 1 - effMarginX;
+        int64_t const targetY = wB - 1 - effMarginY;
         return ParkPointI32{
-            static_cast<int32_t>(std::clamp<int64_t>(cx, minX, maxX)),
-            static_cast<int32_t>(std::clamp<int64_t>(cy, minY, maxY))
+            static_cast<int32_t>(std::clamp<int64_t>(targetX, minX, maxX)),
+            static_cast<int32_t>(std::clamp<int64_t>(targetY, minY, maxY))
         };
     }
 
     enum class ParkSnapFilterReason : uint8_t
     {
         None = 0,
-        AbsBaselineInit = 1,        // cursorStationary==false 首帧无基线：建立 lastHookPt 并返回 (0,0)
-        AbsWarpJumpSuppressed = 2,  // cursorStationary==false 瞬移大跳（含 parkWarp 落锚跳变）：同步 lastHookPt=pt 并返回 (0,0)
-        StationaryPreParkInit = 3,  // cursorStationary==true && awaitingParkSnap && !hasLastHookPt：建立静止基线返回 (0,0)
-        StationaryPreParkSpike = 4, // cursorStationary==true && awaitingParkSnap && maxStep > rearmDist：丢弃尖峰且不污染 lastHookPt
-        StationaryParkedOutlier = 5 // cursorStationary==true && !awaitingParkSnap && maxDist > rearmDist：单帧丢弃离群伪帧
+        AbsBaselineInit = 1,             // cursorStationary==false 首帧无基线：建立 lastHookPt 并返回 (0,0)
+        AbsWarpJumpSuppressed = 2,       // cursorStationary==false 瞬移大跳（含 parkWarp 落锚跳变）：同步 lastHookPt=pt 并返回 (0,0)
+        StationaryPreParkInit = 3,       // cursorStationary==true && awaitingParkSnap && !hasLastHookPt：建立静止基线返回 (0,0)
+        StationaryPreParkSpike = 4,      // cursorStationary==true && awaitingParkSnap && maxStep > rearmDist：丢弃尖峰且不污染 lastHookPt
+        StationaryParkedOutlier = 5,     // cursorStationary==true && !awaitingParkSnap && maxDist > rearmDist：单帧丢弃离群伪帧
+        AbsSeamParallelWarpSuppressed = 6 // cursorStationary==false 跨过幽灵副屏接缝的平行轴单帧跳变：清零平行轴分量、保留垂直穿越轴分量
     };
 
     inline constexpr char const* ParkSnapFilterReasonLabel(ParkSnapFilterReason r) noexcept
     {
         switch (r)
         {
-        case ParkSnapFilterReason::None:                    return "none";
-        case ParkSnapFilterReason::AbsBaselineInit:         return "abs_baseline_init";
-        case ParkSnapFilterReason::AbsWarpJumpSuppressed:   return "abs_warp_jump";
-        case ParkSnapFilterReason::StationaryPreParkInit:   return "rel_prepark_init";
-        case ParkSnapFilterReason::StationaryPreParkSpike:  return "rel_prepark_spike";
-        case ParkSnapFilterReason::StationaryParkedOutlier: return "rel_parked_outlier";
+        case ParkSnapFilterReason::None:                          return "none";
+        case ParkSnapFilterReason::AbsBaselineInit:               return "abs_baseline_init";
+        case ParkSnapFilterReason::AbsWarpJumpSuppressed:         return "abs_warp_jump";
+        case ParkSnapFilterReason::StationaryPreParkInit:         return "rel_prepark_init";
+        case ParkSnapFilterReason::StationaryPreParkSpike:        return "rel_prepark_spike";
+        case ParkSnapFilterReason::StationaryParkedOutlier:       return "rel_parked_outlier";
+        case ParkSnapFilterReason::AbsSeamParallelWarpSuppressed: return "abs_seam_parallel_warp";
         }
         return "none";
     }
@@ -541,6 +542,7 @@ namespace SoftKvm
         static constexpr int32_t kAbsAnchorSnapRadiusPx = 32;
         static constexpr int32_t kAbsAnchorSnapJumpPx = 64;
         static constexpr int32_t kParkSpikeDiagThresholdPx = 150;
+        static constexpr int32_t kInternalSeamNearBoundaryPx = 96;
 
         bool awaitingParkSnap{ false };
         bool hasLastHookPt{ false };
@@ -549,9 +551,20 @@ namespace SoftKvm
         bool hasInitialPt{ false };
         int32_t initialX{ 0 };
         int32_t initialY{ 0 };
+        bool hasSeamContext{ false };
+        bool isVerticalSeam{ true };
+        bool isInternalLocalSeam{ false };
+        int32_t exitBoundary{ 0 };
         ParkSnapFilterReason lastFilterReason{ ParkSnapFilterReason::None };
 
-        void Arm(bool hasInitPt, int32_t initX, int32_t initY) noexcept
+        void Arm(
+            bool hasInitPt,
+            int32_t initX,
+            int32_t initY,
+            bool seamCtx = false,
+            bool verticalSeam = true,
+            bool internalLocalSeam = false,
+            int32_t seamExitBoundary = 0) noexcept
         {
             awaitingParkSnap = true;
             hasLastHookPt = hasInitPt;
@@ -560,6 +573,10 @@ namespace SoftKvm
             hasInitialPt = hasInitPt;
             initialX = hasInitPt ? initX : 0;
             initialY = hasInitPt ? initY : 0;
+            hasSeamContext = seamCtx;
+            isVerticalSeam = verticalSeam;
+            isInternalLocalSeam = internalLocalSeam;
+            exitBoundary = seamExitBoundary;
             lastFilterReason = ParkSnapFilterReason::None;
         }
 
@@ -584,6 +601,10 @@ namespace SoftKvm
             hasInitialPt = false;
             initialX = 0;
             initialY = 0;
+            hasSeamContext = false;
+            isVerticalSeam = true;
+            isInternalLocalSeam = false;
+            exitBoundary = 0;
             lastFilterReason = ParkSnapFilterReason::None;
         }
 
@@ -621,6 +642,40 @@ namespace SoftKvm
                 int64_t const absJumpLimit = (std::min)(
                     static_cast<int64_t>(kDefaultAbsWarpJumpDist),
                     static_cast<int64_t>(rearmDist));
+
+                int64_t const stepParallel = isVerticalSeam ? stepY : stepX;
+                int64_t const stepPerp = isVerticalSeam ? stepX : stepY;
+                int64_t const ptPerp = isVerticalSeam ? static_cast<int64_t>(ptX) : static_cast<int64_t>(ptY);
+                int64_t const lastPerp = isVerticalSeam ? static_cast<int64_t>(lastHookX) : static_cast<int64_t>(lastHookY);
+                int64_t const absPar = std::llabs(stepParallel);
+                int64_t const absPerp = std::llabs(stepPerp);
+
+                bool const crossedBoundary =
+                    (lastPerp <= exitBoundary && ptPerp >= exitBoundary)
+                    || (lastPerp >= exitBoundary && ptPerp <= exitBoundary);
+                bool const nearInternalBoundary =
+                    hasSeamContext && isInternalLocalSeam
+                    && (crossedBoundary
+                        || std::llabs(ptPerp - exitBoundary) <= kInternalSeamNearBoundaryPx
+                        || std::llabs(lastPerp - exitBoundary) <= kInternalSeamNearBoundaryPx);
+
+                bool const isParallelWarp =
+                    hasSeamContext
+                    && maxDist > kAbsAnchorSnapRadiusPx
+                    && absPerp <= absJumpLimit
+                    && ((nearInternalBoundary && absPar >= 32 && absPar > 3 * absPerp + 12)
+                        || (absPar >= 48 && absPar > 3 * absPerp + 16));
+                if (isParallelWarp)
+                {
+                    lastHookX = ptX;
+                    lastHookY = ptY;
+                    hasLastHookPt = true;
+                    lastFilterReason = ParkSnapFilterReason::AbsSeamParallelWarpSuppressed;
+                    return isVerticalSeam
+                        ? std::pair<int32_t, int32_t>{ static_cast<int32_t>(stepX), 0 }
+                        : std::pair<int32_t, int32_t>{ 0, static_cast<int32_t>(stepY) };
+                }
+
                 if (maxStep > absJumpLimit
                     || (maxDist <= static_cast<int64_t>(kAbsAnchorSnapRadiusPx)
                         && maxStep >= static_cast<int64_t>(kAbsAnchorSnapJumpPx)))
@@ -4610,6 +4665,12 @@ namespace SoftKvm
         double innerOvershoot{ 0.0 };
     };
 
+    inline constexpr bool IsAnomalousSeamParallelJump(double perpSpan, double parSpan) noexcept
+    {
+        return (parSpan >= 48.0 && parSpan > 3.0 * perpSpan + 16.0)
+            || (parSpan >= 32.0 && parSpan > 4.0 * perpSpan + 12.0);
+    }
+
     inline std::optional<SeamCrossHit> CheckSeamCrossing(
         ResolvedCrossingGeometry const& geom,
         std::optional<std::pair<double, double>> prevPt,
@@ -4673,8 +4734,14 @@ namespace SoftKvm
                     {
                         return std::nullopt;
                     }
-                    double t = std::clamp((rightBoundary - px) / (cursorX - px), 0.0, 1.0);
-                    double crossY = py + t * (cursorY - py);
+                    double const perpSpan = std::fabs(cursorX - px);
+                    double const parSpan = std::fabs(cursorY - py);
+                    double crossY = py;
+                    if (!IsAnomalousSeamParallelJump(perpSpan, parSpan))
+                    {
+                        double t = std::clamp((rightBoundary - px) / (cursorX - px), 0.0, 1.0);
+                        crossY = py + t * (cursorY - py);
+                    }
                     if (crossY >= seamStart - seamTolerance && crossY <= seamEnd + seamTolerance)
                     {
                         return SeamCrossHit{ rightEdge, std::clamp(crossY, seamStart, seamEnd), true, overshoot };
@@ -4707,8 +4774,14 @@ namespace SoftKvm
                     {
                         return std::nullopt;
                     }
-                    double t = std::clamp((leftEdge - px) / (cursorX - px), 0.0, 1.0);
-                    double crossY = py + t * (cursorY - py);
+                    double const perpSpan = std::fabs(cursorX - px);
+                    double const parSpan = std::fabs(cursorY - py);
+                    double crossY = py;
+                    if (!IsAnomalousSeamParallelJump(perpSpan, parSpan))
+                    {
+                        double t = std::clamp((leftEdge - px) / (cursorX - px), 0.0, 1.0);
+                        crossY = py + t * (cursorY - py);
+                    }
                     if (crossY >= seamStart - seamTolerance && crossY <= seamEnd + seamTolerance)
                     {
                         return SeamCrossHit{ leftEdge, std::clamp(crossY, seamStart, seamEnd), true, overshoot };
@@ -4741,8 +4814,14 @@ namespace SoftKvm
                     {
                         return std::nullopt;
                     }
-                    double t = std::clamp((bottomBoundary - py) / (cursorY - py), 0.0, 1.0);
-                    double crossX = px + t * (cursorX - px);
+                    double const perpSpan = std::fabs(cursorY - py);
+                    double const parSpan = std::fabs(cursorX - px);
+                    double crossX = px;
+                    if (!IsAnomalousSeamParallelJump(perpSpan, parSpan))
+                    {
+                        double t = std::clamp((bottomBoundary - py) / (cursorY - py), 0.0, 1.0);
+                        crossX = px + t * (cursorX - px);
+                    }
                     if (crossX >= seamStart - seamTolerance && crossX <= seamEnd + seamTolerance)
                     {
                         return SeamCrossHit{ std::clamp(crossX, seamStart, seamEnd), bottomEdge, true, overshoot };
@@ -4775,8 +4854,14 @@ namespace SoftKvm
                     {
                         return std::nullopt;
                     }
-                    double t = std::clamp((topEdge - py) / (cursorY - py), 0.0, 1.0);
-                    double crossX = px + t * (cursorX - px);
+                    double const perpSpan = std::fabs(cursorY - py);
+                    double const parSpan = std::fabs(cursorX - px);
+                    double crossX = px;
+                    if (!IsAnomalousSeamParallelJump(perpSpan, parSpan))
+                    {
+                        double t = std::clamp((topEdge - py) / (cursorY - py), 0.0, 1.0);
+                        crossX = px + t * (cursorX - px);
+                    }
                     if (crossX >= seamStart - seamTolerance && crossX <= seamEnd + seamTolerance)
                     {
                         return SeamCrossHit{ std::clamp(crossX, seamStart, seamEnd), topEdge, true, overshoot };
@@ -5152,6 +5237,8 @@ namespace SoftKvm
         // Symmetric KVM v2 扩展副作用
         std::optional<bool> hideAndParkLocalCursor;
         std::optional<PeerProtocol::PeerDisplayDescriptor> parkSourceDisplay;
+        std::optional<PeerLayout::AdjacencyEdge> parkExitEdge;
+        bool parkIsInternalLocalSeam{ false };
         std::optional<std::string> inheritedLeaseOwnerHostId;
         std::optional<uint8_t> inheritedHeldButtonsMask;
         bool glareRejectedRemoteEnter{ false };
@@ -5452,7 +5539,7 @@ namespace SoftKvm
             ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
-            m_bounceGuard.Reset();
+            ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
             m_lastVisual = MakeHiddenVisual();
@@ -5546,7 +5633,7 @@ namespace SoftKvm
                 m_state = KvmState::Locked;
                 m_recentLocalFocusGuardUntilMs = 0;
                 m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
                 SetVisual(fx, MakeHiddenVisual());
@@ -5613,7 +5700,7 @@ namespace SoftKvm
                 ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
                 m_pendingSwitchHandoff.Reset();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
 
@@ -5841,7 +5928,7 @@ namespace SoftKvm
                     m_remoteCrossingActive = false;
                     m_crossingArmedOnRemote = false;
                     ResetPendingOutboundCross();
-                    m_bounceGuard.Reset();
+                    ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
                     SetVisual(fx, MakeHiddenVisual());
@@ -5888,6 +5975,11 @@ namespace SoftKvm
                         geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
                     if (!hit.has_value())
                     {
+                        hit = TryRecoverBounceGuardEscapeCrossing(
+                            geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
+                    }
+                    if (!hit.has_value())
+                    {
                         continue;
                     }
                     auto [entryX, entryY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
@@ -5907,7 +5999,7 @@ namespace SoftKvm
                     m_pendingOutboundCrossUnifiedTsUs = unifiedTsUs;
                     m_pendingOutboundCrossLocalMs = effectiveNowMs;
                     m_pendingSwitchHandoff.Reset();
-                    m_bounceGuard.Reset();
+                    ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
 
@@ -5935,6 +6027,8 @@ namespace SoftKvm
                     fx.setLocalCursorLocked = true;
                     fx.hideAndParkLocalCursor = true;
                     fx.parkSourceDisplay = geom.localDisplay;
+                    fx.parkExitEdge = geom.localExitEdge;
+                    fx.parkIsInternalLocalSeam = geom.isInternalLocalSeam;
                     SetVisual(fx, MakeHiddenVisual());
                     crossed = true;
                     break;
@@ -5983,6 +6077,11 @@ namespace SoftKvm
                             geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
                         if (!hit.has_value())
                         {
+                            hit = TryRecoverBounceGuardEscapeCrossing(
+                                geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
+                        }
+                        if (!hit.has_value())
+                        {
                             continue;
                         }
                         auto [returnX, returnY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
@@ -6005,7 +6104,7 @@ namespace SoftKvm
                         m_lastRemoteActivityMs = 0;
                         m_lastRemoteRealInputMs = 0;
                         ClearLastEntryAnchor();
-                        m_bounceGuard.Reset();
+                        ResetBounceGuard();
                         ResetLocalDragSeamHysteresis();
                         ResetLastCursor();
 
@@ -6130,7 +6229,7 @@ namespace SoftKvm
             m_lastRemoteRealInputMs = nowMs;
             ResetPendingOutboundCross();
             m_pendingSwitchHandoff.Reset();
-            m_bounceGuard.Reset();
+            ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
 
             double entryX = msg.entryX;
@@ -6144,7 +6243,7 @@ namespace SoftKvm
                 if (InwardDistanceFromEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge, entryX, entryY)
                     < kRearmClearanceLogical)
                 {
-                    m_bounceGuard.Arm(matchedSeam->localDisplay.displayKey, matchedSeam->localExitEdge, nowMs);
+                    ArmBounceGuard(matchedSeam->localDisplay.displayKey, matchedSeam->localExitEdge, nowMs);
                 }
             }
 
@@ -6181,7 +6280,7 @@ namespace SoftKvm
                 double returnX = msg.returnX;
                 double returnY = msg.returnY;
                 ResolvedCrossingGeometry const* matchedSeam = FindSeamForLanding(msg.returnDisplayKey, returnX, returnY);
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 if (matchedSeam != nullptr)
                 {
@@ -6215,7 +6314,7 @@ namespace SoftKvm
                         if (InwardDistanceFromEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge, returnX, returnY)
                             < kRearmClearanceLogical)
                         {
-                            m_bounceGuard.Arm(matchedSeam->localDisplay.displayKey, matchedSeam->localExitEdge, nowMs);
+                            ArmBounceGuard(matchedSeam->localDisplay.displayKey, matchedSeam->localExitEdge, nowMs);
                         }
                         if (IsEffectiveCrossingOpen())
                         {
@@ -6289,7 +6388,7 @@ namespace SoftKvm
                 m_lastRemoteActivityMs = 0;
                 m_lastRemoteRealInputMs = 0;
                 ClearLastEntryAnchor();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
@@ -6460,7 +6559,7 @@ namespace SoftKvm
                     ResetPendingOutboundCross();
                     ClearLastEntryAnchor();
                     m_pendingSwitchHandoff.Reset();
-                    m_bounceGuard.Reset();
+                    ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
 
@@ -6702,7 +6801,7 @@ namespace SoftKvm
                     // 对端为焦点：本机立即从 Locked（或 LWW 竞败的 PooledLocalFocus）一步切入 PooledRemoteFocus 并隐藏停泊本地光标！
                     bool const wasNotRemoteFocus = (m_state != KvmState::PooledRemoteFocus);
                     m_state = KvmState::PooledRemoteFocus;
-                    m_bounceGuard.Reset();
+                    ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
                     if (wasNotRemoteFocus)
@@ -6759,7 +6858,7 @@ namespace SoftKvm
                     m_state = KvmState::Locked;
                     m_recentLocalFocusGuardUntilMs = 0;
                     m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
-                    m_bounceGuard.Reset();
+                    ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
                     SetVisual(fx, MakeHiddenVisual());
@@ -6877,7 +6976,7 @@ namespace SoftKvm
                 m_lastRemoteRealInputMs = 0;
                 ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
                 if (wasAnyActive)
@@ -6904,7 +7003,7 @@ namespace SoftKvm
                     m_crossingArmedOnRemote = true;
                     ResetPendingOutboundCross();
                     m_pendingSwitchHandoff.Reset();
-                    m_bounceGuard.Reset();
+                    ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
                     ResetLastCursor();
                     KvmCrossEnterMessage enter{};
@@ -6920,6 +7019,8 @@ namespace SoftKvm
                     fx.setLocalCursorLocked = true;
                     fx.hideAndParkLocalCursor = true;
                     fx.parkSourceDisplay = m_geometry.localDisplay;
+                    fx.parkExitEdge = m_geometry.localExitEdge;
+                    fx.parkIsInternalLocalSeam = m_geometry.isInternalLocalSeam;
                     SetVisual(fx, MakeHiddenVisual());
                 }
             }
@@ -7059,7 +7160,7 @@ namespace SoftKvm
             ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
-            m_bounceGuard.Reset();
+            ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
             if (wasAnyActive)
@@ -7168,7 +7269,7 @@ namespace SoftKvm
             m_lastRemoteRealInputMs = 0;
             ResetPendingOutboundCross();
             ClearLastEntryAnchor();
-            m_bounceGuard.Reset();
+            ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
             fx.runLocalKeyUpSweep = true;
@@ -7216,7 +7317,7 @@ namespace SoftKvm
             ResetPendingOutboundCross();
             ClearLastEntryAnchor();
             m_pendingSwitchHandoff.Reset();
-            m_bounceGuard.Reset();
+            ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
             if (wasAnyActive)
@@ -7257,7 +7358,7 @@ namespace SoftKvm
                 m_lastRemoteRealInputMs = 0;
                 ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
                 fx.runLocalKeyUpSweep = true;
@@ -7303,7 +7404,7 @@ namespace SoftKvm
                 m_lastRemoteRealInputMs = 0;
                 ResetPendingOutboundCross();
                 ClearLastEntryAnchor();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
 
@@ -7338,7 +7439,7 @@ namespace SoftKvm
                 m_remoteCrossingActive = false;
                 m_crossingArmedOnRemote = false;
                 ResetPendingOutboundCross();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
 
@@ -7383,7 +7484,7 @@ namespace SoftKvm
                 m_remoteCrossingActive = false;
                 m_crossingArmedOnRemote = false;
                 ResetPendingOutboundCross();
-                m_bounceGuard.Reset();
+                ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
                 ResetLastCursor();
                 SetVisual(fx, MakeHiddenVisual());
@@ -7509,7 +7610,7 @@ namespace SoftKvm
             m_remoteCrossingActive = true;
             m_crossingArmedOnRemote = true;
             ResetPendingOutboundCross();
-            m_bounceGuard.Reset();
+            ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
             ResetLastCursor();
 
@@ -7644,6 +7745,80 @@ namespace SoftKvm
             return ToggleRejectReason::None;
         }
 
+        void ResetBounceGuard() noexcept
+        {
+            m_bounceGuard.Reset();
+            m_bounceGuardPreEscapePt.reset();
+        }
+
+        void ArmBounceGuard(std::string key, PeerLayout::AdjacencyEdge edge, uint64_t nowMs)
+        {
+            m_bounceGuardPreEscapePt.reset();
+            m_bounceGuard.Arm(std::move(key), edge, nowMs);
+        }
+
+        static bool IsPointInDisplayRect(
+            PeerProtocol::PeerDisplayDescriptor const& d,
+            double x,
+            double y) noexcept
+        {
+            double const w = (std::max)(1.0, d.boundsW);
+            double const h = (std::max)(1.0, d.boundsH);
+            return x >= d.boundsX && x < (d.boundsX + w)
+                && y >= d.boundsY && y < (d.boundsY + h);
+        }
+
+        static bool IsCursorPastExitBoundary(
+            PeerProtocol::PeerDisplayDescriptor const& d,
+            PeerLayout::AdjacencyEdge edge,
+            double x,
+            double y) noexcept
+        {
+            double const w = (std::max)(1.0, d.boundsW);
+            double const h = (std::max)(1.0, d.boundsH);
+            switch (edge)
+            {
+            case PeerLayout::AdjacencyEdge::Right:  return x >= d.boundsX + w;
+            case PeerLayout::AdjacencyEdge::Left:   return x < d.boundsX;
+            case PeerLayout::AdjacencyEdge::Bottom: return y >= d.boundsY + h;
+            case PeerLayout::AdjacencyEdge::Top:    return y < d.boundsY;
+            }
+            return false;
+        }
+
+        std::optional<SeamCrossHit> TryRecoverBounceGuardEscapeCrossing(
+            ResolvedCrossingGeometry const& geom,
+            std::optional<std::pair<double, double>> const& prevPt,
+            double cursorX,
+            double cursorY,
+            int32_t pushDx,
+            int32_t pushDy,
+            uint64_t nowMs,
+            bool isLocalDragging,
+            bool& keepDragHysteresis)
+        {
+            if (!geom.isInternalLocalSeam
+                || !m_bounceGuard.active
+                || geom.localDisplay.displayKey != m_bounceGuard.displayKey
+                || geom.localExitEdge != m_bounceGuard.enteredEdge
+                || !m_bounceGuardPreEscapePt.has_value())
+            {
+                return std::nullopt;
+            }
+            if (!IsCursorPastExitBoundary(geom.localDisplay, geom.localExitEdge, cursorX, cursorY))
+            {
+                return std::nullopt;
+            }
+            auto [posDeltaOut, pushDeltaOut] = ComputeOutwardDeltasForEdge(
+                geom.localExitEdge, prevPt, cursorX, cursorY, pushDx, pushDy);
+            if (!((pushDeltaOut > 0.0) || (pushDeltaOut == 0.0 && posDeltaOut > 0.0)))
+            {
+                return std::nullopt;
+            }
+            return EvaluateCrossingWithDragHysteresis(
+                geom, m_bounceGuardPreEscapePt, cursorX, cursorY, pushDx, pushDy, nowMs, isLocalDragging, keepDragHysteresis);
+        }
+
         void ObserveBounceGuard(
             std::optional<std::pair<double, double>> const& prevPt,
             double cursorX,
@@ -7668,6 +7843,30 @@ namespace SoftKvm
             }
             if (!disp) return;
             m_bounceGuard.Observe(*disp, prevPt, cursorX, cursorY, pushDx, pushDy, nowMs);
+            if (m_bounceGuard.spatialCleared)
+            {
+                m_bounceGuardPreEscapePt.reset();
+                return;
+            }
+            for (auto const& g : m_geometries)
+            {
+                if (g.isInternalLocalSeam
+                    && g.localDisplay.displayKey == m_bounceGuard.displayKey
+                    && g.localExitEdge == m_bounceGuard.enteredEdge)
+                {
+                    if (prevPt.has_value()
+                        && IsPointInDisplayRect(g.localDisplay, prevPt->first, prevPt->second)
+                        && !m_bounceGuardPreEscapePt.has_value())
+                    {
+                        m_bounceGuardPreEscapePt = *prevPt;
+                    }
+                    if (IsPointInDisplayRect(g.localDisplay, cursorX, cursorY))
+                    {
+                        m_bounceGuardPreEscapePt = std::make_pair(cursorX, cursorY);
+                    }
+                    break;
+                }
+            }
         }
 
         ResolvedCrossingGeometry const* FindSeamForLanding(
@@ -8052,6 +8251,7 @@ namespace SoftKvm
         };
 
         EntryBounceGuard m_bounceGuard{};
+        std::optional<std::pair<double, double>> m_bounceGuardPreEscapePt;
         DragSeamHysteresisState m_dragSeamHysteresis{};
         PendingSwitchFocusHandoff m_pendingSwitchHandoff{};
         PortalVisualState m_lastVisual{};
