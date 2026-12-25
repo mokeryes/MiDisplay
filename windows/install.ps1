@@ -118,6 +118,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
         $InstallDir = $localProgramsDir
     }
 }
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
 
 Write-Host "目标安装目录: $InstallDir" -ForegroundColor Cyan
 
@@ -245,6 +246,76 @@ if ($missingTools.Count -gt 0) {
 }
 
 $installedExe = Join-Path $InstallDir "MiDisplay.exe"
+
+# 已安装 MiDisplayInputService 时自动检测版本/哈希/白名单路径与运行态并平滑升级
+$installedSvc = Get-Service -Name "MiDisplayInputService" -ErrorAction SilentlyContinue
+$dstSvcExe = Join-Path $InstallDir "MiDisplayInputService.exe"
+if ($null -ne $installedSvc -and (Test-Path -LiteralPath $dstSvcExe -PathType Leaf)) {
+    try {
+        $localSvcSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dstSvcExe).Hash
+        $regKeyPath = "HKLM:\SOFTWARE\MiDisplay\InputService"
+        $regSha = ""
+        $regProto = $null
+        $regClientExe = ""
+        try {
+            if (Test-Path -LiteralPath $regKeyPath) {
+                $regProps = Get-ItemProperty -LiteralPath $regKeyPath -ErrorAction SilentlyContinue
+                if ($null -ne $regProps) {
+                    if ($null -ne $regProps.PSObject.Properties["InstalledSha256"]) {
+                        $regSha = [string]$regProps.InstalledSha256
+                    }
+                    if ($null -ne $regProps.PSObject.Properties["ProtocolVersion"]) {
+                        $regProto = [int]$regProps.ProtocolVersion
+                    }
+                    if ($null -ne $regProps.PSObject.Properties["TrustedClientExe"]) {
+                        $regClientExe = [string]$regProps.TrustedClientExe
+                    }
+                }
+            }
+        }
+        catch {}
+
+        $shaMismatch = -not [string]::Equals($regSha.Trim(), $localSvcSha.Trim(), [System.StringComparison]::OrdinalIgnoreCase)
+        $protoMismatch = ($regProto -ne 2)
+        $clientMismatch = -not [string]::Equals($regClientExe.Trim(), $installedExe.Trim(), [System.StringComparison]::OrdinalIgnoreCase)
+        $notRunning = ($installedSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running)
+
+        if ($shaMismatch -or $protoMismatch -or $clientMismatch -or $notRunning) {
+            Write-Host "检测到已安装的 MiDisplayInputService 需要平滑升级或恢复运行..." -ForegroundColor Cyan
+            $isAdmin = $false
+            try {
+                $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+                $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+                $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            }
+            catch {}
+
+            $svcExitCode = -1
+            if ($isAdmin) {
+                $global:LASTEXITCODE = 0
+                & $dstSvcExe --install-service --client-exe "$installedExe"
+                $svcExitCode = $LASTEXITCODE
+            }
+            else {
+                $svcProc = Start-Process -FilePath $dstSvcExe -ArgumentList @("--install-service", "--client-exe", "`"$installedExe`"") -Verb RunAs -Wait -PassThru
+                if ($null -ne $svcProc) {
+                    $svcExitCode = $svcProc.ExitCode
+                }
+            }
+
+            if ($svcExitCode -eq 0) {
+                Write-Host "MiDisplayInputService 已完成平滑升级并运行就绪。" -ForegroundColor Green
+            }
+            else {
+                Write-Host "警告: MiDisplayInputService 自动升级返回退出码 $svcExitCode；主程序将安全回落用户态运行，您可稍后在设置中再次升级服务。" -ForegroundColor Yellow
+            }
+        }
+    }
+    catch {
+        Write-Host "警告: MiDisplayInputService 自动升级未完成（可能已取消 UAC 提权）: $($_.Exception.Message)。主程序将安全回落用户态运行，您可稍后在设置中再次升级服务。" -ForegroundColor Yellow
+    }
+}
+
 if (-not $NoLaunch) {
     Write-Host "正在启动 MiDisplay..." -ForegroundColor Cyan
     Start-Process -FilePath $installedExe -WorkingDirectory $InstallDir
