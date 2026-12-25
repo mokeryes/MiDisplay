@@ -1,0 +1,419 @@
+//! Off-screen integration runner. Built only by the snapshots feature.
+//! No native host is started and the command sink is deliberately disconnected.
+mod mixer;
+use super::*;
+use serde_json::json;
+use std::time::Duration;
+
+fn fixture() -> Vec<u8> {
+    let mut monitors = Vec::new();
+    let mut screens = Vec::new();
+    let mut tiles = Vec::new();
+    for (key, name, x, y, w, h, p, q, hz) in [
+        (1, "Mi Monitor", 0, 60, 598, 336, 5120, 2880, 120),
+        (2, "Mi Monitor", -340, 0, 336, 598, 2880, 5120, 120),
+        (3, "内置显示器", 605, 189, 302, 196, 3024, 1964, 120),
+    ] {
+        let book = key == 3;
+        let remote = key == 2;
+        let ports = if book {
+            vec![]
+        } else {
+            vec![
+                json!({"id":key*2,"label":"HDMI 1","kind":"hdmi","host":1,"confirmed":true,"detected":true,"active":!remote,"canActivate":true}),
+                json!({"id":key*2+1,"label":"DP","kind":"dp","host":0,"confirmed":true,"detected":true,"active":remote,"canActivate":true}),
+            ]
+        };
+        monitors.push(json!({"id":key,"name":name,"displayKey":key,"mmW":w,"mmH":h,"pxW":p,"pxH":q,
+            "hz":hz,"portrait":h>w,"builtin":book,"activeOnLocal":!remote,"hardwareSwitchKind":if book{"none"}else{"ddc"},
+            "desktopUm":[x*1000,y*1000,w*1000,h*1000],"ports":ports}));
+        let inputs = if book {
+            vec![]
+        } else {
+            vec![
+                json!({"code":17,"label":"HDMI 1","host":1}),
+                json!({"code":15,"label":"DP","host":0}),
+            ]
+        };
+        screens.push(json!({"key":key,"name":name,"builtin":book,"width":p,"height":q,"hz":hz,"mmW":w,"mmH":h,
+            "light":if book {79}else{-1},"channel":if book{"system"}else{"DDC"},"off":false,"canOff":!remote,"ports":inputs,
+            "input":if remote {15}else if book {0}else{17},"writable":!book}));
+        tiles.push(json!({"id":key,"name":name,"host":i32::from(!remote),"x":x,"y":y,"w":w,"h":h}));
+    }
+    let track = |id, name, icon| json!({"id":id,"name":name,"icon":icon,"volume":67,"muted":false,"bits":3,"active":true,"effective":[67,67],"hint":"48 kHz"});
+    let peer = json!({"id":18,"title":"Windows","host":0,"detail":"局域网","link":"ethernet","actions":["disconnect"]});
+    let keyboard = json!({"id":19,"title":"跨屏控制","host":0,"detail":"局域网","link":"","actions":["cross"],"enabled":true});
+    json!({
+        "version":1,"session":1,"generation":1,"ack":0,"result":"ok","overflow":false,
+        "displays":screens,"layout":{"tiles":tiles,"warp":false,"recommended":true,"active":false,"initiator":false,"available":true,"undo":false,
+        "topology":{"hosts":[{"id":1,"name":"Mac","local":true,"online":true},{"id":0,"name":"Windows","online":true}],"monitors":monitors}},
+        "audio":{"hosts":[track(11,"Windows","windows"),track(12,"Mac","mac")],"outputs":[track(13,"WH-1000XM6","ear")],
+        "inputs":[track(14,"内置麦克风","mic")],"dial":false,"visible":true,"aec":true,"processing":false,"keys":false,"tap":true,"bridge":"","master":track(15,"系统输出","sound")},
+        "collaboration":{"active":[peer],"nearby":[],"trusted":[],"relay":[],"keyboard":[keyboard],"sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],"scanning":false,"status":"已连接"},
+        "preferences":{"login":false,"dock":false,"brightness":true,"debug":false,"hud":true,"files":true,"devices":true,"approval":true,"loginError":"","access":true,"bluetooth":true,"network":"已连接","tap":true,
+        "version":"Test","update":"","action":"","size":"","feedback":"","targets":[],"selected":0,
+        "level":{"label":"内置显示器","value":79,"volume":false,"muted":false},
+        "banner":{"kind":1,"title":"设备已连接","detail":"Windows","page":3}}
+    }).to_string().into_bytes()
+}
+
+// Exercise alternate host states through exactly the same validated snapshot
+// entry point. Each topology change increments the generation.
+fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
+    let mut sample: serde_json::Value = serde_json::from_slice(&fixture()).unwrap();
+    sample["generation"] = json!(kind);
+    let monitors = &mut sample["layout"]["topology"]["monitors"];
+    if kind == 5 {
+        for (index, (name, w, h, x, y)) in [
+            ("宽屏", 1024, 288, 0, 0),
+            ("方屏", 390, 390, -390, -65),
+            ("内置显示器", 302, 196, 1024, 92),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let screen = &mut monitors[index];
+            screen["name"] = json!(name);
+            screen["desktopUm"] = json!([x * 1000, y * 1000, w * 1000, h * 1000]);
+            screen["portrait"] = json!(false);
+            screen["mmW"] = json!(w);
+            screen["mmH"] = json!(h);
+            if index < 2 {
+                screen["pxW"] = json!(w * 5);
+                screen["pxH"] = json!(h * 5);
+            }
+        }
+        monitors[0]["ports"]=json!(["HDMI 1","HDMI 2","DP","USB-C"].iter().enumerate().map(|(i,n)|
+            json!({"id":21+i,"kind":"other","label":n,"host":i%2,"detected":true,"confirmed":true,"active":i==1,"canActivate":true})
+        ).collect::<Vec<_>>());
+    } else if kind == 6 {
+        for i in 0..2 {
+            monitors[i]["suspectGroup"] = json!(42);
+            monitors[i]["suspectHint"] = json!("硬件特征相近");
+        }
+        sample["layout"]["topology"]["suspectCount"] = json!(1);
+    } else if kind == 7 {
+        sample["layout"] = serde_json::Value::Null;
+        sample["displays"] = json!([]);
+        sample["audio"] = serde_json::Value::Null;
+        sample["collaboration"] = serde_json::Value::Null;
+    } else {
+        monitors[1]["desktopUm"] = serde_json::Value::Null;
+        monitors[1]["mmW"] = json!(0);
+        monitors[1]["mmH"] = json!(0);
+        monitors[1]["displayKey"] = json!(0);
+        monitors[1]["offline"] = json!(true);
+        sample["displays"].as_array_mut().unwrap().remove(1);
+    }
+    let bytes = sample.to_string().into_bytes();
+    while rx.try_recv().is_ok() {}
+    assert!(unsafe { live::md_live_snapshot(bytes.as_ptr(), bytes.len()) });
+    let Message::Snapshot(next) = rx.try_recv().unwrap() else {
+        unreachable!()
+    };
+    live::receive(*next);
+}
+
+fn draw(win: &mut Window, cx: &mut App) {
+    win.refresh();
+    win.draw(cx).clear(cx);
+}
+
+fn drag(win: &mut Window, cx: &mut App, start: Point<Pixels>, finish: Point<Pixels>) {
+    win.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: start,
+            ..Default::default()
+        }),
+        cx,
+    );
+    draw(win, cx);
+    win.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    draw(win, cx);
+    win.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: finish,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }),
+        cx,
+    );
+    draw(win, cx);
+    win.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: finish,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    draw(win, cx);
+}
+
+fn check_controls(
+    gestures: &gesture::Gestures,
+    role: u32,
+    page: usize,
+    win: &mut Window,
+    cx: &mut App,
+    rx: &async_channel::Receiver<Message>,
+) {
+    let bounds = |id: &str| {
+        gestures
+            .test_target(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    let actions = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|m| match m {
+                Message::Ui(a) => Some(a),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    actions();
+    if role == PANEL {
+        let start = bounds("route-topo-1-2").center();
+        let end = bounds("route-topo-1-3").center();
+        drag(win, cx, start, end);
+        assert_eq!(
+            actions(),
+            [Action::Device(live::Op::Setting(
+                3,
+                "layout.topo.activate",
+                1
+            ))]
+        );
+        for (id, cmd) in [
+            ("lum-3", live::Op::Light(3, 100)),
+            (
+                "quick-output-level-Some(13)",
+                live::Op::Setting(13, "audio.volume", 100),
+            ),
+        ] {
+            let b = bounds(id);
+            drag(win, cx, b.center(), point(b.right() - px(1.), b.center().y));
+            let events = actions();
+            assert!(events.contains(&Action::Device(cmd)), "{id} {events:?}");
+        }
+        let p = bounds("quick-kvm").center();
+        drag(win, cx, p, p);
+        assert_eq!(
+            actions(),
+            [Action::Device(live::Op::Setting(0, "peer.cross", 19))]
+        );
+    } else if page == 0 {
+        let t = bounds("desk-cross").center();
+        drag(win, cx, t, t);
+        let events = actions();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|a| matches!(a, Action::Device(live::Op::Setting(_, "peer.cross", _))))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        let b = bounds("lum-desk-topo-3");
+        drag(win, cx, b.center(), point(b.right() - px(1.), b.center().y));
+        let events = actions();
+        assert!(
+            events.contains(&Action::Device(live::Op::Light(3, 100))),
+            "{events:?}"
+        );
+        let start = bounds("desk-route-topo-1-2").center();
+        let end = bounds("desk-route-topo-1-3").center();
+        drag(win, cx, start, end);
+        let commands: Vec<_> = actions()
+            .into_iter()
+            .filter(|a| !matches!(a, Action::Device(live::Op::DeskHover(..))))
+            .collect();
+        assert_eq!(
+            commands,
+            [Action::Device(live::Op::Setting(
+                3,
+                "layout.topo.activate",
+                1
+            ))]
+        );
+        let volume = bounds("desk-level-13");
+        drag(
+            win,
+            cx,
+            volume.center(),
+            point(volume.right() - px(1.), volume.center().y),
+        );
+        let events = actions();
+        assert!(
+            events.contains(&Action::Device(live::Op::Setting(13, "audio.volume", 100))),
+            "{events:?}"
+        );
+    } else if page == 1 {
+        let a = bounds("layout-tab-manage").center();
+        let b = bounds("layout-tab-topo").center();
+        drag(win, cx, a, b);
+        assert_eq!(actions(), [Action::LayoutTab(1)]);
+        drag(win, cx, b, b + point(px(0.), px(65.)));
+        assert!(actions().is_empty());
+    }
+}
+
+pub fn run() {
+    let out = std::env::var_os("MIDISPLAY_G2_SNAPSHOTS").expect("set MIDISPLAY_G2_SNAPSHOTS");
+    let out = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+    let (tx, rx) = async_channel::bounded(64);
+    TX.set(tx).unwrap();
+    let data = fixture();
+    assert!(unsafe { live::md_live_snapshot(data.as_ptr(), data.len()) });
+    let Message::Snapshot(fixture) = rx.try_recv().unwrap() else {
+        unreachable!()
+    };
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx| {
+        cx.text_system()
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-400.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-500.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-600.ttf")),
+            ])
+            .unwrap();
+        live::receive(*fixture);
+        let mut model = Model::default();
+        live::sync_preferences(&mut model);
+        let old = model;
+        live::audio::update(Action::Device(live::Op::Sync), &old, &mut model);
+        cx.spawn(async move |cx| {
+            let mut jobs = Vec::new();
+            for dark in [false, true] {
+                for page in 0..12 {
+                    jobs.push((CENTER, page, 0, dark));
+                }
+                jobs.push((CENTER, 2, 1, dark));
+                jobs.extend([
+                    (CENTER, 10, 1, dark),
+                    (CENTER, 10, 2, dark),
+                    (CENTER, 0, 3, dark),
+                    (CENTER, 0, 4, dark),
+                    (CENTER, 8, 1, dark),
+                ]);
+                for tab in 0..5 {
+                    jobs.push((PANEL, 0, tab, dark));
+                }
+                jobs.push((HUD, 0, 0, dark));
+                jobs.push((NOTICE, 0, 0, dark));
+            }
+            jobs.extend([
+                (CENTER, 0, 5, false),
+                (PANEL, 0, 5, false),
+                (CENTER, 2, 5, false),
+                (CENTER, 2, 6, false),
+                (CENTER, 0, 7, false),
+                (PANEL, 0, 7, false),
+                (CENTER, 0, 8, true),
+                (CENTER, 2, 8, true),
+            ]);
+            let count = jobs.len();
+            for (role, page, tab, dark) in jobs {
+                if tab >= 5 {
+                    change_fixture(tab, &rx);
+                }
+                let model = Model {
+                    page,
+                    tab: if role == PANEL && tab < 5 {
+                        tab.min(2)
+                    } else {
+                        0
+                    },
+                    layout_tab: usize::from(page == 2 && tab != 0),
+                    settings_tab: if page == 10 { tab } else { 0 },
+                    sidebar_hidden: role == CENTER && tab == 3,
+                    soft: page == 8 && tab == 1,
+                    dial: role == PANEL && tab == 3,
+                    mic: usize::from(role == PANEL && tab == 4),
+                    dark,
+                    ..model
+                };
+                let mut opts =
+                    cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
+                opts.show = false;
+                if role == CENTER && page == 0 && tab == 4 {
+                    opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(60.), px(60.)),
+                        size: size(px(962.), px(570.)),
+                    }));
+                }
+                let window = cx
+                    .open_window(opts, move |_, cx| {
+                        cx.new(|_| Surface {
+                            role,
+                            index: 0,
+                            model,
+                            motion: Default::default(),
+                            gestures: Default::default(),
+                        })
+                    })
+                    .await
+                    .unwrap();
+                let gestures = window.update(cx, |s, _, _| s.gestures.clone()).unwrap();
+                cx.update(|cx| cx.update_window(window.into(), |_, w, cx| draw(w, cx)))
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(125))
+                    .await;
+                cx.update(|cx| {
+                    cx.update_window(window.into(), |_, w, cx| {
+                        draw(w, cx);
+                        let name = format!(
+                            "{}-{role}-{page}-{tab}",
+                            if dark { "dark" } else { "light" }
+                        );
+                        let frame = w.render_to_image().unwrap();
+                        assert!(
+                            frame.width() > 100
+                                && frame.height() > 50
+                                && frame.pixels().any(|p| p.0[3] > 128)
+                        );
+                        frame.save(out.join(format!("{name}.png"))).unwrap();
+                        if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
+                            check_controls(&gestures, role, page, w, cx, &rx);
+                        }
+                        if role == PANEL && (tab == 0 || tab == 2) {
+                            mixer::verify(w, cx, &rx, tab);
+                        }
+                        if role == PANEL && tab == 3 {
+                            let b = gestures
+                                .test_target("gain-dial-0-0-Some(13)")
+                                .expect("audio dial");
+                            let center = b.center();
+                            while rx.try_recv().is_ok() {}
+                            drag(w, cx, center, center);
+                            assert_eq!(rx.try_recv().unwrap(), Message::Ui(Action::ToggleGain(2)));
+                            drag(w, cx, point(center.x, b.top() + px(7.)), center);
+                            assert_eq!(rx.try_recv().unwrap(), Message::Ui(Action::Gain(50)));
+                            assert!(
+                                rx.try_recv().is_err(),
+                                "dragging in from the ring must not mute"
+                            );
+                        }
+                        println!("ok {name}");
+                        w.remove_window();
+                    })
+                })
+                .unwrap();
+            }
+            println!("{count} glass captures and input checks passed");
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}

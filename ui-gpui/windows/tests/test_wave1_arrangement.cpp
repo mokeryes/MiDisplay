@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -1140,6 +1141,40 @@ void TestPhysicalTopologyEngineAndPeerLayoutDedup()
     assert(!PhysicalTopology::ShouldAcceptPhysicalTopology(a, a));
 }
 
+void TestWorkbenchPhysicalFrames()
+{
+    PhysicalTopology::ResolvedPhysicalMonitor monitor{};
+    monitor.endpointKeys = { "win|left", "mac|right" };
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayPlacement> placements;
+    assert(!ResolveDesktopFrame(monitor, placements));
+
+    auto& left = placements["win|left"];
+    left.xMm = -337.25;
+    left.yMm = 51.125;
+    left.widthMm = 337.25;
+    left.heightMm = 599.75;
+    DesktopFrameUm const expected{ -337250, 51125, 337250, 599750 };
+    assert(ResolveDesktopFrame(monitor, placements) == expected);
+    placements["mac|right"] = left;
+    assert(ResolveDesktopFrame(monitor, placements) == expected);
+    placements.at("mac|right").xMm = 0.;
+    assert(!ResolveDesktopFrame(monitor, placements)); // Ambiguous unless the active endpoint identifies it.
+    PhysicalTopology::ResolvedPhysicalPort port{};
+    port.active = true;
+    port.endpointKey = "win|left";
+    monitor.ports.push_back(port);
+    assert(ResolveDesktopFrame(monitor, placements) == expected);
+
+    placements.erase("mac|right");
+    left.heightMm = std::numeric_limits<double>::quiet_NaN();
+    assert(!ResolveDesktopFrame(monitor, placements));
+    left.heightMm = 0.;
+    assert(!ResolveDesktopFrame(monitor, placements));
+    left.heightMm = 320.;
+    left.xMm = kMaxArrangementCoordMm + 1.;
+    assert(!ResolveDesktopFrame(monitor, placements));
+}
+
 void TestTopologyBridgeSerializationCommandsAndSizeBudget()
 {
     ArrangementController ctrl;
@@ -1177,6 +1212,7 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
         m.off = (i == 4u);
         m.offline = (i == 5u);
         m.activeOnLocal = (i == 1u);
+        if (i == 1u) m.desktopUm = DesktopFrameUm{ -337250, 51125, 337250, 599750 };
         for (int p = 0; p < 4; ++p)
         {
             TopoPortDto pd{};
@@ -1214,6 +1250,7 @@ void TestTopologyBridgeSerializationCommandsAndSizeBudget()
     assert(fullSnap->find(R"("hz":60,"displayKey":0,"off":true,"offline":false,"activeOnLocal":false)") != std::string::npos);
     assert(fullSnap->find(R"("hz":60,"displayKey":0,"off":false,"offline":true,"activeOnLocal":false)") != std::string::npos);
     assert(fullSnap->find(R"("canActivate":true)") != std::string::npos);
+    assert(fullSnap->find(R"("desktopUm":[-337250,51125,337250,599750])") != std::string::npos);
     assert(fullSnap->find(R"("hosts":[{"id":0,"name":"Windows","local":true,"online":true},{"id":1,"name":"Mac","local":false,"online":true}],"suspectCount":1,"undoMergeId":0})") != std::string::npos);
 
     // Also verify nonzero undoMergeId serialization & budget
@@ -2049,6 +2086,7 @@ int main()
     TestSerializeArrangementSectionMatchesRustSchema();
     TestPeerProtocolEdidAndPhysicalTopologyRoundTrip();
     TestPhysicalTopologyEngineAndPeerLayoutDedup();
+    TestWorkbenchPhysicalFrames();
     TestTopologyBridgeSerializationCommandsAndSizeBudget();
     TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync();
     TestPhysicalTopologyPanelControlFieldsAllStates();

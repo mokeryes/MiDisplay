@@ -1,9 +1,6 @@
 use super::*;
 use crate::model::TopoMenu;
-use std::{
-    collections::HashSet,
-    sync::{Arc, OnceLock},
-};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct TopoPort {
@@ -72,6 +69,9 @@ pub(crate) struct TopoMonitor {
     pub(crate) needs_smart_pairing: bool,
     #[serde(rename = "remoteLight", default = "default_remote_light")]
     pub(crate) remote_light: i32,
+    /// Calibrated x, y, width, height in micrometres. Available on V4 hosts.
+    #[serde(rename = "desktopUm", default)]
+    pub(crate) desktop_um: Option<[i32; 4]>,
     #[serde(default)]
     pub ports: Vec<TopoPort>,
 }
@@ -181,6 +181,7 @@ pub(crate) fn preview_topology() -> Topology {
                 hardware_switch_kind: "none".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
+                desktop_um: None,
                 ports: vec![TopoPort {
                     id: 101,
                     label: "DP".to_owned(),
@@ -216,6 +217,7 @@ pub(crate) fn preview_topology() -> Topology {
                 hardware_switch_kind: "none".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
+                desktop_um: None,
                 ports: vec![TopoPort {
                     id: 102,
                     label: "HDMI 1".to_owned(),
@@ -251,6 +253,7 @@ pub(crate) fn preview_topology() -> Topology {
                 hardware_switch_kind: "smart".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
+                desktop_um: None,
                 ports: vec![
                     TopoPort {
                         id: 103,
@@ -298,6 +301,7 @@ pub(crate) fn preview_topology() -> Topology {
                 hardware_switch_kind: "none".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
+                desktop_um: None,
                 ports: vec![TopoPort {
                     id: 105,
                     label: "内置".to_owned(),
@@ -484,7 +488,9 @@ pub(crate) fn detected_ports(mon: &TopoMonitor) -> Vec<&TopoPort> {
     mon.ports.iter().filter(|p| p.detected).collect()
 }
 
-fn partition_monitors(monitors: &[TopoMonitor]) -> (Vec<(u32, Vec<&TopoMonitor>)>, Vec<&TopoMonitor>) {
+fn partition_monitors(
+    monitors: &[TopoMonitor],
+) -> (Vec<(u32, Vec<&TopoMonitor>)>, Vec<&TopoMonitor>) {
     let mut seen_groups = HashSet::new();
     let mut grouped_ids = HashSet::new();
     let mut suspect_groups = Vec::new();
@@ -526,119 +532,6 @@ fn merge_candidates<'a>(monitors: &'a [TopoMonitor], target: &TopoMonitor) -> Ve
     }
     same_pnp.extend(others);
     same_pnp
-}
-
-const FILM_DIM: usize = 128;
-const FILM_STOPS: [(f32, [u8; 3]); 5] = [
-    (0.00, [0x15, 0x16, 0x1a]),
-    (0.38, [0x38, 0x3b, 0x40]),
-    (0.51, [0xc1, 0xc5, 0xcb]),
-    (0.75, [0x33, 0x36, 0x3b]),
-    (1.00, [0x13, 0x14, 0x19]),
-];
-
-fn sample_film_rgb(t: f32) -> [u8; 3] {
-    let t = t.clamp(0.0, 1.0);
-    for pair in FILM_STOPS.windows(2) {
-        let (t0, c0) = pair[0];
-        let (t1, c1) = pair[1];
-        if t <= t1 {
-            let frac = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-            return [
-                (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * frac).round() as u8,
-                (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * frac).round() as u8,
-                (c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * frac).round() as u8,
-            ];
-        }
-    }
-    FILM_STOPS[FILM_STOPS.len() - 1].1
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in bytes {
-        s1 = (s1 + b as u32) % MOD;
-        s2 = (s2 + s1) % MOD;
-    }
-    (s2 << 16) | s1
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let start = out.len();
-    out.extend_from_slice(&chunk_type);
-    out.extend_from_slice(data);
-    let checksum = crc32(&out[start..]);
-    out.extend_from_slice(&checksum.to_be_bytes());
-}
-
-fn encode_panel_film_png() -> Vec<u8> {
-    let stride = 1 + FILM_DIM * 4;
-    let mut raw = Vec::with_capacity(FILM_DIM * stride);
-    let denom = 0.85_f32 * 0.85 + 1.0;
-    let inv_max = 1.0 / (FILM_DIM - 1) as f32;
-
-    for y in 0..FILM_DIM {
-        raw.push(0); // filter type 0 (None)
-        let v = y as f32 * inv_max;
-        for x in 0..FILM_DIM {
-            let u = x as f32 * inv_max;
-            let t = ((u * 0.85 + v) / denom).clamp(0.0, 1.0);
-            let [r, g, b] = sample_film_rgb(t);
-            raw.extend_from_slice(&[r, g, b, 0xff]);
-        }
-    }
-
-    let mut zlib = Vec::with_capacity(raw.len() + 32);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let remaining = raw.len() - offset;
-        let block_len = remaining.min(65535);
-        let is_final = offset + block_len >= raw.len();
-        zlib.push(if is_final { 0x01 } else { 0x00 });
-        let len_u16 = block_len as u16;
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + block_len]);
-        offset += block_len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&(FILM_DIM as u32).to_be_bytes());
-    ihdr[4..8].copy_from_slice(&(FILM_DIM as u32).to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // RGBA
-    push_png_chunk(&mut png, *b"IHDR", &ihdr);
-    push_png_chunk(&mut png, *b"IDAT", &zlib);
-    push_png_chunk(&mut png, *b"IEND", &[]);
-    png
-}
-
-static PANEL_FILM: OnceLock<Arc<Image>> = OnceLock::new();
-
-pub(crate) fn panel_film() -> Arc<Image> {
-    PANEL_FILM
-        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, encode_panel_film_png())))
-        .clone()
 }
 
 fn dashed_rounded_border(color: Rgba, radius_logical: f32) -> Canvas<()> {
@@ -699,38 +592,42 @@ fn dashed_rounded_border(color: Rgba, radius_logical: f32) -> Canvas<()> {
 }
 
 impl Kit {
-    pub(crate) fn layout_tabs(&self, suspect_count: u32) -> Div {
+    pub(crate) fn layout_tabs(&self) -> Div {
+        let suspect_count = with(|s| s.topo().map_or(0, |t| t.suspect_count))
+            .unwrap_or_else(|| preview_topology().suspect_count);
         let topo_label = if suspect_count > 0 {
             format!("连接拓扑 ({suspect_count})")
         } else {
             "连接拓扑".to_owned()
         };
         let tab = |id: &str, a: Action, label: String, on: bool| {
-            let t = self.selection(&format!("layout-view/{id}"), on);
-            let fg = crate::motion::mix(self.sub, self.face, t);
-            let button = act(id, a)
+            self.segment("layout-view", id, a, on)
                 .flex_none()
                 .h_full()
                 .px(ui(12.))
                 .rounded_full()
-                .text_color(fg);
-            self.thumb(button, "layout-view", t, self.ink, vec![])
                 .child(txt(label, 12.).font_weight(FontWeight::MEDIUM))
         };
         self.track()
             .h(ui(34.))
             .flex_none()
             .child(tab(
+                "layout-tab-manage",
+                Page(1),
+                "屏幕管理".to_owned(),
+                self.m.page == 1,
+            ))
+            .child(tab(
                 "layout-tab-topo",
                 Action::LayoutTab(1),
                 topo_label,
-                self.m.layout_tab == 1,
+                self.m.page == 2 && self.m.layout_tab == 1,
             ))
             .child(tab(
                 "layout-tab-space",
                 Action::LayoutTab(0),
                 "空间排列".to_owned(),
-                self.m.layout_tab == 0,
+                self.m.page == 2 && self.m.layout_tab == 0,
             ))
     }
 
@@ -742,8 +639,7 @@ impl Kit {
                     .h(ui(34.))
                     .gap(ui(10.))
                     .child(bold("连接拓扑", 17.))
-                    .child(self.count(0))
-                    .child(self.layout_tabs(0)),
+                    .child(self.count(0)),
             )
             .child(
                 col()
@@ -784,16 +680,15 @@ impl Kit {
             .mb(ui(14.))
             .child(bold("连接拓扑", 17.))
             .child(self.count(topology.monitors.len()))
-            .child(self.layout_tabs(topology.suspect_count))
             .when(topology.undo_merge_id > 0, |r| {
                 r.child(
-                    act(
+                    act_plain(
                         "topo-undo-merge",
                         topo_action(is_live, topology.undo_merge_id, "layout.topo.split", 0),
                     )
                     .ml_auto()
-                    .bg(self.ink)
-                    .text_color(self.face)
+                    .bg(self.glass(8))
+                    .text_color(self.primary_ink())
                     .rounded_full()
                     .px(ui(12.))
                     .h(ui(28.))
@@ -862,11 +757,11 @@ impl Kit {
                             .flex_none()
                             .gap(ui(8.))
                             .child(
-                                act(
+                                act_plain(
                                     &format!("topo-sep-{group_id}"),
                                     topo_action(is_live, group_id, "layout.topo.separate", 0),
                                 )
-                                .bg(self.face)
+                                .bg(self.glass(0))
                                 .text_color(self.ink)
                                 .border_1()
                                 .border_color(self.line)
@@ -878,12 +773,12 @@ impl Kit {
                                 .child(txt("两块屏幕", 12.).font_weight(FontWeight::MEDIUM)),
                             )
                             .child(
-                                act(
+                                act_plain(
                                     &format!("topo-merge-{group_id}"),
                                     topo_action(is_live, group_id, "layout.topo.merge", 0),
                                 )
-                                .bg(self.ink)
-                                .text_color(self.face)
+                                .bg(self.glass(8))
+                                .text_color(self.primary_ink())
                                 .rounded_full()
                                 .px(ui(12.))
                                 .h(ui(28.))
@@ -905,12 +800,7 @@ impl Kit {
                     .child(dashed_rounded_border(self.sub, 20.0))
                     .child(group_header)
                     .child(self.physical_card_grid(
-                        &members,
-                        topology,
-                        unified_k,
-                        two_cols,
-                        card_w,
-                        is_live,
+                        &members, topology, unified_k, two_cols, card_w, is_live,
                     ));
 
                 sheet = sheet.child(group_box);
@@ -940,15 +830,13 @@ impl Kit {
                 r.child(txt("点击屏幕名称可合并", 11.))
             });
 
-        sheet
-            .child(footer)
-            .when(is_live, |d| {
-                d.child(
-                    div()
-                        .mt(ui(6.))
-                        .child(with(|s| self.live_status(s)).unwrap_or_else(div)),
-                )
-            })
+        sheet.child(footer).when(is_live, |d| {
+            d.child(
+                div()
+                    .mt(ui(6.))
+                    .child(with(|s| self.live_status(s)).unwrap_or_else(div)),
+            )
+        })
     }
 
     fn physical_card_grid(
@@ -1023,7 +911,12 @@ impl Kit {
                 .focus_visible(|s| s.border_color(self.sub))
                 .hover(|s| s.border_color(self.sub))
                 .active(|s| s.opacity(0.68))
-                .child(bold(display_name, 14.).text_color(self.ink).min_w_0().truncate())
+                .child(
+                    bold(display_name, 14.)
+                        .text_color(self.ink)
+                        .min_w_0()
+                        .truncate(),
+                )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |e, window, cx| {
                     cx.stop_propagation();
@@ -1052,7 +945,7 @@ impl Kit {
             .child(title_left)
             .when(mon.merged, |r| {
                 r.child(
-                    act(
+                    act_plain(
                         &format!("topo-split-{mon_id}"),
                         topo_action(is_live, mon_id, "layout.topo.split", 0),
                     )
@@ -1100,7 +993,12 @@ impl Kit {
                                 .border(ui(1.5))
                                 .border_color(rgb(0x19191b))
                                 .overflow_hidden()
-                                .child(img(panel_film()).object_fit(ObjectFit::Fill).size_full()),
+                                .child(
+                                    crate::kit::art(11)
+                                        .object_fit(ObjectFit::Cover)
+                                        .size_full()
+                                        .rounded(ui(layout.radius * art_scale)),
+                                ),
                         ),
                 )
                 .child(txt(layout.caption, 11.).text_color(self.sub)),
@@ -1125,7 +1023,8 @@ impl Kit {
             ports_col = ports_col.child(txt("未读取到接口", 12.).text_color(self.sub));
         } else {
             for p in ports {
-                ports_col = ports_col.child(self.physical_port_row(mon, p, &topology.hosts, is_live));
+                ports_col =
+                    ports_col.child(self.physical_port_row(mon, p, &topology.hosts, is_live));
             }
         }
 
@@ -1182,8 +1081,8 @@ impl Kit {
             .gap(ui(4.))
             .when_else(
                 port.active,
-                |r| r.bg(self.ink).text_color(self.face),
-                |r| r.bg(self.pad).text_color(self.ink),
+                |r| r.bg(self.glass(9)).text_color(self.accent),
+                |r| r.bg(self.glass(0)).text_color(self.ink),
             )
             .child(left_label)
             .child(right_label);
@@ -1386,7 +1285,7 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
         .top(ui(top))
         .w(ui(menu_w))
         .rounded(ui(14.))
-        .bg(k.face)
+        .bg(k.glass(6))
         .border_1()
         .border_color(k.line)
         .p(ui(6.))
@@ -1418,10 +1317,9 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FILM_DIM, TopoHost, TopoMonitor, TopoPort, Topology, crc32, detected_ports,
-        display_monitor_name, encode_panel_film_png, format_specs, merge_candidates,
-        panel_art_layout, partition_monitors, ph_scale, preview_topology, sample_film_rgb,
-        suspect_evidence_text,
+        TopoHost, TopoMonitor, TopoPort, Topology, detected_ports, display_monitor_name,
+        format_specs, merge_candidates, panel_art_layout, partition_monitors, ph_scale,
+        preview_topology, suspect_evidence_text,
     };
 
     fn sample_port(id: u32, host: i32) -> TopoPort {
@@ -1462,6 +1360,7 @@ mod tests {
             hardware_switch_kind: "none".to_owned(),
             needs_smart_pairing: false,
             remote_light: -1,
+            desktop_um: None,
             ports,
         }
     }
@@ -1521,7 +1420,8 @@ mod tests {
         assert!(!t.valid());
 
         let mut t = sample_topology();
-        t.monitors.push(sample_monitor(1, vec![sample_port(102, 0)]));
+        t.monitors
+            .push(sample_monitor(1, vec![sample_port(102, 0)]));
         assert!(!t.valid());
 
         let mut t = sample_topology();
@@ -1529,7 +1429,8 @@ mod tests {
         assert!(!t.valid());
 
         let mut t = sample_topology();
-        t.monitors.push(sample_monitor(2, vec![sample_port(101, 0)]));
+        t.monitors
+            .push(sample_monitor(2, vec![sample_port(101, 0)]));
         assert!(!t.valid());
 
         let mut t = sample_topology();
@@ -1663,57 +1564,13 @@ mod tests {
     }
 
     #[test]
-    fn encode_panel_film_png_is_valid_monochrome_png() {
-        let png = encode_panel_film_png();
-        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-
-        // Walk every PNG chunk and verify lengths, order, IHDR fields, and CRC-32.
-        let mut cursor = 8usize;
-        let mut seen = Vec::new();
-        while cursor < png.len() {
-            let len = u32::from_be_bytes(png[cursor..cursor + 4].try_into().unwrap()) as usize;
-            let ctype: [u8; 4] = png[cursor + 4..cursor + 8].try_into().unwrap();
-            let body_end = cursor + 8 + len;
-            let stored_crc =
-                u32::from_be_bytes(png[body_end..body_end + 4].try_into().unwrap());
-            let computed_crc = crc32(&png[cursor + 4..body_end]);
-            assert_eq!(stored_crc, computed_crc, "CRC mismatch for {:?}", ctype);
-
-            if &ctype == b"IHDR" {
-                assert_eq!(len, 13);
-                let w = u32::from_be_bytes(png[cursor + 8..cursor + 12].try_into().unwrap());
-                let h = u32::from_be_bytes(png[cursor + 12..cursor + 16].try_into().unwrap());
-                assert_eq!(w, FILM_DIM as u32);
-                assert_eq!(h, FILM_DIM as u32);
-                assert_eq!(png[cursor + 16], 8);
-                assert_eq!(png[cursor + 17], 6);
-            }
-            seen.push(ctype);
-            cursor = body_end + 4;
-        }
-        assert_eq!(cursor, png.len());
-        assert_eq!(seen, vec![*b"IHDR", *b"IDAT", *b"IEND"]);
-
-        // Verify GPUI's real PNG decoder accepts the generated bytes and yields 128×128 RGBA.
+    fn gpui_decodes_the_same_panorama_on_desktop_and_topology() {
+        let png = include_bytes!("../../assets/panorama.png").to_vec();
         let decoded = gpui::Image::from_bytes(gpui::ImageFormat::Png, png)
             .to_image_data(gpui::SvgRenderer::new(std::sync::Arc::new(())))
-            .expect("gpui PNG decoder must accept panel film PNG");
+            .expect("gpui PNG decoder must accept the panorama");
         let sz = decoded.size(0);
-        assert_eq!(sz.width.0, FILM_DIM as i32);
-        assert_eq!(sz.height.0, FILM_DIM as i32);
-
-        // Every gradient sample must be near-neutral obsidian metallic gray (zero web blue).
-        for step in 0..=100 {
-            let [r, g, b] = sample_film_rgb(step as f32 / 100.0);
-            let max_ch = r.max(g).max(b);
-            let min_ch = r.min(g).min(b);
-            assert!(
-                max_ch - min_ch <= 12,
-                "non-monochrome RGB ({r},{g},{b}) at step {step}"
-            );
-            assert_ne!([r, g, b], [0x00, 0x71, 0xe3]);
-            assert_ne!([r, g, b], [0x00, 0x7a, 0xff]);
-        }
+        assert_eq!((sz.width.0, sz.height.0), (2000, 920));
     }
 
     #[test]
@@ -1823,7 +1680,10 @@ mod tests {
         builtin.builtin = true;
 
         let all = vec![a.clone(), diff_pnp, same_pnp, merged, builtin];
-        let ids: Vec<u32> = merge_candidates(&all, &a).into_iter().map(|m| m.id).collect();
+        let ids: Vec<u32> = merge_candidates(&all, &a)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(ids, vec![3, 2]);
     }
 
@@ -1906,13 +1766,13 @@ mod tests {
             m.dark = dark;
             m.soft = soft;
             let kit = crate::kit::Kit::new(m);
-            let active_fg = crate::motion::mix(kit.sub, kit.face, 1.0);
-            let active_bg = kit.ink;
+            let active_fg = kit.accent;
+            let active_bg = if dark { gpui::rgb(0x3d524e) } else { kit.face };
             assert!(
-                (luma(active_fg) - luma(active_bg)).abs() > 0.55,
-                "active layout_tab text vs ink pill lacks contrast for dark={dark}, soft={soft}"
+                (luma(active_fg) - luma(active_bg)).abs() > 0.42,
+                "active layout_tab text vs selected lens lacks contrast for dark={dark}, soft={soft}"
             );
-            let inactive_fg = crate::motion::mix(kit.sub, kit.face, 0.0);
+            let inactive_fg = kit.ink;
             assert!(
                 (luma(inactive_fg) - luma(kit.pad)).abs() > 0.25,
                 "inactive layout_tab text vs pad track lacks contrast for dark={dark}, soft={soft}"

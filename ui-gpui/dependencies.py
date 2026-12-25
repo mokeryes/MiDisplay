@@ -17,7 +17,7 @@ for target, extra in (("aarch64-apple-darwin", ["--features", "snapshots"]),
          "--filter-platform", target, *extra], cwd=root
     ))
     for p in meta["packages"]:
-        if p["source"]:
+        if p["source"] or p["name"] in {"gpui_platform_apple", "gpui_renderer_d3d11"}:
             key = (p["name"], p["version"], p["license"] or "REVIEW")
             rows.setdefault(key, []).append(target)
 out = csv.writer(sys.stdout, lineterminator="\n")

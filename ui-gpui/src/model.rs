@@ -48,7 +48,7 @@ impl Screen {
     }
 }
 pub const NAV: [(&str, &str); 12] = [
-    ("grid", "桌面概览"),
+    ("grid", "工作台"),
     ("monitor", "屏幕管理"),
     ("layout", "排列与校准"),
     ("link", "设备与连接"),
@@ -102,6 +102,8 @@ pub struct QuickCard {
 pub struct Model {
     pub tab: usize,
     pub page: usize,
+    pub sidebar_hidden: bool,
+    pub settings_tab: usize,
     pub layout_tab: usize,
     pub topo_menu: Option<TopoMenu>,
     pub quick_cards: [QuickCard; 3],
@@ -204,6 +206,8 @@ impl Default for Model {
         Self {
             tab: 0,
             page: 0,
+            sidebar_hidden: false,
+            settings_tab: 0,
             layout_tab: 0,
             topo_menu: None,
             quick_cards: [
@@ -296,6 +300,8 @@ pub enum Action {
     Identify(usize),
     SaveName,
     Window(u32),
+    Sidebar,
+    SettingsTab(usize),
     Page(usize),
     LayoutTab(usize),
     TopoMenu(Option<TopoMenu>),
@@ -444,7 +450,17 @@ impl Model {
             .unwrap();
         match a {
             DismissNotice => self.dismissed = true,
+            Sidebar => self.sidebar_hidden = !self.sidebar_hidden,
+            SettingsTab(index) if index <= 2 => {
+                self.page = 10;
+                self.settings_tab = index;
+                self.modal = 0;
+                self.topo_menu = None;
+            }
             Page(n) if n < NAV.len() => {
+                if n == 10 {
+                    self.settings_tab = 0;
+                }
                 if self.page != n {
                     self.page = n
                 };
@@ -452,6 +468,7 @@ impl Model {
                 self.topo_menu = None;
             }
             LayoutTab(n) if n <= 1 => {
+                self.page = 2;
                 self.layout_tab = n;
                 self.topo_menu = None;
             }
@@ -738,7 +755,9 @@ impl Model {
             }
             Dial => {
                 self.dial = !self.dial;
-                self.first = self.first.min(self.max_audio_first(self.audio_count[self.mic]));
+                self.first = self
+                    .first
+                    .min(self.max_audio_first(self.audio_count[self.mic]));
             }
             Endpoint(i) if i < self.audio_count[self.mic] => self.endpoint = i,
             Route(i, h) if i < self.audio_count[self.mic] && h < 2 => {

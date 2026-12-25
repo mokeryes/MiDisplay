@@ -26,7 +26,7 @@ impl Screen {
     pub(super) fn physical(&self) -> bool {
         !matches!(self.detail.kind.as_str(), "virtual" | "offline")
     }
-    fn kind_label(&self) -> &'static str {
+    pub(super) fn kind_label(&self) -> &'static str {
         match self.detail.kind.as_str() {
             "offline" => "未接视频线",
             "virtual" => "虚拟显示器",
@@ -38,50 +38,68 @@ impl Screen {
 }
 
 impl Kit {
+    fn mapping_section(&self, title: &'static str) -> Div {
+        self.card()
+            .rounded(ui(17.))
+            .px(ui(20.))
+            .py(ui(12.))
+            .flex_1()
+            .min_w_0()
+            .child(row().h(ui(42.)).child(bold(title, 15.)))
+    }
+
+    fn port_badge(&self, label: String, active: bool) -> Div {
+        row()
+            .gap(ui(8.))
+            .min_w_0()
+            .child(
+                bold(label, 12.)
+                    .min_w_0()
+                    .truncate()
+                    .rounded(ui(7.))
+                    .bg(self.pad)
+                    .px(ui(10.))
+                    .py(ui(4.)),
+            )
+            .when(active, |d| {
+                d.child(txt("当前显示", 11.).flex_none().text_color(self.accent))
+            })
+    }
+
     pub(super) fn mapping(&self, s: &Screen) -> Div {
         let key = s.key;
-        let mut map = self
-            .group(if s.builtin {
-                "内置屏幕"
-            } else {
-                "信号源映射"
-            })
-            .flex_1()
-            .min_h(ui(217.));
         if s.builtin {
-            map = map.child(
-                self.item(48., false)
+            return self.mapping_section("内置屏幕").child(
+                self.item(46., true)
                     .child(txt("所属设备", 13.).text_color(self.sub))
                     .child(div().flex_1())
                     .child(self.logo(LOCAL, 20.))
                     .child(model::HOSTS[LOCAL]),
             );
         }
-        for p in &s.ports {
-            let h = p.host;
-            let name = if h < 0 {
-                "未分配"
-            } else {
-                model::HOSTS[h as usize]
-            };
+        let mut map = self.mapping_section("信号源映射");
+        let mut count = 0;
+        for p in s.ports.iter().filter(|p| p.host >= 0 || p.code == s.input) {
+            count += 1;
+            let name = model::HOSTS
+                .get(p.host as usize)
+                .copied()
+                .unwrap_or("未分配");
             map = map.child(
-                self.item(48., false)
-                    .child(txt(p.label.clone(), 13.).truncate().text_color(self.sub))
-                    .when(!s.off && p.code == s.input, |d| {
-                        d.child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
-                    })
+                self.item(46., true)
+                    .child(self.port_badge(p.label.clone(), !s.off && p.code == s.input))
                     .child(div().flex_1())
-                    .when(h >= 0, |d| d.child(self.logo(h as usize, 20.)))
                     .child(
                         self.btn(
-                            &format!("map-{}-{}", key, p.code),
+                            &format!("map-{key}-{}", p.code),
                             Device(Op::Options(key, Some(p.code))),
                             "",
                             "",
                             false,
                         )
-                        .h(ui(34.))
-                        .px(ui(12.))
+                        .h(ui(32.))
+                        .px(ui(10.))
+                        .flex_none()
                         .child(txt(name, 12.))
                         .child(self.icon("swap", 13.)),
                     ),
@@ -89,117 +107,130 @@ impl Kit {
         }
         map.child(
             txt(
-                if s.builtin {
-                    "内置屏幕由所属设备直接驱动。"
-                } else if s.ports.is_empty() {
+                if count == 0 {
                     "无可切换信号源"
-                } else if s.ports.len() == 1 {
-                    "仅连接一个信号源。"
+                } else if count == 1 {
+                    "仅有一个输入端口。"
                 } else {
                     "更换设备时，两个接口的归属将互换。"
                 },
                 12.,
             )
-            .mt(ui(12.))
+            .mt(ui(8.))
             .text_color(self.sub),
         )
     }
+
     pub(super) fn topo_mapping_card(
         &self,
         mon: &topology::TopoMonitor,
         topo: &topology::Topology,
         remote_only: bool,
     ) -> Div {
-        let title = if remote_only && mon.builtin {
+        let mut card = self.mapping_section(if mon.builtin {
             "内置屏幕"
         } else {
             "信号源映射"
-        };
-        let mut header = row()
-            .h(ui(25.))
-            .justify_between()
-            .child(bold(title, 17.));
-        if !remote_only {
-            header = header.child(
-                act("mg-topo-jump", Action::Page(2))
-                    .on_click(|_, _, _| dispatch(Action::LayoutTab(1)))
-                    .h(ui(30.))
-                    .px(ui(10.))
-                    .rounded_full()
-                    .bg(self.pad)
-                    .gap(ui(5.))
-                    .child(self.icon("topology", 14.))
-                    .child(txt("连接拓扑", 12.).font_weight(FontWeight::MEDIUM)),
-            );
-        }
-        let mut card = self.sheet().flex_1().min_h(ui(217.)).child(header);
-        if remote_only && mon.builtin {
-            let (host_id, host_name) = topo_owner_host(mon, topo);
-            card = card.child(
-                self.item(48., false)
-                    .child(txt("所属设备", 13.).text_color(self.sub))
-                    .child(div().flex_1())
-                    .child(self.logo(host_id, 20.))
-                    .child(txt(host_name, 13.).font_weight(FontWeight::MEDIUM)),
-            );
-        } else {
-            let ports = topology::detected_ports(mon);
-            if ports.is_empty() {
-                let (host_id, host_name) = topo_owner_host(mon, topo);
-                card = card.child(
-                    self.item(48., false)
+        });
+        if mon.builtin {
+            if mon.ports.iter().any(|p| p.host >= 0 && p.detected) || mon.active_on_local {
+                let (id, host) = topo_owner_host(mon, topo);
+                return card.child(
+                    self.item(46., true)
                         .child(txt("所属设备", 13.).text_color(self.sub))
                         .child(div().flex_1())
-                        .child(self.logo(host_id, 20.))
-                        .child(txt(host_name, 13.).font_weight(FontWeight::MEDIUM)),
+                        .child(self.logo(id, 18.))
+                        .child(txt(host, 13.).truncate()),
                 );
-            } else {
-                for (idx, p) in ports.into_iter().enumerate() {
-                    let host_badge = if p.host >= 0 {
-                        let hid = (p.host as usize).min(1);
-                        let hname = topology::host_name_for(&topo.hosts, p.host)
-                            .unwrap_or(model::HOSTS[hid])
-                            .to_owned();
-                        row()
-                            .h(ui(28.))
-                            .px(ui(10.))
-                            .rounded_full()
-                            .bg(self.pad)
-                            .gap(ui(6.))
-                            .child(self.logo(hid, 18.))
-                            .child(txt(hname, 12.).font_weight(FontWeight::MEDIUM))
-                    } else {
-                        row()
-                            .h(ui(28.))
-                            .px(ui(10.))
-                            .rounded_full()
-                            .bg(self.pad)
-                            .child(txt("未分配", 12.).text_color(self.sub))
-                    };
-                    card = card.child(
-                        self.item(48., idx > 0)
-                            .child(txt(p.label.clone(), 13.).truncate().text_color(self.sub))
-                            .when(!mon.off && !mon.offline && p.active, |d| {
-                                d.child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
-                            })
-                            .child(div().flex_1())
-                            .child(host_badge),
-                    );
-                }
             }
+            return card.child(txt("未读取到所属设备", 12.).text_color(self.sub));
         }
-        card.child(
-            txt(
-                if remote_only {
-                    "此屏幕连接在对端电脑，由对端系统直接管理。"
-                } else {
-                    "可在「连接拓扑」中管理接口连接与合并关系。"
-                },
-                12.,
-            )
-            .mt(ui(12.))
-            .text_color(self.sub),
-        )
+        let mut count = 0;
+        for p in mon.ports.iter().filter(|p| p.detected) {
+            count += 1;
+            let host = topology::host_name_for(&topo.hosts, p.host)
+                .or_else(|| model::HOSTS.get(p.host as usize).copied())
+                .unwrap_or("未分配");
+            card = card.child(
+                self.item(46., true)
+                    .justify_between()
+                    .child(self.port_badge(
+                        p.label.clone(),
+                        p.active && !mon.off && !mon.offline && !mon.needs_active_choice,
+                    ))
+                    .child(txt(host.to_owned(), 12.5).max_w(relative(0.47)).truncate()),
+            );
+        }
+        let tip = if count == 0 {
+            "未读取到可用接口。"
+        } else if remote_only {
+            "由对端电脑管理此屏幕。"
+        } else {
+            "在「连接拓扑」中管理接口和合并关系。"
+        };
+        card.child(txt(tip, 11.5).mt(ui(8.)).text_color(self.sub))
+    }
+
+    // Hardware presets and custom ports remain configurable here. They are
+    // never described as detected cables in the topology or the workbench.
+    fn hardware_options(&self, l: &State, s: &Screen) -> Div {
+        let key = s.key;
+        let pending = l.pending.contains_key(&key);
+        let mut body = col()
+            .gap(ui(5.))
+            .mt(ui(8.))
+            .child(bold("硬件输入与映射", 14.))
+            .child(
+                txt(
+                    if l.topo_id_for_screen(key) != 0 {
+                        "包含显示器预设和自定义端口，实际连接请查看「连接拓扑」。"
+                    } else {
+                        "这里包含预设和自定义端口，请确认已接线再切换。"
+                    },
+                    11.5,
+                )
+                .text_color(self.sub)
+                .whitespace_normal(),
+            );
+        for p in &s.ports {
+            let host = model::HOSTS
+                .get(p.host as usize)
+                .copied()
+                .unwrap_or("未分配");
+            let current = s.input == p.code && !s.off;
+            body = body.child(
+                row()
+                    .h(ui(40.))
+                    .flex_none()
+                    .child(self.port_badge(p.label.clone(), current))
+                    .child(div().flex_1())
+                    .when(!current && !pending && !s.off && s.writable, |d| {
+                        d.child(
+                            self.btn(
+                                &format!("hw-input-{key}-{}", p.code),
+                                Device(Op::Input(key, p.code)),
+                                "",
+                                "切换",
+                                false,
+                            )
+                            .h(ui(30.))
+                            .flex_none(),
+                        )
+                    })
+                    .child(
+                        self.btn(
+                            &format!("hw-map-{key}-{}", p.code),
+                            Device(Op::Options(key, Some(p.code))),
+                            "swap",
+                            host,
+                            false,
+                        )
+                        .h(ui(30.))
+                        .flex_none(),
+                    ),
+            );
+        }
+        body
     }
     pub(super) fn option_row(&self, title: &str, body: impl IntoElement) -> Div {
         self.item(50., true)
@@ -215,12 +246,16 @@ impl Kit {
         if let Some(code) = port {
             if let Some(p) = s.ports.iter().find(|p| p.code == code) {
                 body = body
-                    .child(txt(format!("{} · {}", s.name, p.label), 14.).text_color(self.sub))
+                    .child(
+                        txt(format!("{} · {}", s.name, p.label), 14.)
+                            .text_color(self.sub)
+                            .truncate(),
+                    )
                     .child(self.track().h(ui(42.)).children((0..2).map(|h| {
-                        self.segment(
+                        self.choice(
                             "mapping",
                             model::HOSTS[h],
-                            set(if h == 0 { "win" } else { "mac" }, code),
+                            Some(set(if h == 0 { "win" } else { "mac" }, code)),
                             p.host == h as i32,
                         )
                         .child(self.logo(h, 20.))
@@ -239,7 +274,7 @@ impl Kit {
         if !d.status.is_empty() && d.status != s.name {
             header.push_str(&format!(" · {}", d.status));
         }
-        body = body.child(txt(header, 13.).text_color(self.sub));
+        body = body.child(txt(header, 13.).text_color(self.sub).whitespace_normal());
         if d.smart && d.connected && s.physical() && !s.off {
             for (label, op, items, active) in [
                 (
@@ -266,7 +301,7 @@ impl Kit {
                             .w(ui(232.))
                             .h(ui(36.))
                             .children(items.iter().enumerate().map(|(j, name)| {
-                                self.segment(op, name, set(op, j as u32), active == j as i32)
+                                self.choice(op, name, Some(set(op, j as u32)), active == j as i32)
                                     .child(txt(*name, 13.))
                             })),
                     ),
@@ -315,30 +350,43 @@ impl Kit {
                         .w(ui(128.))
                         .h(ui(34.))
                         .child(
-                            self.segment("sync", "sync-off", set("sync", 0), !d.sync)
+                            self.choice("sync", "sync-off", Some(set("sync", 0)), !d.sync)
                                 .child("关"),
                         )
                         .child(
-                            self.segment("sync", "sync-on", set("sync", 1), d.sync)
+                            self.choice("sync", "sync-on", Some(set("sync", 1)), d.sync)
                                 .child("开"),
                         ),
                 ),
             );
         }
+        if s.physical() && !s.builtin && !s.ports.is_empty() {
+            body = body.child(self.hardware_options(l, s));
+        }
         if !d.phase.is_empty() {
-            body = body.child(txt(d.phase.clone(), 13.).text_color(self.sub));
+            body = body.child(
+                txt(d.phase.clone(), 13.)
+                    .text_color(self.sub)
+                    .whitespace_normal(),
+            );
         }
         let mut actions = row().flex_wrap().gap(ui(8.)).mt(ui(6.));
         if s.physical() && !s.off {
             actions = actions
                 .child(self.pill("识别屏幕", set("identify", 0), "monitor"))
-                .when(l.snapshot.layout.is_some(), |d| {
-                    d.child(self.pill(
-                        "校准屏幕",
-                        Device(Op::Setting(0, "layout.start", 0)),
-                        "layout",
-                    ))
-                });
+                .when(
+                    l.snapshot
+                        .layout
+                        .as_ref()
+                        .is_some_and(|layout| layout.can_calibrate()),
+                    |d| {
+                        d.child(self.pill(
+                            "校准屏幕",
+                            Device(Op::Setting(0, "layout.start", 0)),
+                            "layout",
+                        ))
+                    },
+                );
         }
         if d.swap {
             actions = actions.child(self.pill("互换对应", set("swap", 0), "swap"));
@@ -379,13 +427,14 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                 .occlude()
                 .child(
                     col()
-                        .bg(k.bg)
+                        .bg(k.glass(6))
                         .border_1()
                         .border_color(k.line)
                         .rounded(ui(28.))
                         .p(ui(20.))
                         .gap(ui(12.))
-                        .w(ui(446.))
+                        .w(ui(458.))
+                        .max_w(relative(0.94))
                         .max_h(relative(0.94))
                         .shadow(vec![shade(30., 80., 0x10122130)])
                         .child(
@@ -411,6 +460,7 @@ pub(crate) fn options(k: &Kit) -> Option<Div> {
                         .child(
                             col()
                                 .id("display-options")
+                                .min_h_0()
                                 .overflow_y_scroll()
                                 .child(k.options_body(l, s, port)),
                         ),

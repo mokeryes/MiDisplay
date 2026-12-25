@@ -41,6 +41,9 @@ fn pack(dx: i32, dy: i32) -> u32 {
     ((dx.clamp(-32767, 32767) as u16 as u32) << 16) | dy.clamp(-32767, 32767) as u16 as u32
 }
 impl Layout {
+    pub(super) fn can_calibrate(&self) -> bool {
+        self.available && !self.active && !self.tiles.is_empty()
+    }
     pub(super) fn valid(&self) -> bool {
         let mut ids = HashSet::new();
         self.tiles.len() <= 32
@@ -147,13 +150,11 @@ impl Kit {
         .flatten()
     }
     fn arrangement(&self, l: &Layout, drag: Option<Motion>, width: f32) -> Div {
-        let suspect_count = l.topology.as_ref().map_or(0, |t| t.suspect_count);
         let mut head = row()
             .h(ui(34.))
             .gap(ui(8.))
             .child(bold("屏幕排列", 17.))
             .child(self.count(l.tiles.len()))
-            .child(self.layout_tabs(suspect_count))
             .child(div().flex_1());
         if l.active {
             if l.initiator {
@@ -181,7 +182,7 @@ impl Kit {
                 .child(
                     self.btn(
                         "start",
-                        if l.available {
+                        if l.can_calibrate() {
                             op("layout.start")
                         } else {
                             Device(Op::Sync)
@@ -190,7 +191,7 @@ impl Kit {
                         "校准屏幕",
                         true,
                     )
-                    .when(!l.available, |d| d.opacity(0.36)),
+                    .when(!l.can_calibrate(), |d| d.opacity(0.36)),
                 )
         }
         let minx = l.tiles.iter().map(|t| t.x).min().unwrap_or(0);
@@ -307,7 +308,9 @@ impl Kit {
                                 dispatch(Device(Op::Arrange(Drag::Start(id, x, y))))
                             })
                     })
-                    .on_mouse_down(MouseButton::Right, |_, _, _| dispatch(op("layout.start"))),
+                    .when(l.can_calibrate(), |d| {
+                        d.on_mouse_down(MouseButton::Right, |_, _, _| dispatch(op("layout.start")))
+                    }),
             );
         }
         for seam_geom in cross_host_seams(&tiles) {

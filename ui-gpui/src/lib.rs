@@ -1,13 +1,17 @@
-//! G2 preview. Host commands cross a bounded queue and never reenter GPUI.
+//! MiDisplay desktop UI. Host commands cross a bounded queue and never reenter GPUI.
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{sync::OnceLock, time::Instant};
 mod calibration;
 mod center;
+mod gesture;
+#[cfg(feature = "snapshots")]
+pub mod glass_check;
 mod icons;
 mod kit;
 mod layout;
 mod live;
+mod material;
 mod model;
 mod motion;
 mod panel;
@@ -143,10 +147,7 @@ fn snapshot(index: u32, windows: &[Opened], cx: &mut App) {
 fn notice_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels> {
     if is_windows {
         Bounds {
-            origin: point(
-                safe.right() - px(NOTICE_WIDTH + 20.),
-                safe.top() + px(20.),
-            ),
+            origin: point(safe.right() - px(NOTICE_WIDTH + 20.), safe.top() + px(20.)),
             size: size(px(NOTICE_WIDTH), px(NOTICE_HEIGHT)),
         }
     } else {
@@ -274,6 +275,10 @@ fn md_run_inner(callback: Event) {
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-600.ttf")),
             ])
             .expect("embedded Noto Sans SC");
+        // Live hosts must not fall back to demo controls while the first snapshot
+        // is still being produced or if the host rejects an oversized payload.
+        #[cfg(not(feature = "snapshots"))]
+        live::receive(live::Snapshot::default());
         let calibrating = std::rc::Rc::new(std::cell::Cell::new(false));
         let keys = calibrating.clone();
         let active = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -329,6 +334,7 @@ fn md_run_inner(callback: Event) {
                 return;
             }
             if e.keystroke.key == "escape" {
+                gesture::cancel();
                 dispatch(Action::Modal(0));
                 md_request(7, 0);
                 md_request(9, 0);
@@ -408,6 +414,16 @@ fn md_run_inner(callback: Event) {
                         if let Action::Device(op) = a {
                             live::command(op, callback, cx, &mut model);
                         }
+                        if matches!(
+                            a,
+                            Action::Modal(0)
+                                | Action::Page(_)
+                                | Action::LayoutTab(_)
+                                | Action::SettingsTab(_)
+                                | Action::Tab(_)
+                        ) {
+                            gesture::cancel();
+                        }
                         if matches!(a, Action::Modal(0)) {
                             live::command(live::Op::Cancel, callback, cx, &mut model);
                         }
@@ -464,9 +480,10 @@ fn md_run_inner(callback: Event) {
                                 Some((model.current().label(), model.selected as u32))
                             };
                             if let Some((name, key)) = target {
-                                let c = std::ffi::CString::new(name.as_str()).unwrap_or_else(|_| {
-                                    std::ffi::CString::new(name.replace('\0', "")).unwrap()
-                                });
+                                let c =
+                                    std::ffi::CString::new(name.as_str()).unwrap_or_else(|_| {
+                                        std::ffi::CString::new(name.replace('\0', "")).unwrap()
+                                    });
                                 callback(109, c.as_ptr() as usize, key);
                                 if cfg!(windows) {
                                     model.modal = 0;
@@ -521,6 +538,10 @@ fn md_run_inner(callback: Event) {
                         if old.prefs() != model.prefs() {
                             callback(106, 0, model.prefs());
                         }
+                        #[cfg(target_os = "macos")]
+                        if old.page != model.page {
+                            callback(114, 0, model.page as u32);
+                        }
                         if old.tab != model.tab {
                             callback(108, 0, model.tab as u32);
                         }
@@ -566,8 +587,12 @@ fn md_run_inner(callback: Event) {
                     callback(103, 0, 0);
                     continue;
                 }
-                if cmd == RULERS && live::has_layout() {
-                    dispatch(Action::Device(live::Op::Setting(0, "layout.start", 0)));
+                if cmd == RULERS && live::enabled() {
+                    if live::can_calibrate() {
+                        dispatch(Action::Device(live::Op::Setting(0, "layout.start", 0)));
+                    } else {
+                        dispatch(Action::Toast("当前无法开始屏幕校准"));
+                    }
                     continue;
                 }
                 if cmd == RULERS {
@@ -670,6 +695,7 @@ fn md_run_inner(callback: Event) {
                                 index,
                                 model,
                                 motion: Default::default(),
+                                gestures: Default::default(),
                             })
                         })
                         .await;
@@ -800,3 +826,7 @@ mod tests {
         assert!(!md_request(QUIT, 0));
     }
 }
+
+#[cfg(test)]
+#[path = "../../third_party/glass/plan.rs"]
+mod glass_plan_tests;

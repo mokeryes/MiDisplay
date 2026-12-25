@@ -1,15 +1,24 @@
+mod gain;
+mod quick;
 use super::{
     kit::*,
     model::{Action::*, *},
     *,
 };
 use crate::layout::ui;
+const PREVIEW_OUTPUTS: &[&str] = &[
+    "墨客儿的 AirPods Pro",
+    "桌面音响",
+    "Redmi 27U",
+    "本机扬声器",
+    "录音室耳机",
+];
 pub const CORNER_RADIUS: f32 = 31.;
 
-struct PanelTip(&'static str);
+struct PanelTip(SharedString);
 impl Render for PanelTip {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-        txt(self.0, 13.)
+        txt(self.0.clone(), 13.)
             .px(ui(10.))
             .py(ui(6.))
             .rounded(ui(9.))
@@ -78,6 +87,16 @@ pub(crate) struct V27Card {
     pub power: Option<V27Power>,
     pub routes: V27Routes,
     pub brightness: V27Brightness,
+}
+
+/// One physical screen in the tray. Dimensions are the oriented physical
+/// measurements, falling back to pixels only for the miniature's aspect.
+pub(crate) struct QuickPanel {
+    pub card: V27Card,
+    pub size: Option<(f32, f32)>,
+    pub select: Option<Action>,
+    pub number: usize,
+    pub pending: bool,
 }
 
 pub(crate) fn v27_body_hint(
@@ -179,106 +198,7 @@ pub(crate) fn preview_v27_cards(m: &Model) -> Vec<V27Card> {
         .collect()
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct MonitorArtworkMetrics {
-    pub sw: f32,
-    pub sh: f32,
-    pub bezel: f32,
-    pub outer_r: f32,
-    pub inner_r: f32,
-    pub neck_w: f32,
-    pub neck_h: f32,
-    pub base_w: f32,
-    pub base_h: f32,
-    pub base_r: f32,
-}
-
-pub(crate) fn monitor_artwork_metrics(
-    shape: V27Shape,
-    box_w: f32,
-    box_h: f32,
-) -> MonitorArtworkMetrics {
-    let avail_w = (box_w - 2.0).max(16.0);
-    let avail_h = (box_h - 2.0).max(16.0);
-    let (sw, sh, neck_w, neck_h, base_w, base_h, base_r) = match shape {
-        V27Shape::Book => {
-            let base_h = (box_h * 0.045).clamp(3.0, 6.0);
-            let max_lid_w = (box_w / 1.17).min(avail_w).max(12.0);
-            let max_lid_h = (avail_h - base_h).max(10.0);
-            let s = (max_lid_w / 16.0).min(max_lid_h / 10.0);
-            let sw = s * 16.0;
-            let sh = s * 10.0;
-            let base_w = (sw * 1.17).min(box_w);
-            let base_r = (base_h * 1.4).clamp(3.0, 7.0);
-            (sw, sh, 0.0, 0.0, base_w, base_h, base_r)
-        }
-        V27Shape::Wide | V27Shape::Vertical => {
-            let neck_h = (box_h * 0.11).clamp(6.0, 18.0);
-            let base_h = (box_h * 0.032).clamp(2.0, 5.0);
-            let max_sh = (avail_h - neck_h - base_h).max(12.0);
-            let (aw, ah) = if shape == V27Shape::Wide {
-                (16.0, 9.0)
-            } else {
-                (9.0, 16.0)
-            };
-            let s = (avail_w / aw).min(max_sh / ah);
-            let sw = s * aw;
-            let sh = s * ah;
-            let diag_ref = sw.max(sh);
-            let neck_w = (diag_ref * 0.17).clamp(8.5, 28.0).min(sw * 0.55);
-            let base_w = (diag_ref * 0.42).clamp(21.0, 74.0).min(avail_w * 0.92);
-            let base_r = (base_h * 1.2).clamp(2.0, 4.0);
-            (sw, sh, neck_w, neck_h, base_w, base_h, base_r)
-        }
-    };
-    let min_side = sw.min(sh);
-    let bezel = (min_side * 0.055).clamp(2.0, 5.0);
-    let outer_r = (min_side * 0.10).clamp(4.0, 9.0);
-    let inner_r = (outer_r - bezel).max(1.5);
-    MonitorArtworkMetrics {
-        sw,
-        sh,
-        bezel,
-        outer_r,
-        inner_r,
-        neck_w,
-        neck_h,
-        base_w,
-        base_h,
-        base_r,
-    }
-}
-
 impl Kit {
-    fn topology_button(&self) -> Button {
-        let target = live::rebuild_target();
-        let hint = if target.is_some() {
-            "重建显示拓扑"
-        } else {
-            "重建显示拓扑 · 当前不可用"
-        };
-        let button = if let Some(key) = target {
-            act(
-                "rebuild-topology",
-                Device(live::Op::Setting(key, "rebuild", 0)),
-            )
-        } else {
-            row()
-                .id("rebuild-topology")
-                .justify_center()
-                .cursor_default()
-        };
-        button
-            .size(ui(40.))
-            .flex_none()
-            .rounded_full()
-            .bg(self.face)
-            .shadow_sm()
-            .child(self.icon("topology", 20.))
-            .when(target.is_none(), |d| d.opacity(0.45))
-            .tooltip(move |_, cx| cx.new(|_| PanelTip(hint)).into())
-    }
-
     pub fn monitor(&self, s: Screen, w: f32) -> Div {
         let i = if w == 122. {
             6
@@ -352,310 +272,6 @@ impl Kit {
         };
         svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="40" viewBox="0 0 48 40" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><rect x="3" y="3" width="42" height="27" rx="5"/><path d="{base}"/></svg>"#).as_bytes()).w(ui(39.)).h(ui(32.)).text_color(self.ink.opacity(if off {0.38} else {1.}))
     }
-    pub(crate) fn monitor_artwork(
-        &self,
-        shape: V27Shape,
-        asleep: bool,
-        box_w: f32,
-        box_h: f32,
-    ) -> Div {
-        let m = monitor_artwork_metrics(shape, box_w, box_h);
-        let panel = div()
-            .size_full()
-            .rounded(ui(m.inner_r))
-            .overflow_hidden()
-            .when_else(
-                asleep,
-                |d| d.bg(rgb(0x2a2b30)),
-                |d| {
-                    d.bg(rgb(0x16171a)).child(
-                        img(live::topology::panel_film())
-                            .object_fit(ObjectFit::Fill)
-                            .size_full(),
-                    )
-                },
-            );
-        let screen = div()
-            .w(ui(m.sw))
-            .h(ui(m.sh))
-            .rounded(ui(m.outer_r))
-            .p(ui(m.bezel))
-            .bg(rgb(0x202126))
-            .when(self.m.dark, |d| d.border_1().border_color(rgb(0x3b3e46)))
-            .shadow(vec![shade(3., 6., 0x11111122)])
-            .child(panel);
-        let stand = col().items_center().when_else(
-            shape == V27Shape::Book,
-            |d| {
-                d.child(
-                    div()
-                        .w(ui(m.base_w))
-                        .h(ui(m.base_h))
-                        .rounded_b(ui(m.base_r))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(rgb(0x85878e), 0.),
-                            linear_color_stop(rgb(0xd1d2d6), 1.),
-                        )),
-                )
-            },
-            |d| {
-                d.child(
-                    div()
-                        .w(ui(m.neck_w))
-                        .h(ui(m.neck_h))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(rgb(0x85878e), 0.),
-                            linear_color_stop(rgb(0xd1d2d6), 1.),
-                        )),
-                )
-                .child(
-                    div()
-                        .w(ui(m.base_w))
-                        .h(ui(m.base_h))
-                        .rounded(ui(m.base_r))
-                        .bg(rgb(0x94969c)),
-                )
-            },
-        );
-        col()
-            .w(ui(box_w))
-            .h(ui(box_h))
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .child(screen)
-            .child(stand)
-    }
-
-    fn v27_mini_monitor(&self, shape: V27Shape, asleep: bool) -> Div {
-        self.monitor_artwork(shape, asleep, 54., 56.)
-    }
-
-    pub(crate) fn v27_card(&self, card: &V27Card) -> Div {
-        let title_row = row()
-            .gap_0()
-            .items_baseline()
-            .min_w_0()
-            .child(bold(card.name.clone(), 15.).min_w_0().truncate())
-            .children(card.builtin_host.as_ref().map(|host| {
-                txt(host.clone(), 11.)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(self.sub)
-                    .ml(ui(7.))
-                    .max_w(ui(88.))
-                    .truncate()
-                    .flex_none()
-            }));
-        let info = col()
-            .flex_1()
-            .min_w_0()
-            .child(title_row)
-            .child(
-                txt(card.subtitle.clone(), 12.)
-                    .text_color(self.sub)
-                    .mt(ui(3.))
-                    .truncate(),
-            );
-        let power_btn = card.power.map(|p| {
-            let pid = format!("power-{}", card.id);
-            match p {
-                V27Power::Redetect(action) => act(&pid, action)
-                    .flex_none()
-                    .h(ui(34.))
-                    .px(ui(13.))
-                    .rounded(ui(18.))
-                    .bg(self.ink)
-                    .text_color(self.face)
-                    .child(txt("重新检测", 13.).font_weight(FontWeight::MEDIUM)),
-                V27Power::Wake(Some(action)) => act(&pid, action)
-                    .flex_none()
-                    .h(ui(34.))
-                    .px(ui(13.))
-                    .rounded(ui(18.))
-                    .bg(self.ink)
-                    .text_color(self.face)
-                    .child(txt("唤醒", 13.).font_weight(FontWeight::MEDIUM)),
-                V27Power::Wake(None) => row()
-                    .id(SharedString::from(pid))
-                    .flex_none()
-                    .justify_center()
-                    .h(ui(34.))
-                    .px(ui(13.))
-                    .rounded(ui(18.))
-                    .bg(self.ink)
-                    .text_color(self.face)
-                    .opacity(0.45)
-                    .cursor_default()
-                    .child(txt("唤醒", 13.).font_weight(FontWeight::MEDIUM)),
-                V27Power::Off(action) => act(&pid, action)
-                    .flex_none()
-                    .size(ui(34.))
-                    .rounded_full()
-                    .bg(self.pad)
-                    .border_1()
-                    .border_color(rgba(0))
-                    .hover(|s| s.border_color(self.sub))
-                    .when(self.m.soft, |d| d.shadow(self.shadow(false)))
-                    .child(self.icon("power", 17.)),
-                V27Power::Protected(action) => act(&pid, action)
-                    .flex_none()
-                    .size(ui(34.))
-                    .rounded_full()
-                    .bg(self.pad)
-                    .border_1()
-                    .border_color(rgba(0))
-                    .opacity(0.42)
-                    .hover(|s| s.border_color(self.sub))
-                    .child(self.icon("power", 17.))
-                    .tooltip(|_, cx| cx.new(|_| PanelTip("请保留至少一块开启的屏幕")).into()),
-                V27Power::RemoteOnly => row()
-                    .id(SharedString::from(pid))
-                    .flex_none()
-                    .justify_center()
-                    .size(ui(34.))
-                    .rounded_full()
-                    .bg(self.pad)
-                    .opacity(0.38)
-                    .cursor_default()
-                    .child(self.icon("power", 17.))
-                    .tooltip(|_, cx| cx.new(|_| PanelTip("由对端电脑显示中")).into()),
-            }
-        });
-
-        let mut unit = self
-            .card()
-            .rounded(ui(22.))
-            .px(ui(17.))
-            .overflow_hidden()
-            .child(
-                row()
-                    .h(ui(76.))
-                    .gap(ui(11.))
-                    .items_center()
-                    .child(self.v27_mini_monitor(card.shape, card.asleep))
-                    .child(info)
-                    .children(power_btn),
-            );
-
-        if card.asleep {
-            return unit;
-        }
-
-        let has_slider = matches!(card.brightness, V27Brightness::Available { .. });
-        let hint = v27_body_hint(&card.routes, &card.brightness);
-        let has_routes_bar = matches!(card.routes, V27Routes::Switch(_));
-
-        if let V27Routes::Switch(routes) = &card.routes {
-            let routes_bar = row()
-                .rounded(ui(16.))
-                .bg(self.pad)
-                .p(ui(3.))
-                .gap(ui(3.))
-                .when(self.m.soft, |d| d.shadow(self.shadow(true)))
-                .when(!has_slider && hint.is_none(), |d| d.mb(ui(14.)))
-                .children(routes.iter().map(|r| {
-                    let active = r.active;
-                    let btn = if let Some(action) = r.action {
-                        act(&r.id, action)
-                    } else {
-                        row()
-                            .id(SharedString::from(r.id.clone()))
-                            .justify_center()
-                            .cursor_default()
-                    };
-                    btn.flex_1()
-                        .min_w_0()
-                        .h(ui(32.))
-                        .px(ui(6.))
-                        .rounded(ui(15.))
-                        .gap(ui(6.))
-                        .border_1()
-                        .border_color(rgba(0))
-                        .when_else(
-                            active,
-                            |b| b.bg(self.ink).text_color(self.face),
-                            |b| {
-                                b.text_color(self.ink).when(r.action.is_some(), |b| {
-                                    b.hover(|s| s.border_color(self.sub))
-                                })
-                            },
-                        )
-                        .when(!r.host.is_empty(), |b| {
-                            b.child(
-                                txt(r.host.clone(), 13.)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate(),
-                            )
-                        })
-                        .when(!r.label.is_empty(), |b| {
-                            b.child(
-                                txt(r.label.clone(), if r.host.is_empty() { 13. } else { 11. })
-                                    .font_weight(if r.host.is_empty() {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if r.host.is_empty() {
-                                        if active { self.face } else { self.ink }
-                                    } else if active {
-                                        self.face.opacity(0.82)
-                                    } else {
-                                        self.sub
-                                    })
-                                    .truncate(),
-                            )
-                        })
-                }));
-            unit = unit.child(routes_bar);
-        }
-
-        if let Some(hint_text) = hint {
-            unit = unit.child(
-                txt(hint_text, 12.)
-                    .text_color(self.sub)
-                    .when(has_routes_bar, |d| d.mt(ui(10.)))
-                    .mb(ui(if has_slider { 4. } else { 14. })),
-            );
-        }
-
-        if let V27Brightness::Available {
-            slider_id,
-            value,
-            target,
-        } = &card.brightness
-        {
-            let slider = match *target {
-                V27LightTarget::Live(key) => {
-                    self.slider(slider_id.clone(), *value, move |v| {
-                        Device(live::Op::Light(key, v))
-                    })
-                }
-                V27LightTarget::Preview(idx) => {
-                    self.slider(slider_id.clone(), *value, move |v| QuickLight(idx, v))
-                }
-            };
-            unit = unit.child(
-                row()
-                    .h(ui(48.))
-                    .pb(ui(3.))
-                    .gap(ui(11.))
-                    .items_center()
-                    .child(self.icon("sun", 19.))
-                    .child(slider)
-                    .child(
-                        txt(format!("{value}%"), 13.)
-                            .font_weight(FontWeight::MEDIUM)
-                            .w(ui(38.))
-                            .text_right(),
-                    ),
-            );
-        }
-
-        unit
-    }
-
     pub(crate) fn v27_soft_off_modal(
         &self,
         name: &str,
@@ -672,7 +288,7 @@ impl Kit {
             .on_mouse_down(MouseButton::Left, move |_, _, _| dispatch(cancel_action))
             .child(
                 col()
-                    .bg(self.face)
+                    .bg(self.glass(6))
                     .border_1()
                     .border_color(self.line)
                     .rounded(ui(24.))
@@ -719,18 +335,6 @@ impl Kit {
         Some(self.v27_soft_off_modal(card.name, QuickConfirmOff, QuickCancelOff))
     }
 
-    fn screen(&self) -> Div {
-        if let Some(view) = live::with(|s| self.live_panel(s)) {
-            return view;
-        }
-        let cards = preview_v27_cards(&self.m);
-        col()
-            .gap(ui(9.))
-            .children(cards.iter().map(|c| self.v27_card(c)))
-            .when(!self.m.toast.is_empty(), |d| {
-                d.child(txt(self.m.toast, 12.).text_center().text_color(self.sub))
-            })
-    }
     pub fn devices(&self) -> Div {
         self.track()
             .rounded(ui(16.))
@@ -847,6 +451,12 @@ impl Kit {
         if let Some(view) = live::peers(|c| self.peer_panel(c)) {
             return view;
         }
+        if live::enabled() {
+            return self
+                .card()
+                .p(ui(16.))
+                .child(txt("尚未收到协同设备信息", 13.).text_color(self.sub));
+        }
         col()
             .gap(ui(10.))
             .child(
@@ -864,7 +474,7 @@ impl Kit {
             .child(self.history(false, true))
             .child(self.history(true, true))
     }
-    fn audio_gain(&self, i: usize, name: &str, hint: &str, ic: &str, wide: bool) -> Button {
+    fn audio_gain(&self, i: usize, name: &str, hint: &str, ic: &str, wide: bool) -> AnyElement {
         let m = self.m;
         if i < 2
             && live::with(|s| {
@@ -882,8 +492,17 @@ impl Kit {
                 .justify_center()
                 .gap(ui(6.))
                 .child(self.logo(i, 22.))
-                .child(txt("离线", 11.).text_color(self.sub));
+                .child(txt("离线", 11.).text_color(self.sub))
+                .into_any_element();
         }
+        let pad = |button| {
+            gain::GainPad {
+                button,
+                index: i,
+                mic: m.mic,
+            }
+            .into_any_element()
+        };
         let value = m.raw(i);
         let muted = i >= 2 && m.cut(i);
         let bg = div()
@@ -892,13 +511,9 @@ impl Kit {
             .top_0()
             .h_full()
             .w(relative(value as f32 / 100.))
-            .bg(
-                if m.dial && i < 2 && m.routes[m.mic][m.endpoint] & (1 << i) != 0 && !muted {
-                    self.bg.opacity(0.10)
-                } else {
-                    self.ink.opacity(if muted { 0.02 } else { 0.08 })
-                },
-            );
+            .rounded(ui(12.))
+            .bg(self.jade.opacity(if muted { 0.03 } else { 0.18 }));
+        let device_name = name.to_owned();
         let mut button = row()
             .id(("volume", i))
             .focusable()
@@ -907,29 +522,27 @@ impl Kit {
             .rounded(ui(12.))
             .relative()
             .overflow_hidden()
-            .bg(self.pad)
-            .focus_visible(|d| d.border_1().border_color(self.sub))
+            .bg(self.glass(1))
+            .focus_visible(|d| d.border_1().border_color(self.accent))
+            .hover(|d| d.opacity(0.91))
+            .active(|d| d.opacity(0.81))
             .child(bg)
-            .on_mouse_down(MouseButton::Left, move |e, window, _| {
-                dispatch(BeginGain(
-                    i,
-                    (f32::from(e.position.x) / layout::scale(window)) as i32,
-                ))
+            .tooltip(move |_, cx| {
+                cx.new(|_| {
+                    let instruction = match (i, m.mic, m.dial) {
+                        (0..=1, _, true) => "点按切换路由，左右拖动调节音量",
+                        (0..=1, _, false) => "左右拖动调节主机音量",
+                        (_, 0, _) => "点按选中输出设备，左右拖动调节音量",
+                        _ => "点按切换静音，左右拖动调节增益",
+                    };
+                    PanelTip(if i >= 2 {
+                        format!("{device_name} · {instruction}").into()
+                    } else {
+                        instruction.into()
+                    })
+                })
+                .into()
             })
-            .on_mouse_move(move |e, window, _| {
-                if e.pressed_button == Some(MouseButton::Left) && m.gain_drag.is_some() {
-                    dispatch(DragGain(
-                        (f32::from(e.position.x) / layout::scale(window)) as i32,
-                    ))
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |e, window, _| {
-                dispatch(ReleaseGain(
-                    i,
-                    (f32::from(e.position.x) / layout::scale(window)) as i32,
-                ))
-            })
-            .on_mouse_up_out(MouseButton::Left, |_, _, _| dispatch(EndGain))
             .on_scroll(move |e, _, cx| {
                 dispatch(AdjustGain(
                     i,
@@ -963,19 +576,19 @@ impl Kit {
                 && m.raw(m.endpoint + 2) > 0
                 && (m.mic == 1 || value > 0);
             let t = self.selection(&format!("dial-host-{i}"), on);
-            let fg = motion::mix(self.ink, self.bg, t);
-            return button
+            let fg = motion::mix(self.ink, self.accent, t);
+            return pad(button
                 .flex_1()
                 .h_full()
                 .px(ui(10.))
                 .gap(ui(8.))
                 .text_color(fg)
-                .bg(motion::mix(self.pad, self.ink, t))
+                .bg(self.glass(if on { 9 } else { 1 }))
                 .when(on, |d| d.child(self.signal(fg)))
                 .when(!on, |d| d.child(self.icon("silent", 18.)))
                 .child(self.logo(i, 24.).text_color(fg))
                 .child(div().flex_1())
-                .child(bold(format!("{value}%"), 15.));
+                .child(bold(format!("{value}%"), 15.)));
         }
         if i < 2 {
             button = button
@@ -988,17 +601,7 @@ impl Kit {
                 .child(bold(label, 15.))
         } else {
             let title = bold(name.to_owned(), 12.);
-            let caption = if name.chars().count() > 13 && !wide && !m.on(12) {
-                title
-                    .with_animation(
-                        "ticker",
-                        Animation::new(std::time::Duration::from_secs(6)).repeat(),
-                        |d, t| d.ml(ui(-48. * (1. - (2. * t - 1.).abs()))),
-                    )
-                    .into_any_element()
-            } else {
-                title.truncate().into_any_element()
-            };
+            let caption = title.truncate();
             button = button
                 .h_full()
                 .w(ui(if wide { 185. } else { 144. }))
@@ -1028,13 +631,19 @@ impl Kit {
                         ),
                 )
         }
-        button
+        pad(button)
     }
     pub fn audio_sized(&self, wide: bool) -> Div {
         let m = self.m;
         let mic = m.mic;
         let ep = m.endpoint;
         let mix = live::audio::mixer();
+        if live::enabled() && mix.is_none() {
+            return self
+                .card()
+                .p(ui(16.))
+                .child(txt("尚未收到音频设备信息", 13.).text_color(self.sub));
+        }
         let real: Vec<&str> = mix
             .as_ref()
             .map(|a| a.list(mic).iter().map(|t| t.name.as_str()).collect())
@@ -1047,13 +656,7 @@ impl Kit {
         let names: &[&str] = if mix.is_some() {
             &real
         } else if mic == 0 {
-            &[
-                "墨客儿的 AirPods Pro",
-                "桌面音响",
-                "Redmi 27U",
-                "本机扬声器",
-                "录音室耳机",
-            ]
+            PREVIEW_OUTPUTS
         } else {
             &["MacBook 麦克风", "墨客儿的 AirPods Pro", "USB 麦克风"]
         };
@@ -1088,7 +691,6 @@ impl Kit {
                     "",
                     false,
                 )
-                .bg(self.face)
                 .size(ui(40.))
                 .p_0(),
             );
@@ -1126,19 +728,22 @@ impl Kit {
             }
             let id = format!("route{i}-{h}");
             let t = self.selection(&id, on);
-            act(&id, Route(i, h))
+            let fg = motion::mix(self.sub, self.accent, t);
+            act_plain(&id, Route(i, h))
                 .flex_1()
                 .rounded(ui(13.))
                 .h_full()
-                .bg(motion::mix(self.pad, self.ink, t))
-                .text_color(if on { self.bg } else { self.sub })
+                .bg(self.glass(if on { 9 } else { 0 }))
+                .hover(|d| d.bg(self.glass(if on { 9 } else { 0 })).opacity(0.87))
+                .active(|d| d.bg(self.glass(3)))
+                .text_color(fg)
                 .shadow(self.shadow(on))
                 .relative()
                 .when(on, |d| {
                     d.when_else(
                         audible,
-                        |d| d.child(self.signal(self.bg)),
-                        |d| d.child(self.icon("silent", 18.).text_color(self.bg)),
+                        |d| d.child(self.signal(fg)),
+                        |d| d.child(self.icon("silent", 18.).text_color(fg)),
                     )
                     .when(audible, |d| {
                         d.child(
@@ -1148,7 +753,7 @@ impl Kit {
                                 .top(ui(9.))
                                 .size(ui(5.))
                                 .rounded_full()
-                                .bg(rgb(0x16a57b)),
+                                .bg(self.jade),
                         )
                     })
                 })
@@ -1156,11 +761,13 @@ impl Kit {
                     d.child(self.icon("plus", 16.).text_color(self.sub))
                 })
         };
-        let mut body = self
-            .card()
-            .p(ui(12.))
-            .gap(ui(6.))
-            .h(ui(if wide { 397. } else { 330. }));
+        let height = if m.dial {
+            if wide { 397. } else { 330. }
+        } else {
+            let row_height = if wide { 65. } else { 52. };
+            68. + row_height * names.len().min(5) as f32 + if names.len() > 5 { 28. } else { 0. }
+        };
+        let mut body = self.card().p(ui(12.)).gap(ui(6.)).h(ui(height));
         if !m.dial {
             body = body.child(
                 row()
@@ -1220,6 +827,7 @@ impl Kit {
                     d.child(act("prev", First(start.saturating_sub(1))).child("‹"))
                 })
                 .children((start..(start + 4).min(names.len())).map(|i| {
+                    let title = SharedString::from(names[i].to_owned());
                     let item_hint = hint_at(i);
                     let show_hint = !item_hint.is_empty();
                     self.segment("endpoints", &format!("endpoint-{i}"), Endpoint(i), ep == i)
@@ -1227,6 +835,7 @@ impl Kit {
                         .flex_col()
                         .gap_0()
                         .rounded(ui(12.))
+                        .tooltip(move |_, cx| cx.new(|_| PanelTip(title.clone())).into())
                         .child(self.icon(symbol(i), 16.))
                         .relative()
                         .when(m.routes[mic][i] != 0 && !m.cut(i + 2), |d| {
@@ -1237,35 +846,23 @@ impl Kit {
                                     .top(ui(6.))
                                     .size(ui(5.))
                                     .rounded_full()
-                                    .bg(rgb(0x16a57b)),
+                                    .bg(self.jade),
                             )
                         })
-                        .child(div().w(ui(62.)).overflow_hidden().child({
-                            let title = txt(names[i].to_owned(), 11.)
-                                .when(show_hint, |d| d.line_height(ui(13.)));
-                            let extra = names[i]
-                                .chars()
-                                .map(|c| if c.is_ascii() { 6.4 } else { 11. })
-                                .sum::<f32>()
-                                - 60.;
-                            if extra > 0. && !m.on(12) {
-                                title
-                                    .with_animation(
-                                        "endpoint-ticker",
-                                        Animation::new(std::time::Duration::from_secs(6)).repeat(),
-                                        move |d, t| d.ml(ui(-extra * (1. - (2. * t - 1.).abs()))),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                title.text_center().truncate().into_any_element()
-                            }
-                        }))
+                        .child(
+                            txt(names[i].to_owned(), 11.)
+                                .when(show_hint, |d| d.line_height(ui(13.)))
+                                .px(ui(6.))
+                                .max_w_full()
+                                .truncate(),
+                        )
                         .when(show_hint, |d| {
                             d.child(
                                 txt(item_hint.to_owned(), 11.)
                                     .line_height(ui(13.))
                                     .text_color(self.sub)
-                                    .max_w(ui(62.))
+                                    .max_w_full()
+                                    .px(ui(5.))
                                     .truncate(),
                             )
                         })
@@ -1283,7 +880,6 @@ impl Kit {
                             self.btn("minus", Gain(v.saturating_sub(1)), "minus", "", false)
                                 .size(ui(34.))
                                 .px_0()
-                                .bg(self.face)
                                 .border_1()
                                 .border_color(self.line),
                         )
@@ -1292,7 +888,6 @@ impl Kit {
                             self.btn("plus", Gain(v + 1), "plus", "", false)
                                 .size(ui(34.))
                                 .px_0()
-                                .bg(self.face)
                                 .border_1()
                                 .border_color(self.line),
                         ),
@@ -1416,7 +1011,7 @@ impl Kit {
                 let item_hint = hint_at(i);
                 let mut r = row()
                     .gap(ui(5.))
-                    .child(div().size(ui(6.)).rounded_full().bg(rgb(0x17a479)))
+                    .child(div().size(ui(6.)).rounded_full().bg(self.jade))
                     .child(
                         row()
                             .flex_1()
@@ -1456,7 +1051,7 @@ impl Kit {
                             .text_color(if offline || muted {
                                 self.sub
                             } else {
-                                rgb(0x129d70)
+                                self.accent
                             }),
                         )
                     }
@@ -1474,97 +1069,10 @@ impl Kit {
                 .map(str::to_owned)
                 .unwrap_or_else(|| m.sync_hint());
             if !sync_hint.is_empty() {
-                live = live.child(
-                    txt(sync_hint, 11.)
-                        .whitespace_normal()
-                        .text_color(self.sub),
-                );
+                live = live.child(txt(sync_hint, 11.).whitespace_normal().text_color(self.sub));
             }
         }
         col().gap(ui(10.)).child(top).child(body).child(live)
-    }
-    pub fn panel(&self) -> Div {
-        let m = self.m;
-        let tabs = row()
-            .h(ui(48.))
-            .flex_none()
-            .p(ui(4.))
-            .gap_0()
-            .rounded_full()
-            .bg(self.face)
-            .shadow_sm()
-            .children(
-                TABS.iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != 2 || m.enabled(1))
-                    .map(|(i, (sym, name))| {
-                        self.btn(name, Tab(i), sym, name, m.tab == i)
-                            .flex_1()
-                            .h_full()
-                    }),
-            );
-        let page = match m.tab {
-            1 => self.sync_page(),
-            2 => self.audio_sized(false),
-            _ => self.screen(),
-        };
-        col()
-            .size_full()
-            .rounded(ui(CORNER_RADIUS))
-            .overflow_hidden()
-            .bg(self.bg)
-            .text_color(self.ink)
-            .p(ui(15.))
-            .gap(ui(10.))
-            .relative()
-            .when(!m.dark && !m.soft, |d| {
-                d.child(
-                    art(7)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .rounded(ui(CORNER_RADIUS)),
-                )
-            })
-            .child(tabs)
-            .child(
-                col()
-                    .id(("panel-scroll", m.tab))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(page.flex_none()),
-            )
-            .child(
-                row()
-                    .h(ui(40.))
-                    .flex_none()
-                    .justify_between()
-                    .child(
-                        row()
-                            .gap(ui(8.))
-                            .child(
-                                self.btn("settings", Action::Window(CENTER), "settings", "", false)
-                                    .bg(self.face)
-                                    .size(ui(40.))
-                                    .p_0()
-                                    .shadow_sm(),
-                            )
-                            .when(m.enabled(3), |d| d.child(self.topology_button())),
-                    )
-                    .child(
-                        self.btn(
-                            "exit",
-                            Action::Window(QUIT),
-                            "exit",
-                            "退出 MiDisplay",
-                            false,
-                        )
-                        .h_full()
-                        .bg(self.face)
-                        .shadow_sm(),
-                    ),
-            )
     }
     pub fn go(&self, i: usize, label: &str) -> Button {
         act(label, Page(i))
@@ -1600,8 +1108,22 @@ mod tests {
         match &cards[0].routes {
             V27Routes::Switch(routes) => {
                 assert_eq!(routes.len(), 2);
-                assert_eq!((routes[0].host.as_str(), routes[0].label.as_str(), routes[0].active), ("Mac", "USB-C", true));
-                assert_eq!((routes[1].host.as_str(), routes[1].label.as_str(), routes[1].active), ("Windows", "DP 1", false));
+                assert_eq!(
+                    (
+                        routes[0].host.as_str(),
+                        routes[0].label.as_str(),
+                        routes[0].active
+                    ),
+                    ("Mac", "USB-C", true)
+                );
+                assert_eq!(
+                    (
+                        routes[1].host.as_str(),
+                        routes[1].label.as_str(),
+                        routes[1].active
+                    ),
+                    ("Windows", "DP 1", false)
+                );
                 assert_eq!(routes[1].action, Some(QuickRoute(0, 1)));
             }
             other => panic!("expected switch routes, got {other:?}"),
@@ -1622,8 +1144,22 @@ mod tests {
         match &cards[1].routes {
             V27Routes::Switch(routes) => {
                 assert_eq!(routes.len(), 2);
-                assert_eq!((routes[0].host.as_str(), routes[0].label.as_str(), routes[0].active), ("Mac", "HDMI 1", false));
-                assert_eq!((routes[1].host.as_str(), routes[1].label.as_str(), routes[1].active), ("Windows", "DP 1", true));
+                assert_eq!(
+                    (
+                        routes[0].host.as_str(),
+                        routes[0].label.as_str(),
+                        routes[0].active
+                    ),
+                    ("Mac", "HDMI 1", false)
+                );
+                assert_eq!(
+                    (
+                        routes[1].host.as_str(),
+                        routes[1].label.as_str(),
+                        routes[1].active
+                    ),
+                    ("Windows", "DP 1", true)
+                );
             }
             other => panic!("expected switch routes, got {other:?}"),
         }
@@ -1707,33 +1243,5 @@ mod tests {
             v27_body_hint(&V27Routes::Hidden, &V27Brightness::Hidden),
             None
         );
-    }
-
-    #[test]
-    fn monitor_artwork_metrics_scale_proportionally_across_all_shapes_and_sizes() {
-        for (box_w, box_h) in [(54.0, 56.0), (196.0, 157.0), (96.0, 68.0)] {
-            let wide = super::monitor_artwork_metrics(V27Shape::Wide, box_w, box_h);
-            assert!(wide.sw > wide.sh, "wide must be landscape at {box_w}x{box_h}");
-            assert!((wide.sw / wide.sh - 16.0 / 9.0).abs() < 0.02);
-            assert!(wide.neck_w >= 8.5 && wide.neck_h >= 6.0);
-            assert!(wide.base_w >= 21.0 && wide.base_h >= 2.0);
-            assert!(wide.sw <= box_w && wide.sh + wide.neck_h + wide.base_h <= box_h + 0.05);
-            assert!(wide.bezel >= 2.0 && wide.inner_r >= 1.5);
-
-            let vert = super::monitor_artwork_metrics(V27Shape::Vertical, box_w, box_h);
-            assert!(vert.sh > vert.sw, "vertical must be portrait at {box_w}x{box_h}");
-            assert!((vert.sw / vert.sh - 9.0 / 16.0).abs() < 0.02);
-            assert!(vert.neck_w >= 8.5 && vert.neck_h >= 6.0);
-            assert!(vert.base_w >= 21.0 && vert.base_h >= 2.0);
-            assert!(vert.sw <= box_w && vert.sh + vert.neck_h + vert.base_h <= box_h + 0.05);
-
-            let book = super::monitor_artwork_metrics(V27Shape::Book, box_w, box_h);
-            assert!(book.sw > book.sh, "book must be 16:10 at {box_w}x{box_h}");
-            assert!((book.sw / book.sh - 16.0 / 10.0).abs() < 0.02);
-            assert_eq!(book.neck_w, 0.0);
-            assert_eq!(book.neck_h, 0.0);
-            assert!(book.base_w > book.sw && book.base_w <= box_w + 0.05);
-            assert!(book.base_h >= 3.0 && book.sh + book.base_h <= box_h + 0.05);
-        }
     }
 }

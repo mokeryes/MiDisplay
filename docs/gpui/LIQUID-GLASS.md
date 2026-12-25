@@ -1,0 +1,72 @@
+# MiDisplay 的玻璃界面与物理工作台
+
+控制中心和快捷面板共用一套 Rust / GPUI 视图与输入逻辑。macOS 由 AppKit 管理系统窗口、状态栏和设备会话，Windows 由 C++ 宿主管理托盘、窗口与设备服务。两端使用原有业务命令、权限、持久化和升级路径。正常启动时先建立空会话，等待宿主上报，截图样例仅在 `snapshots` 测试入口启用。
+
+## 操作路径
+
+- **菜单栏与托盘**　打开面板即能看到各屏当前输入、分辨率和可用操作。点选输入或将选中块拖至另一个输入，松手后提交。拖出目标组可取消。拖动亮度和音量时连续调整。更多操作包括音频输出、混音器、麦克风与键鼠共享。屏幕较多时中段可滚动。
+- **工作台**　示意图和表格使用同一组稳定的屏幕标识。画面按物理位置排序，编号与快捷面板对应。选中屏幕可核对表格和当前主机。点击屏幕名称进入管理。未读到亮度时显示状态，受保护的最后一块屏幕保留关屏保护。
+- **显示器**　管理、连接拓扑和空间排列共用一个一级入口。拓扑以屏幕为单位列出接口和电脑，保留疑似同屏的确认、撤销合并和拆分。拆分后由宿主重算匹配关系，仍符合条件时再次询问。校准入口依赖宿主返回的校准能力。
+- **音频路由、设备与协同、跨设备传输**　从音频路由进入完整混音设置。设备连接和键鼠共享同组，剪贴板和文件传输同组。配对审批跳转到设备与连接。应用没有新增场景或模式切换。
+- **设置**　通用设置、快捷键、外观与主题、通知与浮层、权限与诊断、关于。分组仅改变呈现方式，保留全部 12 个原生页面编号和宿主跳转。
+
+## 屏幕数据
+
+1. [macOS](../../macos/Sources/GPUI/Arrangement.swift) 与 [Windows](../../ui-gpui/windows/bridge_arrangement.hpp) 将已匹配的坐标传给 GPUI。`desktopUm` 是四个带符号整数，依次表示 x、y、宽、高，单位为微米。按统一缩放系数适配窗口，支持负坐标、屏幕旋转及重叠。
+2. [工作台](../../ui-gpui/src/live/desk.rs) 优先使用有效的已校准矩形。无坐标时，按物理尺寸单独放置并标明示意。只有像素数据时仅展示宽高比，不计算虚构的英寸。无尺寸也无分辨率时保留列表项。
+3. 拓扑只列 `detected` 接口。快捷切换还需有主机归属，并受 `canActivate`、当前信号源、硬件能力和待处理请求约束。单独的历史确认记录不会变成新接口。没有拓扑时采用宿主的显示器信息。手动配置位于硬件选项中。
+4. 设备状态从宿主快照更新。切换请求携带会话、代次、目标标识和请求号。面板和控制中心复用同一条命令通道。缺少状态时可重新检测。
+
+## 设计与实现
+
+- 将常用操作保留在顶层。控制中心可以收起侧栏，窗口缩小时优先保留控件点击范围。macOS 保留可拖动标题区域及系统红绿灯。参阅 [Apple 布局指南](https://developer.apple.com/design/human-interface-guidelines/layout) 与 [菜单栏指南](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar)。
+- 延续 Swift / [UiUi](https://github.com/ktiays/UiUi) 样机的高光、折射和按压反馈。绿色标记选中项和主要动作，同时用勾选、文字和位置表达状态。侧栏、工具层、弹出菜单、分段选择、滑块、开关和 HUD 使用有区别的材质，长文本和数据行保留稳定底色。参阅 [Apple 材质指南](https://developer.apple.com/design/human-interface-guidelines/materials) 与 [Microsoft Acrylic](https://learn.microsoft.com/en-us/windows/apps/design/style/acrylic)。
+- [指针交互](../../ui-gpui/src/gesture.rs) 区分连续调节与松手提交，跟踪裁剪区域及设备变化。参阅 [Google 滑块交互](https://developer.android.com/develop/ui/compose/components/slider)。
+- [材质实现](../../third_party/glass/README.md) 使用原生 Metal 和 Direct3D 11 后端，共用光学计算。仅采样当前应用窗口内已经绘制的像素。窗口外内容由系统合成，不采集桌面。高对比度或关闭透明效果时采用实色，减少动态效果时收敛动效。无需 WebView 或 UiUi 运行时。
+
+## 构建和复验
+
+在仓库根目录执行。保留项目约定的证书优先级、版本号及覆盖安装方式。
+
+### macOS
+
+准备 Swift 命令行工具、Rust 1.100.1、两种 Darwin 目标及项目的 APK 和 adb 资源。生产构建不启用 `snapshots`。先从菜单栏退出已运行的 MiDisplay，再打开新包。应用有单实例保护。
+
+```sh
+./test.sh
+./build.sh
+codesign --verify --deep --strict build/MiDisplay.app
+codesign -dr - build/MiDisplay.app
+lipo -archs build/MiDisplay.app/Contents/MacOS/MiDisplay
+open build/MiDisplay.app --args --center
+```
+
+核对稳定签名的指定要求中没有 `cdhash`，主程序和内置 adb 都包含 arm64、x86_64。打包使用 `./scripts/package-pkg.sh`。独立验证界面可运行下列命令，测试数据不会传给真实设备。
+
+```sh
+cargo +1.100.1 test --manifest-path ui-gpui/Cargo.toml --locked --release \
+  --target aarch64-apple-darwin --lib --features snapshots
+MTL_DEBUG_LAYER=1 MIDISPLAY_G2_SNAPSHOTS="$PWD/build/glass-check" \
+  cargo +1.100.1 run --manifest-path ui-gpui/Cargo.toml --locked --release \
+  --target aarch64-apple-darwin --features snapshots --example glass_check
+./scripts/test-windows-portable-macos.sh
+python3 -B scripts/check-glass-hlsl.py
+```
+
+最后一条需要 glslc。它检查 HLSL 到 SPIR-V 的编译。Windows 交付仍需检查 FXC 产物和 Direct3D 11 运行情况。
+
+### Windows x64
+
+使用 PowerShell 7、VS 2022 C++ x64 工具及 VC143 CRT、含 FXC 的 Windows SDK、Rust stable 和 1.100.1 的 MSVC x64 工具链，以及 Inno Setup 6.3 或更高版本。保留仓库相对路径，清除自定义 `CARGO_TARGET_DIR` 和旧 `GPUI_SHADERS_DIR`。将匹配版本的签名 APK 放到 `windows\Assets\MiDisplayBLE.apk`。首次还需下载构建依赖和 adb。
+
+```powershell
+.\windows\build.ps1 && .\windows\package.ps1
+```
+
+完整构建包含 Rust 核心、GPUI、托盘宿主和输入服务。产物位于 `windows\dist`。单独检查 UI 与桥接可执行 `.\ui-gpui\windows\build.ps1 -RunTests`。正式版应在 Windows 上编译 18 个着色器入口并检查实际画面、缩放、窗口、安装及升级。
+
+### 硬件验收
+
+- 两端各核对竖屏、超宽屏、同型号多屏、离线、热插拔及缺失尺寸。更改映射后检查快捷面板、工作台和拓扑对应一致。
+- 在可恢复的测试台上依次检查切源、调光、软关闭与唤醒、合并与拆分、键鼠跨屏和对端音频。保留至少一个可用的本地输入和恢复路径。
+- 验证 100% 与高 DPI 下的命中范围、键盘焦点、面板点击外部关闭、窗口最小化与恢复、连续开关、减少透明度、增强对比度和减少动态效果。

@@ -1,0 +1,395 @@
+use super::*;
+
+// Keep the stable page numbers used by both native hosts and their shortcuts.
+const GROUPS: [(&str, &str, &[usize]); 6] = [
+    ("grid", "工作台", &[0]),
+    ("monitor", "显示器", &[1, 2]),
+    ("wave", "音频路由", &[7]),
+    ("topology", "设备与协同", &[3, 4]),
+    ("transfer", "跨设备传输", &[5, 6]),
+    ("settings", "设置", &[10, 8, 9, 11]),
+];
+
+fn section(page: usize) -> usize {
+    GROUPS.iter().position(|g| g.2.contains(&page)).unwrap_or(0)
+}
+
+fn draggable(d: Div) -> Div {
+    d.when(cfg!(windows), |d| {
+        d.window_control_area(WindowControlArea::Drag)
+    })
+    .when(!cfg!(windows), |d| {
+        d.on_mouse_down(MouseButton::Left, |e, w, _| {
+            if e.click_count == 2 {
+                w.zoom_window()
+            } else {
+                w.start_window_move()
+            }
+        })
+    })
+}
+
+struct CaptionHint(&'static str);
+impl Render for CaptionHint {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        txt(self.0, 12.)
+            .px(ui(10.))
+            .py(ui(6.))
+            .rounded(ui(9.))
+            .bg(rgb(0x20292a))
+            .text_color(rgb(0xffffff))
+    }
+}
+impl Kit {
+    fn nav_item(&self, index: usize) -> Button {
+        let (symbol, title, pages) = GROUPS[index];
+        let t = self.selection(title, pages.contains(&self.m.page));
+        let fg = motion::mix(self.ink, self.accent, t);
+        let b = act(&format!("nav-{index}"), Page(pages[0]))
+            .justify_start()
+            .gap(ui(10.))
+            .pl(ui(12.))
+            .rounded_full()
+            .flex_none()
+            .h(ui(36.));
+        self.thumb(
+            b,
+            "sidebar",
+            t,
+            self.glass(2),
+            vec![shade(1., 4., 0x09271d1c)],
+        )
+        .text_color(fg)
+        .child(icon(symbol, 17.).text_color(fg))
+        .child(txt(title, 13.).font_weight(FontWeight::MEDIUM))
+    }
+    fn fold_button(&self) -> Button {
+        let name = if self.m.sidebar_hidden {
+            "显示侧栏"
+        } else {
+            "隐藏侧栏"
+        };
+        self.btn("fold-sidebar", Sidebar, "sidebar", "", false)
+            .tooltip(move |_, cx| cx.new(|_| CaptionHint(name)).into())
+            .size(ui(32.))
+            .rounded(ui(12.))
+            .p_0()
+    }
+    fn sidebar(&self, width: f32) -> Div {
+        let label = |name: &'static str| {
+            bold(name, 11.)
+                .text_color(self.sub)
+                .h(ui(27.))
+                .pl(ui(12.))
+                .mt(ui(22.))
+                .flex_none()
+        };
+        let computer = |name: &str, local: bool, desktop: bool| {
+            row()
+                .h(ui(33.))
+                .flex_none()
+                .px(ui(12.))
+                .gap(ui(7.))
+                .child(icon(if desktop { "monitor" } else { "laptop" }, 16.).text_color(self.sub))
+                .child(txt(name.to_owned(), 13.).flex_1().min_w_0().truncate())
+                .child(txt(if local { "本机" } else { "已连接" }, 10.).text_color(self.sub))
+                .child(div().size(ui(6.)).flex_none().rounded_full().bg(self.jade))
+        };
+        let connected = live::peers(|peers| {
+            peers
+                .connected_devices()
+                .map(|(name, host)| computer(name, false, host == 0))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        let mut items = col()
+            .id("nav")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(ui(2.))
+            .p(ui(6.))
+            .child(self.nav_item(0))
+            .child(self.nav_item(1))
+            .child(self.nav_item(2))
+            .child(label("跨设备"))
+            .child(self.nav_item(3))
+            .child(self.nav_item(4))
+            .child(label("电脑"))
+            .child(computer(
+                if cfg!(windows) { "Windows" } else { "Mac" },
+                true,
+                cfg!(windows),
+            ))
+            .children(connected);
+        if !live::enabled() {
+            items = items.child(txt("预览", 11.).text_color(self.sub).pl(ui(12.)));
+        }
+        col()
+            .flex_none()
+            .w(ui(width))
+            .my(ui(6.))
+            .ml(ui(6.))
+            .rounded(ui(21.))
+            .bg(self.glass(4))
+            .border_1()
+            .border_color(self.ink.opacity(0.08))
+            .shadow(vec![shade(3., 18., 0x1435321a)])
+            .px(ui(4.))
+            .pb(ui(10.))
+            .child(
+                row()
+                    .h(ui(38.))
+                    .pr(ui(7.))
+                    .flex_none()
+                    .child(draggable(div().size_full().flex_1()))
+                    .child(self.fold_button()),
+            )
+            .child(draggable(
+                row()
+                    .h(ui(62.))
+                    .flex_none()
+                    .pl(ui(16.))
+                    .gap(ui(10.))
+                    .child(art(5).size(ui(30.)))
+                    .child(bold("MiDisplay", 16.).font_weight(FontWeight::BOLD)),
+            ))
+            .child(items)
+            .child(col().px(ui(6.)).pt(ui(6.)).child(self.nav_item(5)))
+    }
+    fn section_tabs(&self) -> Option<Div> {
+        let group = section(self.m.page);
+        let pages = GROUPS[group].2;
+        if group == 1 {
+            return Some(self.layout_tabs());
+        }
+        if pages.len() == 1 {
+            return None;
+        }
+        if group == 5 && live::enabled() {
+            let entries = [
+                ("通用设置", SettingsTab(0)),
+                ("快捷键", SettingsTab(1)),
+                ("外观与主题", Page(8)),
+                ("通知与浮层", Page(9)),
+                ("权限与诊断", SettingsTab(2)),
+                ("关于", Page(11)),
+            ];
+            return Some(
+                self.track()
+                    .h(ui(34.))
+                    .flex_none()
+                    .children(entries.into_iter().map(|(name, a)| {
+                        let on = match a {
+                            SettingsTab(index) => self.m.page == 10 && self.m.settings_tab == index,
+                            Page(page) => self.m.page == page,
+                            _ => false,
+                        };
+                        self.segment("settings-pages", name, a, on)
+                            .flex_none()
+                            .px(ui(13.))
+                            .child(txt(name, 12.).font_weight(FontWeight::MEDIUM))
+                    })),
+            );
+        }
+        Some(
+            self.track()
+                .h(ui(34.))
+                .flex_none()
+                .children(pages.iter().map(|&page| {
+                    self.segment(
+                        "subpages",
+                        &format!("subpage-{page}"),
+                        Page(page),
+                        self.m.page == page,
+                    )
+                    .flex_none()
+                    .px(ui(15.))
+                    .child(txt(NAV[page].1, 12.).font_weight(FontWeight::MEDIUM))
+                })),
+        )
+    }
+    fn refresh_action(&self) -> Action {
+        if !live::enabled() {
+            return Toast("已刷新");
+        }
+        match self.m.page {
+            9..=11 => preferences::pref("pref.refresh", 0),
+            7 => Device(live::Op::Setting(0, "audio.rescan", 0)),
+            3..=6 => Device(live::Op::Setting(0, "peer.scan", 0)),
+            _ => Device(live::Op::Refresh),
+        }
+    }
+    pub(super) fn shell(&self, window: &gpui::Window, width: f32) -> Div {
+        let m = self.m;
+        let sidebar = if width >= 1220. {
+            208.
+        } else if width < 1024. {
+            184.
+        } else {
+            194.
+        };
+        let pad = if width < 990. { 14. } else { 22. };
+        let inside =
+            (width - if m.sidebar_hidden { 0. } else { sidebar + 6. } - 2. * pad).max(320.);
+        let height = f32::from(window.viewport_size().height) / layout::scale(window);
+        let head = row()
+            .h(ui(50.))
+            .flex_none()
+            .gap(ui(8.))
+            .pl(ui(if m.sidebar_hidden && cfg!(target_os = "macos") {
+                86.
+            } else {
+                pad
+            }))
+            .pr(ui(if cfg!(windows) { 6. } else { 14. }))
+            .when(m.sidebar_hidden, |d| d.child(self.fold_button()))
+            .child(draggable(
+                row()
+                    .flex_1()
+                    .h_full()
+                    .child(bold(GROUPS[section(m.page)].1, 18.)),
+            ))
+            .child(
+                self.btn("refresh", self.refresh_action(), "reset", "", false)
+                    .tooltip(|_, cx| cx.new(|_| CaptionHint("刷新")).into())
+                    .size(ui(32.))
+                    .p_0(),
+            )
+            .child(
+                self.btn("panel", Action::Window(PANEL), "center", "快捷面板", false)
+                    .h(ui(32.)),
+            );
+        #[cfg(windows)]
+        let head = head.child(self.caption_buttons(window.is_maximized()));
+        let unavailable = live::with(|s| match m.page {
+            2 if !live::has_layout() => Some("暂未收到屏幕排列信息"),
+            3..=6 if live::peers(|_| ()).is_none() => Some("暂未收到设备协同信息"),
+            7 if s.snapshot.audio.is_none() => Some("暂未收到音频设备信息"),
+            9..=11 if live::prefs(|_| ()).is_none() => Some("正在读取设置"),
+            _ => None,
+        })
+        .flatten();
+        let body = if let Some(message) = unavailable {
+            self.sheet()
+                .items_center()
+                .gap(ui(12.))
+                .py(ui(45.))
+                .child(bold(message, 15.))
+                .child(self.pill("重新读取", self.refresh_action(), "reset"))
+        } else {
+            match m.page {
+                0 => self.overview(inside, (height - 72.).max(300.)),
+                1 => self.manage(inside),
+                2 => self.layout(inside),
+                3 => self.collaboration(),
+                4 => self.kvm(),
+                5 | 6 => self.records(m.page == 6),
+                7 => self.audio_page(),
+                8 => self.themes(),
+                9 => self.notices(),
+                10 => self.general(),
+                _ => self.about(),
+            }
+        };
+        let refresh = self.refresh_action();
+        let key = (
+            m.page,
+            match m.page {
+                2 => m.layout_tab,
+                10 => m.settings_tab,
+                _ => 0,
+            },
+        );
+        row()
+            .relative()
+            .size_full()
+            .gap_0()
+            .items_stretch()
+            .bg(self.bg)
+            .text_color(self.ink)
+            .text_size(ui(14.))
+            .line_height(ui(20.))
+            .child(self.backdrop(false))
+            .when(!m.sidebar_hidden, |d| d.child(self.sidebar(sidebar)))
+            .child(
+                col()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .child(head)
+                    .children(self.section_tabs().map(|t| {
+                        row()
+                            .flex_none()
+                            .px(ui(pad))
+                            .pt(ui(4.))
+                            .pb(ui(12.))
+                            .child(t)
+                    }))
+                    .child(
+                        col()
+                            .id(("page", key.0 * 3 + key.1))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(ui(pad))
+                            .pt(ui(4.))
+                            .pb(ui(18.))
+                            .child(body.flex_none()),
+                    ),
+            )
+            .on_key_down(move |event, _, cx| {
+                let mods = event.keystroke.modifiers;
+                if m.modal != 0
+                    || m.topo_menu.is_some()
+                    || mods.alt
+                    || mods.shift
+                    || !(if cfg!(windows) {
+                        mods.control
+                    } else {
+                        mods.platform
+                    })
+                {
+                    return;
+                }
+                let action = match event.keystroke.key.as_str() {
+                    "r" => refresh,
+                    "," => Page(0),
+                    "1" => Action::Window(PANEL),
+                    "2" => Page(1),
+                    "3" => Page(7),
+                    "4" => Page(3),
+                    "5" => Page(5),
+                    _ => return,
+                };
+                dispatch(action);
+                cx.stop_propagation();
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GROUPS, LayoutTab, Model, NAV, Page, Sidebar, section};
+    #[test]
+    fn every_native_destination_has_one_group() {
+        for page in 0..NAV.len() {
+            assert_eq!(GROUPS.iter().filter(|g| g.2.contains(&page)).count(), 1);
+            assert!(GROUPS[section(page)].2.contains(&page));
+        }
+    }
+    #[test]
+    fn tabs_always_go_to_their_page_and_folding_keeps_selection() {
+        let mut m = Model::default();
+        m.apply(Page(7));
+        m.apply(LayoutTab(1));
+        m.apply(Sidebar);
+        assert!(m.sidebar_hidden);
+        assert_eq!((m.page, m.layout_tab), (2, 1));
+        m.apply(LayoutTab(0));
+        m.apply(Page(1));
+        m.apply(Sidebar);
+        assert!(!m.sidebar_hidden);
+        assert_eq!((m.page, m.layout_tab), (1, 0));
+    }
+}

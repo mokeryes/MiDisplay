@@ -26,13 +26,13 @@ pub(super) struct Banner {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct EngineDiagnostics {
-    pub abi_version: String,        // "1.0 (0x00010000)"
-    pub audio_backend: String,      // "rustSyncV3" | "legacy"
-    pub kvm_backend: String,        // "rustCoreV3" | "legacy"
-    pub transfer_backend: String,   // "rustCoreV3" | "legacy"
-    pub transfer_protocol: String,  // "v3-blake3-lz4" | "v2-legacy"
-    pub kvm_polling_hz: u32,        // 0 | 250 | 500 | 1000
-    pub peer_rtt_us: i32,           // min_peer_rtt_us (-1 为未连接)
+    pub abi_version: String,       // "1.0 (0x00010000)"
+    pub audio_backend: String,     // "rustSyncV3" | "legacy"
+    pub kvm_backend: String,       // "rustCoreV3" | "legacy"
+    pub transfer_backend: String,  // "rustCoreV3" | "legacy"
+    pub transfer_protocol: String, // "v3-blake3-lz4" | "v2-legacy"
+    pub kvm_polling_hz: u32,       // 0 | 250 | 500 | 1000
+    pub peer_rtt_us: i32,          // min_peer_rtt_us (-1 为未连接)
 }
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -105,7 +105,7 @@ impl Kit {
     }
     pub(super) fn system_settings(&self, p: &Preferences) -> Div {
         let general = self
-            .group("通用")
+            .group("启动与显示")
             .child(self.pref_row(
                 "登录时启动",
                 if p.login_error.is_empty() {
@@ -130,10 +130,25 @@ impl Kit {
             "pref.dock",
             p.dock,
         ));
-        let general =
-            general.child(self.pref_row("传输通知", "文件送达后显示提醒", "pref.files", p.files));
-        let keys = self
-            .group(if cfg!(windows) {
+        if self.m.settings_tab == 0 {
+            let notifications = self
+                .group("通知")
+                .child(self.pref_row("文件送达通知", "接收文件后显示提醒", "pref.files", p.files))
+                .child(self.pref_row(
+                    "设备连接通知",
+                    "设备连接或断开时显示提醒",
+                    "pref.devices",
+                    p.devices,
+                ))
+                .child(
+                    self.item(66., true)
+                        .child(self.line("通知与浮层", "预览通知、亮度和音量浮层"))
+                        .child(self.pill("预览", Page(9), "right")),
+                );
+            return col().gap(ui(14.)).child(general).child(notifications);
+        }
+        let keys =
+            self.group(if cfg!(windows) {
                 "快捷键 / 亮度与媒体键"
             } else {
                 "快捷键"
@@ -152,21 +167,25 @@ impl Kit {
                 "pref.brightness",
                 p.brightness,
             ))
-            .child(self.item(60., true).child(self.line("亮度键控制目标", "")))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(ui(8.))
-                    .children(p.targets.iter().enumerate().map(|(i, t)| {
-                        self.btn(
-                            &format!("target-{i}"),
-                            pref("pref.target", t.id),
-                            "",
-                            &t.label,
-                            t.id == p.selected,
-                        )
-                    })),
-            );
+            .child(self.item(60., true).child(self.line(
+                "亮度键控制目标",
+                if p.targets.is_empty() {
+                    "未读取到可调节亮度的显示器"
+                } else {
+                    ""
+                },
+            )))
+            .child(row().flex_wrap().gap(ui(8.)).children(
+                p.targets.iter().enumerate().map(|(i, t)| {
+                    self.btn(
+                        &format!("target-{i}"),
+                        pref("pref.target", t.id),
+                        "",
+                        &t.label,
+                        t.id == p.selected,
+                    )
+                }),
+            ));
         #[cfg(windows)]
         let keys = {
             let (up_desc, down_desc, default_hint) = windows_brightness_key_labels(
@@ -175,11 +194,7 @@ impl Kit {
                 p.brightness_down_key.as_str(),
             );
             keys.when_some(default_hint, |r, hint| {
-                r.child(
-                    row()
-                        .pt(ui(6.))
-                        .child(txt(hint, 12.).text_color(self.sub)),
-                )
+                r.child(row().pt(ui(6.)).child(txt(hint, 12.).text_color(self.sub)))
             })
             .child(
                 self.item(66., true)
@@ -210,6 +225,9 @@ impl Kit {
                 ))
                 .child(self.jump(4, "跨屏快捷键")),
         );
+        if self.m.settings_tab == 1 {
+            return col().child(keys);
+        }
         let mut permissions = self.group("系统权限");
         let perm_items = if cfg!(windows) {
             [
@@ -265,8 +283,6 @@ impl Kit {
         }
         col()
             .gap(ui(16.))
-            .child(general)
-            .child(keys)
             .child(permissions)
             .child(self.diagnostics(p))
     }
@@ -296,7 +312,10 @@ impl Kit {
                             row()
                                 .justify_between()
                                 .child(bold("Rust Core ABI", 12.))
-                                .child(txt(field(&eng.abi_version).to_owned(), 12.).text_color(self.sub)),
+                                .child(
+                                    txt(field(&eng.abi_version).to_owned(), 12.)
+                                        .text_color(self.sub),
+                                ),
                         )
                         .child(
                             row()
@@ -318,10 +337,7 @@ impl Kit {
                                 )
                                 .child(
                                     txt(
-                                        format!(
-                                            "KVM 轮询 {} Hz · RTT {rtt}",
-                                            eng.kvm_polling_hz
-                                        ),
+                                        format!("KVM 轮询 {} Hz · RTT {rtt}", eng.kvm_polling_hz),
                                         12.,
                                     )
                                     .text_color(self.sub),
@@ -372,10 +388,12 @@ impl Kit {
                             .h(ui(84.))
                             .gap(ui(14.))
                             .child(art(5).size(ui(42.)))
-                            .child(self.line(
-                                "MiDisplay",
-                                &format!("版本 {} · GPUI · {arch}", p.version),
-                            )),
+                            .child(
+                                self.line(
+                                    "MiDisplay",
+                                    &format!("版本 {} · GPUI · {arch}", p.version),
+                                ),
+                            ),
                     )
                     .child(update),
             )

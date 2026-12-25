@@ -28,3 +28,8 @@ lto = "thin"
 codegen-units = 1
 panic = "unwind"
 strip = "none"
+
+# The app and the static production bundle are independent workspace roots.
+[patch.crates-io]
+gpui_platform_apple = { path = "../../third_party/gpui_platform_apple" }
+gpui_renderer_d3d11 = { path = "../../third_party/gpui_renderer_d3d11" }
