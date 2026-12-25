@@ -30,8 +30,7 @@ namespace MiDisplay::InputService
         thread_local uint64_t t_lastKeyHookUs = 0u;
         thread_local uint64_t t_lastMouseHookUs = 0u;
 
-        // Symmetric KVM v2 捕获策略扩展标志位（由 FrameHeader::flags 传入，在 policyMutex_ 保护下同步至 HookThread）
-        std::atomic<uint16_t> g_latestPolicyFlags{ 0u };
+        constexpr wchar_t kHookShieldClassName[] = L"MiDisplayServiceCursorShield";
 
         uint64_t QpcNowUs(int64_t qpcFreq) noexcept
         {
@@ -1049,13 +1048,12 @@ namespace MiDisplay::InputService
             }
             bool const wantHookRelay = policy.hookRelayEnabled;
             bool const wantClip = policy.clipEnabled;
-            uint16_t const policyFlags = static_cast<uint16_t>(
-                hdr.flags & (kPolicyFlagSwallowLocalKeysForMerge | kPolicyFlagSwallowLocalMouseForPeerLease));
+            uint16_t const policyFlags = static_cast<uint16_t>(hdr.flags & kPolicyFlagsMask);
             {
                 std::lock_guard<std::mutex> lock(policyMutex_);
                 latestPolicy_ = policy;
-                g_latestPolicyFlags.store(policyFlags, std::memory_order_release);
-                ++latestPolicyGen_;
+                latestPolicyFlags_ = policyFlags;
+                latestPolicyGen_.fetch_add(1u, std::memory_order_release);
             }
             desiredHookRelayEnabled_.store(wantHookRelay, std::memory_order_release);
             SetEvent(hHookControlEvent_);
@@ -1089,8 +1087,8 @@ namespace MiDisplay::InputService
                 std::lock_guard<std::mutex> lock(policyMutex_);
                 latestPolicy_.mode = CaptureMode::Idle;
                 latestPolicy_.clipEnabled = false;
-                g_latestPolicyFlags.store(0u, std::memory_order_release);
-                ++latestPolicyGen_;
+                latestPolicyFlags_ = 0u;
+                latestPolicyGen_.fetch_add(1u, std::memory_order_release);
             }
             emergencyUnlockPending_.store(true, std::memory_order_release);
             DWORD const hookTid = hookThreadId_.load(std::memory_order_acquire);
@@ -1145,8 +1143,8 @@ namespace MiDisplay::InputService
             latestPolicy_.mode = CaptureMode::Idle;
             latestPolicy_.hookRelayEnabled = false;
             latestPolicy_.clipEnabled = false;
-            g_latestPolicyFlags.store(0u, std::memory_order_release);
-            ++latestPolicyGen_;
+            latestPolicyFlags_ = 0u;
+            latestPolicyGen_.fetch_add(1u, std::memory_order_release);
         }
         desiredHookRelayEnabled_.store(false, std::memory_order_release);
         emergencyUnlockPending_.store(true, std::memory_order_release);
@@ -1753,13 +1751,17 @@ namespace MiDisplay::InputService
 
             if (req.isExplicitUnclipOnly)
             {
-                ClipCursor(nullptr);
+                std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                ::ClipCursor(nullptr);
                 continue;
             }
 
             if (req.isRecoveryUnclipAndSweep)
             {
-                ClipCursor(nullptr);
+                {
+                    std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                    ::ClipCursor(nullptr);
+                }
                 uint32_t okCnt = 0;
                 uint32_t failCnt = 0;
                 uint32_t maxUs = 0;
@@ -1819,6 +1821,16 @@ namespace MiDisplay::InputService
                 case InjectOpKind::MoveAbsoluteWarp:
                 {
                     flushBatch();
+                    bool wantClip = false;
+                    {
+                        std::lock_guard<std::mutex> lock(policyMutex_);
+                        wantClip = latestPolicy_.clipEnabled;
+                    }
+                    if (!wantClip)
+                    {
+                        std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                        ::ClipCursor(nullptr);
+                    }
                     INPUT in = BuildAbsoluteWarpInput(op.param1, op.param2);
                     (void)TimedSendInputs(
                         &in,
@@ -1976,7 +1988,10 @@ namespace MiDisplay::InputService
         if (isAttached || anyPressed)
         {
             AttachInjectThreadToCurrentInputDesktop(hAttachedDesk, attachedDeskName, attachedKind, isAttached);
-            ClipCursor(nullptr);
+            {
+                std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                ::ClipCursor(nullptr);
+            }
             uint32_t okCnt = 0;
             uint32_t failCnt = 0;
             uint32_t maxUs = 0;
@@ -2172,37 +2187,149 @@ namespace MiDisplay::InputService
         StopHookThreadLocked();
     }
 
+    LRESULT CALLBACK InputHelperRuntime::HookCursorShieldWndProc(
+        HWND hwnd,
+        UINT msg,
+        WPARAM wParam,
+        LPARAM lParam) noexcept
+    {
+        switch (msg)
+        {
+        case WM_SETCURSOR:
+            (void)hwnd;
+            (void)wParam;
+            (void)lParam;
+            ::SetCursor(nullptr);
+            return TRUE;
+        case WM_MOUSEACTIVATE:
+            (void)hwnd;
+            (void)wParam;
+            (void)lParam;
+            return MA_NOACTIVATEANDEAT;
+        case WM_NCHITTEST:
+            (void)hwnd;
+            (void)wParam;
+            (void)lParam;
+            return HTCLIENT;
+        default:
+            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    void InputHelperRuntime::ShowHookShieldAtOnHookThread(int32_t cx, int32_t cy) noexcept
+    {
+        if (hookShieldHwnd_ != nullptr)
+        {
+            ::SetWindowPos(
+                hookShieldHwnd_,
+                HWND_TOPMOST,
+                static_cast<int>(cx - 8),
+                static_cast<int>(cy - 8),
+                16,
+                16,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            hookShieldVisible_ = true;
+        }
+    }
+
+    void InputHelperRuntime::HideHookShieldOnHookThread() noexcept
+    {
+        if (hookShieldHwnd_ != nullptr && hookShieldVisible_)
+        {
+            ::ShowWindow(hookShieldHwnd_, SW_HIDE);
+            hookShieldVisible_ = false;
+        }
+    }
+
+    void InputHelperRuntime::DestroyHookShieldOnHookThread() noexcept
+    {
+        if (hookShieldHwnd_ != nullptr)
+        {
+            ::DestroyWindow(hookShieldHwnd_);
+            hookShieldHwnd_ = nullptr;
+        }
+        hookShieldVisible_ = false;
+    }
+
     void InputHelperRuntime::ApplyLatestPolicyOnHookThread()
     {
-        UpdateCapturePolicyPayload pol{};
-        uint16_t policyFlags = 0u;
-        uint64_t gen = 0;
+        if (applyingPolicyOnHookThread_)
         {
-            std::lock_guard<std::mutex> lock(policyMutex_);
-            pol = latestPolicy_;
-            policyFlags = g_latestPolicyFlags.load(std::memory_order_acquire);
-            gen = latestPolicyGen_;
+            return;
         }
-        hookAppliedPolicyGen_ = gen;
-        uint16_t const effectiveFlags = static_cast<uint16_t>(policyFlags | kFrameFlagMicrosecondTimestamps);
-        hookPolicyEngine_.ApplyPolicy(pol, effectiveFlags);
+        struct ReentrancyGuard
+        {
+            bool& flag;
+            ~ReentrancyGuard() noexcept { flag = false; }
+        } guard{ applyingPolicyOnHookThread_ };
+        applyingPolicyOnHookThread_ = true;
 
-        if (pol.clipEnabled
-            && pol.clipRect.left < pol.clipRect.right
-            && pol.clipRect.top < pol.clipRect.bottom)
+        for (int attempt = 0; attempt < 4; ++attempt)
         {
-            RECT rc{};
-            rc.left = pol.clipRect.left;
-            rc.top = pol.clipRect.top;
-            rc.right = pol.clipRect.right;
-            rc.bottom = pol.clipRect.bottom;
-            ClipCursor(&rc);
-            hookClipActive_ = true;
-        }
-        else if (hookClipActive_)
-        {
-            ClipCursor(nullptr);
-            hookClipActive_ = false;
+            UpdateCapturePolicyPayload pol{};
+            uint16_t policyFlags = 0u;
+            uint64_t gen = 0u;
+            {
+                std::lock_guard<std::mutex> lock(policyMutex_);
+                pol = latestPolicy_;
+                policyFlags = latestPolicyFlags_;
+                gen = latestPolicyGen_.load(std::memory_order_acquire);
+            }
+            if (gen == hookAppliedPolicyGen_)
+            {
+                return;
+            }
+
+            uint16_t const effectiveFlags = static_cast<uint16_t>(policyFlags | kFrameFlagMicrosecondTimestamps);
+            hookPolicyEngine_.ApplyPolicy(pol, effectiveFlags);
+            hookAppliedPolicyGen_ = gen;
+
+            if (pol.clipEnabled
+                && pol.clipRect.left < pol.clipRect.right
+                && pol.clipRect.top < pol.clipRect.bottom)
+            {
+                RECT rc{};
+                rc.left = pol.clipRect.left;
+                rc.top = pol.clipRect.top;
+                rc.right = pol.clipRect.right;
+                rc.bottom = pol.clipRect.bottom;
+
+                // Hide-Before-Clip：锁外显示 16x16 UIAccess 光标遮罩窗，再持叶子锁二次校验代次后执行 ClipCursor
+                ShowHookShieldAtOnHookThread(rc.left, rc.top);
+
+                bool superseded = false;
+                {
+                    std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                    if (latestPolicyGen_.load(std::memory_order_acquire) == gen)
+                    {
+                        ::ClipCursor(&rc);
+                        hookClipActive_ = true;
+                    }
+                    else
+                    {
+                        superseded = true;
+                    }
+                }
+                if (superseded)
+                {
+                    HideHookShieldOnHookThread();
+                    continue;
+                }
+            }
+            else
+            {
+                {
+                    std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                    ::ClipCursor(nullptr);
+                    hookClipActive_ = false;
+                }
+                HideHookShieldOnHookThread();
+            }
+
+            if (latestPolicyGen_.load(std::memory_order_acquire) == hookAppliedPolicyGen_)
+            {
+                return;
+            }
         }
     }
 
@@ -2241,14 +2368,50 @@ namespace MiDisplay::InputService
         hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
         hookAppliedPolicyGen_ = 0u;
         hookClipActive_ = false;
+        applyingPolicyOnHookThread_ = false;
+        hookShieldHwnd_ = nullptr;
+        hookShieldVisible_ = false;
 
         // 强制创建线程消息队列，确保 PostThreadMessageW 立即可达
         MSG msg{};
         PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
 
+        // 在当前输入桌面创建 HookThread 专属 16x16 UIAccess 隐形光标遮罩窗（严禁加 WS_EX_TRANSPARENT，初始隐藏）
+        HINSTANCE const hInst = GetModuleHandleW(nullptr);
+        {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = &InputHelperRuntime::HookCursorShieldWndProc;
+            wc.hInstance = hInst;
+            wc.hCursor = nullptr;
+            wc.hbrBackground = nullptr;
+            wc.lpszClassName = kHookShieldClassName;
+            if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+            {
+                HWND hShield = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    kHookShieldClassName,
+                    L"",
+                    WS_POPUP,
+                    0,
+                    0,
+                    16,
+                    16,
+                    nullptr,
+                    nullptr,
+                    hInst,
+                    nullptr);
+                if (hShield != nullptr)
+                {
+                    ::SetLayeredWindowAttributes(hShield, 0, 1, LWA_ALPHA);
+                    hookShieldHwnd_ = hShield;
+                    hookShieldVisible_ = false;
+                }
+            }
+        }
+
         hookThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
 
-        HINSTANCE const hInst = GetModuleHandleW(nullptr);
         HHOOK hKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, &InputHelperRuntime::LowLevelKeyboardProc, hInst, 0);
         HHOOK hMouseHook = SetWindowsHookExW(WH_MOUSE_LL, &InputHelperRuntime::LowLevelMouseProc, hInst, 0);
 
@@ -2273,8 +2436,16 @@ namespace MiDisplay::InputService
                     emergencyUnlockPending_.store(false, std::memory_order_release);
                     hookPolicyEngine_.ResetToIdle();
                     hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
-                    ClipCursor(nullptr);
-                    hookClipActive_ = false;
+                    {
+                        std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                        ::ClipCursor(nullptr);
+                        hookClipActive_ = false;
+                    }
+                    HideHookShieldOnHookThread();
+                    if (latestPolicyGen_.load(std::memory_order_acquire) != hookAppliedPolicyGen_)
+                    {
+                        ApplyLatestPolicyOnHookThread();
+                    }
                 }
                 else
                 {
@@ -2284,7 +2455,7 @@ namespace MiDisplay::InputService
             }
         }
 
-        // 优雅卸载：先摘钩子，再无条件解除光标锁定
+        // 优雅卸载：先摘钩子、无条件解夹、销毁遮罩窗，再切回原桌面并关闭桌面句柄，确保零 HWND/HDESK 泄漏
         if (hMouseHook != nullptr)
         {
             UnhookWindowsHookEx(hMouseHook);
@@ -2293,9 +2464,14 @@ namespace MiDisplay::InputService
         {
             UnhookWindowsHookEx(hKbHook);
         }
-        ClipCursor(nullptr);
-        hookClipActive_ = false;
+        {
+            std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+            ::ClipCursor(nullptr);
+            hookClipActive_ = false;
+        }
+        DestroyHookShieldOnHookThread();
         hookPolicyEngine_.ResetToIdle();
+        applyingPolicyOnHookThread_ = false;
         hookThreadId_.store(0u, std::memory_order_release);
         t_hookRuntime = nullptr;
 
@@ -2333,13 +2509,21 @@ namespace MiDisplay::InputService
 
     LRESULT InputHelperRuntime::HandleKeyboardHook(int code, WPARAM wParam, LPARAM lParam) noexcept
     {
-        // 严格零锁、零动态分配、零 IPC 等待（< 2 us）
+        // 严格零锁、零动态分配、零 IPC 等待（< 2 us）；仅在策略代次变化时按需同步
         if (emergencyUnlockPending_.exchange(false, std::memory_order_acq_rel))
         {
             hookPolicyEngine_.ResetToIdle();
             hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
-            ClipCursor(nullptr);
-            hookClipActive_ = false;
+            {
+                std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                ::ClipCursor(nullptr);
+                hookClipActive_ = false;
+            }
+            HideHookShieldOnHookThread();
+        }
+        if (latestPolicyGen_.load(std::memory_order_acquire) != hookAppliedPolicyGen_)
+        {
+            ApplyLatestPolicyOnHookThread();
         }
 
         bool const isKeyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
@@ -2364,8 +2548,12 @@ namespace MiDisplay::InputService
 
         if (decision.requestLocalUnclip)
         {
-            ClipCursor(nullptr);
-            hookClipActive_ = false;
+            {
+                std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                ::ClipCursor(nullptr);
+                hookClipActive_ = false;
+            }
+            HideHookShieldOnHookThread();
         }
         if (decision.emitEvent)
         {
@@ -2379,13 +2567,21 @@ namespace MiDisplay::InputService
 
     LRESULT InputHelperRuntime::HandleMouseHook(int code, WPARAM wParam, LPARAM lParam) noexcept
     {
-        // 严格零锁、零动态分配、零 IPC 等待（< 2 us）
+        // 严格零锁、零动态分配、零 IPC 等待（< 2 us）；仅在策略代次变化时按需同步
         if (emergencyUnlockPending_.exchange(false, std::memory_order_acq_rel))
         {
             hookPolicyEngine_.ResetToIdle();
             hookPolicyEngine_.SetPolicyFlags(kFrameFlagMicrosecondTimestamps);
-            ClipCursor(nullptr);
-            hookClipActive_ = false;
+            {
+                std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                ::ClipCursor(nullptr);
+                hookClipActive_ = false;
+            }
+            HideHookShieldOnHookThread();
+        }
+        if (latestPolicyGen_.load(std::memory_order_acquire) != hookAppliedPolicyGen_)
+        {
+            ApplyLatestPolicyOnHookThread();
         }
 
         auto const& ms = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lParam);
@@ -2471,8 +2667,12 @@ namespace MiDisplay::InputService
 
         if (decision.requestLocalUnclip)
         {
-            ClipCursor(nullptr);
-            hookClipActive_ = false;
+            {
+                std::lock_guard<std::mutex> clipLock(clipDesktopMutex_);
+                ::ClipCursor(nullptr);
+                hookClipActive_ = false;
+            }
+            HideHookShieldOnHookThread();
         }
         if (decision.emitEvent)
         {
