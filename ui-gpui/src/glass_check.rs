@@ -2,6 +2,7 @@
 //! No native host is started and the command sink is deliberately disconnected.
 mod lift;
 mod mixer;
+mod resize;
 mod sources;
 use super::*;
 use serde_json::json;
@@ -334,11 +335,25 @@ pub fn run() {
                     material::Comfort::current()
                 );
             }
+            let bench = std::env::var("MIDISPLAY_RESIZE_CHECK").ok();
+            if let Some(key) = &bench {
+                let page = if key.contains("about") {
+                    11
+                } else if key.contains("arrange") {
+                    2
+                } else {
+                    0
+                };
+                jobs = vec![(CENTER, page, 0, key.contains("dark"))];
+            }
             let count = 2 * jobs.len();
             // Render the same snapshot in both materials, never just the settings swatch.
             for ((role, page, tab, dark), soft) in
                 jobs.into_iter().flat_map(|job| [(job, false), (job, true)])
             {
+                if bench.as_ref().is_some_and(|s| s.contains("soft") != soft) {
+                    continue;
+                }
                 if tab >= 5 {
                     change_fixture(tab, &rx);
                 }
@@ -363,10 +378,12 @@ pub fn run() {
                     dark,
                     ..model
                 };
-                let mut opts =
+                let (mut opts, rem) =
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
-                if tones {
+                // Resize checks exercise production density even in the CI harness.
+                let static_reference = tones && bench.is_none();
+                if static_reference {
                     // Match the Swift reference in logical points, independent of
                     // the CI display's taskbar, DPI and available desktop size.
                     let extent = if role == PANEL {
@@ -392,13 +409,15 @@ pub fn run() {
                 #[cfg(windows)]
                 let requested = opts.window_bounds.as_ref().unwrap().get_bounds().size;
                 let window = cx
-                    .open_window(opts, move |_, cx| {
+                    .open_window(opts, move |w, cx| {
+                        w.set_rem_size(if static_reference { px(16.) } else { rem });
                         cx.new(|_| Surface {
                             role,
                             index: 0,
                             model,
                             gallery: Default::default(),
                             motion: Default::default(),
+                            resize: Default::default(),
                             gestures: Default::default(),
                         })
                     })
@@ -408,7 +427,7 @@ pub fn run() {
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
                         #[cfg(windows)]
-                        if tones {
+                        if tones || bench.is_some() {
                             w.resize(requested);
                         }
                         if tones && role == CENTER && page == 0 && !dark && !soft {
@@ -425,6 +444,9 @@ pub fn run() {
                             cx,
                         );
                         draw(w, cx);
+                        if role == CENTER && !static_reference {
+                            assert_eq!(w.rem_size(), rem, "unexpected center density");
+                        }
                         if matches!(tab, sources::MENU | sources::LONG_MENU) {
                             sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
                         }
@@ -434,6 +456,11 @@ pub fn run() {
                 cx.background_executor()
                     .timer(Duration::from_millis(125))
                     .await;
+                if bench.is_some() {
+                    resize::run(window, cx, &out).await;
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 if role == CENTER
                     && page == 0

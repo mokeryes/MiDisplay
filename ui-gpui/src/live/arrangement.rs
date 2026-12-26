@@ -257,17 +257,7 @@ impl Kit {
             .on_mouse_up_out(MouseButton::Left, |_, _, _| {
                 dispatch(Device(Op::Arrange(Drag::Cancel)))
             });
-        if glass {
-            stage = stage.child(desk::dots(width, stage_h, self.sub));
-        } else {
-            let mut dots = String::new();
-            for y in 0..32 {
-                for x in 0..(width / 16.).ceil() as i32 {
-                    dots.push_str(&format!("M{} {}h1", 8 + 16 * x, 8 + 16 * y))
-                }
-            }
-            stage=stage.child(svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="505"><path d="{dots}" stroke="white"/></svg>"#).as_bytes()).text_color(self.sub.opacity(0.3)).absolute().size_full());
-        }
+        stage = stage.child(super::grid::grid(self.sub, glass));
         let mut tiles = Vec::new();
         for t in &l.tiles {
             let d = drag.filter(|d| d.key == t.id).unwrap_or_default();

@@ -171,7 +171,7 @@ fn hud_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels> {
     )
 }
 
-fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
+fn options(role: u32, display: &dyn PlatformDisplay) -> (WindowOptions, Pixels) {
     let safe = display.visible_bounds();
     #[cfg(windows)]
     let factor = layout::md_layout_scale(safe.size.width.into(), safe.size.height.into());
@@ -211,8 +211,12 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
     // AppKit rounds opposite sides independently for half-point origins.
     rect.origin.x = rect.origin.x.floor();
     rect.origin.y = rect.origin.y.floor();
-    WindowOptions {
+    let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(rect)),
+        // Windows converts the client minimum to physical pixels and adds
+        // non-client borders. AppKit already enforces the Mac minimum.
+        window_min_size: (cfg!(windows) && role == CENTER)
+            .then(|| layout::center_minimum(safe.size, factor)),
         display_id: Some(display.id()),
         titlebar: (role == CENTER).then(|| TitlebarOptions {
             appears_transparent: cfg!(any(windows, target_os = "macos")),
@@ -236,7 +240,13 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> WindowOptions {
         is_movable: role == CENTER,
         is_minimizable: role == CENTER,
         ..Default::default()
-    }
+    };
+    let rem = if role == CENTER {
+        px(16. * factor)
+    } else {
+        px(16.)
+    };
+    (options, rem)
 }
 
 /// Call exactly once on the main thread, before the host creates NSApplication.
@@ -686,9 +696,10 @@ fn md_run_inner(callback: Event) {
                     }
                 });
                 for (index, display) in displays.iter().enumerate() {
-                    let opts = options(role, display.as_ref());
+                    let (opts, rem) = options(role, display.as_ref());
                     let result = cx
                         .open_window(opts, move |w, cx| {
+                            w.set_rem_size(rem);
                             if role == CENTER {
                                 w.set_window_title(if live::enabled() {
                                     "MiDisplay"
@@ -711,6 +722,7 @@ fn md_run_inner(callback: Event) {
                                     model,
                                     gallery: Default::default(),
                                     motion: Default::default(),
+                                    resize: Default::default(),
                                     gestures: Default::default(),
                                 }
                             })

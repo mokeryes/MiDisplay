@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 mod arrangement;
 pub(crate) mod audio;
 mod desk;
+mod grid;
 pub(crate) use desk::SourcePicker;
 mod management;
 mod tools;

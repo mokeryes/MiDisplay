@@ -349,6 +349,15 @@ jobs:
             if (@($hashes | Sort-Object -Unique).Count -ne 4) { throw "Duplicate appearance in $scene" }
           }
 
+          # Exercise the actual working-area density and the renderer's resize path.
+          foreach ($theme in 'glass','soft-dark') {
+            $env:MIDISPLAY_RESIZE_CHECK = $theme
+            $env:MIDISPLAY_G2_SNAPSHOTS = Join-Path $out.FullName "resize-$theme"
+            cargo +1.100.1 run --locked --release --target x86_64-pc-windows-msvc --features snapshots --example glass_check |
+              Tee-Object -FilePath (Join-Path $out.FullName "resize-$theme.log")
+            if ($LASTEXITCODE -ne 0) { throw "GPUI resize check failed for $theme" }
+          }
+
       - name: Upload GPUI color fixtures
         if: "!cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/desktop/windows' && steps.tones.outcome != 'skipped'"
         uses: actions/upload-artifact@v7

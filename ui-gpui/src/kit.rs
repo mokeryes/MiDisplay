@@ -100,6 +100,7 @@ pub fn act_plain(id: &str, a: Action) -> Button {
 pub struct Kit {
     pub(crate) gallery: crate::gallery::Frame,
     pub(crate) quick_panel: bool,
+    pub(crate) resizing: bool,
     rails: std::cell::RefCell<
         std::collections::HashMap<String, Rc<std::cell::RefCell<crate::motion::Rail>>>,
     >,
@@ -167,6 +168,7 @@ impl Kit {
             theme,
             gallery: Default::default(),
             quick_panel: false,
+            resizing: false,
             rails: Default::default(),
             gestures: Default::default(),
             comfort,
@@ -184,7 +186,7 @@ impl Kit {
         }
     }
     pub fn still(&self) -> bool {
-        self.m.on(12) || self.comfort.still
+        self.resizing || self.m.on(12) || self.comfort.still
     }
     /// Gallery's depth preference scales shadow alpha without moving edges.
     pub fn shadow(&self, inset: bool) -> Vec<BoxShadow> {

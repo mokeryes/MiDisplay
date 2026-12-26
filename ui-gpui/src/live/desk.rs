@@ -81,7 +81,9 @@ impl Rect {
     }
     fn fit(self, width: f32, height: f32) -> (Self, f64) {
         let (w, h) = (width as f64, height as f64);
-        let scale = ((w - 30.).max(1.) / self.w).min((h - 26.).max(1.) / self.h);
+        // A larger window can show more detail in the table. Keep even an
+        // ultrawide desktop within the normal preview width and center it.
+        let scale = ((w.min(972.) - 30.).max(1.) / self.w).min((h - 26.).max(1.) / self.h);
         let frame = Self {
             x: (w - self.w * scale) * 0.5,
             y: (h - self.h * scale) * 0.5,
@@ -355,18 +357,6 @@ fn wallpaper_alpha(brightness: &V27Brightness) -> f32 {
     }
 }
 
-pub(super) fn dots(width: f32, height: f32, tint: Rgba) -> Svg {
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><defs><radialGradient id="fade" r="72%"><stop offset="35%" stop-color="white"/><stop offset="91%" stop-color="white" stop-opacity="0"/></radialGradient><mask id="field"><rect width="100%" height="100%" fill="url(#fade)"/></mask><pattern id="d" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="0.85" fill="white"/></pattern></defs><rect width="100%" height="100%" fill="url(#d)" mask="url(#field)"/></svg>"##
-    );
-    gpui::svg()
-        .data(svg.as_bytes())
-        .absolute()
-        .inset_0()
-        .size_full()
-        .text_color(tint.opacity(0.16))
-}
-
 impl Kit {
     fn desk_choice(&self, id: &str, action: Action, selected: bool) -> Button {
         if self.m.soft && selected {
@@ -398,31 +388,26 @@ impl Kit {
 
     pub(super) fn screen_badge(&self, title: &str, detail: &str, w: f32, h: f32) -> Div {
         let tight = w < 95. || h < 66.;
+        // Absorb width changes in padding before truncating a device name.
+        // Avoid losing characters as a portrait tile grows past 95pt.
+        let space = ((w - 80.) / 32.).clamp(0., 1.);
         col()
             .relative()
             .items_center()
-            .max_w(ui((w - 12.).max(40.)))
+            .max_w(ui((w - 8. - 4. * space).max(40.)))
             .text_color(rgb(0xffffff))
             .when(!self.m.soft || self.comfort.contrast || tight, |d| {
                 d.bg(self.surface(Finish::Badge))
             })
             .rounded(ui(if w < 130. || h < 86. { 11. } else { 15. }))
-            .px(ui(if tight { 5. } else { 13. }))
+            .px(ui(3. + 10. * space))
             .py(ui(if tight { 3. } else { 6. }))
             .when(!self.m.soft && !self.liquid(), |d| {
                 d.shadow(vec![shade(1., 3., 0x10181822)])
             })
-            .child(
-                bold(title.to_owned(), if tight { 11. } else { 14. })
-                    .max_w_full()
-                    .truncate(),
-            )
+            .child(bold(title.to_owned(), 14.).max_w_full().truncate())
             .when(!detail.is_empty() && h >= 52., |d| {
-                d.child(
-                    txt(detail.to_owned(), if tight { 10. } else { 11.5 })
-                        .max_w_full()
-                        .truncate(),
-                )
+                d.child(txt(detail.to_owned(), 11.5).max_w_full().truncate())
             })
     }
 
@@ -481,7 +466,7 @@ impl Kit {
             .h(ui(height))
             .flex_none()
             .justify_center()
-            .child(dots(width, height, self.sub));
+            .child(super::grid::grid(self.sub, true));
         let Some(bounds) = scene.bounds else {
             return canvas.child(
                 col()
@@ -531,7 +516,6 @@ impl Kit {
                 continue;
             }
             let lit = r.selected || hover == Some(r.key);
-            let compact = w < 130. || h < 86.;
             let radius = 6.0_f32.min(w.min(h) * 0.12);
             let key = r.key;
             let mut tile = self
@@ -585,22 +569,32 @@ impl Kit {
             // Soft captions sit directly on the panorama. Darken only the
             // center behind the text, not the selected bezel or the whole image.
             if self.m.soft && !self.comfort.contrast && w >= 95. && h >= 66. {
+                // GPUI fits an SVG by width and centers it. Keep that aspect
+                // and tint, but cache one alpha mask instead of rasterizing a
+                // new one at every monitor width during live resize.
+                let inner = w - 2. * trim;
+                let scale = inner / 136.;
                 surface = surface.child(gpui::svg()
                     .data(br##"<svg xmlns="http://www.w3.org/2000/svg" width="136" height="96" viewBox="0 0 136 96" preserveAspectRatio="none"><defs><radialGradient id="s" r="56%"><stop offset="0%" stop-color="white" stop-opacity=".67"/><stop offset="37%" stop-color="white" stop-opacity=".48"/><stop offset="100%" stop-color="white" stop-opacity="0"/></radialGradient></defs><rect width="136" height="96" fill="url(#s)"/></svg>"##.as_slice())
-                    .absolute().inset_0().size_full().text_color(rgb(0x001411)));
+                    .absolute()
+                    .left(ui((inner - 136.) / 2.))
+                    .top(ui((h - 2. * trim - 96.) / 2.))
+                    .w(ui(136.))
+                    .h(ui(96.))
+                    .with_transformation(gpui::Transformation::scale(gpui::size(scale, scale)))
+                    .text_color(rgb(0x001411)));
             }
             if w >= 62. && h >= 38. {
                 surface = surface.child(self.screen_badge(&r.host, &r.port, w, h));
             }
-            if w >= 30. && h >= 30. && (h >= 74. || w >= 126. || w < 62.) {
-                let size = if compact { 16. } else { 20. };
-                let inset = if compact { 6. } else { 11. } - trim;
+            if w >= 30. && h >= 30. && (h >= 74. || w < 62.) {
+                let inset = ((w.min(h) - 64.) * 0.5).clamp(5., 11.) - trim;
                 surface = surface.child(
                     row()
                         .absolute()
                         .left(ui(inset))
                         .top(ui(inset))
-                        .size(ui(size))
+                        .size(ui(20.))
                         .rounded_full()
                         .justify_center()
                         .bg(if lit {
@@ -611,7 +605,7 @@ impl Kit {
                         .border_1()
                         .border_color(rgba(0xffffff50))
                         .text_color(rgb(if lit { 0x12382b } else { 0xffffff }))
-                        .child(bold(r.number.to_string(), if compact { 10. } else { 11. })),
+                        .child(bold(r.number.to_string(), 11.)),
                 );
             }
             let bezel = div()
@@ -677,8 +671,9 @@ impl Columns {
     fn for_width(width: f32, compact: bool) -> Self {
         let stacked = width < 732.;
         let narrow = width < 508.;
-        let inset = if width >= 850. { 16. } else { 12. };
-        let gap = if width >= 850. { 16. } else { 10. };
+        let spare = ((width - 732.) / (850. - 732.)).clamp(0., 1.);
+        let inset = 12. + 4. * spare;
+        let gap = 10. + 6. * spare;
         let free = width - 2. * inset;
         let available = free - 3. * gap - 48.;
         let name = if stacked {
@@ -848,11 +843,7 @@ impl Kit {
                         .child(bold(r.card.name.clone(), 13.5).min_w_0().truncate())
                         .child(icon("right", 13.).text_color(self.sub)),
                 )
-                .child(
-                    txt(r.specs(), if width < 260. { 10.5 } else { 11.5 })
-                        .text_color(self.sub)
-                        .truncate(),
-                ),
+                .child(txt(r.specs(), 11.5).text_color(self.sub).truncate()),
         );
         if let Some(key) = r.local {
             name = name.on_mouse_down(MouseButton::Right, move |_, _, _| {
@@ -1163,30 +1154,64 @@ impl Kit {
         }
         card
     }
+}
 
-    pub(crate) fn live_workbench(&self, l: &State, width: f32, height: f32) -> Div {
-        let mut rows = collect_rows(l);
-        let scene = Scene::arrange(&mut rows);
-        let compact = height < 655. || rows.len() > 3;
-        let c = Columns::for_width(width, compact);
+struct DeskLayout {
+    columns: Columns,
+    gap: f32,
+    panel: f32,
+    stacked: bool,
+    canvas_h: f32,
+}
+
+impl DeskLayout {
+    fn new(width: f32, height: f32, count: usize) -> Self {
+        // Reserve the controls first. A resize only changes the canvas, never
+        // all the rows at once. Dense multi-monitor desks keep 60pt rows.
+        let compact = count > 3;
+        let columns = Columns::for_width(width, compact);
         let gap = if compact { 9. } else { 14. };
         let panel = if compact { 64. } else { 74. };
         let stacked = width < 700.;
         let deck_h = if stacked { panel * 2. + gap } else { panel };
+        let table = if count == 0 {
+            0.
+        } else {
+            columns.header + count as f32 * columns.height() + gap
+        };
+        let header = if width < 575. { 62. } else { 36. };
+        let reserved = header + gap * 2. + table + deck_h + 2.;
+        // The 1216 × 802 reference has 730pt below the window chrome. Let
+        // the enclosing page scroll when the preview hits its minimum.
+        let canvas_h = (height.min(730.) - reserved).clamp(164., 460.);
+        Self {
+            columns,
+            gap,
+            panel,
+            stacked,
+            canvas_h,
+        }
+    }
+}
+
+impl Kit {
+    pub(crate) fn live_workbench(&self, l: &State, width: f32, height: f32) -> Div {
+        let mut rows = collect_rows(l);
+        let scene = Scene::arrange(&mut rows);
+        let DeskLayout {
+            columns,
+            gap,
+            panel,
+            stacked,
+            canvas_h,
+        } = DeskLayout::new(width, height, rows.len());
         let kvm_w = if stacked {
             width
         } else {
             (width - gap) * 0.406
         };
         let audio_w = if stacked { width } else { width - gap - kvm_w };
-        let table = if rows.is_empty() {
-            0.
-        } else {
-            c.header + rows.len() as f32 * c.height() + gap
-        };
         let status = l.status_label();
-        let header = if width < 575. { 62. } else { 36. };
-        let canvas_h = (height - header - gap * 2. - table - deck_h - 2.).clamp(164., 460.);
         let deck = if stacked { col() } else { row() };
         col()
             .w_full()
@@ -1210,7 +1235,7 @@ impl Kit {
                     }),
             )
             .when(!rows.is_empty(), |d| {
-                d.child(self.desk_table(&rows, l.desk_hover, &c))
+                d.child(self.desk_table(&rows, l.desk_hover, &columns))
             })
             .child(
                 deck.gap(ui(gap))

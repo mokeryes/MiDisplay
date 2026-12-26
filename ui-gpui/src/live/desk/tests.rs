@@ -1,5 +1,6 @@
 use super::{
-    Columns, Device, Op, Rect, Scene, State, V27Brightness, V27Routes, center, collect_rows,
+    Columns, DeskLayout, Device, Op, Rect, Scene, State, V27Brightness, V27Routes, center,
+    collect_rows,
 };
 use serde_json::{Value, json};
 
@@ -189,6 +190,75 @@ fn keyboard_requires_connected_peer_and_real_cross_action() {
         peer("ethernet", json!(["cross"])).quick_kvm(),
         Some(("Win", false, Device(Op::Setting(0, "peer.cross", 42))))
     );
+}
+
+#[test]
+fn regular_and_large_workbenches_preserve_the_reference_layout() {
+    // The page insets consume 72pt vertically and 244pt horizontally at
+    // both production and comparison-window sizes.
+    for (w, h, canvas) in [(1110., 776., 304.), (1216., 802., 330.)] {
+        let desk = DeskLayout::new(w - 244., h - 72., 3);
+        assert_eq!(desk.canvas_h, canvas);
+        assert_eq!(desk.columns.height(), 70.);
+        assert_eq!((desk.gap, desk.panel), (14., 74.));
+    }
+    let monitor = Rect {
+        x: -600.,
+        y: 0.,
+        w: 1600.,
+        h: 300.,
+    };
+    let large = DeskLayout::new(2100., 1440., 3);
+    assert_eq!(large.canvas_h, 330.);
+    let (frame, scale) = monitor.fit(2100., large.canvas_h);
+    assert_eq!(scale, monitor.fit(972., 330.).1);
+    assert_eq!(frame.w, 942.);
+    assert_eq!(frame.x * 2. + frame.w, 2100.);
+    assert_eq!(frame.y * 2. + frame.h, 330.);
+    assert_eq!(frame.h, scale * monitor.h);
+}
+
+#[test]
+fn height_changes_never_shrink_the_canvas_or_resize_controls() {
+    // 726 -> 727 used to shrink the three-monitor canvas by 59pt.
+    assert_eq!(DeskLayout::new(866., 726. - 72., 3).canvas_h, 254.);
+    assert_eq!(DeskLayout::new(866., 727. - 72., 3).canvas_h, 255.);
+    for width in [380., 700., 734., 866., 972.] {
+        for count in [0, 1, 2, 3, 4, 8] {
+            let first = DeskLayout::new(width, 570. - 72., count);
+            let mut previous = first.canvas_h;
+            for h in 571..=1100 {
+                let next = DeskLayout::new(width, h as f32 - 72., count);
+                assert_eq!(first.columns.height(), next.columns.height());
+                assert_eq!(first.columns.header, next.columns.header);
+                assert_eq!(first.panel, next.panel);
+                assert_eq!(first.gap, next.gap);
+                assert!((164.0..=460.).contains(&next.canvas_h));
+                assert!((0.0..=1.0).contains(&(next.canvas_h - previous)));
+                previous = next.canvas_h;
+            }
+        }
+    }
+}
+
+#[test]
+fn regular_workbench_columns_grow_continuously_with_the_window() {
+    let mut previous = Columns::for_width(732., false);
+    for width in 733..=2048 {
+        let width = width as f32;
+        let c = Columns::for_width(width, false);
+        assert!(!c.stacked);
+        for delta in [
+            c.name - previous.name,
+            c.route - previous.route,
+            c.light - previous.light,
+        ] {
+            assert!((0.0..=1.001).contains(&delta));
+        }
+        let used = 2. * c.inset + 3. * c.gap + c.name + c.route + c.light + 48.;
+        assert!((used - width).abs() < 0.01);
+        previous = c;
+    }
 }
 
 #[test]

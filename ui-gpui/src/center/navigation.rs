@@ -14,6 +14,20 @@ fn section(page: usize) -> usize {
     GROUPS.iter().position(|g| g.2.contains(&page)).unwrap_or(0)
 }
 
+const SIDEBAR_WIDTH: f32 = 194.;
+
+// Keep the sidebar fixed. Grow the margins into the standard 22pt gutters
+// without moving the content backwards at a breakpoint.
+fn content_width(width: f32, sidebar_hidden: bool) -> (f32, f32) {
+    let pad = 14. + ((width - 960.) / 10.).clamp(0., 8.);
+    let nav = if sidebar_hidden {
+        0.
+    } else {
+        SIDEBAR_WIDTH + 6.
+    };
+    (pad, (width - nav - 2. * pad).max(320.))
+}
+
 fn draggable(d: Div) -> Div {
     d.when(cfg!(windows), |d| {
         d.window_control_area(WindowControlArea::Drag)
@@ -275,16 +289,7 @@ impl Kit {
     }
     pub(super) fn shell(&self, window: &gpui::Window, width: f32) -> Div {
         let m = self.m;
-        let sidebar = if width >= 1220. {
-            208.
-        } else if width < 1024. {
-            184.
-        } else {
-            194.
-        };
-        let pad = if width < 990. { 14. } else { 22. };
-        let inside =
-            (width - if m.sidebar_hidden { 0. } else { sidebar + 6. } - 2. * pad).max(320.);
+        let (pad, inside) = content_width(width, m.sidebar_hidden);
         let height = f32::from(window.viewport_size().height) / layout::scale(window);
         let button_height = if self.liquid() { 35. } else { 32. };
         let head = row()
@@ -365,7 +370,7 @@ impl Kit {
             .text_size(ui(14.))
             .line_height(ui(20.))
             .child(self.backdrop(false))
-            .when(!m.sidebar_hidden, |d| d.child(self.sidebar(sidebar)))
+            .when(!m.sidebar_hidden, |d| d.child(self.sidebar(SIDEBAR_WIDTH)))
             .child(
                 col()
                     .h_full()
@@ -424,7 +429,23 @@ impl Kit {
 
 #[cfg(test)]
 mod tests {
-    use super::{GROUPS, LayoutTab, Model, NAV, Page, Sidebar, section};
+    use super::{GROUPS, LayoutTab, Model, NAV, Page, Sidebar, content_width, section};
+
+    #[test]
+    fn wider_windows_never_squeeze_the_content() {
+        assert_eq!(content_width(960., false), (14., 732.));
+        assert_eq!(content_width(1110., false), (22., 866.));
+        assert_eq!(content_width(1216., false), (22., 972.));
+        for hidden in [false, true] {
+            let mut last = content_width(840., hidden).1;
+            for width in 841..=1800 {
+                let (_, next) = content_width(width as f32, hidden);
+                assert!((0.0..=1.001).contains(&(next - last)));
+                last = next;
+            }
+        }
+    }
+
     #[test]
     fn every_native_destination_has_one_group() {
         for page in 0..NAV.len() {
