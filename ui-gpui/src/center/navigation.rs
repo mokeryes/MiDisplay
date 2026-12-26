@@ -49,7 +49,16 @@ impl Kit {
             self.accent,
             t,
         );
-        let fg = if self.m.soft { self.ink } else { icon_color };
+        // With shadows suppressed the two light papers are nearly identical.
+        // Preserve the active destination with a wash and a tinted label.
+        let flat = self.m.soft && (self.m.depth == 0 || self.comfort.contrast);
+        let fg = if flat {
+            motion::mix(self.ink, self.accent, t)
+        } else if self.m.soft {
+            self.ink
+        } else {
+            icon_color
+        };
         let id = format!("nav-{index}");
         let b = if self.m.soft {
             act_plain(&id, Page(pages[0]))
@@ -68,7 +77,9 @@ impl Kit {
             b,
             "sidebar",
             t,
-            if self.m.soft && self.m.dark && !self.comfort.contrast {
+            if flat {
+                self.surface(Finish::Highlight)
+            } else if self.m.soft && self.m.dark {
                 // Precompose the wash: the raised shadow is drawn under this face.
                 rgb(0x2d3333).into()
             } else {
