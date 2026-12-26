@@ -202,9 +202,10 @@ float4 md_glass(float2 pos, float2 origin, float2 size_px, float4 hsla,
 
     float3 color = md_plate(pos, texel, normal2, depth, scale, m, kind == 7, dark, matte MD_PASS);
     if (kind == 4 || kind == 5) {
-        // Compensate for GPUI's SDR backdrop, preserving the ambient hue.
-        color = MD_MIX(color, dark ? float3(0.265, 0.271, 0.258) : float3(1.0, 0.94, 0.95),
-                       dark ? 0.26 : 0.21);
+        // Match the Gallery pane above the cool and jade ends of the field.
+        // A heavier neutral overlay washes out both ends, especially in SDR.
+        color = MD_MIX(color, dark ? float3(0.20, 0.35, 0.25) : float3(0.86, 1.0, 0.98),
+                       dark ? 0.09 : 0.11);
     }
     color = md_rim(color, normal2, depth, scale, m, ringDepth, false, dark, kind == 7 ? 0.0 : 0.06);
     // VisualEffectView tints from the Swift gallery. The sidebar and tray

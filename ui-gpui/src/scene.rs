@@ -20,6 +20,9 @@ impl Render for Surface {
         }
         w.set_rem_size(px(16. * layout::fit(self.role, w.viewport_size())));
         let mut k = Kit::new(self.model);
+        if self.role == PANEL {
+            k.use_panel_palette();
+        }
         k.gallery = self.gallery.begin(&k, w.scale_factor());
         self.gestures.begin();
         k.gestures = self.gestures.clone();

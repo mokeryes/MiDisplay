@@ -17,6 +17,12 @@ pub(crate) struct Comfort {
 
 impl Comfort {
     pub fn current() -> Self {
+        // Freeze only the synthetic comparison run. Normal windows and the
+        // accessibility checks below always honor the operating system.
+        #[cfg(feature = "snapshots")]
+        if std::env::var_os("MIDISPLAY_TONE_CHECK").is_some() {
+            return Self::default();
+        }
         // Recheck on interaction, never run a timer while the menu is hidden.
         thread_local! {static CACHED: std::cell::Cell<Option<(Instant,Comfort)>>=const{std::cell::Cell::new(None)};}
         CACHED.with(|cell| {
@@ -116,20 +122,22 @@ impl Theme {
         if soft { Self::Relief } else { Self::Glass }
     }
 
+    // Gallery's studio.css and settings.css in sRGB. Both renderers use
+    // the same ink and jade. Only the surfaces and their optical depth differ.
     // ink, secondary ink, window, recessed surface, content, separator, accent, fill
     pub fn colors(self, dark: bool, contrast: bool) -> [u32; 8] {
         match (self, dark, contrast) {
             (Self::Relief, false, false) => [
-                0x222e3a, 0x485565, 0xe6ebf1, 0xd8dfe8, 0xeff3f7, 0xc8d1da, 0x056046, 0x0a7959,
+                0x171b1d, 0x596268, 0xf6f7f8, 0xe9eeee, 0xf4f6f7, 0xe1e4e6, 0x08664b, 0x11865f,
             ],
             (Self::Relief, true, false) => [
-                0xf3f6fa, 0xb6c0ce, 0x252931, 0x1d222a, 0x2c313b, 0x414a58, 0x75ecc1, 0x31c594,
+                0xf2f6f6, 0xadb9bc, 0x181a1d, 0x2d3436, 0x25292b, 0x3a3f42, 0x69efbf, 0x22ac7c,
             ],
             (Self::Glass, false, false) => [
-                0x171b1d, 0x545f63, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
+                0x171b1d, 0x596268, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
             ],
             (Self::Glass, true, false) => [
-                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272c2f, 0x3d4547, 0x69efbf, 0x22ac7c,
+                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272a2e, 0x3c4145, 0x69efbf, 0x22ac7c,
             ],
             (_, false, true) => [
                 0x111114, 0x30383a, 0xeef1f2, 0xdce4e3, 0xffffff, 0x697575, 0x004a31, 0x076648,
@@ -153,22 +161,23 @@ impl Theme {
                 if comfort.contrast {
                     face
                 } else {
-                    tone(0xe7ecf2, 0x323945)
+                    pad
                 }
             }
             Finish::Track => pad,
-            Finish::Selection | Finish::Highlight => tone(0xc9e7de, 0x163f36),
-            Finish::Pressed => tone(0xd7e0eb, 0x222832),
+            Finish::Selection => face,
+            Finish::Highlight => tone(0xdff4ea, 0x193c35),
+            Finish::Pressed => tone(0xdfe6e5, 0x202426),
             Finish::Sidebar => {
                 if comfort.contrast {
                     canvas
                 } else {
-                    tone(0xdde4ed, 0x20242d)
+                    tone(0xf6f7f8, 0x1c2222)
                 }
             }
             Finish::Toolbar => canvas,
             Finish::Popover | Finish::Overlay => face,
-            Finish::Badge => tone(0x223832, 0x172b26),
+            Finish::Badge => 0x10191a,
             Finish::Primary => tone(0x076648, 0x67edbc),
         })
         .into()
@@ -239,13 +248,43 @@ impl Kit {
     ) -> Option<Div> {
         self.gallery.control(id, toggle, value, pressed)
     }
+    // The quick panel has its own opaque sheet and track in Gallery.
+    // Set these once per render so its menus and secondary tabs agree too.
+    pub(crate) fn use_panel_palette(&mut self) {
+        if self.theme != Theme::Relief || self.comfort.contrast {
+            return;
+        }
+        self.quick_panel = true;
+        let [bg, face, pad, sub, line] = if self.m.dark {
+            [0x292c2d, 0x2a2d2f, 0x202325, 0xc4cdcd, 0x3f4243]
+        } else {
+            [0xf3f6f6, 0xffffff, 0xeef0f1, 0x5c6267, 0xedeeee]
+        }
+        .map(rgb);
+        self.bg = bg;
+        self.face = face;
+        self.pad = pad;
+        self.sub = sub;
+        self.line = line;
+    }
+
     pub fn surface(&self, kind: Finish) -> Hsla {
+        if self.quick_panel {
+            match kind {
+                Finish::Control | Finish::Track => return self.pad.into(),
+                Finish::Toolbar => return self.bg.into(),
+                Finish::Selection => {
+                    return rgb(if self.m.dark { 0x3b4143 } else { 0xffffff }).into();
+                }
+                _ => {}
+            }
+        }
         self.theme.resolve(kind, self.m.dark, self.comfort)
     }
     pub(crate) fn handle_material(&self, raised: bool) -> Hsla {
         if self.theme == Theme::Relief {
             // The light face remains legible on both a graphite groove and a green track.
-            return rgb(if self.m.dark { 0xd2dbe5 } else { 0xf8fbff }).into();
+            return rgb(0xffffff).into();
         }
         self.theme.resolve(
             if raised {
@@ -258,7 +297,7 @@ impl Kit {
         )
     }
     pub fn primary_ink(&self) -> Rgba {
-        rgb(if self.m.dark { 0x07291e } else { 0xffffff })
+        rgb(if self.m.dark { 0x042a1c } else { 0xffffff })
     }
     pub fn backdrop(&self, panel: bool) -> Div {
         let radius = if panel {
@@ -416,6 +455,23 @@ mod tests {
     }
 
     #[test]
+    fn gallery_light_and_dark_have_distinct_papers_but_share_ink_and_jade() {
+        for (dark, window, paper, glass_window, glass_paper, fill) in [
+            (false, 0xf6f7f8, 0xf4f6f7, 0xf0f4f5, 0xffffff, 0x11865f),
+            (true, 0x181a1d, 0x25292b, 0x14181b, 0x272a2e, 0x22ac7c),
+        ] {
+            let relief = Theme::Relief.colors(dark, false);
+            let glass = Theme::Glass.colors(dark, false);
+            assert_eq!([relief[2], relief[4]], [window, paper]);
+            assert_eq!([glass[2], glass[4]], [glass_window, glass_paper]);
+            assert_eq!(relief[7], fill);
+            for role in [0, 1, 6, 7] {
+                assert_eq!(glass[role], relief[role]);
+            }
+        }
+    }
+
+    #[test]
     fn text_contrast() {
         let luma = |c: u32| {
             let f = |shift: u32| {
@@ -428,24 +484,34 @@ mod tests {
             };
             f(16) * 0.2126 + f(8) * 0.7152 + f(0) * 0.0722
         };
-        for (fg, bg) in [
-            (0x171b1d, 0xf0f4f5),
-            (0x596268, 0xf0f4f5),
-            (0x08664b, 0xd5f5e9),
-            (0xffffff, 0x076648),
-            (0xadb9bc, 0x282d30),
-            (0x69efbf, 0x1b4538),
-            (0x07291e, 0x67edbc),
-            (0x485565, 0xd8dfe8),
-            (0xb6c0ce, 0x323945),
-            (0x056046, 0xc9e7de),
-            (0x75ecc1, 0x163f36),
-        ] {
+        let verify = |fg, bg| {
             let (a, b) = (luma(fg), luma(bg));
             assert!(
                 (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
                 "{fg:x} on {bg:x}"
             );
+        };
+        for theme in [Theme::Relief, Theme::Glass] {
+            for dark in [false, true] {
+                for contrast in [false, true] {
+                    let [ink, sub, window, tile, card, _, accent, _] = theme.colors(dark, contrast);
+                    for bg in [window, tile, card] {
+                        for fg in [ink, sub, accent] {
+                            verify(fg, bg);
+                        }
+                    }
+                }
+            }
+        }
+        for (fg, bg) in [
+            (0xffffff, 0x076648),
+            (0x042a1c, 0x67edbc),
+            (0x08664b, 0xdff4ea),
+            (0x69efbf, 0x193c35),
+            (0x5c6267, 0xeef0f1),
+            (0xc4cdcd, 0x3b4143),
+        ] {
+            verify(fg, bg);
         }
     }
 }

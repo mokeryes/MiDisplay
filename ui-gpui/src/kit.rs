@@ -99,6 +99,7 @@ pub fn act_plain(id: &str, a: Action) -> Button {
 }
 pub struct Kit {
     pub(crate) gallery: crate::gallery::Frame,
+    pub(crate) quick_panel: bool,
     rails: std::cell::RefCell<
         std::collections::HashMap<String, Rc<std::cell::RefCell<crate::motion::Rail>>>,
     >,
@@ -165,6 +166,7 @@ impl Kit {
         Self {
             theme,
             gallery: Default::default(),
+            quick_panel: false,
             rails: Default::default(),
             gestures: Default::default(),
             comfort,
@@ -184,7 +186,7 @@ impl Kit {
     pub fn still(&self) -> bool {
         self.m.on(12) || self.comfort.still
     }
-    /// Decorative depth belongs to controls. Content cards stay flat.
+    /// Gallery's depth preference scales shadow alpha without moving edges.
     pub fn shadow(&self, inset: bool) -> Vec<BoxShadow> {
         self.relief(inset, false)
     }
@@ -193,31 +195,47 @@ impl Kit {
         if self.theme != Theme::Relief || z == 0. || self.comfort.contrast {
             return vec![];
         }
-        let (x, y, radius) = if inset {
-            (2.5, 3., 5.)
+        if self.quick_panel {
+            // The tray is one compact sheet. Its inset buttons only rise a
+            // point so their penumbra never runs into the next display row.
+            let mut edge = shade(1., if lift { 2. } else { 1.5 }, 0x0c20262b);
+            edge.color = edge.color.opacity(z);
+            edge.inset = inset;
+            return vec![edge];
+        }
+        // GPUI takes Gaussian sigma, half the CSS blur radius. Keep both
+        // shadows neutral so a raised control does not tint its neighbour.
+        let (low, high, y, sigma) = if self.m.dark {
+            (
+                rgb(0x000000).opacity(0.94),
+                rgb(0x536064).opacity(0.22),
+                5.,
+                5.5,
+            )
+        } else {
+            (
+                rgb(0x0c2429).opacity(0.22),
+                rgb(0xffffff).opacity(0.94),
+                4.,
+                5.,
+            )
+        };
+        let scale = if inset {
+            0.42
         } else if lift {
-            (4., 5., 9.)
+            1.12
         } else {
-            (3., 4., 6.)
+            1.
         };
-        let (low, high, rim) = if self.m.dark {
-            (0x080a10de, 0x53607699, 0xffffff26)
-        } else {
-            (0x7184a080, 0xffffffff, 0xffffffdb)
-        };
-        let strength = (z * 1.6).min(1.);
-        let edge = |x: f32, y: f32, radius: f32, tint: u32, inner: bool| BoxShadow {
-            color: Hsla::from(rgba(tint)).opacity(strength),
-            offset: point(px(x * z), px(y * z)),
-            blur_radius: px((radius * z).max(0.5)),
-            inset: inner,
+        let strength = if inset { z * 0.55 } else { z };
+        let edge = |x: f32, y: f32, sigma: f32, tint: Rgba| BoxShadow {
+            color: tint.opacity(strength).into(),
+            offset: point(px(x * scale), px(y * scale)),
+            blur_radius: px(sigma * scale),
+            inset,
             spread_radius: px(0.),
         };
-        vec![
-            edge(x, y, radius, low, inset),
-            edge(-x, -x, radius, high, inset),
-            edge(0.75, 1., 1.5, rim, !inset),
-        ]
+        vec![edge(4., y, sigma, low), edge(-4., -4., 4.5, high)]
     }
     pub fn floating(&self) -> Vec<BoxShadow> {
         // Even at zero emboss a popover needs to separate from what it covers.
@@ -228,8 +246,8 @@ impl Kit {
             return vec![shade(1., 2., 0x070e1af0)];
         }
         vec![
-            shade(9., 23., if self.m.dark { 0x070a11a8 } else { 0x37496045 }),
-            shade(1., 3., 0x1b273326),
+            shade(9., 15., if self.m.dark { 0x00000085 } else { 0x0c242931 }),
+            shade(1., 3., 0x1324211f),
         ]
     }
     pub fn pressable(&self, button: Button, inset: bool) -> Button {
@@ -275,13 +293,25 @@ impl Kit {
         col()
             .flex_none()
             .rounded(ui(17.))
-            .bg(self.face.opacity(if glass && !self.comfort.opaque {
-                0.955
-            } else {
-                1.
-            }))
+            .bg(self.face.opacity(if self.liquid() { 0.95 } else { 1. }))
             .when(self.comfort.contrast, |d| {
                 d.border_1().border_color(self.line)
+            })
+            .when(!glass && !self.comfort.contrast, |d| {
+                let mut shadows = if self.quick_panel {
+                    vec![]
+                } else {
+                    self.shadow(false)
+                };
+                // An inset stroke gives flat cards a boundary at zero depth
+                // without reducing the space available for table columns.
+                shadows.push(BoxShadow {
+                    color: self.line.into(),
+                    spread_radius: px(if self.quick_panel { 0.5 } else { 1. }),
+                    inset: true,
+                    ..shade(0., 0., 0)
+                });
+                d.shadow(shadows)
             })
             .when(glass, |d| {
                 d.shadow(vec![shade(
@@ -471,6 +501,7 @@ impl Kit {
         let radius = match group {
             "endpoints" => Some(12.),
             "peers" => Some(13.),
+            "sidebar" if self.m.soft => Some(11.),
             _ => None,
         };
         button.relative().child(
@@ -510,7 +541,11 @@ impl Kit {
             .flex_1()
             .h_full()
             .rounded_full()
-            .text_color(crate::motion::mix(self.ink, self.accent, t));
+            .text_color(if self.m.soft {
+                crate::motion::mix(self.sub, self.ink, t)
+            } else {
+                crate::motion::mix(self.ink, self.accent, t)
+            });
         let b = if a.is_some() || on {
             self.gestures.bind(b, group, id, a, Kind::Choice).when_else(
                 self.liquid(),
@@ -521,7 +556,7 @@ impl Kit {
             b.opacity(0.61)
         };
         let shadows = if self.m.soft {
-            self.shadow(true)
+            self.shadow(false)
         } else if self.liquid() {
             vec![shade(
                 0.7,
@@ -576,6 +611,33 @@ impl Kit {
             .when(!self.liquid(), |b| b.hover(|s| s.opacity(0.88)))
     }
 
+    fn soft_track(&self) -> Rgba {
+        if self.comfort.contrast {
+            self.pad
+        } else if self.m.dark {
+            rgb(0x505957)
+        } else {
+            rgb(0xdce1e2)
+        }
+    }
+
+    fn switch_well(&self, well: f32) -> Rgba {
+        if self.m.soft && self.quick_panel && !self.comfort.contrast {
+            let on = rgb(if self.m.dark { 0x35c389 } else { 0x16855f });
+            return crate::motion::mix(rgb(0x85888c), on, well);
+        }
+        let off = if self.m.soft {
+            self.soft_track()
+        } else if self.liquid() {
+            // UiUi's tertiaryLabel composited on the Gallery card. The
+            // shared path must also tint what the lifted lens samples.
+            rgb(if self.m.dark { 0x616469 } else { 0xc5c5c7 })
+        } else {
+            rgb(if self.m.dark { 0x535d60 } else { 0xbfc7c8 })
+        };
+        crate::motion::mix(off, self.jade, well)
+    }
+
     fn toggle_track(&self, id: &str, desired: bool, target: f32, pressed: bool) -> Div {
         let (position, well) = if !self.liquid() {
             let t = self.selection(id, desired);
@@ -589,30 +651,27 @@ impl Kit {
         };
         let lift = self.lift(id, Control::Thumb, pressed);
         let (w, h) = self.thumb_size(true, pressed, lift.expansion);
-        let (height, left) = if self.liquid() {
+        let (width, height, left) = if self.liquid() {
             // UiUi switch model bounds are 63 × 28 before the scale to 46pt.
             (
+                46.,
                 28. * 46. / 63.,
                 (20.5 + position * 22.) * 46. / 63. - w * 0.5,
             )
+        } else if self.m.soft {
+            // The visible switch sits inside the unchanged 46 × 28 hit area.
+            (36., h + 4., 2. + position * (32. - w))
         } else {
-            (22., 2. + position * 17. - (w - 25.) * 0.5)
+            (46., 22., 2. + position * 17. - (w - 25.) * 0.5)
         };
-        let bg = crate::motion::mix(
-            if self.m.dark {
-                rgb(0x535d60)
-            } else {
-                rgb(0xbfc7c8)
-            },
-            self.jade,
-            well,
-        );
         div()
-            .w(ui(46.))
+            .w(ui(width))
             .h(ui(height))
             .rounded_full()
-            .bg(bg)
-            .shadow(self.shadow(true))
+            .bg(self.switch_well(well))
+            .when(self.m.soft && !self.quick_panel, |d| {
+                d.shadow(self.shadow(false))
+            })
             .relative()
             .child(
                 self.handle(true, pressed, lift)
@@ -627,7 +686,13 @@ impl Kit {
         if self.liquid() {
             lens_size(toggle, expansion)
         } else if self.m.soft {
-            if toggle { (19., 19.) } else { (20., 20.) }
+            if !toggle {
+                (16., 16.)
+            } else if self.quick_panel {
+                (17., 17.)
+            } else {
+                (18., 18.)
+            }
         } else if pressed && !self.still() {
             (if toggle { 32. } else { 38. }, 28.)
         } else {
@@ -638,11 +703,28 @@ impl Kit {
     fn handle(&self, toggle: bool, pressed: bool, lift: Lift) -> Div {
         let d = div().absolute().rounded_full();
         if self.m.soft {
+            let outline = self.comfort.contrast || self.m.depth == 0;
             return d
-                .shadow(self.shadow(pressed))
                 .bg(self.handle_material(false))
-                .when(self.comfort.contrast || self.m.depth == 0, |d| {
-                    d.border_1().border_color(self.sub)
+                .when(outline, |d| d.border_1().border_color(self.sub))
+                .when(!outline, |d| {
+                    let mut shadow = if toggle {
+                        shade(1., 2., 0x154d4138)
+                    } else {
+                        shade(1., 2.5, 0x10342c3b)
+                    };
+                    shadow.color = shadow.color.opacity(self.m.depth as f32 / 60.);
+                    if pressed {
+                        shadow.offset.y = px(0.);
+                        shadow.blur_radius = px(1.);
+                    }
+                    let mut shadows = vec![shadow];
+                    if !toggle {
+                        let mut rim = shade(0., 0., 0x14251f20);
+                        rim.spread_radius = px(0.5);
+                        shadows.push(rim);
+                    }
+                    d.shadow(shadows)
                 });
         }
         if !self.liquid() {
@@ -663,10 +745,10 @@ impl Kit {
         d.shadow(vec![shadow]).bg(self.lens_material(t, true))
     }
 
-    fn slider_track(&self, t: f32) -> Div {
+    fn slider_track(&self, t: f32, fill: Rgba) -> Div {
         let track = div().absolute().left(ui(7.)).right(ui(7.)).rounded_full();
         let groove = if self.m.soft {
-            self.pad
+            self.soft_track()
         } else if self.m.dark {
             rgb(0x525c5c)
         } else {
@@ -674,10 +756,9 @@ impl Kit {
         };
         if !self.liquid() {
             return track
-                .h(ui(if self.m.soft { 8. } else { 5. }))
-                .shadow(self.shadow(true))
+                .h(ui(if self.m.soft { 6. } else { 5. }))
                 .bg(groove)
-                .child(div().h_full().rounded_full().bg(self.jade).w(relative(t)));
+                .child(div().h_full().rounded_full().bg(fill).w(relative(t)));
         }
         // Gallery paints the full 26/34-scaled track. Its filled
         // end is a round cap at the pointer's 14pt center inset.
@@ -719,7 +800,31 @@ impl Kit {
         v: u32,
         f: impl Fn(u32) -> Action + Copy + 'static,
     ) -> Button {
-        let id = id.into();
+        self.slider_with_fill(id.into(), v, self.jade, f)
+    }
+
+    pub fn audio_slider(
+        &self,
+        id: impl Into<SharedString>,
+        v: u32,
+        muted: bool,
+        f: impl Fn(u32) -> Action + Copy + 'static,
+    ) -> Button {
+        let fill = if self.m.soft && muted {
+            self.sub
+        } else {
+            self.jade
+        };
+        self.slider_with_fill(id.into(), v, fill, f)
+    }
+
+    fn slider_with_fill(
+        &self,
+        id: SharedString,
+        v: u32,
+        fill: Rgba,
+        f: impl Fn(u32) -> Action + Copy + 'static,
+    ) -> Button {
         let hold = self.gestures.active(&id);
         let target = hold.as_ref().and_then(|(_, v)| *v).unwrap_or(v).min(100) as f32 / 100.;
         let pressed = hold.is_some();
@@ -741,7 +846,7 @@ impl Kit {
             };
             let lift = self.lift(&id, Control::Thumb, pressed);
             let (w, h) = self.thumb_size(false, pressed, lift.expansion);
-            b.child(self.slider_track(t)).child(
+            b.child(self.slider_track(t, fill)).child(
                 self.handle(false, pressed, lift)
                     .left(relative(t))
                     .ml(ui(14. - 28. * t - w * 0.5))
@@ -916,6 +1021,44 @@ impl Kit {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gallery_controls_follow_the_active_material() {
+        use super::{Comfort, Kit, Model, rgb};
+        for (dark, glass_off, soft_off, panel_on) in [
+            (false, 0xc5c5c7, 0xdce1e2, 0x16855f),
+            (true, 0x616469, 0x505957, 0x35c389),
+        ] {
+            for soft in [false, true] {
+                let mut kit = Kit::new(Model {
+                    dark,
+                    soft,
+                    depth: 60,
+                    ..Model::default()
+                });
+                kit.comfort = Comfort::default();
+                assert_eq!(
+                    kit.switch_well(0.),
+                    rgb(if soft { soft_off } else { glass_off })
+                );
+                assert_eq!(kit.switch_well(1.), kit.jade);
+                assert_eq!(kit.shadow(false).is_empty(), !soft);
+                if soft {
+                    assert_eq!(kit.thumb_size(false, false, 0.), (16., 16.));
+                    assert_eq!(kit.thumb_size(true, false, 0.), (18., 18.));
+                    kit.use_panel_palette();
+                    assert_eq!(kit.switch_well(0.), rgb(0x85888c));
+                    assert_eq!(kit.switch_well(1.), rgb(panel_on));
+                    assert_eq!(kit.thumb_size(true, false, 0.), (17., 17.));
+                }
+                kit.comfort.contrast = true;
+                assert!(kit.shadow(false).is_empty());
+                kit.comfort.contrast = false;
+                kit.m.depth = 0;
+                assert!(kit.shadow(true).is_empty());
+            }
+        }
+    }
+
     #[test]
     fn thumb_sizes_follow_the_scaled_gallery_controls() {
         use super::lens_size;

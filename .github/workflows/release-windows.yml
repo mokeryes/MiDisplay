@@ -194,6 +194,10 @@ jobs:
               if ($fxc) { $env:PATH = "$(Split-Path -Parent $fxc);$env:PATH" }
             }
           }
+          # The later snapshots build can recompile the D3D11 shaders with test-support.
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REF -eq 'refs/heads/codex/desktop/windows') {
+            Split-Path -Parent (Get-Command fxc.exe -ErrorAction Stop).Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
           cargo +1.100.1 test --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw 'ui-gpui cargo tests failed.' }
 
@@ -319,6 +323,40 @@ jobs:
           path: windows/dist/*
           if-no-files-found: error
           retention-days: 14
+
+      # Keep test-support and the synthetic frames out of every release package.
+      - name: Render GPUI color fixtures with D3D11
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/desktop/windows'
+        id: tones
+        shell: pwsh
+        working-directory: ui-gpui
+        timeout-minutes: 10
+        env:
+          MIDISPLAY_TONE_CHECK: '1'
+          MIDISPLAY_G2_SNAPSHOTS: ${{ runner.temp }}/gpui-tones
+        run: |
+          $out = New-Item -ItemType Directory -Path $env:MIDISPLAY_G2_SNAPSHOTS
+          cargo +1.100.1 run --locked --release --target x86_64-pc-windows-msvc --features snapshots --example glass_check |
+            Tee-Object -FilePath (Join-Path $out.FullName 'renderer.log')
+          if ($LASTEXITCODE -ne 0) { throw 'GPUI D3D11 color fixtures failed.' }
+          # 12 pages, the alternate layout and three quick-panel tabs in four appearances.
+          $frames = @(Get-ChildItem -LiteralPath $out.FullName -Filter '*.png' -File)
+          if ($frames.Count -ne 64) { throw "Expected 64 color fixtures, found $($frames.Count)." }
+          foreach ($scene in '2-0-0','1-0-0') {
+            $hashes = foreach ($theme in 'light','dark','soft-light','soft-dark') {
+              (Get-FileHash -LiteralPath (Join-Path $out.FullName "$theme-$scene.png")).Hash
+            }
+            if (@($hashes | Sort-Object -Unique).Count -ne 4) { throw "Duplicate appearance in $scene" }
+          }
+
+      - name: Upload GPUI color fixtures
+        if: "!cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/desktop/windows' && steps.tones.outcome != 'skipped'"
+        uses: actions/upload-artifact@v7
+        with:
+          name: MiDisplay-Windows-GPUI-tones
+          path: ${{ runner.temp }}/gpui-tones/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload diagnostic logs
         if: failure()

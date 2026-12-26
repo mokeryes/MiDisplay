@@ -44,7 +44,12 @@ impl Kit {
     fn nav_item(&self, index: usize) -> Button {
         let (symbol, title, pages) = GROUPS[index];
         let t = self.selection(title, pages.contains(&self.m.page));
-        let fg = motion::mix(self.ink, self.accent, t);
+        let icon_color = motion::mix(
+            if self.m.soft { self.sub } else { self.ink },
+            self.accent,
+            t,
+        );
+        let fg = if self.m.soft { self.ink } else { icon_color };
         let id = format!("nav-{index}");
         let b = if self.m.soft {
             act_plain(&id, Page(pages[0]))
@@ -63,13 +68,14 @@ impl Kit {
             b,
             "sidebar",
             t,
-            self.surface(if self.m.soft {
-                Finish::Highlight
+            if self.m.soft && self.m.dark && !self.comfort.contrast {
+                // Precompose the wash: the raised shadow is drawn under this face.
+                rgb(0x2d3333).into()
             } else {
-                Finish::Selection
-            }),
+                self.surface(Finish::Selection)
+            },
             if self.m.soft {
-                self.shadow(true)
+                self.shadow(false)
             } else if self.liquid() {
                 vec![]
             } else {
@@ -77,7 +83,7 @@ impl Kit {
             },
         )
         .text_color(fg)
-        .child(icon(symbol, 17.).text_color(fg))
+        .child(icon(symbol, 17.).text_color(icon_color))
         .child(txt(title, 13.).font_weight(FontWeight::MEDIUM))
     }
     fn fold_button(&self) -> Button {
@@ -87,6 +93,9 @@ impl Kit {
             "隐藏侧栏"
         };
         self.btn("fold-sidebar", Sidebar, "sidebar", "", false)
+            .when(self.m.soft && !self.comfort.contrast, |d| {
+                d.bg(rgba(0)).shadow(vec![])
+            })
             .tooltip(move |_, cx| cx.new(|_| CaptionHint(name)).into())
             .size(ui(32.))
             .rounded(ui(12.))
@@ -149,6 +158,14 @@ impl Kit {
             .ml(ui(6.))
             .rounded(ui(21.))
             .bg(self.surface(Finish::Sidebar))
+            .when(self.m.soft && self.m.dark && !self.comfort.contrast, |d| {
+                // Swift's opaque graphite pane retains a faint jade reflection.
+                d.bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgb(0x1f2626), 0.),
+                    linear_color_stop(rgb(0x1a2021), 1.),
+                ))
+            })
             .border_1()
             .border_color(if self.m.soft || self.comfort.contrast {
                 self.line

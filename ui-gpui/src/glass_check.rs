@@ -264,6 +264,7 @@ pub fn run() {
     let out = std::env::var_os("MIDISPLAY_G2_SNAPSHOTS").expect("set MIDISPLAY_G2_SNAPSHOTS");
     let out = std::path::PathBuf::from(out);
     std::fs::create_dir_all(&out).unwrap();
+    let tones = std::env::var_os("MIDISPLAY_TONE_CHECK").is_some();
     let (tx, rx) = async_channel::bounded(64);
     TX.set(tx).unwrap();
     let data = fixture();
@@ -320,6 +321,19 @@ pub fn run() {
                 (CENTER, 0, sources::LONG_MENU, false),
                 (CENTER, 0, sources::LONG_MENU, true),
             ]);
+            if tones {
+                // Synthetic data only. Use the same resting states across backends,
+                // independent of physical pointer position and OS animation settings.
+                jobs.retain(|&(role, page, tab, _)| match role {
+                    CENTER => tab == 0 || (page == 2 && tab == 1),
+                    PANEL => tab < 3,
+                    _ => false,
+                });
+                println!(
+                    "Synthetic color fixtures, fixed preferences: {:?}",
+                    material::Comfort::current()
+                );
+            }
             let count = 2 * jobs.len();
             // Render the same snapshot in both materials, never just the settings swatch.
             for ((role, page, tab, dark), soft) in
@@ -352,7 +366,19 @@ pub fn run() {
                 let mut opts =
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
-                if role == RULERS
+                if tones {
+                    // Match the Swift reference in logical points, independent of
+                    // the CI display's taskbar, DPI and available desktop size.
+                    let extent = if role == PANEL {
+                        size(px(392.), px(616.))
+                    } else {
+                        size(px(1216.), px(802.))
+                    };
+                    opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: extent,
+                    }));
+                } else if role == RULERS
                     || (role == CENTER && page == 0 && matches!(tab, 4 | sources::LONG_MENU))
                 {
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
@@ -360,6 +386,11 @@ pub fn run() {
                         size: size(px(962.), px(570.)),
                     }));
                 }
+                // Win32 defers the requested placement until show. Set the client
+                // size explicitly so hidden windows can be sampled without ever
+                // presenting them or reading the user's desktop.
+                #[cfg(windows)]
+                let requested = opts.window_bounds.as_ref().unwrap().get_bounds().size;
                 let window = cx
                     .open_window(opts, move |_, cx| {
                         cx.new(|_| Surface {
@@ -376,6 +407,13 @@ pub fn run() {
                 let gestures = window.update(cx, |s, _, _| s.gestures.clone()).unwrap();
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
+                        #[cfg(windows)]
+                        if tones {
+                            w.resize(requested);
+                        }
+                        if tones && role == CENTER && page == 0 && !dark && !soft {
+                            println!("Renderer: {:?}", w.gpu_specs());
+                        }
                         // A hidden macOS window inherits the physical cursor.
                         // Park this window's virtual pointer on its empty margin
                         // to make the baseline independent of the user's mouse.
@@ -432,6 +470,32 @@ pub fn run() {
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
                         frame.save(out.join(format!("{name}.png"))).unwrap();
+                        if tones {
+                            // Check the resolved pixels, not only the submitted colors.
+                            // The central margin above the desk is outside the title,
+                            // controls and glows in the fixed-size reference scene.
+                            if role == CENTER && page == 0 {
+                                let paper = frame.get_pixel(frame.width() / 2, frame.height() / 24);
+                                let expected: [u8; 3] = match (soft, dark) {
+                                    (false, false) => [240, 244, 245],
+                                    (false, true) => [20, 24, 27],
+                                    (true, false) => [246, 247, 248],
+                                    (true, true) => [24, 26, 29],
+                                };
+                                println!("Window sample: {name} {:?}", paper.0);
+                                assert!(
+                                    (0..3).all(|i| paper[i].abs_diff(expected[i]) <= 3),
+                                    "unexpected {name} paper: {paper:?}"
+                                );
+                            }
+                            println!(
+                                "ok {name} {}x{} glass requests={requests}",
+                                frame.width(),
+                                frame.height()
+                            );
+                            w.remove_window();
+                            return;
+                        }
                         if role == CENTER
                             && page == 0
                             && tab == 0
@@ -472,7 +536,11 @@ pub fn run() {
                 })
                 .unwrap();
             }
-            println!("{count} theme captures and input checks passed");
+            if tones {
+                println!("{count} static theme captures passed");
+            } else {
+                println!("{count} theme captures and input checks passed");
+            }
             cx.update(|cx| cx.quit());
         })
         .detach();

@@ -76,6 +76,10 @@ impl Kit {
                 0.
             };
             self.quiet_plate(id, act_plain(id, action), radius)
+        } else if self.quick_panel {
+            act_plain(id, action)
+                .hover(|s| s.bg(self.pad))
+                .active(|s| s.bg(self.surface(Finish::Pressed)))
         } else {
             self.keycap(id, action)
         }
@@ -342,7 +346,10 @@ impl Kit {
             .px(ui(if self.liquid() { 7. } else { 5. }))
             .gap(ui(if self.liquid() { 6. } else { 7. }))
             .justify_start()
-            .when(!self.liquid(), |b| b.border_1().border_color(self.line))
+            .when(!self.liquid(), |b| {
+                b.border_1()
+                    .border_color(if self.quick_panel { rgba(0) } else { self.line })
+            })
             .child(self.quick_monitor(panel))
             .child(
                 col()
@@ -446,7 +453,7 @@ impl Kit {
                 Switch(0),
             ))
         };
-        let sharing = if self.liquid() {
+        let sharing = if self.liquid() || self.quick_panel {
             self.quick_plate("quick-sharing", Page(4))
                 .rounded_full()
                 .child(self.icon("mouse", 17.))
@@ -466,7 +473,9 @@ impl Kit {
             .px(ui(8.))
             .gap(ui(5.))
             .rounded_full()
-            .when(!self.liquid(), |b| b.bg(self.surface(Finish::Control)))
+            .when(!self.liquid() && !self.quick_panel, |b| {
+                b.bg(self.surface(Finish::Control))
+            })
             .min_w_0()
             .max_w(ui(156.));
         let d = row()
@@ -536,7 +545,9 @@ impl Kit {
             .quick_plate("quick-mixer", Tab(2))
             .tab_index(-1)
             .rounded_full()
-            .when(!self.liquid(), |b| b.bg(self.surface(Finish::Control)))
+            .when(!self.liquid() && !self.quick_panel, |b| {
+                b.bg(self.surface(Finish::Control))
+            })
             .h(ui(30.))
             .px(ui(9.))
             .gap(ui(4.))
@@ -564,6 +575,10 @@ impl Kit {
                             let trigger = row().id(id);
                             let trigger = if self.liquid() {
                                 self.quiet_plate(id, trigger, 0.)
+                            } else if self.quick_panel {
+                                trigger
+                                    .hover(|s| s.bg(self.pad))
+                                    .active(|s| s.bg(self.surface(Finish::Pressed)))
                             } else {
                                 trigger.bg(self.surface(Finish::Control)).when_else(
                                     self.m.soft,
@@ -600,14 +615,20 @@ impl Kit {
                 let mute = id.map_or(Mute, |id| Device(live::Op::Setting(id, "audio.mute", 0)));
                 let symbol = self
                     .quick_plate("quick-mute", mute)
+                    .when(self.quick_panel, |b| b.bg(self.pad))
                     .size(ui(25.))
                     .rounded_full()
                     .child(self.icon(if muted { "silent" } else { "sound" }, 18.));
-                let slider = self.slider(format!("quick-output-level-{id:?}"), volume, move |v| {
-                    id.map_or(Volume(v), |id| {
-                        Device(live::Op::Setting(id, "audio.volume", v))
-                    })
-                });
+                let slider = self.audio_slider(
+                    format!("quick-output-level-{id:?}"),
+                    volume,
+                    muted,
+                    move |v| {
+                        id.map_or(Volume(v), |id| {
+                            Device(live::Op::Setting(id, "audio.volume", v))
+                        })
+                    },
+                );
                 d.child(self.quick_level(
                     self.panel_tip(symbol, if muted { "取消静音" } else { "静音" }),
                     slider,
@@ -725,6 +746,7 @@ impl Kit {
             }))
             .rounded_full()
             .shadow(self.shadow(true))
+            .when(self.quick_panel, |d| d.bg(self.bg).shadow(vec![]))
             .p(ui(3.))
             .h(ui(39.))
             .flex_none()
@@ -742,6 +764,7 @@ impl Kit {
                     .gap(ui(5.))
                     .rounded_full()
                     .text_color(fg)
+                    .when(home && self.quick_panel, |b| b.bg(self.face))
                     .when(home && !self.m.soft, |b| {
                         b.bg(self.surface(Finish::Selection)).shadow_sm()
                     })

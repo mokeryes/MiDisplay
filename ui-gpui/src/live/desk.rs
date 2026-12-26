@@ -357,7 +357,7 @@ fn wallpaper_alpha(brightness: &V27Brightness) -> f32 {
 
 pub(super) fn dots(width: f32, height: f32, tint: Rgba) -> Svg {
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><defs><pattern id="d" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="0.85" fill="white"/></pattern></defs><rect width="100%" height="100%" fill="url(#d)"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><defs><radialGradient id="fade" r="72%"><stop offset="35%" stop-color="white"/><stop offset="91%" stop-color="white" stop-opacity="0"/></radialGradient><mask id="field"><rect width="100%" height="100%" fill="url(#fade)"/></mask><pattern id="d" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="0.85" fill="white"/></pattern></defs><rect width="100%" height="100%" fill="url(#d)" mask="url(#field)"/></svg>"##
     );
     gpui::svg()
         .data(svg.as_bytes())
@@ -403,7 +403,9 @@ impl Kit {
             .items_center()
             .max_w(ui((w - 12.).max(40.)))
             .text_color(rgb(0xffffff))
-            .bg(self.surface(Finish::Badge))
+            .when(!self.m.soft || self.comfort.contrast || tight, |d| {
+                d.bg(self.surface(Finish::Badge))
+            })
             .rounded(ui(if w < 130. || h < 86. { 11. } else { 15. }))
             .px(ui(if tight { 5. } else { 13. }))
             .py(ui(if tight { 3. } else { 6. }))
@@ -436,11 +438,16 @@ impl Kit {
             .flex_none()
             .gap(ui(if width < 540. { 4. } else { 8. }))
             .when(count > 0, |d| {
-                d.child(self.pill(
-                    "识别屏幕",
-                    Device(Op::Setting(0, "layout.identify", 0)),
-                    "expand",
-                ))
+                d.child(
+                    self.pill(
+                        "识别屏幕",
+                        Device(Op::Setting(0, "layout.identify", 0)),
+                        "expand",
+                    )
+                    .when(self.m.soft && !self.comfort.contrast, |b| {
+                        b.bg(rgba(0)).text_color(self.sub).shadow(vec![])
+                    }),
+                )
             })
             .child(self.pill("连接拓扑", Action::LayoutTab(1), "topology"))
             .child(self.pill("空间排列", Action::LayoutTab(0), "layout"));
@@ -535,7 +542,7 @@ impl Kit {
                 .w(ui(w))
                 .h(ui(h))
                 .rounded(ui(radius))
-                .when(!self.m.soft, |d| {
+                .when(!self.comfort.contrast, |d| {
                     d.shadow(if lit {
                         vec![shade(3., 14., 0x03b08050), shade(2., 5., 0x0e191433)]
                     } else {
@@ -575,6 +582,13 @@ impl Kit {
                             }),
                     )
                 });
+            // Soft captions sit directly on the panorama. Darken only the
+            // center behind the text, not the selected bezel or the whole image.
+            if self.m.soft && !self.comfort.contrast && w >= 95. && h >= 66. {
+                surface = surface.child(gpui::svg()
+                    .data(br##"<svg xmlns="http://www.w3.org/2000/svg" width="136" height="96" viewBox="0 0 136 96" preserveAspectRatio="none"><defs><radialGradient id="s" r="56%"><stop offset="0%" stop-color="white" stop-opacity=".67"/><stop offset="37%" stop-color="white" stop-opacity=".48"/><stop offset="100%" stop-color="white" stop-opacity="0"/></radialGradient></defs><rect width="136" height="96" fill="url(#s)"/></svg>"##.as_slice())
+                    .absolute().inset_0().size_full().text_color(rgb(0x001411)));
+            }
             if w >= 62. && h >= 38. {
                 surface = surface.child(self.screen_badge(&r.host, &r.port, w, h));
             }
@@ -616,7 +630,11 @@ impl Kit {
                         .size_full()
                         .rounded(ui(radius))
                         .border(ui(1.8))
-                        .border_color(self.jade),
+                        .border_color(if self.comfort.contrast {
+                            self.jade
+                        } else {
+                            rgb(0x20c58f)
+                        }),
                 );
             }
             if r.card.builtin_host.is_some() && w >= 36. {
@@ -806,6 +824,8 @@ impl Kit {
         let name_id = format!("desk-name-{}", r.card.id);
         let mut name = if self.liquid() {
             self.quiet_plate(&name_id, act_plain(&name_id, r.select), 13.)
+        } else if self.m.soft && !self.comfort.contrast {
+            self.desk_link(&name_id, r.select)
         } else {
             self.keycap(&name_id, r.select)
                 .bg(self.surface(Finish::Control))
@@ -840,7 +860,7 @@ impl Kit {
             });
         }
         let number = self
-            .desk_choice(&format!("desk-number-{}", r.card.id), r.select, r.selected)
+            .desk_link(&format!("desk-number-{}", r.card.id), r.select)
             .flex_none()
             .size(ui(26.))
             .rounded_full()
@@ -848,6 +868,8 @@ impl Kit {
             .border_color(self.line)
             .bg(self.surface(if r.selected {
                 Finish::Highlight
+            } else if self.m.soft {
+                Finish::Selection
             } else {
                 Finish::Control
             }))
@@ -907,10 +929,14 @@ impl Kit {
                     .border_t_1()
                     .border_color(self.line)
                     .when(r.selected || hover == Some(key), |d| {
-                        if self.m.soft {
+                        // Only the number and the leading marker carry full
+                        // chroma. Gallery paints the same wash over both papers.
+                        if self.comfort.contrast {
                             d.bg(self.surface(Finish::Highlight))
+                        } else if hover == Some(key) {
+                            d.bg(self.ink.opacity(0.055))
                         } else {
-                            d.bg(self.jade.opacity(if self.m.dark { 0.11 } else { 0.055 }))
+                            d.bg(rgba(0x3cc9880b))
                         }
                     })
                     .when(r.selected, |d| {
@@ -1071,9 +1097,11 @@ impl Kit {
         if let Some((track, volume)) = active {
             let id = track.id;
             body = body
-                .child(self.slider(format!("desk-level-{id}"), volume, move |v| {
-                    Device(Op::Setting(id, "audio.volume", v))
-                }))
+                .child(
+                    self.audio_slider(format!("desk-level-{id}"), volume, muted, move |v| {
+                        Device(Op::Setting(id, "audio.volume", v))
+                    }),
+                )
                 .child(
                     txt(format!("{volume}%"), 12.)
                         .text_color(self.sub)
