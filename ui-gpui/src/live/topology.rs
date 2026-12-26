@@ -1106,6 +1106,9 @@ impl Kit {
             } else {
                 Finish::Control
             }))
+            // The host and wire retain jade. The port name sits on a
+            // second layer of tint and needs the higher-contrast ink.
+            .text_color(self.ink)
             .child(
                 bold(port.label.clone(), 11.5)
                     .max_w_full()

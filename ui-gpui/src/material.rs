@@ -508,6 +508,9 @@ mod tests {
             (0x042a1c, 0x67edbc),
             (0x08664b, 0xdff4ea),
             (0x69efbf, 0x193c35),
+            // Resolved Gallery tints behind the selected host and socket.
+            (0xf2f6f6, 0x235a4b),
+            (0xf2f6f6, 0x32695a),
             (0x5c6267, 0xeef0f1),
             (0xc4cdcd, 0x3b4143),
         ] {

@@ -161,7 +161,11 @@ impl Kit {
                     txt(r.host.clone(), 11.5)
                         .max_w_full()
                         .truncate()
-                        .text_color(self.sub),
+                        .text_color(if r.selected && self.liquid() {
+                            self.ink
+                        } else {
+                            self.sub
+                        }),
                 );
                 if let Some(key) = r.local {
                     b = b.on_mouse_down(MouseButton::Right, move |_, _, _| {
