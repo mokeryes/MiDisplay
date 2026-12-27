@@ -60,6 +60,8 @@ final class PeerLinkController: ObservableObject {
     var pairedSmartMonitorIdsProvider: (() -> Set<String>)?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器绑定本地 displayKey 集合（覆盖仅 ADB 配对场景）
     var pairedSmartLocalDisplayKeysProvider: (() -> Set<String>)?
+    var clipboardClockProvider: (() -> UInt64)?
+    var onPeerClipboardClock: ((UInt64) -> Void)?
     /// 由宿主注入：当前协同设置页是否处于前台可见状态（替代已退役的旧设置窗口标题检测）
     var isSynergyPageVisibleProvider: (() -> Bool)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
@@ -1990,7 +1992,9 @@ final class PeerLinkController: ObservableObject {
             localTopology = updated
         }
         if isConnected {
-            _ = connection.sendControlJSON(msgType: .topologyHello, value: updated)
+            var hello = updated
+            hello.clipboardClock = clipboardClockProvider?()
+            _ = connection.sendControlJSON(msgType: .topologyHello, value: hello)
             lastSentTransportKey = "\(linkDiagnostics.transport.rawValue)|\(linkDiagnostics.isLinkLocal)"
         }
     }
@@ -2572,6 +2576,7 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleIncomingTopology(_ topo: PeerHostTopology) {
+        if let clock = topo.clipboardClock { onPeerClipboardClock?(clock) }
         peerTopology = topo
         peerReportedTransport = PeerTransportKind.parse(topo.localTransport)
         peerReportedLinkLocal = topo.localLinkLocal ?? false

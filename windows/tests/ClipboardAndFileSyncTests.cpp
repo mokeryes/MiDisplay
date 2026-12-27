@@ -193,6 +193,42 @@ namespace
     }
 
     // 2. Last-Copy-Wins 时钟仲裁、自写抑制守卫、能力令牌与 RemoteFileIndex 瞬时失效
+    void TestClockRestartAndReconnect()
+    {
+        using ClipboardSync::ClipboardStateMachine;
+        ClipboardStateMachine survivor("mac"), restarted("win");
+        for (int i = 0; i < 7; ++i) survivor.OnLocalCopyText();
+        PeerProtocol::PeerHostTopology hello{};
+        hello.hostId = "mac";
+        auto legacy = PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(hello));
+        EXPECT_TRUE(legacy && legacy->clipboardClock == 0);
+        hello.clipboardClock = survivor.ClockWatermark();
+        auto parsed = PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(hello));
+        EXPECT_TRUE(parsed && parsed->clipboardClock == 7);
+        restarted.ObserveClock(parsed->clipboardClock);
+        EXPECT_EQ(restarted.CurrentClock(), 0u);
+        EXPECT_EQ(restarted.ActiveKind(), ClipboardSync::ClipboardStateKind::None);
+        EXPECT_TRUE(survivor.OnRemoteText({restarted.OnLocalCopyText(), "win", "first"}));
+        EXPECT_TRUE(restarted.OnRemoteText({survivor.OnLocalCopyText(), "mac", "reply"}));
+
+        // A higher hello after reconnect and a delayed old hello must not roll back.
+        survivor.ObserveClock(1800000000000ULL);
+        survivor.OnLocalCopyBlob();
+        restarted.ObserveClock(survivor.ClockWatermark());
+        restarted.ObserveClock(1);
+        restarted.ObserveClock(UINT64_MAX);
+        EXPECT_EQ(restarted.OnLocalCopyText(), 1800000000002ULL);
+        EXPECT_TRUE(survivor.OnRemoteText({restarted.CurrentClock(), "win", "重连"}));
+        EXPECT_TRUE(!survivor.OnRemoteText({8, "win", "stale"}));
+        EXPECT_TRUE(restarted.OnRemoteText({survivor.OnLocalCopyText(), "mac", "return"}));
+
+        ClipboardStateMachine first("new");
+        first.ObserveClock(90);
+        EXPECT_TRUE(first.OnRemoteText({90, "mac", "already in flight"}));
+        EXPECT_TRUE(!first.OnRemoteText({90, "mac", "duplicate"}));
+        EXPECT_EQ(first.OnLocalCopyBlob(), 91u);
+    }
+
     void TestLastCopyWinsAndInvalidation()
     {
         ClipboardSync::ClipboardStateMachine sm("host-b");
@@ -2371,6 +2407,7 @@ int main()
 {
     std::cout << "Clipboard & Unlimited File Sync (Windows Portable Suite):\n";
     RunTest("0x20..0x2A Wire Enums & JSON/Binary Codec Round-Trip", TestWireEnumsAndCodecs);
+    RunTest("Clipboard clock restart, topology round-trip and reconnect", TestClockRestartAndReconnect);
     RunTest("Last-Copy-Wins Clock Arbitration, Self-Write Guard & Index Invalidation", TestLastCopyWinsAndInvalidation);
     RunTest("Clipboard Blob Multi-Chunk Reassembly & SHA-256 Verification", TestClipboardBlobReassembly);
     RunTest("Path Traversal Rejection, Windows Sanitizer & .DS_Store Filter", TestPathSanitizationAndTraversal);

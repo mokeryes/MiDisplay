@@ -1129,6 +1129,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     let localLinkLocal: Bool?
     let advertisedEndpoints: [PeerAdvertisedEndpoint]?
     let smartPortClaims: [PeerSmartPortClaim]?
+    var clipboardClock: UInt64? = nil
 
     /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
     static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
@@ -1172,6 +1173,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         case localLinkLocal
         case advertisedEndpoints
         case smartPortClaims
+        case clipboardClock
     }
 
     init(
@@ -1205,6 +1207,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.displays = try c.decode([PeerDisplayDescriptor].self, forKey: .displays)
         self.localTransport = try c.decodeIfPresent(String.self, forKey: .localTransport)
         self.localLinkLocal = try c.decodeIfPresent(Bool.self, forKey: .localLinkLocal)
+        clipboardClock = try? c.decode(UInt64.self, forKey: .clipboardClock)
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
@@ -1219,6 +1222,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encode(displays, forKey: .displays)
         try c.encodeIfPresent(localTransport, forKey: .localTransport)
         try c.encodeIfPresent(localLinkLocal, forKey: .localLinkLocal)
+        try c.encodeIfPresent(clipboardClock, forKey: .clipboardClock)
         try c.encodeIfPresent(advertisedEndpoints, forKey: .advertisedEndpoints)
         if let validClaims = Self.canonicalizeSmartPortClaims(smartPortClaims) {
             try c.encode(validClaims, forKey: .smartPortClaims)

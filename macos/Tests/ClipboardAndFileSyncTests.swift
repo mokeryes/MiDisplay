@@ -256,6 +256,32 @@ func runClipboardAndFileSyncTests() {
         try cfExpect(FileChunkCodec.decode(Data([1, 2, 3])) == nil, "short payload must fail")
     }
 
+    test("Clipboard clock restart and reconnect without copying stale content") {
+        let a = LoopbackSynergyTransport()
+        let b = LoopbackSynergyTransport()
+        let restarted = ClipboardSyncEngine(localHostId: "mac", transport: a)
+        let survivor = ClipboardSyncEngine(localHostId: "win", transport: b)
+        a.peerEngine = survivor
+        b.peerEngine = restarted
+        let types = ["public.utf8-plain-text"]
+        survivor.observeClock(1_800_000_000_000)
+        restarted.observeClock(survivor.clockWatermark)
+        try cfExpectEqual(restarted.logicalClock, 0)
+        try cfExpect(a.sentControlFrames.isEmpty)
+        try cfExpect(restarted.handleLocalCopy(changeCount: 1, pasteboardTypes: types, payload: .plainText("first")))
+        try cfExpectEqual(survivor.logicalClock, 1_800_000_000_001)
+        try cfExpect(survivor.handleLocalCopy(changeCount: 2, pasteboardTypes: types, payload: .plainText("reply")))
+        try cfExpectEqual(restarted.logicalClock, 1_800_000_000_002)
+        restarted.handleTransportDisconnected()
+        restarted.observeClock(1_800_000_000_010)
+        restarted.observeClock(1)
+        restarted.observeClock(UInt64.max)
+        try cfExpect(restarted.handleLocalCopy(changeCount: 3, pasteboardTypes: types, payload: .plainText("重连")))
+        try cfExpectEqual(survivor.logicalClock, 1_800_000_000_011)
+        try cfExpect(survivor.handleLocalCopy(changeCount: 4, pasteboardTypes: types, payload: .plainText("return")))
+        try cfExpectEqual(restarted.logicalClock, 1_800_000_000_012)
+    }
+
     // 2. Last-Copy-Wins, self-write suppression, privacy filter, and RemoteFileIndex auto-invalidation
     test("Last-Copy-Wins 时钟仲裁、自写防回环、密码管理器隐私过滤与 RemoteFileIndex 自动失效") {
         // Privacy filter checks

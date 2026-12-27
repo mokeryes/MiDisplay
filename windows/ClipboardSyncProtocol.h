@@ -866,6 +866,13 @@ namespace ClipboardSync
 
         std::string const& LocalHostId() const noexcept { return m_localHostId; }
         uint64_t CurrentClock() const noexcept { return m_currentClock; }
+        // A hello is not a clipboard mutation. An in-flight payload with the
+        // advertised clock must still be eligible for normal LWW arbitration.
+        uint64_t ClockWatermark() const noexcept { return (std::max)(m_currentClock, m_lastSeenPeerClock); }
+        void ObserveClock(uint64_t clock) noexcept
+        {
+            if (clock < (1ULL << 53)) m_lastSeenPeerClock = (std::max)(m_lastSeenPeerClock, clock);
+        }
         std::string const& CurrentOriginHostId() const noexcept { return m_currentOriginHostId; }
         ClipboardStateKind ActiveKind() const noexcept { return m_activeKind; }
 
@@ -1034,7 +1041,7 @@ namespace ClipboardSync
     private:
         void AdvanceLocalClock()
         {
-            m_currentClock = (std::max)(m_currentClock, m_lastSeenPeerClock) + 1;
+            m_currentClock = ClockWatermark() + 1;
             m_currentOriginHostId = m_localHostId;
         }
 

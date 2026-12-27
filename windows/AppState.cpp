@@ -9834,6 +9834,7 @@ void AppState::SendPeerTopologyIfConnected()
     auto topo = BuildLocalPeerTopology();
     m_lastPublishedPeerTopologySig = BuildPeerTopologyVisibilitySignature(topo);
     if (!m_peerLink || !m_peerState.controlConnected) return;
+    if (m_clipSync) topo.clipboardClock = m_clipSync->ClockWatermark();
     std::string json = PeerProtocol::SerializePeerHostTopology(topo);
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::TopologyHello, json);
 }
@@ -10283,6 +10284,7 @@ void AppState::HandlePeerControlMessage(
                 else if (topo->localTransport == "wifi") peerKind = PeerLink::TransportKind::Wifi;
                 m_peerLink->SetPeerTransport(peerKind);
             }
+            if (m_clipSync) m_clipSync->ObserveClock(topo->clipboardClock);
             m_peerTopology = std::move(*topo);
             ReconcilePeerDdcMatches();
             if (m_initialized)

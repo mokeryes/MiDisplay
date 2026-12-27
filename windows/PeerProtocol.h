@@ -1791,6 +1791,7 @@ namespace PeerProtocol
         // 向后兼容扩展：本机物理连接/软断开的智能显示器端口认领声明（缺失=旧版未上报）
         std::vector<PeerSmartPortClaim> smartPortClaims;
 
+        uint64_t clipboardClock{ 0 }; // optional high-water mark, never carries clipboard data
         bool operator==(PeerHostTopology const&) const = default;
     };
 
@@ -2070,6 +2071,7 @@ namespace PeerProtocol
     inline std::string SerializePeerHostTopology(PeerHostTopology const& topo)
     {
         Json::Object obj;
+        if (topo.clipboardClock) obj["clipboardClock"] = topo.clipboardClock;
         obj["hostId"] = topo.hostId;
         obj["hostName"] = topo.hostName;
         obj["os"] = NormalizeOsTag(topo.os);
@@ -2118,6 +2120,8 @@ namespace PeerProtocol
         auto root = Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         PeerHostTopology topo{};
+        if (auto p = root->Get("clipboardClock"); p && p->IsInt() && p->AsInt64() > 0)
+            topo.clipboardClock = static_cast<uint64_t>(p->AsInt64());
         if (auto const* p = root->Get("hostId")) topo.hostId = p->AsString();
         if (auto const* p = root->Get("hostName")) topo.hostName = p->AsString();
         if (auto const* p = root->Get("os")) topo.os = NormalizeOsTag(p->AsString());

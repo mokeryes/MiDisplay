@@ -62,6 +62,22 @@ final class ClipboardSyncEngine {
     private let bulkSendQueue = DispatchQueue(label: "com.midisplay.synergy.clipboard.bulk", qos: .userInitiated)
 
     private var _logicalClock: UInt64 = 0
+    // A watermark affects only the next local copy. Do not consume an in-flight
+    // text, image or file index just because its topology hello arrived first.
+    private var nextCopyFloor: UInt64 = 0
+
+    var clockWatermark: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return max(_logicalClock, nextCopyFloor)
+    }
+
+    func observeClock(_ clock: UInt64) {
+        guard clock < (1 << 53) else { return }
+        lock.lock()
+        nextCopyFloor = max(nextCopyFloor, clock)
+        lock.unlock()
+    }
     private var _currentOriginHostId: String = ""
     private var _currentState: ClipboardStateKind = .none
     private var _isEnabled: Bool = true
@@ -280,7 +296,7 @@ final class ClipboardSyncEngine {
         if case .remoteFileIndex = _currentState {
             disarmedRemoteIndex = true
         }
-        _logicalClock &+= 1
+        _logicalClock = max(_logicalClock, nextCopyFloor) &+ 1
         newClock = _logicalClock
         _currentOriginHostId = localHostId
         selfWriteChangeCount = nil

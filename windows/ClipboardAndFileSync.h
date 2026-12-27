@@ -1201,6 +1201,8 @@ namespace ClipboardAndFileSync
             int dropY);
 
         // 在托盘线程调用（响应 TrayHost 的 WM_CLIPBOARDUPDATE / WM_HOTKEY / 定时器）
+        uint64_t ClockWatermark() const;
+        void ObserveClock(uint64_t clock);
         void HandleClipboardUpdate();
         bool HandleHotkey(int hotkeyId);
         void Tick();

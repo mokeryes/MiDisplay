@@ -160,6 +160,12 @@ final class ClipboardSyncController: ObservableObject {
             }
         }
         self.engine.isEnabled = initialEnabled
+        // Old peers omit the watermark. Seed outgoing copies only, so their
+        // first incoming copy can still be accepted after a local restart.
+        engine.observeClock(UInt64(max(0, Date().timeIntervalSince1970 * 1000)))
+        if let clock = peerLink.peerTopology?.clipboardClock { engine.observeClock(clock) }
+        peerLink.clipboardClockProvider = { [weak engine] in engine?.clockWatermark ?? 0 }
+        peerLink.onPeerClipboardClock = { [weak engine] clock in engine?.observeClock(clock) }
 
         wireEngineCallbacks()
         wireCapsuleCallbacks()

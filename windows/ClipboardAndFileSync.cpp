@@ -2345,6 +2345,10 @@ namespace ClipboardAndFileSync
             m_impl->localHostIdUtf8 = localHostId;
         }
         m_impl->stateMachine.SetLocalHostId(std::move(localHostId));
+        // Bootstrap the next write for older peers that cannot advertise a clock.
+        // Never use wall time to order received content.
+        auto const epoch = std::chrono::system_clock::now().time_since_epoch();
+        m_impl->stateMachine.ObserveClock(std::chrono::duration_cast<std::chrono::milliseconds>(epoch).count());
         m_impl->SyncRustClipboardEnabled(m_impl->enabled);
 
         if (m_impl->listenerHwnd && !m_impl->listenerRegistered)
@@ -2558,6 +2562,9 @@ namespace ClipboardAndFileSync
             MiDisplay::LogCategory::App);
         m_impl->TriggerDragDropReceive(drag, dropTarget);
     }
+
+    uint64_t Manager::ClockWatermark() const { return m_impl->stateMachine.ClockWatermark(); }
+    void Manager::ObserveClock(uint64_t clock) { m_impl->stateMachine.ObserveClock(clock); }
 
     void Manager::HandleClipboardUpdate()
     {
@@ -2794,10 +2801,11 @@ namespace ClipboardAndFileSync
                 ClipboardSync::ClipboardTextPayload pkt{ clock, m_impl->stateMachine.LocalHostId(), std::move(utf8) };
                 if (m_impl->callbacks.sendControlJson)
                 {
-                    m_impl->callbacks.sendControlJson(
+                    bool const sent = m_impl->callbacks.sendControlJson(
                         PeerProtocol::PeerMessageType::ClipboardText,
                         ClipboardSync::SerializeClipboardText(pkt),
                         0);
+                    MiDisplay::AppLogger::Shared().Debug(sent ? "[Clipboard] text queued" : "[Clipboard] text send failed");
                 }
             }
             else
@@ -2929,6 +2937,10 @@ namespace ClipboardAndFileSync
                     }
                 }
                 m_impl->NotifyUi();
+            }
+            else
+            {
+                MiDisplay::AppLogger::Shared().Debug("[Clipboard] stale text ignored");
             }
             break;
         }
@@ -3799,6 +3811,8 @@ namespace ClipboardAndFileSync
     void Manager::RevokeDragToken(std::string const&) {}
     void Manager::ClearRemoteDragSession() {}
     void Manager::TriggerReverseDragDropReceive(ClipboardSync::DragSessionSyncPayload const&, int, int) {}
+    uint64_t Manager::ClockWatermark() const { return 0; }
+    void Manager::ObserveClock(uint64_t) {}
     void Manager::HandleClipboardUpdate() {}
     bool Manager::HandleHotkey(int) { return false; }
     void Manager::Tick() {}
