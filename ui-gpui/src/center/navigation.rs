@@ -533,7 +533,6 @@ impl Kit {
                     "r" => refresh,
                     "," => Page(0),
                     "1" => Action::Window(PANEL),
-                    "2" => Page(1),
                     "3" => Page(7),
                     "4" => Page(3),
                     "5" => Page(5),

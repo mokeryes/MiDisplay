@@ -300,9 +300,20 @@ fn check_controls(
             events.contains(&Action::Device(live::Op::Setting(13, "audio.volume", 100))),
             "{events:?}"
         );
+        win.blur(cx);
+        draw(win, cx);
+        actions();
+        sources::key(win, cx, if cfg!(windows) { "ctrl-2" } else { "cmd-2" });
+        assert_eq!(actions(), [Action::Page(1)], "cold inspector shortcut");
     } else if page == 1 {
         if gestures.test_target("inspector-display").is_some() {
             sources::verify_inspector(gestures, win, cx, rx);
+            sources::key(win, cx, "escape");
+            assert_eq!(
+                actions(),
+                [Action::ToggleInspector],
+                "close inspector after picker"
+            );
             let blank = bounds("layout-tab-overview").center()
                 + point(px(0.), px(64. * layout::scale(win)));
             drag(win, cx, blank, blank);
@@ -345,6 +356,12 @@ pub fn run() {
     };
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     app.run(move |cx| {
+        cx.intercept_keystrokes(|e, w, cx| {
+            if inspector_keystroke(&e.keystroke, w, cx) {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         cx.text_system()
             .add_fonts(vec![
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/NotoSansSC-400.ttf")),

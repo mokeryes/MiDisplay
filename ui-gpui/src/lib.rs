@@ -33,6 +33,46 @@ fn dispatch(a: Action) {
 }
 use scene::Surface;
 
+// Window-level interception also works when the newly opened control center
+// has no focused child. Native dialogs and shortcut recording take precedence.
+fn inspector_keystroke(stroke: &Keystroke, w: &mut Window, cx: &mut App) -> bool {
+    let mods = stroke.modifiers;
+    let open = stroke.key == "2"
+        && !mods.alt
+        && !mods.shift
+        && if cfg!(windows) {
+            mods.control
+        } else {
+            mods.platform
+        };
+    let escape = stroke.key == "escape";
+    if !open && !escape {
+        return false;
+    }
+    let Some(view) = w.root::<Surface>().flatten() else {
+        return false;
+    };
+    let surface = view.read(cx);
+    if surface.role != CENTER {
+        return false;
+    }
+    if escape && surface.gestures.sources.dismiss() {
+        w.refresh();
+        return true;
+    }
+    if surface.model.modal != 0 || surface.model.topo_menu.is_some() || live::has_overlay() {
+        return false;
+    }
+    if open {
+        dispatch(Action::Page(1));
+    } else if surface.model.page == 1 {
+        dispatch(Action::ToggleInspector);
+    } else {
+        return false;
+    }
+    true
+}
+
 pub const PANEL: u32 = 1;
 pub const CENTER: u32 = 2;
 pub const HUD: u32 = 3;
@@ -344,27 +384,14 @@ fn md_run_inner(callback: Event) {
                 cx.stop_propagation();
                 return;
             }
-            if e.keystroke.key == "escape" {
+            if key == "escape" {
                 gesture::cancel();
-                if let Some(view) = w.root::<Surface>().flatten() {
-                    let surface = view.read(cx);
-                    if surface.role == CENTER {
-                        if surface.gestures.sources.dismiss() {
-                            w.refresh();
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if surface.model.page == 1
-                            && surface.model.modal == 0
-                            && surface.model.topo_menu.is_none()
-                            && !live::has_overlay()
-                        {
-                            dispatch(Action::ToggleInspector);
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                }
+            }
+            if inspector_keystroke(&e.keystroke, w, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if key == "escape" {
                 dispatch(Action::Modal(0));
                 md_request(7, 0);
                 md_request(9, 0);
