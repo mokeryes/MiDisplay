@@ -4,6 +4,7 @@ extension DisplaySession {
   struct Track: Encodable, Equatable {
     let id: UInt32, name: String, icon: String, volume: Int, muted: Bool
     var bits = 0, active = false, effective = [Int](), hint = ""
+    var local: Bool? = nil
   }
   struct AudioSyncTelemetryDTO: Encodable, Equatable {
     let backend: String
@@ -71,7 +72,8 @@ extension DisplaySession {
             ? "monitor" : o.kind == .builtInSpeaker ? "laptop" : "speaker",
         volume: min(100, max(0, o.volume)),
         muted: o.muted, active: a.focusedOutputId == o.globalId,
-        hint: (o.kind != .displaySpeaker && o.isSuspendedByDisconnect) ? "耳机断连保护" : o.hostShortName)
+        hint: (o.kind != .displaySpeaker && o.isSuspendedByDisconnect) ? "耳机断连保护" : o.hostShortName,
+        local: o.isLocal)
       for (i, h) in hosts.enumerated() {
         if let h, o.routedHostIds.contains(h.hostId) { t.bits |= 1 << i }
         t.effective.append(

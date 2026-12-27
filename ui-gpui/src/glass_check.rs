@@ -1,5 +1,6 @@
 //! Off-screen integration runner. Built only by the snapshots feature.
 //! No native host is started and the command sink is deliberately disconnected.
+mod audio;
 mod lift;
 mod mixer;
 mod resize;
@@ -113,6 +114,10 @@ fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
         monitors[1]["offline"] = json!(true);
         sample["displays"].as_array_mut().unwrap().remove(1);
     }
+    load_fixture(sample, rx);
+}
+
+fn load_fixture(sample: serde_json::Value, rx: &async_channel::Receiver<Message>) {
     let bytes = sample.to_string().into_bytes();
     while rx.try_recv().is_ok() {}
     assert!(unsafe { live::md_live_snapshot(bytes.as_ptr(), bytes.len()) });
@@ -426,11 +431,25 @@ pub fn run() {
                 );
             }
             let bench = std::env::var("MIDISPLAY_RESIZE_CHECK").ok();
+            let check_audio = std::env::var("MIDISPLAY_AUDIO_CHECK").as_deref() == Ok("1");
+            if check_audio {
+                assert!(
+                    !tones && bench.is_none(),
+                    "run each snapshot suite separately"
+                );
+                jobs = audio::SCENES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(_, dark))| (CENTER, 7, i, dark))
+                    .collect();
+            }
             if let Some(key) = &bench {
                 let page = if key.contains("about") {
                     11
                 } else if key.contains("arrange") {
                     2
+                } else if key.contains("audio") {
+                    7
                 } else {
                     0
                 };
@@ -444,10 +463,11 @@ pub fn run() {
                 if bench.as_ref().is_some_and(|s| s.contains("soft") != soft) {
                     continue;
                 }
-                if tab >= 5 {
+                let audio_scene = check_audio.then(|| audio::SCENES[tab].0);
+                if audio_scene.is_none() && tab >= 5 {
                     change_fixture(tab, &rx);
                 }
-                let model = Model {
+                let mut model = Model {
                     page,
                     tab: if role == PANEL && tab < 5 {
                         tab.min(2)
@@ -472,8 +492,14 @@ pub fn run() {
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
                 // Resize checks exercise production density even in the CI harness.
-                let static_reference = tones && bench.is_none();
-                if static_reference {
+                let static_reference = (tones || check_audio) && bench.is_none();
+                if let Some(scene) = audio_scene {
+                    scene.configure(tab, &mut model, &rx);
+                    opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: scene.size(),
+                    }));
+                } else if static_reference {
                     // Match the Swift reference in logical points, independent of
                     // the CI display's taskbar, DPI and available desktop size.
                     let extent = if role == PANEL {
@@ -522,7 +548,10 @@ pub fn run() {
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
                         #[cfg(windows)]
-                        if tones || bench.is_some() || (role == CENTER && matches!(tab, 3 | 4)) {
+                        if static_reference
+                            || bench.is_some()
+                            || (role == CENTER && matches!(tab, 3 | 4))
+                        {
                             w.resize(requested);
                         }
                         if tones && role == CENTER && page == 0 && !dark && !soft {
@@ -542,7 +571,7 @@ pub fn run() {
                         if role == CENTER && !static_reference {
                             assert_eq!(w.rem_size(), rem, "unexpected center density");
                         }
-                        if matches!(tab, sources::MENU | sources::LONG_MENU) {
+                        if !check_audio && matches!(tab, sources::MENU | sources::LONG_MENU) {
                             sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
                         }
                     })
@@ -575,15 +604,19 @@ pub fn run() {
                         material::take_glass_requests();
                         draw(w, cx);
                         let name = format!(
-                            "{}{}-{role}-{page}-{tab}",
+                            "{}{}-{}",
                             if soft { "soft-" } else { "" },
-                            if dark { "dark" } else { "light" }
+                            if dark { "dark" } else { "light" },
+                            audio_scene.map_or_else(
+                                || format!("{role}-{page}-{tab}"),
+                                |s| format!("audio-{s:?}")
+                            )
                         );
                         let frame = w.render_to_image().unwrap();
                         let requests = material::take_glass_requests();
                         if soft || material::Comfort::current().opaque {
                             assert_eq!(requests, 0, "unexpected glass in {name}");
-                        } else if role == CENTER && page == 0 && tab == 0 {
+                        } else if check_audio || (role == CENTER && page == 0 && tab == 0) {
                             assert!(requests > 0, "missing glass in {name}");
                         }
                         assert!(
@@ -592,6 +625,42 @@ pub fn run() {
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
                         frame.save(out.join(format!("{name}.png"))).unwrap();
+                        if let Some(scene) = audio_scene {
+                            if scene == audio::Scene::Matrix {
+                                // A clickable icon can still be invisible when the SVG is
+                                // missing its own tint. Sample inside, away from the rim.
+                                for key in [
+                                    "audio-dial",
+                                    "audio-grid",
+                                    "audio-route-21-11",
+                                    "audio-more-0",
+                                ] {
+                                    let b = gestures.test_target(key).unwrap();
+                                    let scale = w.scale_factor();
+                                    let x = (f32::from(b.center().x) * scale).round() as u32;
+                                    let y = (f32::from(b.center().y) * scale).round() as u32;
+                                    let radius = (9. * scale) as u32;
+                                    let mut lo = u8::MAX;
+                                    let mut hi = 0u8;
+                                    for yy in y - radius..y + radius {
+                                        for xx in x - radius..x + radius {
+                                            let v = frame.get_pixel(xx, yy).0[0];
+                                            lo = lo.min(v);
+                                            hi = hi.max(v);
+                                        }
+                                    }
+                                    assert!(hi - lo > 35, "missing {key} glyph on {name}");
+                                }
+                            }
+                            scene.verify(&gestures, w, cx, &rx);
+                            println!(
+                                "ok {name} {}x{} requests={requests}",
+                                frame.width(),
+                                frame.height()
+                            );
+                            w.remove_window();
+                            return;
+                        }
                         if role == CENTER && page == 7 && tab == 0 {
                             check_settings_selection(w, cx, &rx);
                         }

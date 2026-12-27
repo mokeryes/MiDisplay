@@ -39,6 +39,7 @@ struct AudioTrackDto
     bool active{ false };
     std::vector<uint32_t> effective;
     std::string hint;
+    std::optional<bool> local{};
 };
 
 struct AudioSyncTelemetryDto
@@ -99,6 +100,7 @@ struct AudioOutputInput
     std::string hostShortName;
     std::vector<std::string> routedHostIds;
     std::vector<std::pair<std::string, uint32_t>> effectiveVolumeByHostId;
+    std::optional<bool> local{};
 };
 
 struct AudioMicInput
@@ -374,6 +376,10 @@ inline void WriteAudioTrack(JsonWriter& w, const AudioTrackDto& t, uint32_t reso
     }
     w.EndArray();
     w.KeyString("hint", t.hint);
+    if (t.local.has_value())
+    {
+        w.KeyBool("local", *t.local);
+    }
     w.EndObject();
 }
 
@@ -601,6 +607,7 @@ public:
             track.volume = (std::min)(o.volume, 100u);
             track.muted = o.muted;
             track.active = o.focused;
+            track.local = o.local;
             track.hint = (o.suspendedByDisconnect && o.kind == "headphones")
                 ? "耳机断连保护"
                 : o.hostShortName;

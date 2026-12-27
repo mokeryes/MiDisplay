@@ -579,6 +579,7 @@ AudioHostSnapshot MakeBaseSnapshot()
     hp.focused = true;
     hp.suspendedByDisconnect = true;
     hp.hostShortName = "Win";
+    hp.local = true;
     hp.routedHostIds = { "win-local", "mac-peer", "unknown-host" };
     hp.effectiveVolumeByHostId = { { "mac-peer", 130u }, { "win-local", 47u } };
     snap.outputs.push_back(hp);
@@ -601,6 +602,7 @@ AudioHostSnapshot MakeBaseSnapshot()
     unrouted.focused = false;
     unrouted.suspendedByDisconnect = false;
     unrouted.hostShortName = "Mac";
+    unrouted.local = false;
     unrouted.effectiveVolumeByHostId = { { "win-local", 22u } };
     snap.outputs.push_back(unrouted);
 
@@ -711,6 +713,9 @@ void TestHostSlotInvariantAndJsonSchema()
     assert(json.At("hosts").AsArray()[0].At("icon").AsString() == "win");
     assert(json.At("hosts").AsArray()[1].At("icon").AsString() == "mac");
     assert(json.At("outputs").AsArray()[0].At("hint").AsString() == "耳机断连保护");
+    assert(json.At("outputs").AsArray()[0].At("local").AsBool());
+    assert(!json.At("outputs").AsArray()[1].At("local").AsBool());
+    assert(!json.At("inputs").AsArray()[0].Has("local"));
     assert(json.At("outputs").AsArray()[0].At("bits").AsInt() == 3);
     assert(json.At("outputs").AsArray()[0].At("effective").AsArray()[0].AsInt() == 47);
     assert(json.At("outputs").AsArray()[0].At("effective").AsArray()[1].AsInt() == 100);

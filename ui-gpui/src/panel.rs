@@ -199,7 +199,7 @@ pub(crate) fn preview_v27_cards(m: &Model) -> Vec<V27Card> {
 }
 
 impl Kit {
-    fn panel_tip(&self, button: Button, label: impl Into<SharedString>) -> Button {
+    pub(crate) fn panel_tip(&self, button: Button, label: impl Into<SharedString>) -> Button {
         let label = label.into();
         let surface = self.surface(Finish::Badge);
         button.tooltip(move |_, cx| cx.new(|_| PanelTip(label.clone(), surface)).into())
@@ -485,7 +485,14 @@ impl Kit {
             .child(self.history(false, true))
             .child(self.history(true, true))
     }
-    fn audio_gain(&self, i: usize, name: &str, hint: &str, ic: &str, wide: bool) -> AnyElement {
+    pub(crate) fn audio_gain(
+        &self,
+        i: usize,
+        name: &str,
+        hint: &str,
+        ic: &str,
+        wide: bool,
+    ) -> AnyElement {
         let m = self.m;
         if i < 2
             && live::with(|s| {
@@ -569,7 +576,9 @@ impl Kit {
             })
             .child(bg)
             .map(|button| {
-                if i >= 2 {
+                if wide && i < 2 {
+                    self.panel_tip(button, format!("{hint} · {instruction}"))
+                } else if i >= 2 {
                     self.panel_tip(button, format!("{name} · {instruction}"))
                 } else {
                     self.panel_tip(button, instruction)
@@ -604,6 +613,7 @@ impl Kit {
         };
         if dial_host {
             let on = routed;
+            let connected = m.routes[m.mic][m.endpoint] & (1 << i) != 0;
             let t = self.selection(&format!("dial-host-{i}"), on);
             let fg = motion::mix(self.ink, self.accent, t);
             return pad(button
@@ -616,8 +626,20 @@ impl Kit {
                     b.bg(self.surface(if on { Finish::Highlight } else { Finish::Track }))
                 })
                 .when(on, |d| d.child(self.signal(fg)))
-                .when(!on, |d| d.child(self.icon("silent", 18.)))
-                .child(self.logo(i, 24.).text_color(fg))
+                .when(!on, |d| {
+                    d.child(
+                        self.icon(if wide && !connected { "plus" } else { "silent" }, 18.)
+                            .text_color(fg),
+                    )
+                })
+                .when_else(
+                    wide,
+                    |d| {
+                        d.child(self.icon(ic, 18.).text_color(fg))
+                            .child(bold(name.to_owned(), 13.).min_w_0().truncate())
+                    },
+                    |d| d.child(self.logo(i, 24.).text_color(fg)),
+                )
                 .child(div().flex_1())
                 .child(bold(format!("{value}%"), 15.)));
         }

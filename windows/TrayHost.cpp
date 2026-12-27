@@ -2110,6 +2110,7 @@ namespace
                 cand.isFocused = oi.focused;
                 cand.isDefaultSystemOutput = os.isDefaultSystemOutput;
                 cand.isLocal = (!audioLocalHostId.empty() && outHostId == audioLocalHostId);
+                oi.local = cand.isLocal;
                 masterCandidates.push_back(std::move(cand));
 
                 audioIn.outputs.push_back(std::move(oi));

@@ -24,6 +24,11 @@
 - 两端在已配对控制连接的 `TopologyHello` 中声明 `supportsDisplayIdentify`。只有当前连接支持时才发送 `0x18`，其中 `targets` 最多 32 项，每项包含接收端的 `displayKey`、发起端的 `number` 和 `name`。接收端复核共享关系和唯一活跃外接屏，禁止广播或转发。旧版本或断线时保留本地识别，远端占用的屏幕无法联动时提示用户。
 - 用名称旁的铅笔改名。核对重启后名称、总览、检查器、空间排列、连接拓扑、快捷面板与识别卡。总览名称列只显示名称，规格保留在检查器。保持设备已连接，锁定和解锁指针，工作台、快捷面板与协同页的键鼠共享开关应同步关闭和开启。
 
+### 音频路由
+
+- 单独设置 `MIDISPLAY_AUDIO_CHECK=1` 运行 `glass_check`。检查两种材质、明暗主题、单机与双机、翻页、空状态、设备菜单、旋钮、检查器及异常提示。再单独用 `MIDISPLAY_RESIZE_CHECK` 的 `glass-audio`、`glass-dark-audio`、`soft-audio`、`soft-dark-audio` 复核调窗。每次使用独立的 `MIDISPLAY_G2_SNAPSHOTS` 输出目录。
+- 在两端用相同版本实测。检查窄窗遮罩、Esc 和 Tab、并排检查器的独立滚动、设备热插拔与焦点、托盘和工作台联动。可控音频环境下另查真实混音、麦克风分发与本机校准，离屏命令检查不代表实际发声或采集。
+
 ### 构建与回归
 
 - 共享界面在 `ui-gpui` 下运行 `cargo test --release --locked --lib --features snapshots`。在 Mac 上设置 `MIDISPLAY_G2_SNAPSHOTS` 为独立输出目录，运行 `cargo run --release --locked --features snapshots --example glass_check`。检查输入、明暗外观与降低透明度。

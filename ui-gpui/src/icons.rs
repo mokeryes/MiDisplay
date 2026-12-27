@@ -1,6 +1,14 @@
 // V25 / V2 vector paths.
 pub fn path(name: &str) -> &'static str {
     match name {
+        "arrow" => "M3 12h18m-6-6 6 6-6 6",
+        "mic-off" => {
+            "M3 3l18 18M9 5a3 3 0 0 1 6 0v6M5 11a7 7 0 0 0 11 5M19 11v1M9 9v3a3 3 0 0 0 4 3M12 18v4M9 22h6"
+        }
+        "left" => "M14 7l-5 5 5 5",
+        "unlink" => {
+            "M8 3v3M3 8h3m10 13v-3m5-2h-3M15 12l4-4a3.5 3.5 0 0 0-5-5l-4 4M9 12l-4 4a3.5 3.5 0 0 0 5 5l4-4"
+        }
         "inspector" => "M3 6q0-2 2-2h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2zM14 4v16",
         "sidebar" => "M3 6q0-2 2-2h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2zM10 4v16",
         "topology" => "M3 4h11v8H3zM17 8h4v8H10v-1M8 12v4H3l2-2M3 16l2 2M16 16v4m-3 0h6",

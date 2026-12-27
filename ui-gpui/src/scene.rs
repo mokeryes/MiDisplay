@@ -98,6 +98,9 @@ impl Render for Surface {
         } else {
             k.gallery = self.gallery.begin(&k, w.scale_factor());
         }
+        if self.role == CENTER {
+            center::AudioFocus::sync(&mut self.gestures.audio, &mut k.m, w, cx);
+        }
         self.gestures.begin();
         k.gestures = self.gestures.clone();
         *k.motion.get_mut() = std::mem::take(&mut self.motion);

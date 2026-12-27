@@ -38,18 +38,21 @@ pub(crate) struct Track {
     pub active: bool,
     pub effective: Vec<u32>,
     pub hint: String,
+    // Only output tracks from hosts providing ownership metadata set this.
+    #[serde(default)]
+    pub local: Option<bool>,
 }
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct AudioSyncTelemetry {
-    pub backend: String,        // "rustSyncV3" | "legacy"
-    pub mode: String,           // "bypass" | "solo" | "sync"
-    pub codec: String,          // "pcm16" | "opus" | "idle"
-    pub secure: bool,           // Phase 3.5 mda2-aead-v1 AEAD 激活态
-    pub clock_synced: bool,     // M2 凸包媒体时钟锁定态
-    pub clock_offset_us: i64,   // 对端 - 本机时钟偏移 (us)
-    pub sync_error_us: i32,     // worst_audio_sync_err_us / RenderResult.sync_error_us
-    pub calibration: String,    // "idle" | "running" | "ok:+12.4ms" | "failed"
+    pub backend: String,      // "rustSyncV3" | "legacy"
+    pub mode: String,         // "bypass" | "solo" | "sync"
+    pub codec: String,        // "pcm16" | "opus" | "idle"
+    pub secure: bool,         // Phase 3.5 mda2-aead-v1 AEAD 激活态
+    pub clock_synced: bool,   // M2 凸包媒体时钟锁定态
+    pub clock_offset_us: i64, // 对端 - 本机时钟偏移 (us)
+    pub sync_error_us: i32,   // worst_audio_sync_err_us / RenderResult.sync_error_us
+    pub calibration: String,  // "idle" | "running" | "ok:+12.4ms" | "failed"
     #[serde(default)]
     pub hint: String,
 }
@@ -75,6 +78,15 @@ pub(crate) struct Mixer {
 }
 pub(crate) fn mixer() -> Option<Mixer> {
     with(|s| s.snapshot.audio.clone()).flatten()
+}
+// Absolute matrix sliders send the same coalesced writes as the workbench.
+// Keep the displayed value and the next arrow key in sync until the host replies.
+pub(crate) fn pending_volume(id: u32) -> Option<u32> {
+    with(|s| s.pending_for(id, "audio.volume").map(|r| r.value)).flatten()
+}
+
+pub(crate) fn pending(op: &str) -> bool {
+    with(|s| s.pending.values().any(|r| r.op == op)).unwrap_or(false)
 }
 impl Mixer {
     pub fn list(&self, mic: usize) -> &[Track] {
@@ -126,9 +138,12 @@ impl Mixer {
         }
         let list = self.list(m.mic);
         let active = list.iter().enumerate().find(|(_, e)| e.active);
-        let active_id = active.map(|(_, e)| e.id);
-        let active_changed = active_id != m.active_track[m.mic];
-        m.active_track[m.mic] = active_id;
+        // A hotplug can move the selected ID without changing it. Compare against
+        // the previous host snapshot, not the optimistic selection in m.endpoint:
+        // a late echo must not undo a user's page or route change.
+        let focus = active.map(|(i, t)| (t.id, i));
+        let active_changed = focus != m.active_track[m.mic];
+        m.active_track[m.mic] = focus;
         let window = m.audio_page_size();
         let max_first = m.max_audio_first(list.len());
         if let Some((id, _)) = active {
@@ -154,6 +169,21 @@ impl Mixer {
         m.set_mic_hint(&self.mic_hint);
         m.set_sync_hint(self.sync.as_ref().map_or("", |sync| sync.hint.as_str()));
         m.first = m.first.min(max_first);
+        if let Some(id) = m.audio_menu
+            && (m.mic != 0
+                || if m.dial {
+                    self.outputs.get(m.endpoint).map(|t| t.id) != Some(id)
+                } else {
+                    !self
+                        .outputs
+                        .iter()
+                        .skip(m.first)
+                        .take(window)
+                        .any(|t| t.id == id)
+                })
+        {
+            m.audio_menu = None;
+        }
         if let Some((i, _, _, _)) = m.gain_drag
             && self.track(m, i).map(|t| t.id) != m.drag_track
         {
@@ -211,7 +241,7 @@ impl Mixer {
             Dial => Some(Op::Setting(0, "audio.dial", m.dial as u32)),
             Mic(_) => {
                 let active = list.iter().enumerate().find(|(_, t)| t.active);
-                m.active_track[m.mic] = active.map(|(_, t)| t.id);
+                m.active_track[m.mic] = active.map(|(i, t)| (t.id, i));
                 m.endpoint = active.map_or(0, |(idx, _)| idx);
                 let window = m.audio_page_size();
                 m.first = m
@@ -288,6 +318,7 @@ mod tests {
             active: false,
             effective: vec![],
             hint: String::new(),
+            local: None,
         }
     }
     fn mixer() -> Mixer {
@@ -323,6 +354,57 @@ mod tests {
         mix.restore(&mut m, &state);
         assert!(m.gain_drag.is_none());
     }
+    #[test]
+    fn output_menu_tracks_visible_identity_in_matrix_and_dial() {
+        let mut mix = mixer();
+        mix.dial = false;
+        mix.outputs = (20..27).map(track).collect();
+        let mut m = Model {
+            audio_menu: Some(21),
+            ..Model::default()
+        };
+        let state = State::default();
+        mix.restore(&mut m, &state);
+        assert_eq!(m.audio_menu, Some(21));
+        m.first = 2;
+        mix.restore(&mut m, &state);
+        assert_eq!(m.audio_menu, None);
+        m.audio_menu = Some(22);
+        mix.outputs[2] = track(42);
+        mix.restore(&mut m, &state);
+        assert_eq!(m.audio_menu, None);
+        mix.dial = true;
+        m.audio_menu = Some(23);
+        m.endpoint = 3;
+        mix.restore(&mut m, &state);
+        assert_eq!(m.audio_menu, Some(23));
+        m.endpoint = 4;
+        mix.restore(&mut m, &state);
+        assert_eq!(m.audio_menu, None);
+        m.audio_menu = Some(24);
+        m.mic = 1;
+        mix.restore(&mut m, &state);
+        assert_eq!(m.audio_menu, None);
+    }
+    #[test]
+    fn removing_a_preceding_device_keeps_the_dial_on_the_same_output() {
+        let mut mix = mixer();
+        mix.outputs = (20..23).map(track).collect();
+        mix.outputs[1].active = true;
+        let mut m = Model::default();
+        mix.restore(&mut m, &State::default());
+        assert_eq!(m.endpoint, 1);
+        mix.outputs.remove(0);
+        mix.restore(&mut m, &State::default());
+        assert_eq!(m.endpoint, 0);
+        let old = m;
+        m.apply(Action::Gain(47));
+        assert_eq!(
+            mix.event(Action::Gain(47), &old, &mut m),
+            Some(Op::Setting(21, "audio.volume", 47))
+        );
+    }
+
     #[test]
     fn audio_late_microphone_routes_by_id() {
         let mut mix = mixer();
@@ -366,7 +448,10 @@ mod tests {
             let mut m = Model::default();
             let state = State::default();
             mix.restore(&mut m, &state);
-            assert_eq!((m.endpoint, m.first, m.active_track[0]), (0, 0, Some(10)));
+            assert_eq!(
+                (m.endpoint, m.first, m.active_track[0]),
+                (0, 0, Some((10, 0)))
+            );
 
             let page_two = if dial { 4 } else { 3 };
             m.apply(Action::First(page_two));
@@ -513,7 +598,10 @@ mod tests {
         set_live_mixer(mix);
 
         let mut m = Model::default();
-        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(
+            super::update(Action::Device(Op::Sync), &m.clone(), &mut m),
+            None
+        );
 
         let step = |m: &mut Model, a: Action| -> Option<Op> {
             let old = *m;
@@ -528,7 +616,10 @@ mod tests {
         assert!(m.drag_track.is_none());
 
         // 2. i < 2 && dial: fast click on dial host toggles route and emits audio.route.
-        assert_eq!(step(&mut m, Action::Dial), Some(Op::Setting(0, "audio.dial", 1)));
+        assert_eq!(
+            step(&mut m, Action::Dial),
+            Some(Op::Setting(0, "audio.dial", 1))
+        );
         assert_eq!(step(&mut m, Action::BeginGain(1, 50)), None);
         assert_eq!(
             step(&mut m, Action::ReleaseGain(1, 50)),
@@ -537,7 +628,10 @@ mod tests {
         assert_eq!(m.routes[0][0], 2);
 
         // 3. i >= 2 && mic == 0: fast click on output card focuses (audio.focus), never mutes.
-        assert_eq!(step(&mut m, Action::Dial), Some(Op::Setting(0, "audio.dial", 0)));
+        assert_eq!(
+            step(&mut m, Action::Dial),
+            Some(Op::Setting(0, "audio.dial", 0))
+        );
         assert_eq!(step(&mut m, Action::BeginGain(3, 40)), None);
         assert_eq!(
             step(&mut m, Action::ReleaseGain(3, 41)),
@@ -586,7 +680,10 @@ mod tests {
         set_live_mixer(mix);
 
         let mut m = Model::default();
-        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(
+            super::update(Action::Device(Op::Sync), &m.clone(), &mut m),
+            None
+        );
         assert_eq!(m.host_gain[0], 55);
 
         let step = |m: &mut Model, a: Action| -> Option<Op> {
@@ -620,7 +717,10 @@ mod tests {
         assert_eq!(m.host_gain[0], 1);
 
         // Dial click on offline host (host 1 is None) returns None and rolls back route.
-        assert_eq!(step(&mut m, Action::Dial), Some(Op::Setting(0, "audio.dial", 1)));
+        assert_eq!(
+            step(&mut m, Action::Dial),
+            Some(Op::Setting(0, "audio.dial", 1))
+        );
         assert_eq!(step(&mut m, Action::BeginGain(1, 50)), None);
         assert_eq!(step(&mut m, Action::ReleaseGain(1, 50)), None);
         assert_eq!(m.routes[0][0], 0);
@@ -653,7 +753,10 @@ mod tests {
         set_live_mixer(mix);
 
         let mut m = Model::default();
-        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(
+            super::update(Action::Device(Op::Sync), &m.clone(), &mut m),
+            None
+        );
         assert!(m.cut(2));
         assert_eq!(m.gains[0][0], 0);
 
@@ -694,7 +797,10 @@ mod tests {
             mic: 1,
             ..Default::default()
         };
-        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(
+            super::update(Action::Device(Op::Sync), &m.clone(), &mut m),
+            None
+        );
         assert_eq!(m.raw(2), 60);
         assert!(!m.cut(2));
 
@@ -768,7 +874,10 @@ mod tests {
             dial: true,
             ..Default::default()
         };
-        assert_eq!(super::update(Action::Device(Op::Sync), &m.clone(), &mut m), None);
+        assert_eq!(
+            super::update(Action::Device(Op::Sync), &m.clone(), &mut m),
+            None
+        );
         assert_eq!(m.routes[1][0], 2);
         assert_eq!(m.endpoint, 0);
 
@@ -799,11 +908,21 @@ mod tests {
         assert!(m.cut(2));
 
         // Knob center circle hit (< 16px without ring drag) toggles mute; ring drag or outer release does not.
-        assert!(crate::kit::dial_center_click_toggles_mute(true, false, 0.0, 0.0));
-        assert!(crate::kit::dial_center_click_toggles_mute(true, false, 11.0, 11.0));
-        assert!(!crate::kit::dial_center_click_toggles_mute(true, true, 0.0, 0.0));
-        assert!(!crate::kit::dial_center_click_toggles_mute(false, false, 0.0, 0.0));
-        assert!(!crate::kit::dial_center_click_toggles_mute(true, false, 16.0, 0.0));
+        assert!(crate::kit::dial_center_click_toggles_mute(
+            true, false, 0.0, 0.0
+        ));
+        assert!(crate::kit::dial_center_click_toggles_mute(
+            true, false, 11.0, 11.0
+        ));
+        assert!(!crate::kit::dial_center_click_toggles_mute(
+            true, true, 0.0, 0.0
+        ));
+        assert!(!crate::kit::dial_center_click_toggles_mute(
+            false, false, 0.0, 0.0
+        ));
+        assert!(!crate::kit::dial_center_click_toggles_mute(
+            true, false, 16.0, 0.0
+        ));
 
         clear_live();
     }
@@ -828,6 +947,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.mic_level, UnitLevel(0.0));
+        assert_eq!(legacy.master.local, None);
         assert!(legacy.mic_hint.is_empty());
         assert!(legacy.sync.as_ref().unwrap().hint.is_empty());
 

@@ -15,7 +15,7 @@ mod management;
 mod tools;
 pub(crate) mod topology;
 pub(crate) use management::options;
-const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
+pub(crate) const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
 // On the brightness and rename bridges this distinguishes a physical topology
 // monitor from an OS display. The two native handle tables can overlap.
 const TOPOLOGY_HANDLE_FLAG: u32 = 0x8000_0000;

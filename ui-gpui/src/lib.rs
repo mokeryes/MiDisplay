@@ -46,7 +46,11 @@ fn inspector_keystroke(stroke: &Keystroke, w: &mut Window, cx: &mut App) -> bool
             mods.platform
         };
     let escape = stroke.key == "escape";
-    if !open && !escape {
+    let navigation = matches!(stroke.key.as_str(), "up" | "down" | "tab" | "home" | "end")
+        && !mods.alt
+        && !mods.platform
+        && !mods.control;
+    if !open && !escape && !navigation {
         return false;
     }
     let Some(view) = w.root::<Surface>().flatten() else {
@@ -63,8 +67,16 @@ fn inspector_keystroke(stroke: &Keystroke, w: &mut Window, cx: &mut App) -> bool
     if surface.model.modal != 0 || surface.model.topo_menu.is_some() || live::has_overlay() {
         return false;
     }
+    if navigation {
+        let audio = surface.gestures.audio.clone();
+        return audio.is_some_and(|f| f.key(stroke, w, cx));
+    }
     if open {
         dispatch(Action::Page(1));
+    } else if surface.model.page == 7 && surface.model.audio_menu.is_some() {
+        dispatch(Action::AudioMenu(None));
+    } else if surface.model.page == 7 && surface.model.audio_settings {
+        dispatch(Action::AudioSettings);
     } else if surface.model.page == 1 {
         dispatch(Action::ToggleInspector);
     } else {
@@ -481,6 +493,9 @@ fn md_run_inner(callback: Event) {
                             Action::Modal(0)
                                 | Action::Page(_)
                                 | Action::ToggleInspector
+                                | Action::AudioSettings
+                                | Action::Mic(_)
+                                | Action::Dial
                                 | Action::LayoutTab(_)
                                 | Action::SettingsTab(_)
                                 | Action::Tab(_)

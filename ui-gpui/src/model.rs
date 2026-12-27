@@ -119,10 +119,13 @@ pub struct Model {
     pub modules: u32,
     pub status: usize,
     pub peer: Option<usize>,
+    pub audio_settings: bool,
+    pub audio_diagnostics: bool,
+    pub audio_menu: Option<u32>,
     pub mic: usize,
     pub dial: bool,
     pub endpoint: usize,
-    pub active_track: [Option<u32>; 2],
+    pub active_track: [Option<(u32, usize)>; 2],
     pub muted_tracks: u64,
     pub audio_count: [usize; 2],
     pub drag_track: Option<u32>,
@@ -259,6 +262,9 @@ impl Default for Model {
             modules: 15,
             status: 1,
             peer: None,
+            audio_settings: false,
+            audio_diagnostics: false,
+            audio_menu: None,
             mic: 0,
             dial: false,
             endpoint: 0,
@@ -332,6 +338,9 @@ pub enum Action {
     Module(usize),
     Status(usize),
     Peer(usize),
+    AudioSettings,
+    AudioDiagnostics,
+    AudioMenu(Option<u32>),
     Mic(usize),
     Dial,
     Endpoint(usize),
@@ -455,6 +464,18 @@ impl Model {
             .find(|s| s.id == self.selected)
             .unwrap();
         match a {
+            AudioSettings if self.page == 7 => {
+                self.audio_settings = !self.audio_settings;
+                self.audio_diagnostics = false;
+                self.audio_menu = None;
+            }
+            AudioDiagnostics if self.page == 7 && self.audio_settings => {
+                self.audio_diagnostics = !self.audio_diagnostics;
+            }
+            Device(super::live::Op::Setting(_, "audio.disconnect" | "audio.mute", _)) => {
+                self.audio_menu = None
+            }
+            AudioMenu(id) if self.page == 7 && self.mic == 0 => self.audio_menu = id,
             DismissNotice => self.dismissed = true,
             Sidebar => self.sidebar_hidden = !self.sidebar_hidden,
             // Page 1 is still the native manage destination. It now means the
@@ -800,6 +821,16 @@ impl Model {
             }
             Gain(v) => self.gain(2 + self.endpoint, v),
             _ => return,
+        }
+        if self.page != 7 {
+            self.audio_settings = false;
+            self.audio_diagnostics = false;
+            self.audio_menu = None;
+        } else if matches!(
+            a,
+            Mic(_) | Dial | Endpoint(_) | First(_) | Route(..) | Modal(_)
+        ) {
+            self.audio_menu = None;
         }
         if !self.enabled(1) && self.tab == 2 {
             self.tab = 0

@@ -36,6 +36,13 @@ impl Inspector {
         }
     }
 
+    fn audio(window_width: f32) -> Self {
+        Self {
+            width: 322.,
+            overlay: window_width < 1240.,
+        }
+    }
+
     fn reserved(self) -> f32 {
         if self.overlay {
             0.
@@ -55,6 +62,10 @@ fn content_width(width: f32, sidebar_hidden: bool) -> (f32, f32) {
         SIDEBAR_WIDTH + 6.
     };
     (pad, (width - nav - 2. * pad).max(320.))
+}
+
+pub(super) fn audio_overlay(window: &gpui::Window) -> bool {
+    Inspector::audio(f32::from(window.viewport_size().width) / layout::scale(window)).overlay
 }
 
 fn draggable(d: Div) -> Div {
@@ -336,14 +347,51 @@ impl Kit {
             _ => Device(live::Op::Refresh),
         }
     }
+    fn inspector_panel(
+        &self,
+        layout: Inspector,
+        key: impl Into<ElementId>,
+        detail: Div,
+        reveal: f32,
+    ) -> Button {
+        col()
+            .id(key)
+            .flex_none()
+            .occlude()
+            .w(ui(layout.width))
+            .mt(ui(4.))
+            .mr(ui(Inspector::MARGIN))
+            .mb(ui(Inspector::MARGIN))
+            .p(ui(Inspector::INSET))
+            .rounded(ui(19.))
+            .bg(self.surface(Finish::Popover))
+            .border_1()
+            .border_color(self.popup_edge())
+            .when_else(
+                layout.overlay,
+                |d| {
+                    d.absolute()
+                        .right(ui(-12. * (1. - reveal)))
+                        .top_0()
+                        .bottom_0()
+                        .shadow(self.floating())
+                },
+                |d| d.shadow(self.shadow(false)),
+            )
+            .overflow_y_scroll()
+            .child(detail.flex_none())
+    }
     pub(super) fn shell(&self, window: &gpui::Window, width: f32) -> Div {
         let m = self.m;
         let (pad, inside) = content_width(width, m.sidebar_hidden);
         let height = f32::from(window.viewport_size().height) / layout::scale(window);
         let show_inspector_button = m.page <= 1 && live::enabled();
         let inspector = (m.page == 1 && show_inspector_button).then(|| Inspector::fit(inside));
-        let inside = inside - inspector.map_or(0., Inspector::reserved);
+        let mixer = (m.page == 7).then(live::audio::mixer).flatten();
+        let settings = (m.audio_settings && mixer.is_some()).then(|| Inspector::audio(width));
+        let inside = inside - inspector.or(settings).map_or(0., Inspector::reserved);
         let reveal = self.selection("inspector-reveal", inspector.is_some());
+        let audio_reveal = self.selection("audio-settings-reveal", settings.is_some());
         let button_height = if self.liquid() { 35. } else { 32. };
         let head = row()
             .h(ui(50.))
@@ -362,6 +410,7 @@ impl Kit {
                     .h_full()
                     .child(bold(GROUPS[section(m.page)].1, 18.)),
             ))
+            .when(mixer.is_some(), |d| d.child(self.audio_settings_button()))
             .when(show_inspector_button, |d| {
                 let label = if inspector.is_some() {
                     "收起屏幕详情"
@@ -381,7 +430,10 @@ impl Kit {
                 )
             });
         #[cfg(windows)]
-        let head = head.child(self.caption_buttons(window.is_maximized(), show_inspector_button));
+        let head = head.child(self.caption_buttons(
+            window.is_maximized(),
+            show_inspector_button || mixer.is_some(),
+        ));
         let unavailable = live::with(|s| match m.page {
             2 if !live::has_layout() => Some("暂未收到屏幕排列信息"),
             3..=6 if live::peers(|_| ()).is_none() => Some("暂未收到设备协同信息"),
@@ -409,7 +461,10 @@ impl Kit {
                 3 => self.collaboration(),
                 4 => self.kvm(),
                 5 | 6 => self.records(m.page == 6),
-                7 => self.audio_page(),
+                7 => mixer.as_ref().map_or_else(
+                    || self.sheet().child(txt("暂未收到音频设备信息", 14.)),
+                    |a| self.audio_page(a, inside),
+                ),
                 8 => self.themes(),
                 9 => self.notices(height),
                 10 => self.general(),
@@ -467,6 +522,25 @@ impl Kit {
                                         .child(body.flex_none()),
                                 ),
                         )
+                        .when(settings.is_some_and(|layout| layout.overlay), |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .occlude()
+                                    .rounded(ui(16.))
+                                    .bg(rgba(0x13343112))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        dispatch(AudioSettings);
+                                        cx.stop_propagation();
+                                    }),
+                            )
+                        })
+                        .children(settings.zip(mixer.as_ref()).map(|(layout, a)| {
+                            let detail =
+                                self.audio_settings(a, layout.width - 2. * Inspector::INSET - 2.);
+                            self.inspector_panel(layout, "audio-inspector", detail, audio_reveal)
+                        }))
                         .children(inspector.and_then(|layout| {
                             live::with(|state| {
                                 let detail = self.live_manage(
@@ -475,32 +549,7 @@ impl Kit {
                                     layout.overlay,
                                 );
                                 let key = state.inspector_key();
-                                col()
-                                    .id(key)
-                                    .flex_none()
-                                    .occlude()
-                                    .w(ui(layout.width))
-                                    .mt(ui(4.))
-                                    .mr(ui(Inspector::MARGIN))
-                                    .mb(ui(Inspector::MARGIN))
-                                    .p(ui(Inspector::INSET))
-                                    .rounded(ui(19.))
-                                    .bg(self.surface(Finish::Popover))
-                                    .border_1()
-                                    .border_color(self.popup_edge())
-                                    .when_else(
-                                        layout.overlay,
-                                        |d| {
-                                            d.absolute()
-                                                .right(ui(-12. * (1. - reveal)))
-                                                .top_0()
-                                                .bottom_0()
-                                                .shadow(self.floating())
-                                        },
-                                        |d| d.shadow(self.shadow(false)),
-                                    )
-                                    .overflow_y_scroll()
-                                    .child(detail.flex_none())
+                                self.inspector_panel(layout, key, detail, reveal)
                             })
                         })),
                 ),
