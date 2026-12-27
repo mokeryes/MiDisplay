@@ -231,6 +231,7 @@ void TestPreferenceLevelDetailAndTargetRect()
         assert(json.find("\"label\":\"Redmi 27U\"") != std::string::npos);
         assert(json.find("\"value\":72") != std::string::npos);
         assert(json.find("\"detail\":") == std::string::npos);
+        assert(json.find("\"inputService\":") == std::string::npos);
         assert(json.find("\"targetRect\":") == std::string::npos);
         assert(!ExtractLevelTargetRectFromSnapshotJson(json).has_value());
     }
