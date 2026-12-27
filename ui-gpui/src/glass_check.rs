@@ -303,6 +303,10 @@ fn check_controls(
     } else if page == 1 {
         if gestures.test_target("inspector-display").is_some() {
             sources::verify_inspector(gestures, win, cx, rx);
+            let blank = bounds("layout-tab-overview").center()
+                + point(px(0.), px(64. * layout::scale(win)));
+            drag(win, cx, blank, blank);
+            assert_eq!(actions(), [Action::Page(0)], "dismiss on empty canvas");
         }
         let a = bounds("layout-tab-overview").center();
         let b = bounds("layout-tab-topo").center();

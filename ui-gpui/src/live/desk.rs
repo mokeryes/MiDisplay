@@ -473,6 +473,7 @@ impl Kit {
         } else {
             row()
                 .h(ui(36.))
+                .w_full()
                 .flex_none()
                 .justify_between()
                 .child(tabs)
