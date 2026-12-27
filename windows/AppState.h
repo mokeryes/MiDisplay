@@ -22,6 +22,7 @@
 #include "Config.h"
 #include "DdcMonitor.h"
 #include "DdcProtocol.h"
+#include "DisplayIdentifyRouting.h"
 #include "DiagnosticReportBuilder.h"
 #include "HotkeyConfig.h"
 #include "LocalSeamWarp.h"
@@ -131,6 +132,7 @@ public:
     void ResetVolumeAcceleration() { m_volumeAccelerator.Reset(); }
     // HUD 反馈回调（音量 / 亮度 / 软熄屏倒计时 / 热键切源 / 屏幕识别）；载荷通过 Snapshot().hud* 字段发布
     std::function<void()> OnHudFeedback;
+    std::function<bool(std::vector<DisplayIdentify::Target> const&)> OnDisplayIdentify;
     // 用户提示横幅回调（kind: 0=文件, 1=设备, 2=告警/系统提示；page: 控制中心目标页）
     std::function<void(uint32_t /*kind*/, std::wstring const& /*title*/, std::wstring const& /*detail*/, uint32_t /*page*/)> OnUserNotice;
     // 旧版回调，仅在 OnHudFeedback 未设置时触发
@@ -149,6 +151,7 @@ public:
     bool RebuildDisplayTopology();
     // index < 100：显示器索引；index >= 100：物理屏幕索引（index - 100），在对应物理屏幕正中央弹出识别卡片
     void IdentifyMonitor(int index);
+    std::string IdentifyDisplays(std::vector<DisplayIdentify::Selection> const& selection);
 
     // —— 全局热键（均在托盘线程回调）——
     Hotkeys::HotkeyConfig const& HotkeyConfig() const { return m_hotkeyConfig; }
@@ -721,6 +724,9 @@ private:
 
     // Peer Link 双机协同内部协调
     PeerProtocol::PeerHostTopology BuildLocalPeerTopology() const;
+    PhysicalTopology::ResolvedPhysicalTopology BuildResolvedPhysicalTopology(
+        PeerProtocol::PeerHostTopology const& localTopo) const;
+    bool CanIdentifyPeerDisplays() const;
     int64_t CanonicalNowMs() const;
     void SendPeerTopologyIfConnected(uint64_t clipboardClockRequest = 0, uint64_t clipboardClockReply = 0);
     void SendPeerLayoutIfConnected(bool applyToSystem = false);
@@ -991,6 +997,7 @@ private:
     std::optional<std::pair<std::string, std::string>> m_activePeerSmartRelayTarget;
     bool m_wasPeerControlConnected{ false };
     uint64_t m_lastPeerControlSessionGen{ 0 };
+    uint64_t m_displayIdentifySession{ 0 };
     uint64_t m_lastClipboardClockRequest{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };

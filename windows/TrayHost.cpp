@@ -37,6 +37,7 @@
 #include "bridge_displays.hpp"
 #include "bridge_preferences.hpp"
 #include "bridge_types.hpp"
+#include "display_names.hpp"
 #include "ipc_protocol.hpp"
 
 #include <commctrl.h>
@@ -170,31 +171,6 @@ namespace
         char buf[16]{};
         std::snprintf(buf, sizeof(buf), "%02d:%02d", localTm.tm_hour, localTm.tm_min);
         return std::string(buf);
-    }
-
-    size_t CountUtf8CodePoints(std::string_view s) noexcept
-    {
-        size_t count = 0u;
-        for (unsigned char ch : s)
-        {
-            if ((ch & 0xC0u) != 0x80u)
-            {
-                ++count;
-            }
-        }
-        return count;
-    }
-
-    bool ContainsForbiddenDisplayNameChar(std::string_view s) noexcept
-    {
-        for (char ch : s)
-        {
-            if (ch == '<' || ch == '>' || ch == '&' || ch == '"' || ch == '\'')
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     bool IsOsReservedBrightnessHotkey(uint32_t win32Mods, uint32_t vk) noexcept
@@ -530,6 +506,10 @@ namespace
             state->OnHudFeedback = [weakSelf] {
                 if (auto self = weakSelf.lock()) self->HandleHudFeedback();
             };
+            state->OnDisplayIdentify = [weakSelf](std::vector<DisplayIdentify::Target> const& targets) {
+                if (auto self = weakSelf.lock()) return self->ShowDisplayLabels(targets);
+                return false;
+            };
             state->OnUserNotice = [weakSelf](uint32_t kind, std::wstring const& titleW, std::wstring const& detailW, uint32_t page) {
                 if (auto self = weakSelf.lock()) self->HandleUserNotice(kind, titleW, detailW, page);
             };
@@ -634,6 +614,7 @@ namespace
                 nativeHud_->HideImmediately();
                 nativeHud_.reset();
             }
+            identifyHud_.reset();
 
             callbacks->Close();
             if (tray.Window())
@@ -835,6 +816,77 @@ namespace
             transferCapsule_->UpdateStack(items);
         }
 
+        VolumeHud& BeginIdentifyBatch()
+        {
+            // VolumeHud owns a distinct layered window and timer for each
+            // (bounds, number). Retire the previous batch without touching volume.
+            if (!identifyHud_) identifyHud_ = std::make_unique<VolumeHud>();
+            else identifyHud_->HideImmediately();
+            return *identifyHud_;
+        }
+
+        bool ShowDisplayLabels(std::vector<DisplayIdentify::Target> const& targets)
+        {
+            auto const active = SystemDisplay::EnumerateActiveDisplays();
+            VolumeHud* hud = nullptr;
+            for (auto const& target : targets)
+            {
+                auto const key = Util::Utf8ToWide(target.displayKey);
+                auto it = std::find_if(active.begin(), active.end(), [&](auto const& display) {
+                    return !key.empty() && display.stableKey == key;
+                });
+                if (it == active.end() || it->bounds.Width() <= 0 || it->bounds.Height() <= 0) continue;
+                RECT const bounds{ it->bounds.left, it->bounds.top, it->bounds.right, it->bounds.bottom };
+                if (!hud) hud = &BeginIdentifyBatch();
+                hud->ShowDisplayIdentify(static_cast<int>(target.number), Util::Utf8ToWide(target.name).c_str(),
+                    it->Subtitle().c_str(), it->isBuiltin ? L"内置屏" : (it->isPrimary ? L"主屏幕" : L"外接屏"),
+                    it->IsPortrait(), &bounds);
+            }
+            return hud != nullptr;
+        }
+
+        std::string IdentifyWorkbench(std::vector<DisplayIdentify::Request> const& labels)
+        {
+            if (!state) return "denied";
+            if (labels.empty()) // Legacy GPUI did not attach its numbering.
+            {
+                if (!state->Snapshot().physicalDisplayCount) return "denied";
+                state->IdentifyMonitor(-1);
+                return "ok";
+            }
+            std::vector<DisplayIdentify::Selection> selection;
+            for (auto const& label : labels)
+            {
+                DisplayIdentify::Selection entry{ {}, {}, false, label.number, label.name };
+                if (label.monitor)
+                {
+                    // A shared monitor can still be wired to this host even if
+                    // its active local OS display disappeared with the source.
+                    auto const it = topoMonitorKeyById_.find(label.monitor);
+                    auto const bound = topoScreenByMonitorId_.find(label.monitor);
+                    if (it == topoMonitorKeyById_.end() || bound == topoScreenByMonitorId_.end()
+                        || bound->second != label.screen) return "stale";
+                    entry.monitorKey = it->second;
+                }
+                else
+                {
+                    auto const* screen = gpuiBridge_.FindByKey(label.screen);
+                    if (!screen || !MiDisplay::GpuiIpc::detail::IsPhysicalDisplay(screen->dto)) continue;
+                    entry.builtin = screen->dto.builtin;
+                    if (screen->dto.slotIndex >= 0)
+                    {
+                        for (auto const& detail : state->GetAllMonitorDetails())
+                            if (detail.slotIndex == screen->dto.slotIndex)
+                                entry.screenKey = Util::WideToUtf8(detail.stableKey);
+                    }
+                    else if (screen->dto.stableId.starts_with("phys:"))
+                        entry.screenKey = screen->dto.stableId.substr(5);
+                }
+                selection.push_back(std::move(entry));
+            }
+            return state->IdentifyDisplays(selection);
+        }
+
         void HandleHudFeedback()
         {
             if (!state) return;
@@ -845,8 +897,7 @@ namespace
             switch (snap.hudMode)
             {
             case HudMode::DisplayIdentify:
-                if (!nativeHud_) nativeHud_ = std::make_unique<VolumeHud>();
-                nativeHud_->ShowDisplayIdentify(
+                BeginIdentifyBatch().ShowDisplayIdentify(
                     snap.hudScreenIndex,
                     snap.hudHeadline,
                     snap.hudSubtitle,
@@ -857,20 +908,21 @@ namespace
 
             case HudMode::DisplayIdentifyAll:
             {
-                if (!nativeHud_) nativeHud_ = std::make_unique<VolumeHud>();
+                auto& hud = BeginIdentifyBatch();
                 int const count = (std::min)(snap.physicalDisplayCount, TrayProtocol::MaxMonitors);
                 int shownIndex = 0;
                 for (int i = 0; i < count; ++i)
                 {
                     auto const& slot = snap.physicalDisplays[i];
-                    if (slot.isSoftDisconnected) continue;
+                    if (slot.isSoftDisconnected || slot.bounds.right <= slot.bounds.left
+                        || slot.bounds.bottom <= slot.bounds.top) continue;
                     ++shownIndex;
                     wchar_t const* slotBadge = slot.isBuiltin
                         ? L"内置屏"
                         : (slot.boundMonitorName[0] != L'\0'
                             ? slot.boundMonitorName
                             : (slot.isPrimary ? L"主屏幕" : L"外接屏"));
-                    nativeHud_->ShowDisplayIdentify(
+                    hud.ShowDisplayIdentify(
                         shownIndex,
                         slot.title[0] != L'\0' ? slot.title : L"显示器",
                         slot.subtitle,
@@ -1255,7 +1307,7 @@ namespace
                     {
                         return FALSE;
                     }
-                    if (cds->cbData == 0 || cds->cbData > MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+                    if (cds->cbData == 0 || cds->cbData > MiDisplay::GpuiIpc::kMaxGpuiIdentifyJsonBytes)
                     {
                         return FALSE;
                     }
@@ -1294,6 +1346,9 @@ namespace
             auto const manualInches = Config::LoadManualDiagonalInchesMap();
             auto const portHostOverrides = Config::LoadPortHostOverrides();
             auto const displayAliases = Config::LoadDisplayAliases();
+            std::string const localHostId = state->LocalPeerHostId();
+            DisplayNameOverrides names(localHostId);
+            for (auto const& [key, name] : displayAliases) names.Add(key, name);
             auto const allMonitorDetails = state->GetAllMonitorDetails();
             bool const canRebuild = state->CanRebuildDisplayTopology();
             bool const canProvision = BleProvisioner::BundledApkPath().has_value()
@@ -1394,6 +1449,18 @@ namespace
                 if (auto alIt = displayAliases.find(aliasKey); alIt != displayAliases.end() && !alIt->second.empty())
                 {
                     dto.name = alIt->second;
+                }
+                else if (auto profile = profileById.find(dto.monitorId); profile != profileById.end())
+                {
+                    // Legacy smart profiles stored the user's name only on the
+                    // profile. Pairing can also populate it with the hardware name.
+                    auto const sys = sysDispByKey.find(stableKeyW);
+                    auto const& name = profile->second->name;
+                    if (sys != sysDispByKey.end() && !name.empty() && name != L"Redmi G Pro 27U"
+                        && name != sys->second->friendlyName && name != sys->second->gdiDeviceName)
+                    {
+                        names.Add(stableKeyUtf8, Util::WideToUtf8(name));
+                    }
                 }
 
                 if (dto.builtin) continue;
@@ -1676,7 +1743,6 @@ namespace
             std::vector<LayoutPlacementMm> placements;
             layoutMetaByKey_.clear();
             auto unifiedOpt = state->CurrentUnifiedLayout();
-            std::string const localHostId = state->LocalPeerHostId();
             if (unifiedOpt && !unifiedOpt->displays.empty())
             {
                 placements.reserve(unifiedOpt->displays.size());
@@ -1733,7 +1799,7 @@ namespace
                     placements.push_back(std::move(p));
                 }
             }
-            auto topologyDto = BuildTopologyDto(*state, snapshot);
+            auto topologyDto = BuildTopologyDto(*state, snapshot, names);
             outArrangement = arrangementCtrl_.SyncFromHost(
                 placements,
                 state->IsLocalSeamWarpEnabled(),
@@ -1742,6 +1808,8 @@ namespace
                 state->IsScreenCalibrationInitiator(),
                 state->CanStartScreenCalibration(),
                 std::move(topologyDto));
+            // Updating placements themselves would reset tile IDs and undo.
+            for (auto& tile : outArrangement.tiles) names.ApplyToTile(tile.stableKey, tile.name);
 
             // 3. Collaboration section
             CollaborationHostSnapshot collabIn{};
@@ -2166,11 +2234,11 @@ namespace
             // Host-synthesized online screen rename (from GPUI event code 109) carries request == 0
             // so it never desynchronizes GPUI's monotonic request sequence counter.
             if (auto parsed = ParseCommandJson(rawJson);
-                parsed && parsed->op == "profileName" && parsed->request == 0u &&
-                parsed->version == kProtocolVersion &&
-                parsed->session == static_cast<uint64_t>(GetCurrentProcessId()) &&
-                parsed->generation == gpuiBridge_.Generation())
+                parsed && parsed->op == "profileName" && parsed->request == 0u)
             {
+                if (parsed->version != kProtocolVersion ||
+                    parsed->session != static_cast<uint64_t>(GetCurrentProcessId()) ||
+                    parsed->generation != gpuiBridge_.Generation()) return false;
                 if (const auto* target = gpuiBridge_.FindByKey(parsed->key))
                 {
                     DisplayTargetRef ref{};
@@ -2184,10 +2252,11 @@ namespace
                     ref.off = target->dto.off;
                     ref.smart = target->dto.detail.smart;
                     ref.ddc = target->dto.detail.ddc;
-                    (void)HandleDisplayManagementOp(&ref, *parsed);
+                    bool const saved = HandleDisplayManagementOp(&ref, *parsed) == "ok";
                     QueuePublish();
-                    return true;
+                    return saved;
                 }
+                return false;
             }
 
             struct WindowsGpuiBackend final : IHostBackend
@@ -2346,31 +2415,9 @@ namespace
                         TrayHost& host;
                         AppState& app;
                         HostAdapter(TrayHost& h, AppState& a) : host(h), app(a) {}
-                        bool IdentifyAllScreens() override
+                        std::string IdentifyAllScreens(std::vector<DisplayIdentify::Request> const& labels) override
                         {
-                            auto snap = app.Snapshot();
-                            if (!host.nativeHud_) host.nativeHud_ = std::make_unique<VolumeHud>();
-                            int const count = (std::min)(snap.physicalDisplayCount, MaxMonitors);
-                            int shownCount = 0;
-                            for (int i = 0; i < count; ++i)
-                            {
-                                auto const& slot = snap.physicalDisplays[i];
-                                if (slot.isSoftDisconnected) continue;
-                                ++shownCount;
-                                wchar_t const* badge = slot.isBuiltin
-                                    ? L"内置屏"
-                                    : (slot.boundMonitorName[0] != L'\0'
-                                        ? slot.boundMonitorName
-                                        : (slot.isPrimary ? L"主屏幕" : L"外接屏"));
-                                host.nativeHud_->ShowDisplayIdentify(
-                                    shownCount,
-                                    slot.title[0] != L'\0' ? slot.title : L"显示器",
-                                    slot.subtitle,
-                                    badge,
-                                    slot.isPortrait,
-                                    &slot.bounds);
-                            }
-                            return shownCount > 0;
+                            return host.IdentifyWorkbench(labels);
                         }
                         bool SetLocalSeamWarp(bool enabled) override
                         {
@@ -3605,13 +3652,9 @@ namespace
 
             if (cmd.op == "profileName")
             {
-                std::string nextName = TrimUtf8(cmd.text);
-                if (nextName.empty()
-                    || CountUtf8CodePoints(nextName) > 16u
-                    || ContainsForbiddenDisplayNameChar(nextName))
-                {
-                    return "denied";
-                }
+                auto const normalized = NormalizeDisplayName(cmd.text);
+                if (!normalized) return "denied";
+                auto const& nextName = *normalized;
                 for (auto const& d : gpuiBridge_.Displays())
                 {
                     if (d.key != target->key && d.dto.online && d.dto.name == nextName)
@@ -3626,12 +3669,22 @@ namespace
 
                 if (auto* prof = findProfile())
                 {
+                    // Keep the stable endpoint alias available even if this
+                    // smart display later appears only on the other host.
+                    auto const previous = prof->name;
                     prof->name = Util::Utf8ToWide(nextName);
-                    Config::SaveMonitors(monitors);
-                    auto aliases = Config::LoadDisplayAliases();
-                    if (aliases.erase(aliasKey) > 0u)
+                    if (!Config::SaveMonitors(monitors)) return "denied";
+                    auto const key = stableKeyUtf8.empty() ? Util::WideToUtf8(prof->linkedDisplayKey) : stableKeyUtf8;
+                    if (!key.empty())
                     {
-                        Config::SaveDisplayAliases(aliases);
+                        auto aliases = Config::LoadDisplayAliases();
+                        aliases[key] = nextName;
+                        if (!Config::SaveDisplayAliases(aliases))
+                        {
+                            prof->name = previous;
+                            if (!Config::SaveMonitors(monitors)) state->DeviceChanged();
+                            return "denied";
+                        }
                     }
                     state->DeviceChanged();
                     return "ok";
@@ -4668,6 +4721,7 @@ namespace
         // Lazy native overlays (D2D/DWrite stay unloaded during idle!)
         std::unique_ptr<TransferHud::TransferCapsuleHud> transferCapsule_;
         std::unique_ptr<VolumeHud> nativeHud_;
+        std::unique_ptr<VolumeHud> identifyHud_;
 
         struct ArchivedTransferEntry
         {
@@ -4709,9 +4763,10 @@ namespace
             return allocated;
         }
 
-        TopologyStateDto BuildTopologyDto(AppState& app, TrayProtocol::Snapshot const& snapshot)
+        TopologyStateDto BuildTopologyDto(AppState& app, TrayProtocol::Snapshot const& snapshot, DisplayNameOverrides& names)
         {
             auto const resolved = app.BuildResolvedPhysicalTopology();
+            auto const localHostId = app.LocalPeerHostId();
             app.PruneStaleUndoMergeGroupId(resolved);
             auto const lastMergedGroupId = app.LastMergedTopologyGroupId();
             TopologyStateDto out{};
@@ -4789,6 +4844,7 @@ namespace
             };
 
             std::unordered_map<uint32_t, std::string> monKeyById;
+            std::unordered_map<uint32_t, uint32_t> screenByMonitorId;
             std::unordered_map<uint32_t, TopoPortRef> portRefById;
             std::unordered_set<std::string> activeMonKeys;
             std::unordered_set<std::string> activePortKeys;
@@ -4809,7 +4865,7 @@ namespace
 
                 TopoMonitorDto md{};
                 md.id = monId;
-                md.name = m.name;
+                md.name = names.MonitorName(m.endpointKeys, m.builtin, m.name);
                 md.pnp = m.pnp;
                 md.week = m.week;
                 md.year = m.year;
@@ -4825,9 +4881,11 @@ namespace
                 md.suspectHint = m.suspectHint;
                 md.hz = m.hz;
                 md.displayKey = resolveDisplayKey(m);
+                screenByMonitorId[monId] = md.displayKey;
                 md.off = m.off;
                 md.offline = m.offline;
                 md.activeOnLocal = m.activeOnLocal;
+                md.connectedLocally = DisplayIdentify::Participates(m, localHostId);
                 md.hardwareSwitchKind = std::string(PhysicalTopology::HardwareSwitchKindToString(m.hardwareSwitchKind));
                 md.needsSmartPairing = m.needsSmartPairing;
                 md.remoteLight = m.remoteLight;
@@ -4858,6 +4916,7 @@ namespace
             }
 
             topoMonitorKeyById_ = std::move(monKeyById);
+            topoScreenByMonitorId_ = std::move(screenByMonitorId);
             topoPortRefById_ = std::move(portRefById);
             if (topoMonitorHandles_.size() > activeMonKeys.size() + 64u)
             {
@@ -4891,6 +4950,7 @@ namespace
         std::unordered_map<std::string, uint32_t> topoMonitorHandles_;
         std::unordered_map<std::string, uint32_t> topoPortHandles_;
         std::unordered_map<uint32_t, std::string> topoMonitorKeyById_;
+        std::unordered_map<uint32_t, uint32_t> topoScreenByMonitorId_;
         std::unordered_map<uint32_t, TopoPortRef> topoPortRefById_;
         std::vector<SystemDisplay::DisplayInfo> cachedDisplays_;
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayPlacement> layoutMetaByKey_;

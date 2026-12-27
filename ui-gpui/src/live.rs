@@ -237,6 +237,7 @@ impl State {
             "protected" => "请保留至少一块开启的屏幕",
             "mismatch" => "亮度与请求不同，已显示回读值",
             "layoutDenied" => "屏幕重叠或布局不可用，已保留原排列",
+            "identifyPeerUnavailable" => "对端正在显示的屏幕未能联动，请检查连接和两端版本",
             "stale" => "设备状态已变化，请重试",
             "unconfirmed" => "设备未确认，请刷新核对",
             _ => "操作失败，请检查连接与权限",
@@ -469,8 +470,17 @@ impl State {
             (k, "light", clamped)
         }
     }
+    fn command_bytes(&self, req: Request) -> serde_json::Result<Vec<u8>> {
+        if req.op == "layout.identify" {
+            let mut command = serde_json::to_value(req)?;
+            command["identify"] = serde_json::to_value(self.identify_labels())?;
+            serde_json::to_vec(&command)
+        } else {
+            serde_json::to_vec(&req)
+        }
+    }
     fn send(&self, req: Request, callback: Event, cx: &mut AsyncApp) {
-        if let Ok(bytes) = serde_json::to_vec(&req) {
+        if let Ok(bytes) = self.command_bytes(req) {
             callback(120, bytes.as_ptr() as usize, bytes.len() as u32);
         }
         if req.op == "select" {
@@ -1135,7 +1145,8 @@ pub(crate) fn overview_local_monitors(topo: &topology::Topology) -> Vec<&topolog
     topo.monitors
         .iter()
         .filter(|mon| {
-            mon.display_key > 0
+            mon.connected_locally
+                || mon.display_key > 0
                 || local_host_id.is_some_and(|lid| mon.ports.iter().any(|p| p.host == lid))
         })
         .collect()
@@ -1822,6 +1833,7 @@ mod tests {
             off: false,
             offline: false,
             active_on_local: true,
+            connected_locally: false,
             hardware_switch_kind: "smart".to_owned(),
             needs_smart_pairing: false,
             remote_light: -1,

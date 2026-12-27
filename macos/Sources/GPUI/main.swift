@@ -1029,7 +1029,8 @@ final class GPUIHost: NSObject {
     }
   }
 }
-private let maxCommandJsonBytes: UInt32 = 4096
+// A full set of 32 display labels can exceed the usual 4 KiB command limit.
+private let maxCommandJsonBytes: UInt32 = 20 * 1024
 let host = GPUIHost()
 func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   precondition(Thread.isMainThread)

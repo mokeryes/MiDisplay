@@ -3,6 +3,7 @@
 #include "PhysicalTopology.h"
 #include "bridge_arrangement.hpp"
 #include "bridge_displays.hpp"
+#include "display_names.hpp"
 #include "ipc_protocol.hpp"
 
 #include <cassert>
@@ -233,7 +234,7 @@ struct MockArrangementHost final : IArrangementHost
     bool calibrationActive{ false };
     bool calibrationInitiator{ false };
     bool warpEnabled{ false };
-    bool identifyResult{ true };
+    std::string identifyResult{ "ok" };
     bool warpResult{ true };
     bool startResult{ true };
     bool finishResult{ true };
@@ -264,7 +265,7 @@ struct MockArrangementHost final : IArrangementHost
     bool nextActivateProtected{ false };
     bool nextTopoOk{ true };
 
-    bool IdentifyAllScreens() override
+    std::string IdentifyAllScreens(std::vector<DisplayIdentify::Request> const&) override
     {
         ++identifyCalls;
         return identifyResult;
@@ -629,9 +630,9 @@ void TestCalibrationGuardsAndMiscCommands()
     // Identify & warp
     assert(ctrl.HandleCommand(MakeCmd("layout.identify"), host) == "ok");
     assert(host.identifyCalls == 1);
-    host.identifyResult = false;
+    host.identifyResult = "denied";
     assert(ctrl.HandleCommand(MakeCmd("layout.identify"), host) == "denied");
-    host.identifyResult = true;
+    host.identifyResult = "ok";
 
     assert(ctrl.HandleCommand(MakeCmd("layout.warp", 0u, 1u), host) == "ok");
     assert(host.warpEnabled);
@@ -2072,7 +2073,68 @@ void TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering()
         assert(resMac.monitors.size() == 1u);
         assert(resWin.monitors[0].name == "\xE6\xA8\xAA\xE5\xB1\x8F");
         assert(resMac.monitors[0].name == "\xE6\xA8\xAA\xE5\xB1\x8F");
+
+        // The peer is now the sole active endpoint. Its hardware name must
+        // remain in the protocol, while Windows shows its local user label.
+        winTopo.displays[0].isActive = false;
+        macTopo.displays[0].isActive = true;
+        auto const switched = PhysicalTopology::ResolvePhysicalTopology(
+            winTopo, macTopo, "win-1", "mpc", "mac-1", "Mac", "macos", true, cfg, "windows");
+        assert(switched.monitors.size() == 1u);
+        auto const& monitor = switched.monitors[0];
+        assert(monitor.name == "Mi Monitor");
+        DisplayNameOverrides names("win-1");
+        names.Add("w-1", winTopo.displays[0].name);
+        assert(names.MonitorName(monitor.endpointKeys, false, monitor.name) == winTopo.displays[0].name);
+        auto tileName = monitor.name;
+        names.ApplyToTile("mac-1|M-1", tileName);
+        assert(tileName == winTopo.displays[0].name);
+        assert(monitor.name == "Mi Monitor");
     }
+}
+
+void TestWindowsDisplayNames()
+{
+    assert(!NormalizeDisplayName("  \t\n"));
+    assert(!NormalizeDisplayName("A&B"));
+    assert(!NormalizeDisplayName("A\tB"));
+    assert(!NormalizeDisplayName("A\xc2\x85"));
+    assert(!NormalizeDisplayName("A\xe2\x80\xa8"));
+    assert(!NormalizeDisplayName("A\xe2\x80\xa9"));
+    assert(!NormalizeDisplayName("0123456789abcdefg"));
+    std::string const supplementary = "\xF0\xA0\x80\x80";
+    std::string full;
+    for (int i = 0; i < 16; ++i) full += supplementary;
+    assert(NormalizeDisplayName(" " + full + " ") == full);
+    assert(!NormalizeDisplayName(full + "x"));
+
+    DisplayNameOverrides names("win");
+    names.Add("builtin", "Laptop");
+    names.Add("A", "Desk");
+    std::string beforeTopology = "Old";
+    names.ApplyToTile("win|A", beforeTopology);
+    assert(beforeTopology == "Desk");
+    assert(names.MonitorName({"mac|A"}, false, "Peer") == "Peer");
+    assert(names.MonitorName({"mac|panel"}, true, "Peer") == "Peer");
+    assert(names.MonitorName({"win|panel"}, true, "Panel") == "Laptop");
+    assert(names.MonitorName({"win|B"}, false, "Mi Monitor (2)") == "Mi Monitor (2)");
+    assert(names.MonitorName({"win|A"}, false, "Desk (2025)") == "Desk");
+    assert(names.MonitorName({"win|A"}, false, "Desk (1)") == "Desk (1)");
+
+    ArrangementController ctrl;
+    MockArrangementHost host;
+    auto base = TwoDisplayBase();
+    base[0].id = "win|A";
+    base[1].id = "mac|B";
+    auto initial = ctrl.SyncFromHost(base, true, false, false, false, true);
+    auto const tileId = initial.tiles[1].id;
+    assert(ctrl.HandleCommand(MakeCmd("layout.move", tileId, PackDelta(0, 50)), host) == "ok");
+    auto moved = ctrl.SyncFromHost(ctrl.Placements(), true, false, false, false, true);
+    for (auto& tile : moved.tiles) names.ApplyToTile(tile.stableKey, tile.name);
+    assert(moved.tiles[0].name == "Desk (1)" && moved.tiles[1].name == "Secondary");
+    assert(ctrl.CanUndo() && moved.tiles[1].id == tileId);
+    assert(ctrl.HandleCommand(MakeCmd("layout.undo"), host) == "ok");
+    assert(ctrl.Placements() == base);
 }
 
 } // namespace
@@ -2091,6 +2153,7 @@ int main()
     TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync();
     TestPhysicalTopologyPanelControlFieldsAllStates();
     TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering();
+    TestWindowsDisplayNames();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }

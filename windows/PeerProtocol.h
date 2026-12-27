@@ -38,6 +38,7 @@
 #endif
 
 #include "BleProtocol.h"
+#include "DisplayIdentify.h"
 
 namespace PeerProtocol
 {
@@ -98,6 +99,7 @@ namespace PeerProtocol
         CalibrationCursorSync = 0x15,
         DisplayBrightnessStep = 0x16,
         DisplayBrightnessHud = 0x17,
+        DisplayIdentify = 0x18,
 
         // Phase 3: 剪贴板、无限大小索引式文件/文件夹流式传输与跨设备拖拽（Control / Bulk）
         ClipboardText = 0x20,
@@ -1094,7 +1096,8 @@ namespace PeerProtocol
         class Parser
         {
         public:
-            explicit Parser(std::string_view src) noexcept : m_src(src) {}
+            explicit Parser(std::string_view src, bool rejectDuplicateKeys = false) noexcept
+                : m_src(src), m_rejectDuplicateKeys(rejectDuplicateKeys) {}
 
             std::optional<Value> Parse()
             {
@@ -1340,6 +1343,7 @@ namespace PeerProtocol
                     ++m_pos;
                     auto val = ParseValue(depth);
                     if (!val) return std::nullopt;
+                    if (m_rejectDuplicateKeys && obj.contains(*key)) return std::nullopt;
                     obj[std::move(*key)] = std::move(*val);
                     SkipWs();
                     if (m_pos >= m_src.size()) return std::nullopt;
@@ -1350,6 +1354,7 @@ namespace PeerProtocol
             }
 
             std::string_view m_src;
+            bool m_rejectDuplicateKeys;
             size_t m_pos{ 0 };
         };
 
@@ -1810,6 +1815,7 @@ namespace PeerProtocol
         bool hasClipboardClock{ false }; // distinguish explicit zero from a missing/invalid field
         uint64_t clipboardClockRequest{ 0 }; // 0 = absent, echo only as clipboardClockReply
         uint64_t clipboardClockReply{ 0 };
+        bool supportsDisplayIdentify{ false };
         bool operator==(PeerHostTopology const&) const = default;
     };
 
@@ -2089,6 +2095,7 @@ namespace PeerProtocol
     inline std::string SerializePeerHostTopology(PeerHostTopology const& topo)
     {
         Json::Object obj;
+        if (topo.supportsDisplayIdentify) obj["supportsDisplayIdentify"] = true;
         if ((topo.hasClipboardClock || topo.clipboardClock) && topo.clipboardClock <= kMaxClipboardClock)
             obj["clipboardClock"] = topo.clipboardClock;
         if (topo.clipboardClockRequest && topo.clipboardClockRequest <= kMaxClipboardClockId)
@@ -2143,6 +2150,8 @@ namespace PeerProtocol
         auto root = Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         PeerHostTopology topo{};
+        if (auto const* flag = root->Get("supportsDisplayIdentify"))
+            topo.supportsDisplayIdentify = flag->AsBool(false);
         if (auto clock = ParseClipboardClockValue(root->Get("clipboardClock")))
         {
             topo.clipboardClock = *clock;
@@ -3067,6 +3076,60 @@ namespace PeerProtocol
         std::vector<uint8_t> const& raw) noexcept
     {
         return DecodeCalibrationCursorSync(raw.data(), raw.size());
+    }
+
+    // DisplayIdentify (0x18) carries receiver keys, never GPUI handles or source changes.
+    inline bool ValidDisplayIdentify(std::vector<DisplayIdentify::Target> const& targets)
+    {
+        if (targets.empty() || targets.size() > DisplayIdentify::kMaxTargets) return false;
+        std::unordered_set<std::string_view> keys;
+        std::unordered_set<uint32_t> numbers;
+        for (auto const& target : targets)
+        {
+            if (!DisplayIdentify::ValidText(target.displayKey, 512u)
+                || !DisplayIdentify::ValidText(target.name, 256u)
+                || !target.number || target.number > DisplayIdentify::kMaxTargets
+                || !keys.insert(target.displayKey).second || !numbers.insert(target.number).second)
+                return false;
+        }
+        return true;
+    }
+
+    inline std::optional<std::string> SerializeDisplayIdentify(std::vector<DisplayIdentify::Target> const& targets)
+    {
+        if (!ValidDisplayIdentify(targets)) return std::nullopt;
+        Json::Array list;
+        for (auto const& target : targets)
+        {
+            list.emplace_back(Json::Object{
+                {"displayKey", target.displayKey}, {"number", static_cast<int>(target.number)}, {"name", target.name}
+            });
+        }
+        return Json::Stringify(Json::Object{{"targets", std::move(list)}});
+    }
+
+    inline std::optional<std::vector<DisplayIdentify::Target>> ParseDisplayIdentify(std::string_view json)
+    {
+        if (json.empty() || json.size() > DisplayIdentify::kMaxPayload) return std::nullopt;
+        auto root = Json::Parser(json, true).Parse();
+        if (!root || !root->IsObject() || root->AsObject()->size() != 1u) return std::nullopt;
+        auto const* field = root->Get("targets");
+        auto const* list = field ? field->AsArray() : nullptr;
+        if (!list || list->empty() || list->size() > DisplayIdentify::kMaxTargets) return std::nullopt;
+        std::vector<DisplayIdentify::Target> targets;
+        for (auto const& item : *list)
+        {
+            if (!item.IsObject() || item.AsObject()->size() != 3u) return std::nullopt;
+            auto const* key = item.Get("displayKey");
+            auto const* number = item.Get("number");
+            auto const* name = item.Get("name");
+            if (!key || !key->IsString() || !name || !name->IsString() || !number || !number->IsInt()
+                || number->AsInt64() < 1 || number->AsInt64() > DisplayIdentify::kMaxTargets)
+                return std::nullopt;
+            targets.push_back({key->AsString(), static_cast<uint32_t>(number->AsInt64()), name->AsString()});
+        }
+        if (!ValidDisplayIdentify(targets)) return std::nullopt;
+        return targets;
     }
 
     // —— 跨机显示亮度步进与 HUD 协议（0x16 DisplayBrightnessStep / 0x17 DisplayBrightnessHud）——

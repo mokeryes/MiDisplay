@@ -21,8 +21,12 @@ import Combine
       layout: Arrangement, preferences: Preferences
   }
   struct Command: Decodable {
+    struct IdentifyLabel: Decodable {
+      let monitor: UInt32, screen: UInt32, number: Int, name: String
+    }
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
     let op: String, value: UInt32
+    let identify: [IdentifyLabel]?
   }
   let state = AppState(deferStartupServices: true)
   var peerHandles = [String: UInt32]()
@@ -46,7 +50,8 @@ import Combine
   func rename(_ key: UInt32, _ name: String) -> Bool {
     guard ids[key] != nil, let token = handles.first(where: { $0.value == key })?.key,
       !last.contains(where: { $0.key != key && $0.name == name }),
-      name.rangeOfCharacter(from: CharacterSet(charactersIn: "<>&\"'")) == nil
+      !name.isEmpty, name.unicodeScalars.count <= 16, name.utf8.count <= 64,
+      name.rangeOfCharacter(from: .controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "<>&\"'"))) == nil
     else { return false }
     guard let id = ids[key], let d = state.systemDisplays.first(where: { $0.id == id }) else {
       return false
@@ -142,6 +147,10 @@ import Combine
   }
 
   func start() {
+    state.peerLink.onIncomingDisplayIdentify = { [weak self] targets in
+      guard let self, !self.stopped, !self.locked else { return }
+      self.showPeerIdentifiers(targets)
+    }
     state.onOpenControlCenterPage = { page in host.openCenterPage(page) }
     state.onDismissQuickPanel = { host.outside() }
     state.onRequestGracefulQuit = { send(6) }
@@ -226,8 +235,9 @@ import Combine
   func code(_ spec: DdcInputPortSpec) -> UInt32 {
     UInt32(spec.vcpOpcode) << 16 | UInt32(spec.value)
   }
-  func describe(_ d: SystemDisplayInfo, key: UInt32) -> Screen {
+  func describe(_ d: SystemDisplayInfo, key: UInt32, token: String, names: inout [UInt32: String]) -> Screen {
     let off = state.displayManager.isTrackedDisabled(d.id) || !d.isActive
+    var customName = aliases[token]
     var channel = "不可用"
     var light = -1
     var ports = [Port]()
@@ -239,6 +249,7 @@ import Combine
         light = min(100, max(0, value))
       }
     } else if let smart = state.resolvedMonitor(for: d.id) {
+      customName = customName ?? smart.profile.customName
       channel = "智能背光"
       light = smart.online ? min(100, max(0, Int(smart.backlight.rounded()))) : -1
       input = UInt32(clamping: smart.currentSource ?? 0)
@@ -252,6 +263,7 @@ import Combine
         )
       }
     } else if let ext = state.externalController(forDisplayId: d.id) {
+      if !ext.settings.customName.isEmpty { customName = customName ?? ext.settings.customName }
       switch ext.controlTier {
       case .builtinDisplayServices: channel = "原生亮度"
       case .hardwareDdc: channel = ext.capabilities.isBrightnessReadable ? "DDC/CI" : "DDC/CI · 仅写"
@@ -285,10 +297,10 @@ import Combine
     let mode = CGDisplayCopyDisplayMode(d.id)
     let w = mode?.pixelWidth ?? d.width
     let h = mode?.pixelHeight ?? d.height
-    let token = handles.first(where: { $0.value == key })?.key ?? ""
     let rawName =
-      aliases[token] ?? state.externalController(forDisplayId: d.id)?.displayName
+      customName ?? state.externalController(forDisplayId: d.id)?.displayName
       ?? state.resolvedDisplayName(for: d)
+    if d.isBuiltin || customName != nil { names[key] = String(rawName.prefix(256)) }
     return Screen(
       key: key,
       name: String(rawName.prefix(256)), builtin: d.isBuiltin, width: w, height: h,
@@ -316,6 +328,7 @@ import Combine
     }
     var map = [UInt32: CGDirectDisplayID]()
     var localDisplayKeys = [String: UInt32]()
+    var localDisplayNames = [UInt32: String]()
     var rows = [Screen]()
     for d in all.prefix(16) {
       let identity = d.displayUUID ?? d.stableSettingsKey
@@ -333,7 +346,7 @@ import Combine
       if let uuid = d.displayUUID?.uppercased(), !uuid.isEmpty, localDisplayKeys[uuid] == nil {
         localDisplayKeys[uuid] = key
       }
-      rows.append(describe(d, key: key))
+      rows.append(describe(d, key: key, token: token, names: &localDisplayNames))
     }
     let newProfiles = catalogue(rows: &rows)
     let newBindings = map.compactMapValues { state.resolvedMonitor(for: $0)?.id }
@@ -350,7 +363,6 @@ import Combine
       peerHandles = peerHandles.filter { peerKeys.contains($0.key) }
     }
     let audio = audioSnapshot()
-    let localDisplayNames = Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0.name) })
     let layout = arrangement(
       localDisplayKeys: localDisplayKeys, localDisplayNames: localDisplayNames)
     if layout.active && lastLayout?.active != true {
@@ -413,6 +425,7 @@ import Combine
   }
   func accept(_ data: Data) {
     guard !stopped, let c = try? JSONDecoder().decode(Command.self, from: data),
+      data.count <= 4096 || c.op == "layout.identify",
       c.version == 1, c.session == session, c.request > (lastRequest[c.key] ?? 0)
     else { return }
     lastRequest[c.key] = c.request

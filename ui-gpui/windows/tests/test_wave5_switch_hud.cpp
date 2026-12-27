@@ -288,7 +288,8 @@ void TestPreferenceLevelDetailAndTargetRect()
 
 struct Wave5ArrangementHost final : IArrangementHost
 {
-    bool IdentifyAllScreens() override { return true; }
+    std::string identifyResult{ "ok" };
+    std::string IdentifyAllScreens(std::vector<DisplayIdentify::Request> const&) override { return identifyResult; }
     bool SetLocalSeamWarp(bool) override { return true; }
     bool StartCalibration() override { return true; }
     bool FinishCalibration() override { return true; }
@@ -329,7 +330,7 @@ struct Wave5ArrangementHost final : IArrangementHost
 
 struct LegacyArrangementHost final : IArrangementHost
 {
-    bool IdentifyAllScreens() override { return true; }
+    std::string IdentifyAllScreens(std::vector<DisplayIdentify::Request> const&) override { return "ok"; }
     bool SetLocalSeamWarp(bool) override { return true; }
     bool StartCalibration() override { return true; }
     bool FinishCalibration() override { return true; }
@@ -472,6 +473,16 @@ void TestTopologySwitchCapabilitiesAndCommands()
     auto res2 = bridge.HandleCommandJson(*BuildCommandJson(c2), backend, 777u);
     assert(res2.status == "ok");
     assert(host.lastLightMonitorId == 42u && host.lastLightValue == 73u);
+
+    host.identifyResult = "identifyPeerUnavailable";
+    CommandJson identify = MakeCmd("layout.identify", 0u, 0u);
+    identify.session = 777u;
+    identify.generation = bridge.Generation();
+    identify.request = 3u;
+    identify.identify = {{4u, 0u, 2u, "竖屏"}};
+    auto result = bridge.HandleCommandJson(*BuildCommandJson(identify), backend, 777u);
+    assert(result.status == "identifyPeerUnavailable");
+    assert(bridge.BuildSnapshotJson()->find(R"("result":"identifyPeerUnavailable")") != std::string::npos);
 }
 
 template <size_t N>

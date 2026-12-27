@@ -5411,6 +5411,29 @@ void AppState::SwapDisplayBindings()
     Notify();
 }
 
+bool AppState::CanIdentifyPeerDisplays() const
+{
+    return !m_shutdownPrepared && m_peerLink && m_peerState.paired && m_peerState.controlConnected
+        && m_displayIdentifySession && m_displayIdentifySession == m_lastPeerControlSessionGen
+        && m_peerTopology && m_peerTopology->supportsDisplayIdentify
+        && !m_peerState.peerHostId.empty() && m_peerTopology->hostId == m_peerState.peerHostId
+        && m_peerLink->IsCurrentSession(false, m_displayIdentifySession);
+}
+
+std::string AppState::IdentifyDisplays(std::vector<DisplayIdentify::Selection> const& selection)
+{
+    if (selection.empty() || selection.size() > DisplayIdentify::kMaxTargets) return "denied";
+    auto local = BuildLocalPeerTopology();
+    local.hostId = LocalPeerHostId();
+    auto const batch = DisplayIdentify::Outgoing(selection, BuildResolvedPhysicalTopology(local), local,
+        CanIdentifyPeerDisplays() ? &*m_peerTopology : nullptr);
+    bool sent = false;
+    if (auto json = PeerProtocol::SerializeDisplayIdentify(batch.remote); json && CanIdentifyPeerDisplays())
+        sent = m_peerLink->SendDisplayIdentify(*json, m_displayIdentifySession, m_peerState.peerHostId);
+    bool const shown = !batch.local.empty() && OnDisplayIdentify && OnDisplayIdentify(batch.local);
+    return batch.Result(shown, sent);
+}
+
 void AppState::IdentifyMonitor(int index)
 {
     auto identities = BuildIdentityEntries();
@@ -9372,6 +9395,24 @@ void AppState::StartPeerLink()
             }
             return;
         }
+        if (msgType == PeerProtocol::PeerMessageType::DisplayIdentify)
+        {
+            if (!session || streamId || payload.empty() || payload.size() > DisplayIdentify::kMaxPayload) return;
+            auto targets = PeerProtocol::ParseDisplayIdentify(
+                std::string_view(reinterpret_cast<char const*>(payload.data()), payload.size()));
+            if (!targets) return;
+            dispatch([weakSelf, session, targets = std::move(*targets)] {
+                auto app = weakSelf.lock();
+                if (!app || session != app->m_displayIdentifySession || !app->CanIdentifyPeerDisplays()
+                    || !app->OnDisplayIdentify) return;
+                auto const local = app->BuildLocalPeerTopology();
+                auto const accepted = DisplayIdentify::Incoming(targets, app->BuildResolvedPhysicalTopology(local),
+                    app->m_peerState.peerHostId, local);
+                // Receive-only: never call IdentifyDisplays (which could echo to the peer).
+                if (!accepted.empty() && app->CanIdentifyPeerDisplays()) app->OnDisplayIdentify(accepted);
+            });
+            return;
+        }
         bool const clipboard = msgType == PeerProtocol::PeerMessageType::ClipboardText
             || msgType == PeerProtocol::PeerMessageType::RemoteFileIndex;
         if (clipboard || msgType == PeerProtocol::PeerMessageType::TopologyHello)
@@ -9495,6 +9536,7 @@ int64_t AppState::CanonicalNowMs() const
 PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
 {
     PeerProtocol::PeerHostTopology topo{};
+    topo.supportsDisplayIdentify = true;
     topo.hostId = m_peerConfig.localHostId;
     topo.hostName = m_peerState.localHostName.empty()
         ? Config::LocalComputerNameUtf8()
@@ -10118,6 +10160,7 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
     if (justConnected || controlSessionReplaced || justDisconnected) m_lastClipboardClockRequest = 0;
+    if (justConnected || controlSessionReplaced || justDisconnected) m_displayIdentifySession = 0;
     if (m_clipSync)
     {
         m_clipSync->SetPeerConnectionState(snap.controlConnected, snap.bulkConnected, snap.peerOs,
@@ -10332,6 +10375,8 @@ void AppState::HandlePeerControlMessage(
     {
         if (auto topo = PeerProtocol::ParsePeerHostTopology(json))
         {
+            m_displayIdentifySession = topo->supportsDisplayIdentify && topo->hostId == m_peerState.peerHostId
+                ? m_lastPeerControlSessionGen : 0;
             bool const clockExchange = topo->clipboardClockRequest || topo->clipboardClockReply;
             if (m_clipSync && m_peerState.controlConnected && topo->hostId == m_peerState.peerHostId)
             {
@@ -14855,7 +14900,12 @@ void AppState::ToggleDisplaySoftDisconnect(int index)
 
 PhysicalTopology::ResolvedPhysicalTopology AppState::BuildResolvedPhysicalTopology() const
 {
-    auto localTopo = BuildLocalPeerTopology();
+    return BuildResolvedPhysicalTopology(BuildLocalPeerTopology());
+}
+
+PhysicalTopology::ResolvedPhysicalTopology AppState::BuildResolvedPhysicalTopology(
+    PeerProtocol::PeerHostTopology const& localTopo) const
+{
     std::string const localHostId = LocalPeerHostId();
     std::string const localHostName = m_peerState.localHostName.empty()
         ? Config::LocalComputerNameUtf8()

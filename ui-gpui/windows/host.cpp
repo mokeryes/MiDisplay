@@ -10,6 +10,7 @@
 #endif
 #include "../probe.h"
 #include "bridge_preferences.hpp"
+#include "display_names.hpp"
 #include "ipc_protocol.hpp"
 #include "native_dialogs_win32.hpp"
 #include "snapshot.hpp"
@@ -153,12 +154,12 @@ bool matches(HWND hwnd, DWORD pid)
     return pid && GetWindowThreadProcessId(hwnd, &owner) && owner == pid;
 }
 
-void SendJsonToTray(HWND senderHwnd, const std::string& payload)
+bool SendJsonToTray(HWND senderHwnd, const std::string& payload)
 {
     if (!matches(peer, peerPid) || payload.empty() ||
-        payload.size() > MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+        payload.size() > MiDisplay::GpuiIpc::kMaxGpuiIdentifyJsonBytes)
     {
-        return;
+        return false;
     }
     COPYDATASTRUCT packet{
         GpuiCommandJsonId,
@@ -166,14 +167,37 @@ void SendJsonToTray(HWND senderHwnd, const std::string& payload)
         const_cast<char*>(payload.data())
     };
     DWORD_PTR ok{};
-    SendMessageTimeoutW(
+    return SendMessageTimeoutW(
         peer,
         WM_COPYDATA,
         reinterpret_cast<WPARAM>(senderHwnd),
         reinterpret_cast<LPARAM>(&packet),
         SMTO_ABORTIFHUNG,
         1200,
-        &ok);
+        &ok) && ok != 0;
+}
+
+MiDisplay::Win32Dialogs::PromptResult PromptDisplayName(HWND owner, std::string_view initial = {})
+{
+    using namespace MiDisplay::Win32Dialogs;
+    PromptRequest request{};
+    request.title = L"重命名显示器";
+    request.message = L"请输入新的显示器名称（最多 16 个字符）";
+    request.initialValue = Utf8ToWide(initial);
+    // Win32 limits UTF-16 units. Leave room for a full extra scalar to
+    // report an overlong paste instead of silently saving a truncated name.
+    request.maxChars = 2u * (MiDisplay::GpuiIpc::kDisplayNameMaxCodePoints + 1u);
+    for (;;)
+    {
+        auto result = ShowNativePrompt(owner, request);
+        if (!result.confirmed) return {};
+        if (auto name = MiDisplay::GpuiIpc::NormalizeDisplayName(result.utf8Value))
+        {
+            return { true, *name };
+        }
+        request.initialValue = Utf8ToWide(result.utf8Value);
+        request.message = L"请输入 1–16 个字符，不能包含 < > && \" '";
+    }
 }
 
 std::string MakeCancelledCommandJson(const MiDisplay::GpuiIpc::CommandJson& orig)
@@ -348,13 +372,8 @@ std::string ProcessInteractiveCommand(HWND ownerHwnd, const std::string& rawJson
             req.message = L"请输入接口显示名称（如 DP 1、HDMI 2、USB-C）：";
             req.maxChars = 32u;
         }
-        else
-        {
-            req.title = L"重命名显示器";
-            req.message = L"请输入新的显示器名称：";
-            req.maxChars = 64u;
-        }
-        auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, req);
+        auto res = op == "profileName" ? PromptDisplayName(dialogOwner)
+                                       : MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, req);
         if (!res.confirmed)
         {
             return MakeCancelledCommandJson(*parsed);
@@ -944,22 +963,21 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             auto reqInfo = std::move(*pendingRenamePrompt);
             pendingRenamePrompt.reset();
             HWND const dialogOwner = (centerWin && IsWindowVisible(centerWin)) ? centerWin : hwnd;
-            MiDisplay::Win32Dialogs::PromptRequest promptReq{};
-            promptReq.kind = MiDisplay::Win32Dialogs::PromptKind::Text;
-            promptReq.title = L"重命名显示器";
-            promptReq.message = L"请输入新的显示器名称：";
-            promptReq.initialValue = MiDisplay::Win32Dialogs::Utf8ToWide(reqInfo.currentName);
-            promptReq.maxChars = 64u;
+            // The modal loop can receive new snapshots. Bind the rename to
+            // the device generation the user actually started editing.
+            auto const session = lastSnapshotSession;
+            auto const generation = lastSnapshotGeneration;
             ModalDialogGuard modalGuard;
-            auto res = MiDisplay::Win32Dialogs::ShowNativePrompt(dialogOwner, promptReq);
-            if (res.confirmed && !res.utf8Value.empty())
+            auto res = PromptDisplayName(dialogOwner, reqInfo.currentName);
+            if (res.confirmed)
             {
-                if (lastSnapshotSession != 0u && lastSnapshotGeneration != 0u)
+                bool saved = false;
+                if (session != 0u && generation != 0u)
                 {
                     MiDisplay::GpuiIpc::CommandJson cmd{};
                     cmd.version = MiDisplay::GpuiIpc::kProtocolVersion;
-                    cmd.session = lastSnapshotSession;
-                    cmd.generation = lastSnapshotGeneration;
+                    cmd.session = session;
+                    cmd.generation = generation;
                     cmd.key = reqInfo.screenKey;
                     cmd.request = 0u; // Synthetic online rename: does not advance GPUI seq counter
                     cmd.op = "profileName";
@@ -967,14 +985,15 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
                     cmd.text = res.utf8Value;
                     if (auto json = MiDisplay::GpuiIpc::BuildCommandJson(cmd))
                     {
-                        SendJsonToTray(hwnd, *json);
+                        saved = SendJsonToTray(hwnd, *json);
                     }
                 }
-                const size_t clamped = (std::min)(res.utf8Value.size(), size_t(64u));
-                md_name(
-                    reqInfo.screenKey,
-                    reinterpret_cast<const uint8_t*>(res.utf8Value.data()),
-                    clamped);
+                // Live names come exclusively from the next tray snapshot.
+                if (!saved)
+                {
+                    MessageBoxW(dialogOwner, L"未能确认保存。请检查名称是否重复、显示器是否仍连接，然后重试。",
+                        L"重命名显示器", MB_OK | MB_ICONWARNING);
+                }
             }
             return 0;
         }
@@ -1122,7 +1141,7 @@ void events(uint32_t code, uintptr_t raw, uint32_t value)
 {
     if (liveMode)
     {
-        if (code == 120 && raw && value > 0 && value <= MiDisplay::GpuiIpc::kMaxGpuiCommandJsonBytes)
+        if (code == 120 && raw && value > 0 && value <= MiDisplay::GpuiIpc::kMaxGpuiIdentifyJsonBytes)
         {
             if (pendingJsonCommands.size() >= MiDisplay::GpuiIpc::kMaxPendingCommandQueue)
             {

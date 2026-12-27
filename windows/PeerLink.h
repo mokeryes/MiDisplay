@@ -237,6 +237,8 @@ namespace PeerLink
             std::string_view jsonPayload,
             uint16_t streamId = 0);
 
+        bool SendDisplayIdentify(std::string_view jsonPayload, uint64_t generation, std::string_view peerId);
+
         bool SendBulkMessage(
             PeerProtocol::PeerMessageType msgType,
             uint8_t const* payload,

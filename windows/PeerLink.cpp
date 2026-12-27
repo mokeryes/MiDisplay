@@ -1217,6 +1217,9 @@ namespace PeerLink
                 {
                     auto const& hdr = frame.header;
                     auto const& payload = frame.payload;
+                    if (hdr.msgType == PeerProtocol::PeerMessageType::DisplayIdentify
+                        && (isBulk || hdr.flags || hdr.streamId || payload.empty()
+                            || payload.size() > DisplayIdentify::kMaxPayload)) continue;
 
                     if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::KvmClockSync)
                     {
@@ -3311,6 +3314,21 @@ namespace PeerLink
             streamId);
     }
 
+    bool Manager::SendDisplayIdentify(std::string_view jsonPayload, uint64_t generation, std::string_view peerId)
+    {
+        // Pin the negotiated control channel so a simultaneous reconnect cannot
+        // deliver a label intended for the previous peer or an older client.
+        std::shared_ptr<Impl::ActiveChannel> ch;
+        {
+            std::lock_guard<std::mutex> lock(m_impl->mutex);
+            ch = m_impl->controlChannel;
+            if (!ch || !generation || ch->generation != generation || !m_impl->config.IsPaired()
+                || m_impl->config.trustedPeer->peerHostId != peerId) return false;
+        }
+        return m_impl->SendFrameOnChannel(ch, PeerProtocol::PeerMessageType::DisplayIdentify,
+            reinterpret_cast<uint8_t const*>(jsonPayload.data()), jsonPayload.size(), 0);
+    }
+
     bool Manager::SendBulkMessage(
         PeerProtocol::PeerMessageType msgType,
         uint8_t const* payload,
@@ -3559,6 +3577,7 @@ namespace PeerLink
     }
     bool Manager::SendControlMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::SendControlJson(PeerProtocol::PeerMessageType, std::string_view, uint16_t) { return false; }
+    bool Manager::SendDisplayIdentify(std::string_view, uint64_t, std::string_view) { return false; }
     bool Manager::SendBulkMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::EnqueueBulkFrame(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t, ClipboardSync::BulkPriority) { return false; }
     std::vector<ClipboardSync::BulkFrame> Manager::PurgeBulkStream(uint16_t, bool) { return {}; }

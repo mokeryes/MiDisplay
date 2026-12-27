@@ -896,13 +896,14 @@ public:
             { "cross" },
             {},
             {},
-            k.crossingActive));
+            // Locking the cursor blocks crossing without ending the pooled session.
+            k.crossingActive && !k.cursorLockedOnPeer));
 
         model.keyboard.push_back(makeRow(
             EntryGroup::Keyboard,
             "cursor",
             "指针控制",
-            k.cursorLockedOnPeer ? "已锁定在对端" : "在相邻屏幕间移动指针",
+            k.cursorLockedOnPeer ? "已锁定在当前屏幕" : "在相邻屏幕间移动指针",
             k.isPooled
                 ? std::vector<std::string>{ k.cursorLockedOnPeer ? "unlock" : "lock", "reclaim" }
                 : std::vector<std::string>{ "reclaim" }));

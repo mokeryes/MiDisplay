@@ -469,6 +469,66 @@ struct ResolvedPhysicalTopology: Equatable, Sendable {
     let suspectCount: UInt32
 }
 
+/// 识别只基于解析后的物理屏与明确的接线关系。切源后发起端的显示器可能已不在 OS 活跃列表中。
+enum DisplayIdentifyRouting {
+    static func participates(_ monitor: ResolvedPhysicalMonitor, hostId: String) -> Bool {
+        guard !hostId.isEmpty else { return false }
+        return monitor.endpointKeys.contains { PhysicalTopologyConfig.parseEndpointKey($0)?.hostId == hostId }
+            || monitor.ports.contains { $0.confirmed && $0.hostId == hostId }
+    }
+
+    /// 两端按同一规则核对。已保存的来源端点、明确指派的端口均可证明参与，
+    /// 但收件端必须有唯一的活跃外接屏端点，不能凭型号、名称、主机或活动信号猜测。
+    static func destinationKey(
+        for monitor: ResolvedPhysicalMonitor,
+        senderHostId: String,
+        receiver: PeerHostTopology
+    ) -> String? {
+        guard !monitor.builtin, !receiver.hostId.isEmpty, senderHostId != receiver.hostId,
+              participates(monitor, hostId: senderHostId) else { return nil }
+        let confirmedKeys = monitor.ports.compactMap { port -> String? in
+            guard port.confirmed, port.hostId == receiver.hostId else { return nil }
+            return port.endpointKey
+        }
+        let keys = Set((monitor.endpointKeys + confirmedKeys).compactMap { key -> String? in
+            guard let endpoint = PhysicalTopologyConfig.parseEndpointKey(key),
+                  endpoint.hostId == receiver.hostId else { return nil }
+            return endpoint.displayKey
+        })
+        guard !keys.isEmpty else { return nil }
+        let candidates = receiver.displays.filter { keys.contains($0.displayKey) && !$0.isBuiltin && $0.isActive }
+        guard candidates.count == 1, let key = candidates.first?.displayKey,
+              receiver.displays.filter({ $0.displayKey == key }).count == 1 else { return nil }
+        return key
+    }
+
+    static func outgoing(
+        _ selection: [(monitor: ResolvedPhysicalMonitor, number: Int, name: String)],
+        senderHostId: String,
+        receiver: PeerHostTopology
+    ) -> PeerDisplayIdentifyRequest? {
+        guard receiver.supportsDisplayIdentify == true else { return nil }
+        let targets = selection.compactMap { item -> PeerDisplayIdentifyTarget? in
+            guard let key = destinationKey(for: item.monitor, senderHostId: senderHostId, receiver: receiver) else { return nil }
+            return PeerDisplayIdentifyTarget(displayKey: key, number: item.number, name: item.name)
+        }
+        return PeerDisplayIdentifyRequest(targets: targets)
+    }
+
+    static func incoming(
+        _ request: PeerDisplayIdentifyRequest,
+        senderHostId: String,
+        receiver: PeerHostTopology,
+        resolved: ResolvedPhysicalTopology
+    ) -> [PeerDisplayIdentifyTarget] {
+        let keys = resolved.monitors.compactMap {
+            destinationKey(for: $0, senderHostId: senderHostId, receiver: receiver)
+        }
+        let byKey = Dictionary(grouping: keys, by: { $0 })
+        return request.targets.filter { byKey[$0.displayKey]?.count == 1 }
+    }
+}
+
 enum PhysicalPortOsAction: Equatable, Sendable {
     case enable(displayId: CGDirectDisplayID, displayKey: String)
     case disable(displayId: CGDirectDisplayID, displayKey: String)

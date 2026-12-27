@@ -148,9 +148,17 @@ final class DisplayIdentifierOverlay {
     func showAllScreens(
         systemDisplays: [SystemDisplayInfo],
         controllers: [MonitorController],
-        externalControllers: [ExternalDisplayController] = []
+        externalControllers: [ExternalDisplayController] = [],
+        titles: [CGDirectDisplayID: String]? = nil
     ) {
-        let screens = NSScreen.screens
+        // An incoming peer request is a strict allowlist. Never fall back to
+        // the main display when a cable disappeared during delivery.
+        let screens = NSScreen.screens.filter { screen in
+            guard let titles else { return true }
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return false }
+            return titles[id.uint32Value] != nil
+        }
         guard !screens.isEmpty else { return }
 
         generation &+= 1
@@ -203,7 +211,7 @@ final class DisplayIdentifierOverlay {
                 rotationDegrees = 0
                 isPortrait = !isBuiltin && screen.frame.height > screen.frame.width
             }
-            let title = SystemDisplayLabelFormatter.screenTitle(
+            let title = displayId.flatMap { titles?[$0] } ?? SystemDisplayLabelFormatter.screenTitle(
                 displayId: displayId,
                 screenLocalizedName: screen.localizedName,
                 systemDisplays: systemDisplays

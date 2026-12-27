@@ -251,30 +251,23 @@ impl Kit {
         })
     }
 
-    fn inspector_actions(&self, s: &Screen) -> Div {
-        let tools = smart_tools_entry_label(s.detail.smart, s.detail.tools.paired)
+    fn inspector_tools(&self, s: &Screen) -> Option<Div> {
+        let (label, symbol) = smart_tools_entry_label(s.detail.smart, s.detail.tools.paired)
             .map(|label| (label, "link"))
-            .or_else(|| s.detail.ddc.then_some(("调光与输入端口", "sun")));
-        self.card()
-            .rounded(ui(15.))
-            .px(ui(13.))
-            .py(ui(3.))
-            .when_some(tools, |d, (label, symbol)| {
-                d.child(self.inspector_link(
+            .or_else(|| s.detail.ddc.then_some(("调光与输入端口", "sun")))?;
+        Some(
+            self.card()
+                .rounded(ui(15.))
+                .px(ui(13.))
+                .py(ui(3.))
+                .child(self.inspector_link(
                     "inspector-tools",
                     label,
                     symbol,
                     Device(Op::Setting(s.key, "tools", 0)),
                     false,
-                ))
-            })
-            .child(self.inspector_link(
-                "inspector-options",
-                "更多设置",
-                "settings",
-                Device(Op::Options(s.key, None)),
-                tools.is_some(),
-            ))
+                )),
+        )
     }
 
     // The overview already owns these controls for its local screens. Only
@@ -416,7 +409,7 @@ impl Kit {
                 ))
             },
         ));
-        body.when_some(local, |d, s| d.child(self.inspector_actions(s)))
+        body.children(local.and_then(|s| self.inspector_tools(s)))
             .when(!l.status_label().is_empty(), |d| {
                 d.child(self.live_status(l))
             })

@@ -7,7 +7,40 @@ use panel::{V27Brightness, V27Card, V27LightTarget, V27Power, V27Routes};
 pub(crate) use sources::SourcePicker;
 use topology::{TopoMonitor, Topology};
 
+#[derive(Serialize)]
+pub(super) struct IdentifyLabel {
+    monitor: u32,
+    screen: u32,
+    number: usize,
+    name: String,
+}
+
 impl State {
+    // Both Identify buttons use the numbers the user sees, before spatial sorting.
+    // Only native hosts can translate these session handles to physical endpoints.
+    pub(super) fn identify_labels(&self) -> Vec<IdentifyLabel> {
+        let (rows, _) = desk_rows(self);
+        let has_topology = self.topo().is_some();
+        rows.into_iter()
+            .filter(|r| r.key != 0 && (1..=32).contains(&r.number))
+            .map(|r| {
+                let mut name = r.card.name;
+                name.retain(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'));
+                name.truncate(name.floor_char_boundary(256));
+                IdentifyLabel {
+                    monitor: if has_topology { r.key } else { 0 },
+                    screen: r.local.unwrap_or(0),
+                    number: r.number,
+                    name: if name.trim().is_empty() {
+                        "显示器".into()
+                    } else {
+                        name
+                    },
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn inspector_key(&self) -> (&'static str, usize) {
         if self.selected_topo != 0 {
             ("inspect-topology", self.selected_topo as usize)
@@ -239,14 +272,6 @@ impl ScreenRow {
             let size = format!("{:.1}", w.hypot(h) / 25.4);
             format!("{}″", size.trim_end_matches(".0"))
         })
-    }
-
-    fn specs(&self) -> String {
-        if let Some(inches) = self.inches() {
-            format!("{} · {inches}", self.card.subtitle)
-        } else {
-            self.card.subtitle.clone()
-        }
     }
 }
 
@@ -935,19 +960,9 @@ impl Kit {
         .h(ui(50.))
         .px(ui(8.))
         .rounded(ui(13.))
-        .child(
-            col()
-                .gap(ui(1.))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    row()
-                        .gap(ui(3.))
-                        .child(bold(r.card.name.clone(), 13.5).min_w_0().truncate())
-                        .child(icon("right", 13.).text_color(self.sub)),
-                )
-                .child(txt(r.specs(), 11.5).text_color(self.sub).truncate()),
-        );
+        .gap(ui(3.))
+        .child(bold(r.card.name.clone(), 13.5).min_w_0().truncate())
+        .child(icon("right", 13.).text_color(self.sub).flex_none());
         if let Some(key) = r.local {
             name = name.on_mouse_down(MouseButton::Right, move |_, _, _| {
                 dispatch(Device(Op::Options(key, None)))
@@ -969,7 +984,21 @@ impl Kit {
             }))
             .text_color(if r.selected { self.accent } else { self.sub })
             .child(bold(r.number.to_string(), 12.));
-        row().w(ui(width)).flex_none().child(number).child(name)
+        row()
+            .w(ui(width))
+            .flex_none()
+            .child(number)
+            .child(name)
+            .when_some(r.local, |d, key| {
+                d.child(
+                    self.desk_link(&format!("desk-rename-{key}"), Device(Op::Select(key)))
+                        .on_click(|_, _, _| dispatch(Action::Modal(30)))
+                        .size(ui(30.))
+                        .flex_none()
+                        .rounded_full()
+                        .child(icon("pencil", 14.).text_color(self.sub)),
+                )
+            })
     }
 
     fn desk_table(&self, rows: &[ScreenRow], hover: Option<u32>, c: &Columns) -> Div {

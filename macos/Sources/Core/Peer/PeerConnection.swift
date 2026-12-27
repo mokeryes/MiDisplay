@@ -1358,7 +1358,7 @@ final class PeerConnectionEngine {
     private var activePendingGate: PendingTrustGate?
 
     /// 供 Wave 2 / Wave 3 (剪贴板 & 文件流) / Wave 4 (软 KVM) 挂载的消息处理器，签名 100% 保持兼容
-    private var controlHandlers: [UInt8: [(PeerFrameHeader, Data) -> Void]] = [:]
+    private var controlHandlers: [UInt8: [(PeerFrameHeader, Data, UInt64) -> Void]] = [:]
     private var bulkHandlers: [UInt8: [(PeerFrameHeader, Data) -> Void]] = [:]
 
     var onControlFrame: ((PeerFrameHeader, Data) -> Void)?
@@ -1406,6 +1406,13 @@ final class PeerConnectionEngine {
         defer { stateLock.unlock() }
         guard controlSession != nil && !(controlSession?.isClosed ?? true) else { return 0 }
         return controlSessionGeneration
+    }
+
+    func isActiveControlSession(generation: UInt64, peerHostId: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let session = controlSession, !session.isClosed else { return false }
+        return generation != 0 && generation == controlSessionGeneration && session.peerRecord.peerHostId == peerHostId
     }
 
     var isBulkConnected: Bool {
@@ -1682,6 +1689,13 @@ final class PeerConnectionEngine {
     // MARK: - 扩展消息处理器注册（Wave 2 / 3 / 4，签名保持 100% 不变）
 
     func registerControlHandler(for msgType: PeerMessageType, handler: @escaping (PeerFrameHeader, Data) -> Void) {
+        registerSessionControlHandler(for: msgType) { header, payload, _ in handler(header, payload) }
+    }
+
+    /// 锁内随帧捕获会话代次，防止热重连后将旧 Hello 的能力误认为来自新对端。
+    func registerSessionControlHandler(
+        for msgType: PeerMessageType, handler: @escaping (PeerFrameHeader, Data, UInt64) -> Void
+    ) {
         stateLock.lock()
         controlHandlers[msgType.rawValue, default: []].append(handler)
         stateLock.unlock()
@@ -1721,6 +1735,15 @@ final class PeerConnectionEngine {
         stateLock.unlock()
         guard let session else { return false }
         return session.sendJSON(msgType: msgType, flags: flags, streamId: streamId, value: value)
+    }
+
+    /// 能力协商仅对当前已认证会话有效，不向尚未交换 Hello 的替代会话发送新消息。
+    func sendControlJSON<T: Encodable>(msgType: PeerMessageType, value: T, requiringGeneration generation: UInt64) -> Bool {
+        stateLock.lock()
+        let session = generation != 0 && controlSessionGeneration == generation ? controlSession : nil
+        stateLock.unlock()
+        guard let session else { return false }
+        return session.sendJSON(msgType: msgType, flags: 0, streamId: 0, value: value)
     }
 
     @discardableResult
@@ -2525,6 +2548,7 @@ final class PeerConnectionEngine {
             guard controlSession === session else { stateLock.unlock(); return }
             lastControlActivityMs = nowMs
             let handlers = controlHandlers[header.msgType] ?? []
+            let generation = controlSessionGeneration
             stateLock.unlock()
 
             if header.msgType == PeerMessageType.heartbeatPing.rawValue {
@@ -2592,7 +2616,7 @@ final class PeerConnectionEngine {
             }
 
             for handler in handlers {
-                handler(header, payload)
+                handler(header, payload, generation)
             }
             onControlFrame?(header, payload)
         } else {

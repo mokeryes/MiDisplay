@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../windows/DisplayIdentify.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -30,6 +32,7 @@ inline constexpr uintptr_t kGpuiSnapshotJsonId = 0x47505501u;
 inline constexpr uintptr_t kGpuiCommandJsonId = 0x47505502u;
 inline constexpr size_t kMaxGpuiSnapshotJsonBytes = 131072u; // 128 KiB
 inline constexpr size_t kMaxGpuiCommandJsonBytes = 4096u;    // 4 KiB
+inline constexpr size_t kMaxGpuiIdentifyJsonBytes = 20u * 1024u; // 32 escaped display names
 inline constexpr size_t kMaxPendingCommandQueue = 64u;
 inline constexpr size_t kMaxGpuiDisplays = 16u;
 inline constexpr size_t kMaxCommandOpBytes = 128u;
@@ -425,6 +428,7 @@ struct CommandJson
     uint32_t value{ 0 };
     std::string text;
     std::string text2;
+    std::vector<DisplayIdentify::Request> identify;
 
     CommandJson() = default;
     CommandJson(
@@ -619,12 +623,59 @@ inline std::optional<UInt> ParseJsonUnsigned(std::string_view s, size_t& pos) no
     return value;
 }
 
+inline bool ParseIdentifyList(std::string_view src, size_t& pos, std::vector<DisplayIdentify::Request>& list)
+{
+    auto take = [&](char token) {
+        SkipWs(src, pos);
+        if (pos >= src.size() || src[pos] != token) return false;
+        ++pos;
+        SkipWs(src, pos);
+        return true;
+    };
+    if (!take('[')) return false;
+    if (take(']')) return true; // No topology yet; the host can still identify local displays.
+    do
+    {
+        if (list.size() >= DisplayIdentify::kMaxTargets || !take('{')) return false;
+        DisplayIdentify::Request entry{};
+        uint32_t fields = 0u;
+        do
+        {
+            auto key = ParseJsonString(src, pos);
+            if (!key || !take(':')) return false;
+            if (*key == "name" && !(fields & 8u))
+            {
+                auto name = ParseJsonString(src, pos);
+                if (!name || !DisplayIdentify::ValidText(*name, 256u)) return false;
+                entry.name = std::move(*name);
+                fields |= 8u;
+                continue;
+            }
+            auto value = ParseJsonUnsigned<uint32_t>(src, pos);
+            if (!value) return false;
+            if (*key == "monitor" && !(fields & 1u)) { entry.monitor = *value; fields |= 1u; }
+            else if (*key == "screen" && !(fields & 2u)) { entry.screen = *value; fields |= 2u; }
+            else if (*key == "number" && !(fields & 4u)) { entry.number = *value; fields |= 4u; }
+            else return false;
+        } while (take(','));
+        if (!take('}') || fields != 15u || (!entry.monitor && !entry.screen)
+            || !entry.number || entry.number > DisplayIdentify::kMaxTargets) return false;
+        for (auto const& existing : list)
+        {
+            if (entry.number == existing.number || (entry.monitor && entry.monitor == existing.monitor)
+                || (entry.screen && entry.screen == existing.screen)) return false;
+        }
+        list.push_back(std::move(entry));
+    } while (take(','));
+    return take(']');
+}
+
 } // namespace detail
 
-// Zero-dependency strict RFC 8259 parser for live::Request JSON frames (<= 4 KiB).
+// Ordinary commands remain limited to 4 KiB. Only an explicit identify batch can be larger.
 inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
 {
-    if (raw.empty() || raw.size() > kMaxGpuiCommandJsonBytes)
+    if (raw.empty() || raw.size() > kMaxGpuiIdentifyJsonBytes)
     {
         return std::nullopt;
     }
@@ -652,6 +703,7 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
     constexpr uint32_t kBitValue = 1u << 6;
     constexpr uint32_t kBitText = 1u << 7;
     constexpr uint32_t kBitText2 = 1u << 8;
+    constexpr uint32_t kBitIdentify = 1u << 9;
     constexpr uint32_t kAllRequired =
         kBitVersion | kBitSession | kBitGeneration | kBitKey | kBitRequest | kBitOp | kBitValue;
 
@@ -743,6 +795,12 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
             cmd.text2 = std::move(*v);
             seenMask |= kBitText2;
         }
+        else if (field == "identify")
+        {
+            if ((seenMask & kBitIdentify) || !detail::ParseIdentifyList(raw, pos, cmd.identify))
+                return std::nullopt;
+            seenMask |= kBitIdentify;
+        }
         else
         {
             return std::nullopt;
@@ -772,6 +830,9 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
     {
         return std::nullopt;
     }
+    if (cmd.identify.empty() && raw.size() > kMaxGpuiCommandJsonBytes) return std::nullopt;
+    if ((seenMask & kBitIdentify) && (cmd.op != "layout.identify" || (seenMask & (kBitText | kBitText2))))
+        return std::nullopt;
     if (cmd.text.size() > kMaxGpuiCommandJsonBytes - cmd.text2.size())
     {
         return std::nullopt;
@@ -809,9 +870,24 @@ inline std::optional<std::string> BuildCommandJson(const CommandJson& cmd)
     {
         w.KeyString("text2", cmd.text2);
     }
+    if (!cmd.identify.empty())
+    {
+        w.Key("identify");
+        w.BeginArray();
+        for (auto const& entry : cmd.identify)
+        {
+            w.BeginObject();
+            w.KeyUint("monitor", entry.monitor);
+            w.KeyUint("screen", entry.screen);
+            w.KeyUint("number", entry.number);
+            w.KeyString("name", entry.name);
+            w.EndObject();
+        }
+        w.EndArray();
+    }
     w.EndObject();
     std::string json = w.Take();
-    if (json.size() > kMaxGpuiCommandJsonBytes)
+    if (cmd.identify.empty() ? json.size() > kMaxGpuiCommandJsonBytes : !ParseCommandJson(json))
     {
         return std::nullopt;
     }

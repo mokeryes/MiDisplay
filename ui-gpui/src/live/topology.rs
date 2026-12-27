@@ -63,6 +63,9 @@ pub(crate) struct TopoMonitor {
     pub(crate) offline: bool,
     #[serde(default, rename = "activeOnLocal")]
     pub(crate) active_on_local: bool,
+    /// Includes a saved local endpoint while the other source is selected.
+    #[serde(default, rename = "connectedLocally")]
+    pub(crate) connected_locally: bool,
     #[serde(rename = "hardwareSwitchKind", default = "default_switch_kind")]
     pub(crate) hardware_switch_kind: String,
     #[serde(rename = "needsSmartPairing", default)]
@@ -178,6 +181,7 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: !cfg!(target_os = "windows"),
+                connected_locally: false,
                 hardware_switch_kind: "none".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
@@ -214,6 +218,7 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: cfg!(target_os = "windows"),
+                connected_locally: false,
                 hardware_switch_kind: "none".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
@@ -250,6 +255,7 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: !cfg!(target_os = "windows"),
+                connected_locally: false,
                 hardware_switch_kind: "smart".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
@@ -298,6 +304,7 @@ pub(crate) fn preview_topology() -> Topology {
                 off: false,
                 offline: false,
                 active_on_local: !cfg!(target_os = "windows"),
+                connected_locally: false,
                 hardware_switch_kind: "none".to_owned(),
                 needs_smart_pairing: false,
                 remote_light: -1,
@@ -1456,6 +1463,7 @@ mod tests {
             off: false,
             offline: false,
             active_on_local: true,
+            connected_locally: false,
             hardware_switch_kind: "none".to_owned(),
             needs_smart_pairing: false,
             remote_light: -1,

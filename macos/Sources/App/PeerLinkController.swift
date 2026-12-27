@@ -56,6 +56,9 @@ final class PeerLinkController: ObservableObject {
     var onIncomingDisplayBrightnessStep: ((PeerDisplayBrightnessStep) -> Void)?
     /// 收到对端 `0x17 DisplayBrightnessHud` 时回调
     var onIncomingDisplayBrightnessHud: ((PeerDisplayBrightnessHud) -> Void)?
+    /// 仅向本机浮层交付当前已配对会话明确命中的本机共享外接屏。
+    var onIncomingDisplayIdentify: (([PeerDisplayIdentifyTarget]) -> Void)?
+    private var displayIdentifyGeneration: UInt64 = 0
     /// 由 `AppState` 注入本机已配对且在线的智能显示器 ID 集合（用于准确判定 `hardwareSwitchKind`）
     var pairedSmartMonitorIdsProvider: (() -> Set<String>)?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器绑定本地 displayKey 集合（覆盖仅 ADB 配对场景）
@@ -990,6 +993,17 @@ final class PeerLinkController: ObservableObject {
     }
 
     func resolvedPhysicalTopology(activeLocalPhysicalCount: Int) -> ResolvedPhysicalTopology {
+        let resolved = buildPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+        if lastMergedPhysicalGroupId != nil {
+            lastMergedPhysicalGroupId = PhysicalTopologyEngine.resolveUndoMergeGroupId(
+                lastMergedGroupId: lastMergedPhysicalGroupId,
+                in: resolved
+            )
+        }
+        return resolved
+    }
+
+    private func buildPhysicalTopology(activeLocalPhysicalCount: Int) -> ResolvedPhysicalTopology {
         var pairedSmartIds = pairedSmartMonitorIdsProvider?() ?? []
         for binding in lastSmartMonitorBindingsSnapshot where binding.isOnline {
             if let sid = binding.smartMonitorId {
@@ -997,7 +1011,7 @@ final class PeerLinkController: ObservableObject {
             }
         }
         let pairedLocalDisplayKeys = pairedSmartLocalDisplayKeysProvider?() ?? []
-        let resolved = PhysicalTopologyEngine.resolve(
+        return PhysicalTopologyEngine.resolve(
             localTopology: localTopology,
             peerTopology: peerTopology,
             localHostId: identityStore.hostId,
@@ -1011,13 +1025,6 @@ final class PeerLinkController: ObservableObject {
             pairedSmartMonitorIds: pairedSmartIds,
             pairedSmartLocalDisplayKeys: pairedLocalDisplayKeys
         )
-        if lastMergedPhysicalGroupId != nil {
-            lastMergedPhysicalGroupId = PhysicalTopologyEngine.resolveUndoMergeGroupId(
-                lastMergedGroupId: lastMergedPhysicalGroupId,
-                in: resolved
-            )
-        }
-        return resolved
     }
 
     func commitPhysicalTopology(_ nextConfig: PhysicalTopologyConfig, broadcastToPeer: Bool = true) {
@@ -1451,6 +1458,37 @@ final class PeerLinkController: ObservableObject {
         return connection.sendControlJSON(msgType: .displayBrightnessHud, value: hud)
     }
 
+    func participatesInDisplayIdentify(_ monitor: ResolvedPhysicalMonitor) -> Bool {
+        DisplayIdentifyRouting.participates(monitor, hostId: identityStore.hostId)
+    }
+
+    private var displayIdentifyPeer: PeerHostTopology? {
+        guard isConnected, let peer = peerTopology, pairedPeer?.peerHostId == peer.hostId,
+              peer.supportsDisplayIdentify == true,
+              connection.isActiveControlSession(generation: displayIdentifyGeneration, peerHostId: peer.hostId)
+        else { return nil }
+        return peer
+    }
+
+    /// Numbers queued on this connection, not a claim that the peer rendered them.
+    func sendDisplayIdentify(_ targets: [(monitor: ResolvedPhysicalMonitor, number: Int, name: String)]) -> Set<Int> {
+        guard !targets.isEmpty, let peer = displayIdentifyPeer,
+              let request = DisplayIdentifyRouting.outgoing(targets, senderHostId: identityStore.hostId, receiver: peer),
+              connection.sendControlJSON(msgType: .displayIdentify, value: request, requiringGeneration: displayIdentifyGeneration)
+        else { return [] }
+        return Set(request.targets.map(\.number))
+    }
+
+    private func handleIncomingDisplayIdentify(_ request: PeerDisplayIdentifyRequest, generation: UInt64) {
+        guard generation == displayIdentifyGeneration, let peer = displayIdentifyPeer,
+              let local = localTopology, local.hostId == identityStore.hostId else { return }
+        let targets = DisplayIdentifyRouting.incoming(
+            request, senderHostId: peer.hostId, receiver: local,
+            resolved: buildPhysicalTopology(activeLocalPhysicalCount: local.activeDisplayCount)
+        )
+        if !targets.isEmpty { onIncomingDisplayIdentify?(targets) }
+    }
+
     // MARK: - 内部回调接线
 
     private func wireCallbacks() {
@@ -1561,12 +1599,19 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
-        connection.registerControlHandler(for: .topologyHello) { [weak self, weak connection] _, payload in
-            guard let generation = connection?.activeControlSessionGeneration, generation != 0,
-                  let topo = try? JSONDecoder().decode(PeerHostTopology.self, from: payload) else { return }
+        connection.registerSessionControlHandler(for: .topologyHello) { [weak self] _, payload, generation in
+            guard generation != 0, let topo = try? JSONDecoder().decode(PeerHostTopology.self, from: payload) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, generation == self.connection.activeControlSessionGeneration else { return }
+                self.displayIdentifyGeneration = topo.supportsDisplayIdentify == true ? generation : 0
                 self.handleIncomingTopology(topo)
+            }
+        }
+
+        connection.registerSessionControlHandler(for: .displayIdentify) { [weak self] header, payload, generation in
+            guard header.flags == 0, header.streamId == 0, let request = PeerDisplayIdentifyRequest.decode(payload) else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.handleIncomingDisplayIdentify(request, generation: generation)
             }
         }
 
@@ -2011,6 +2056,7 @@ final class PeerLinkController: ObservableObject {
         }
         if isConnected {
             var hello = updated
+            hello.supportsDisplayIdentify = true
             hello.clipboardClock = clipboardClockProvider?()
             hello.clipboardClockRequest = clipboardClockRequest
             hello.clipboardClockReply = clipboardClockReply

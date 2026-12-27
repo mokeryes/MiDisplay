@@ -80,6 +80,67 @@ fn calibrated_coordinates_keep_negative_origin_and_true_aspects() {
 }
 
 #[test]
+fn identify_numbers_match_the_initiating_desk_even_when_the_peer_drives_a_panel() {
+    let mut l = state(json!([
+        {"id":9, "name":"Mi Monitor (2)","displayKey":41,
+         "ports":[port(4,"DP",1,false),port(5,"HDMI",0,true)]},
+        {"id":5, "name":"右侧主屏","displayKey":17},
+        {"id":3, "name":"本机","displayKey":33,"builtin":true},
+        {"id":4, "name":"仅对端","ports":[port(7,"DP",0,true)]},
+        {"id":8, "name":"远端正在显示","ports":[port(8,"HDMI",0,true),port(9,"DP",1,false)]},
+        {"id":12, "name":"已确认接线","connectedLocally":true,"ports":[port(10,"DP",0,true)]}
+    ]));
+    for (key, name) in [(41, "Mi Monitor"), (17, "右侧主屏"), (33, "本机")] {
+        l.snapshot.displays.push(
+            serde_json::from_value(json!({
+                "key":key,"name":name,"builtin":key==33,"width":1920,"height":1080,
+                "hz":60,"mmW":530,"mmH":300,"channel":"DDC","light":50,"off":false,
+                "canOff":false,"ports":[],"input":15,"writable":true
+            }))
+            .unwrap(),
+        );
+    }
+    let mut request = super::Request {
+        version: 1,
+        session: 1,
+        generation: 1,
+        key: 0,
+        request: 1,
+        op: "layout.identify",
+        value: 0,
+    };
+    let command =
+        |request| serde_json::from_slice::<Value>(&l.command_bytes(request).unwrap()).unwrap();
+    let labels = command(request)["identify"].clone();
+    assert_eq!(
+        labels,
+        json!([
+            {"monitor":9,"screen":41,"number":2,"name":"Mi Monitor (2)"},
+            {"monitor":5,"screen":17,"number":1,"name":"右侧主屏"},
+            {"monitor":3,"screen":33,"number":3,"name":"本机"},
+            {"monitor":8,"screen":0,"number":5,"name":"远端正在显示"},
+            {"monitor":12,"screen":0,"number":6,"name":"已确认接线"}
+        ])
+    );
+    request.op = "layout.warp";
+    assert!(command(request).get("identify").is_none());
+    l.snapshot.layout = None;
+    let local = serde_json::to_value(l.identify_labels()).unwrap();
+    assert_eq!(local.as_array().unwrap().len(), 3);
+    assert_eq!(local[0]["monitor"], 0);
+    assert_eq!(local[0]["screen"], 41);
+}
+
+#[test]
+fn identify_limits_label_bytes_without_splitting_unicode_or_leaking_controls() {
+    let l = state(
+        json!([{"id":6,"displayKey":22,"name":format!("\n\u{2028}\u{2029}{}\u{7f}", "竖".repeat(200))}]),
+    );
+    let labels = l.identify_labels();
+    assert_eq!(labels[0].name, "竖".repeat(85));
+}
+
+#[test]
 fn missing_position_never_overwrites_calibrated_frame_or_invents_inches() {
     let l = state(json!([
         {"id":5,"name":"Panel","displayKey":9,"desktopUm":[-72000,5000,610000,305000]},
@@ -176,20 +237,28 @@ fn keyboard_requires_connected_peer_and_real_cross_action() {
             "id":42,"title":"Win","detail":"","host":0,"link":link,"actions":actions,"enabled":false
         })
     };
-    let peer = |link: &str, actions: Value| -> center::collaboration::Peers {
+    let peer = |link: &str, actions: Value, enabled: bool| -> center::collaboration::Peers {
+        let mut cross = entry("", actions);
+        cross["enabled"] = json!(enabled);
         serde_json::from_value(json!({
-            "active":[entry(link,json!([]))],"keyboard":[entry("",actions)],
+            "active":[entry(link,json!([]))],"keyboard":[cross],
             "nearby":[],"trusted":[],"relay":[],"sharing":[],"pending":[],"clipboard":[],
             "transfers":[],"directory":[],"scanning":false,"status":""
         }))
         .unwrap()
     };
-    assert!(peer("", json!(["cross"])).quick_kvm().is_none());
-    assert!(peer("ethernet", json!(["follow"])).quick_kvm().is_none());
-    assert_eq!(
-        peer("ethernet", json!(["cross"])).quick_kvm(),
-        Some(("Win", false, Device(Op::Setting(0, "peer.cross", 42))))
+    assert!(peer("", json!(["cross"]), true).quick_kvm().is_none());
+    assert!(
+        peer("ethernet", json!(["follow"]), true)
+            .quick_kvm()
+            .is_none()
     );
+    for enabled in [false, true, false, true] {
+        assert_eq!(
+            peer("ethernet", json!(["cross"]), enabled).quick_kvm(),
+            Some(("Win", enabled, Device(Op::Setting(0, "peer.cross", 42))))
+        );
+    }
 }
 
 #[test]

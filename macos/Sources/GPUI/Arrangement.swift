@@ -33,6 +33,7 @@ extension DisplaySession {
     let off: Bool
     let offline: Bool
     let activeOnLocal: Bool
+    let connectedLocally: Bool
     let hardwareSwitchKind: String
     let needsSmartPairing: Bool
     let remoteLight: Int32
@@ -81,7 +82,8 @@ extension DisplaySession {
 
   private func buildTopologySnapshot(
     localDisplayKeys: [String: UInt32],
-    localDisplayNames: [UInt32: String]
+    localDisplayNames: [UInt32: String],
+    endpointNames: inout [String: String]
   ) -> Topology? {
     let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
     let resolved = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
@@ -105,6 +107,28 @@ extension DisplaySession {
     // stable keys are available, and send only the calibrated geometry to Rust.
     let positions = Dictionary(grouping: placements) {
       PhysicalTopologyConfig.endpointKey(hostId: $0.hostId, displayKey: $0.displayKey)
+    }
+    // Switching inputs can remove the sender's OS display. Only use a saved
+    // name for an exact, unambiguous local endpoint of the merged panel.
+    let localHost = state.peerLink.localHostId
+    var savedNames: [String: String]?
+    func savedName(_ mon: ResolvedPhysicalMonitor) -> String? {
+      let keys = mon.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+        .filter { $0.hostId == localHost }
+      guard keys.count == 1, let key = keys.first?.displayKey else { return nil }
+      if savedNames == nil {
+        var names = aliases
+        for settings in DdcSettingsStore.shared.allSettings() where !settings.customName.isEmpty {
+          names[settings.displayKey] = settings.customName
+        }
+        for controller in state.controllers {
+          if let uuid = controller.profile.linkedDisplayUUID, let name = controller.profile.customName {
+            names[uuid] = name
+          }
+        }
+        savedNames = names
+      }
+      return savedNames?[key]
     }
     func geometry(_ mon: ResolvedPhysicalMonitor) -> [Int32]? {
       func frame(_ key: String) -> [Int32]? {
@@ -144,12 +168,11 @@ extension DisplaySession {
           canActivate: port.canActivate
         )
       }
-      let resolvedName: String = {
-        if mon.builtin, displayKey > 0, let localName = localDisplayNames[displayKey], !localName.isEmpty {
-          return localName
-        }
-        return mon.name
-      }()
+      let overrideName = displayKey == 0 ? savedName(mon) : localDisplayNames[displayKey]
+      let resolvedName = overrideName.map { String($0.prefix(64)) } ?? mon.name
+      if overrideName != nil {
+        for endpoint in mon.endpointKeys { endpointNames[endpoint] = resolvedName }
+      }
       return TopoMonitor(
         id: monId,
         name: resolvedName,
@@ -169,6 +192,7 @@ extension DisplaySession {
         off: mon.off,
         offline: mon.offline,
         activeOnLocal: mon.activeOnLocal,
+        connectedLocally: state.peerLink.participatesInDisplayIdentify(mon),
         hardwareSwitchKind: mon.hardwareSwitchKind.rawValue,
         needsSmartPairing: mon.needsSmartPairing,
         remoteLight: mon.remoteLight,
@@ -241,9 +265,19 @@ extension DisplaySession {
         undoAfter = nil
       }
     }
+    // Keep saved coordinates, tile IDs and undo state independent of aliases.
+    var endpointNames = [String: String]()
+    for (displayKey, handle) in localDisplayKeys {
+      if let name = localDisplayNames[handle] {
+        endpointNames[PhysicalTopologyConfig.endpointKey(hostId: p.localHostId, displayKey: displayKey)] = name
+      }
+    }
+    let topology = buildTopologySnapshot(
+      localDisplayKeys: localDisplayKeys, localDisplayNames: localDisplayNames, endpointNames: &endpointNames)
     let tiles = zip(tileIDs, list).prefix(32).map { id, d in
-      Tile(
-        id: id, name: String(d.name.prefix(64)),
+      let endpoint = PhysicalTopologyConfig.endpointKey(hostId: d.hostId, displayKey: d.displayKey)
+      return Tile(
+        id: id, name: String((endpointNames[endpoint] ?? d.name).prefix(64)),
         host: d.hostOs.lowercased().contains("win") ? 0 : 1, x: Int(d.xMm.rounded()),
         y: Int(d.yMm.rounded()), w: max(1, Int(d.widthMm.rounded())),
         h: max(1, Int(d.heightMm.rounded())))
@@ -252,8 +286,61 @@ extension DisplaySession {
       tiles: tiles, warp: state.localSeamWarpEnabled, recommended: state.isLocalSeamWarpRecommended,
       active: cal.isActive, initiator: cal.isInitiator, available: valid && cal.canStartCalibration,
       undo: undoBefore != nil,
-      topology: buildTopologySnapshot(
-        localDisplayKeys: localDisplayKeys, localDisplayNames: localDisplayNames))
+      topology: topology)
+  }
+
+  func showPeerIdentifiers(_ targets: [PeerDisplayIdentifyTarget]) {
+    let displays = state.systemDisplays.filter { $0.isActive && $0.isPhysicalExternal }
+    var titles = [CGDirectDisplayID: String]()
+    for target in targets {
+      let matches = displays.filter { $0.stableSettingsKey == target.displayKey }
+      guard matches.count == 1, let match = matches.first else { continue }
+      titles[match.id] = "#\(target.number) \(target.name)"
+    }
+    state.showDisplayIdentifiers(titles)
+  }
+
+  private func identifyDisplays(_ labels: [Command.IdentifyLabel]) -> String {
+    let peer = state.peerLink
+    let active = state.systemDisplays.filter { $0.isPhysical && $0.isActive }
+    let resolved = peer.resolvedPhysicalTopology(activeLocalPhysicalCount: active.count)
+    var titles = [CGDirectDisplayID: String]()
+    var targets = [(monitor: ResolvedPhysicalMonitor, number: Int, name: String)]()
+    var numbers = Set<Int>()
+    for label in labels {
+      guard (1...32).contains(label.number), numbers.insert(label.number).inserted,
+        (1...256).contains(label.name.utf8.count),
+        label.name.rangeOfCharacter(from: .controlCharacters) == nil else { return "layoutDenied" }
+      let id = ids[label.screen]
+      if label.monitor != 0 {
+        guard let key = topoMonitorKeyById[label.monitor],
+          let monitor = resolved.monitors.first(where: { $0.stableKey == key }),
+          lastLayout?.topology?.monitors.first(where: { $0.id == label.monitor })?.displayKey == label.screen
+        else { return "stale" }
+        if !monitor.builtin && peer.participatesInDisplayIdentify(monitor) {
+          targets.append((monitor, label.number, label.name))
+        }
+      }
+      if let id, active.contains(where: { $0.id == id }) {
+        titles[id] = "#\(label.number) \(label.name)"
+      }
+    }
+    // Local hardware can be visible to the OS before the next topology hello.
+    // Include it without guessing which remote monitor it might correspond to.
+    for screen in active where titles[screen.id] == nil {
+      guard let n = (1...32).first(where: { !numbers.contains($0) }) else { break }
+      numbers.insert(n)
+      let name = last.first(where: { ids[$0.key] == screen.id })?.name ?? screen.name
+      titles[screen.id] = "#\(n) \(name)"
+    }
+    let relayed = peer.sendDisplayIdentify(targets)
+    state.showDisplayIdentifiers(titles)
+    for target in targets where !relayed.contains(target.number) {
+      if target.monitor.ports.contains(where: {
+        $0.active && $0.hostId.map { !$0.isEmpty && $0 != peer.localHostId } == true
+      }) { return "identifyPeerUnavailable" }
+    }
+    return !titles.isEmpty || !relayed.isEmpty ? "ok" : "stale"
   }
 
   func routeLayout(_ c: Command) -> String {
@@ -261,7 +348,9 @@ extension DisplaySession {
     let cal = state.screenCalibration
     let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
     switch c.op {
-    case "layout.identify": state.identifyAllScreens()
+    case "layout.identify":
+      guard !locked, let labels = c.identify, labels.count <= 32 else { return "layoutDenied" }
+      return identifyDisplays(labels)
     case "layout.warp": state.localSeamWarpEnabled = c.value == 1
     case "layout.start":
       guard !cal.isActive, cal.canStartCalibration, switching.isEmpty else { return "layoutDenied" }

@@ -54,6 +54,7 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case calibrationCursorSync = 0x15
     case displayBrightnessStep = 0x16
     case displayBrightnessHud = 0x17
+    case displayIdentify = 0x18
 
     // Phase 3: Unified Clipboard, Index-Based File/Folder Streaming & Cross-Device Drag (0x20..0x2C)
     case clipboardText = 0x20
@@ -1133,6 +1134,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     var clipboardClock: UInt64? = nil
     var clipboardClockRequest: UInt64? = nil
     var clipboardClockReply: UInt64? = nil
+    var supportsDisplayIdentify: Bool? = nil
 
     /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
     static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
@@ -1177,6 +1179,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         case advertisedEndpoints
         case smartPortClaims
         case clipboardClock, clipboardClockRequest, clipboardClockReply
+        case supportsDisplayIdentify
     }
 
     init(
@@ -1218,6 +1221,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         clipboardClock = clockField(.clipboardClock, min: 0)
         clipboardClockRequest = clockField(.clipboardClockRequest, min: 1)
         clipboardClockReply = clockField(.clipboardClockReply, min: 1)
+        supportsDisplayIdentify = try? c.decode(Bool.self, forKey: .supportsDisplayIdentify)
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
@@ -1232,6 +1236,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encode(displays, forKey: .displays)
         try c.encodeIfPresent(localTransport, forKey: .localTransport)
         try c.encodeIfPresent(localLinkLocal, forKey: .localLinkLocal)
+        try c.encodeIfPresent(supportsDisplayIdentify, forKey: .supportsDisplayIdentify)
         if let clipboardClock, clipboardClock <= Self.maxClipboardClock {
             try c.encode(clipboardClock, forKey: .clipboardClock)
         }
@@ -1588,6 +1593,68 @@ struct DdcRelayAck: Codable, Equatable, Sendable {
         self.error = error
         self.matchedDisplayKey = matchedDisplayKey
         self.appliedInputCode = appliedInputCode
+    }
+}
+
+// MARK: - 识别共享物理屏（0x18，仅配对控制通道，不执行切源或电源操作）
+
+struct PeerDisplayIdentifyTarget: Encodable, Equatable, Sendable {
+    let displayKey: String  // 收件端真实的 displayKey
+    let number: Int        // 沿用发起端的工作台编号及显示名
+    let name: String
+
+    var isValid: Bool {
+        func validText(_ text: String, maxBytes: Int) -> Bool {
+            (1...maxBytes).contains(text.utf8.count) && !text.unicodeScalars.contains {
+                $0.value < 0x20 || (0x7f...0x9f).contains($0.value) || $0.value == 0x2028 || $0.value == 0x2029
+            }
+        }
+        return (1...32).contains(number) && validText(displayKey, maxBytes: 512) && validText(name, maxBytes: 256)
+    }
+}
+
+struct PeerDisplayIdentifyRequest: Encodable, Equatable, Sendable {
+    let targets: [PeerDisplayIdentifyTarget]
+
+    init?(targets: [PeerDisplayIdentifyTarget]) {
+        guard (1...32).contains(targets.count), targets.allSatisfy(\.isValid),
+              Set(targets.map(\.displayKey)).count == targets.count,
+              Set(targets.map(\.number)).count == targets.count else { return nil }
+        self.targets = targets
+    }
+
+    // Foundation 容许重复键、尾逗号和自动识别 UTF-16。固定格式只有一个根字段、
+    // 每个目标三个字段，所以字符串外的冒号与逗号数量必须精确匹配。
+    private static func hasExactStructure(_ payload: Data, count: Int) -> Bool {
+        var quoted = false, escaped = false
+        var colons = 0, commas = 0
+        for byte in payload {
+            if byte == 0 { return false }
+            if escaped { escaped = false; continue }
+            if byte == 0x5c && quoted { escaped = true; continue }
+            if byte == 0x22 { quoted.toggle(); continue }
+            guard !quoted else { continue }
+            if byte == 0x3a { colons += 1 }
+            if byte == 0x2c { commas += 1 }
+        }
+        return colons == 3 * count + 1 && commas == 3 * count - 1
+    }
+
+
+    static func decode(_ payload: Data) -> Self? {
+        // 先限定原始帧，再严格校验字段和整数类型，避免 Bool / 浮点数被桥接为 Int。
+        guard payload.count <= 64 * 1024, String(data: payload, encoding: .utf8) != nil,
+              let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              object.count == 1, let rows = object["targets"] as? [[String: Any]],
+              (1...32).contains(rows.count), hasExactStructure(payload, count: rows.count) else { return nil }
+        var targets: [PeerDisplayIdentifyTarget] = []
+        for row in rows {
+            guard row.count == 3, let key = row["displayKey"] as? String, let name = row["name"] as? String,
+                  let number = row["number"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  !CFNumberIsFloatType(number), let value = number as? Int else { return nil }
+            targets.append(PeerDisplayIdentifyTarget(displayKey: key, number: value, name: name))
+        }
+        return Self(targets: targets)
     }
 }
 

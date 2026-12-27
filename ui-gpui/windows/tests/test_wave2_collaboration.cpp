@@ -639,6 +639,40 @@ void TestFullTenListProjectionAndParity()
     assert(state2.transfers[0].id == state.transfers[0].id);
 }
 
+void TestCrossSwitchTracksCursorLockAndSessionStop()
+{
+    StableIdTable ids;
+    CollaborationController controller;
+    CollaborationHostSnapshot in{};
+    auto check = [&](bool expected) {
+        const auto state = controller.BuildState(in, ids);
+        const auto* cross = FindByStableKey(state.keyboard, "cross");
+        const auto* cursor = FindByStableKey(state.keyboard, "cursor");
+        assert(cross && cross->enabled == expected && HasAction(*cross, "cross"));
+        assert(cursor && HasAction(*cursor, "reclaim"));
+        assert(HasAction(*cursor, "lock") == (in.kvm.isPooled && !in.kvm.cursorLockedOnPeer));
+        assert(HasAction(*cursor, "unlock") == (in.kvm.isPooled && in.kvm.cursorLockedOnPeer));
+        if (in.kvm.cursorLockedOnPeer) assert(cursor->detail == "已锁定在当前屏幕");
+
+        JsonWriter writer;
+        detail::WritePeerEntry(writer, *cross, 0u, &ids);
+        const auto json = writer.Take();
+        assert(json.find(expected ? R"("enabled":true)" : R"("enabled":false)") != std::string::npos);
+    };
+
+    in.kvm.isPooled = true;
+    in.kvm.crossingActive = true;
+    check(true);
+    // PooledCursorLocked keeps crossingActive set, even with local focus.
+    in.kvm.cursorLockedOnPeer = true;
+    check(false);
+    in.kvm.cursorLockedOnPeer = false;
+    check(true);
+    in.kvm.isPooled = false;
+    in.kvm.crossingActive = false;
+    check(false);
+}
+
 void TestK06InputServiceAndKvmVariantsAndCaps()
 {
     StableIdTable ids;
@@ -1056,10 +1090,11 @@ void TestStrictActionAllowlistAndBackendDispatch()
 int main()
 {
     TestFullTenListProjectionAndParity();
+    TestCrossSwitchTracksCursorLockAndSessionStop();
     TestK06InputServiceAndKvmVariantsAndCaps();
     TestInputServiceUpgradeAcrossPages();
     TestOrderedTrimmingInSnapshotSerializer();
     TestStrictActionAllowlistAndBackendDispatch();
-    std::printf("test_wave2_collaboration: all 5 suites passed\n");
+    std::printf("test_wave2_collaboration: all 6 suites passed\n");
     return 0;
 }

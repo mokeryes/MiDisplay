@@ -105,9 +105,10 @@ extension DisplaySession {
     model.keyboard = [
       row(
         "cross", "跨屏会话", k.lastStatusNotice ?? "鼠标采样率 · \(k.effectiveMousePollingHz) Hz", ["cross"],
-        on: k.isCrossingActive),
+        // Locking keeps the negotiated KVM session alive but stops free crossing.
+        on: k.isCrossingActive && !k.isCursorLockedOnPeer),
       row(
-        "cursor", "指针控制", k.isCursorLockedOnPeer ? "已锁定在对端" : "在相邻屏幕间移动指针",
+        "cursor", "指针控制", k.isCursorLockedOnPeer ? "已锁定在当前屏幕" : "在相邻屏幕间移动指针",
         k.currentState.isPooled
           ? [k.isCursorLockedOnPeer ? "unlock" : "lock", "reclaim"] : ["reclaim"]),
       row(

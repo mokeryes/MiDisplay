@@ -101,6 +101,7 @@ struct TopoMonitorDto
     bool needsSmartPairing{ false };
     int32_t remoteLight{ -1 };
     std::optional<DesktopFrameUm> desktopUm;
+    bool connectedLocally{ false };
 
     bool operator==(const TopoMonitorDto&) const = default;
 };
@@ -181,7 +182,7 @@ struct IArrangementHost
 {
     virtual ~IArrangementHost() = default;
 
-    virtual bool IdentifyAllScreens() = 0;
+    virtual std::string IdentifyAllScreens(std::vector<DisplayIdentify::Request> const& labels) = 0;
     virtual bool SetLocalSeamWarp(bool enabled) = 0;
     virtual bool StartCalibration() = 0;
     virtual bool FinishCalibration() = 0;
@@ -608,6 +609,7 @@ inline bool SerializeArrangementSection(
             w.KeyBool("off", m.off);
             w.KeyBool("offline", m.offline);
             w.KeyBool("activeOnLocal", m.activeOnLocal);
+            w.KeyBool("connectedLocally", m.connectedLocally);
             std::string_view const normSwitchKind =
                 (m.hardwareSwitchKind == "smart" || m.hardwareSwitchKind == "ddc" ||
                  m.hardwareSwitchKind == "peerDdc" || m.hardwareSwitchKind == "none")
@@ -764,7 +766,7 @@ public:
     {
         if (cmd.op == "layout.identify")
         {
-            return host.IdentifyAllScreens() ? "ok" : "denied";
+            return host.IdentifyAllScreens(cmd.identify);
         }
         if (cmd.op == "layout.warp")
         {

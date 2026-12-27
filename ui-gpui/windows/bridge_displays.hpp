@@ -71,6 +71,7 @@ inline bool IsValidGpuiResultToken(std::string_view token) noexcept
            token == "mismatch" ||
            token == "layoutDenied" ||
            token == "switchUnavailable" ||
+           token == "identifyPeerUnavailable" ||
            token == "stale" ||
            token == "unconfirmed" ||
            token == "denied";

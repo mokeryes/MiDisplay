@@ -4756,6 +4756,18 @@ final class AppState: ObservableObject {
 
     // MARK: - 多屏幕物理位置一键识别与背光闪烁定位
 
+    /// Overlay only. Rendering a request from a peer must never relay it back,
+    /// refresh I/O, pulse a backlight, or change the active input.
+    func showDisplayIdentifiers(_ titles: [CGDirectDisplayID: String]) {
+        guard !titles.isEmpty else { return }
+        DisplayIdentifierOverlay.shared.showAllScreens(
+            systemDisplays: systemDisplays,
+            controllers: controllers,
+            externalControllers: externalControllers,
+            titles: titles
+        )
+    }
+
     func identifyAllScreens(pulsing controller: MonitorController? = nil) {
         refreshSystemDisplays()
         DisplayIdentifierOverlay.shared.showAllScreens(

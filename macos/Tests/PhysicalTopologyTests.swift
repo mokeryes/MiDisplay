@@ -1774,6 +1774,138 @@ func runPhysicalTopologyTests() {
         try topoExpectEqual(orphanMon.name, "Studio", "standalone orphan OS duplicate suffix must be cleaned")
     }
 
+    func identifyHost(_ id: String, _ displays: [PeerDisplayDescriptor]) -> PeerHostTopology {
+        var host = PeerHostTopology(
+            hostId: id, hostName: id, os: id == "mac" ? "macos" : "windows",
+            activeDisplayCount: displays.filter(\.isActive).count, displays: displays
+        )
+        host.supportsDisplayIdentify = true
+        return host
+    }
+    func identifyTopology(
+        _ local: PeerHostTopology, _ peer: PeerHostTopology, config: PhysicalTopologyConfig = .empty
+    ) -> ResolvedPhysicalTopology {
+        PhysicalTopologyEngine.resolve(
+            localTopology: local, peerTopology: peer, localHostId: local.hostId, localHostName: local.hostName,
+            peerHostId: peer.hostId, peerHostName: peer.hostName, peerOs: peer.os, peerOnline: true,
+            config: config, activeLocalPhysicalCount: local.activeDisplayCount
+        )
+    }
+
+    test("DisplayIdentify 0x18 与 TopologyHello 能力协商兼容旧端") {
+        try topoExpectEqual(PeerMessageType.displayIdentify.rawValue, 0x18)
+        let host = identifyHost("win", [makeTopoDisplay(key: "win-a", serialNumber: 42)])
+        let encoded = try JSONEncoder().encode(host)
+        try topoExpectEqual(try JSONDecoder().decode(PeerHostTopology.self, from: encoded), host)
+        let source = identifyHost("mac", [makeTopoDisplay(key: "mac-a", serialNumber: 42)])
+        let monitor = try topoUnwrap(identifyTopology(source, host).monitors.first)
+        for value in [nil, false, 1, "true"] as [Any?] {
+            var json = try topoUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            json["supportsDisplayIdentify"] = value
+            let peer = try JSONDecoder().decode(PeerHostTopology.self, from: JSONSerialization.data(withJSONObject: json))
+            try topoExpect(peer.supportsDisplayIdentify != true)
+            try topoExpect(DisplayIdentifyRouting.outgoing([(monitor, 1, "外接")], senderHostId: "mac", receiver: peer) == nil)
+        }
+        let wire = Data(#"{"targets":[{"displayKey":"win-a","number":2,"name":"左侧外接屏"}]}"#.utf8)
+        let request = try topoUnwrap(PeerDisplayIdentifyRequest.decode(wire))
+        try topoExpectEqual(request.targets, [PeerDisplayIdentifyTarget(displayKey: "win-a", number: 2, name: "左侧外接屏")])
+        try topoExpectEqual(PeerDisplayIdentifyRequest.decode(try JSONEncoder().encode(request)), request)
+    }
+
+    test("DisplayIdentify 严格校验 UTF-8 长度、数量、字段类型及唯一性") {
+        let boundary = (1...32).map {
+            PeerDisplayIdentifyTarget(
+                displayKey: String(repeating: "a", count: 512 - String($0).count) + String($0),
+                number: $0, name: String(repeating: "屏", count: 85) + "X"
+            )
+        }
+        let valid = try topoUnwrap(PeerDisplayIdentifyRequest(targets: boundary))
+        try topoExpectEqual(PeerDisplayIdentifyRequest.decode(try JSONEncoder().encode(valid)), valid)
+        let first = boundary[0]
+        for rows: [PeerDisplayIdentifyTarget] in [
+            [], boundary + [first], [first, .init(displayKey: "other", number: 1, name: "B")],
+            [first, .init(displayKey: first.displayKey, number: 2, name: "A")],
+            [.init(displayKey: first.displayKey + "b", number: 1, name: "A")],
+            [.init(displayKey: "a", number: 1, name: first.name + "b")],
+            [.init(displayKey: "", number: 1, name: "A")], [.init(displayKey: "a", number: 1, name: "")],
+            [.init(displayKey: "a\n", number: 1, name: "A")], [.init(displayKey: "a", number: 1, name: "A\u{85}")],
+            [.init(displayKey: "a", number: 1, name: "A\u{2028}")]
+        ] {
+            try topoExpect(PeerDisplayIdentifyRequest.decode(try JSONEncoder().encode(["targets": rows])) == nil)
+        }
+        for value in ["0", "33", "true", "1.0", "1e0", "\"2\"", "null"] {
+            let wire = #"{"targets":[{"displayKey":"d","number":\#(value),"name":"A"}]}"#
+            try topoExpect(PeerDisplayIdentifyRequest.decode(Data(wire.utf8)) == nil, "accepted \(value)")
+        }
+        let extra = #"{"targets":[{"displayKey":"d","number":1,"name":"A","switch":true}]}"#
+        try topoExpect(PeerDisplayIdentifyRequest.decode(Data(extra.utf8)) == nil)
+        let escaped = #"{"targets":[{"displayKey":"d","number":1,"name":"A: \"B, C\""}]}"#
+        try topoExpect(PeerDisplayIdentifyRequest.decode(Data(escaped.utf8)) != nil)
+        try topoExpect(PeerDisplayIdentifyRequest.decode(try topoUnwrap(escaped.data(using: .utf16LittleEndian))) == nil)
+        for malformed in [
+            #"{"targets":[{"displayKey":"d","number":1,"number":2,"name":"A"}]}"#,
+            #"{"targets":[{"displayKey":"d","number":1,"name":"A"},]}"#
+        ] {
+            try topoExpect(PeerDisplayIdentifyRequest.decode(Data(malformed.utf8)) == nil)
+        }
+        let oversized = String(repeating: " ", count: 65536) + #"{"targets":[{"displayKey":"d","number":1,"name":"A"}]}"#
+        try topoExpect(PeerDisplayIdentifyRequest.decode(Data(oversized.utf8)) == nil)
+    }
+
+    test("DisplayIdentify 双端同为活动源仍按物理屏映射，不发送同型号、内置、已拆分或对端独有屏") {
+        let mac = identifyHost("mac", [
+            makeTopoDisplay(key: "left", serialNumber: 42), makeTopoDisplay(key: "similar", manufactureWeek: 12, manufactureYear: 2026, transportFamily: "dp"),
+            makeTopoDisplay(key: "builtin", isBuiltin: true)
+        ])
+        let win = identifyHost("win", [
+            makeTopoDisplay(key: "same|remote", serialNumber: 42), makeTopoDisplay(key: "other", serialNumber: 52),
+            makeTopoDisplay(key: "similar", manufactureWeek: 12, manufactureYear: 2026, transportFamily: "hdmi")
+        ])
+        let resolved = identifyTopology(mac, win)
+        let shared = try topoUnwrap(resolved.monitors.first(where: \.merged))
+        try topoExpect(shared.needsActiveChoice)
+        let selection = resolved.monitors.map { ($0, 2, "Mac 名称") }
+        let sent = try topoUnwrap(DisplayIdentifyRouting.outgoing(selection, senderHostId: "mac", receiver: win))
+        try topoExpectEqual(sent.targets, [.init(displayKey: "same|remote", number: 2, name: "Mac 名称")])
+        let reverse = try topoUnwrap(DisplayIdentifyRouting.outgoing([(shared, 3, "Windows 名称")], senderHostId: "win", receiver: mac))
+        try topoExpectEqual(reverse.targets, [.init(displayKey: "left", number: 3, name: "Windows 名称")])
+        let request = try topoUnwrap(PeerDisplayIdentifyRequest(targets: reverse.targets + [
+            .init(displayKey: "similar", number: 1, name: "名称相同"), .init(displayKey: "builtin", number: 2, name: "内置"),
+            .init(displayKey: "missing", number: 4, name: "不存在")
+        ]))
+        try topoExpectEqual(DisplayIdentifyRouting.incoming(request, senderHostId: "win", receiver: mac, resolved: resolved), reverse.targets)
+        let split = PhysicalTopologyConfig(splitPairs: [PhysicalTopologyConfig.canonicalSplitPairKey("mac|left", "win|same|remote")])
+        let afterSplit = identifyTopology(mac, win, config: split)
+        try topoExpect(DisplayIdentifyRouting.incoming(request, senderHostId: "win", receiver: mac, resolved: afterSplit).isEmpty)
+    }
+
+    test("DisplayIdentify 发起端无活动屏时接受保存的合并组或已确认接线，拒绝未确认、歧义和非活动目标") {
+        let mac = identifyHost("mac", [])
+        let win = identifyHost("win", [makeTopoDisplay(key: "w")])
+        let merged = PhysicalTopologyConfig(mergedGroups: [.init(groupId: "g", endpointKeys: ["mac|m", "win|w"])])
+        var manual = PhysicalTopologyConfig(standaloneOverrides: [
+            .init(endpointKey: "win|w", ports: [.init(portId: "hdmi", kind: "hdmi", label: "HDMI", hostId: "mac", confirmed: true)])
+        ])
+        for config in [merged, manual] {
+            let monitor = try topoUnwrap(identifyTopology(mac, win, config: config).monitors.first)
+            try topoExpect(monitor.localDisplayKey == nil)
+            let sent = try topoUnwrap(DisplayIdentifyRouting.outgoing([(monitor, 1, "左屏")], senderHostId: "mac", receiver: win))
+            let resolved = identifyTopology(win, mac, config: config)
+            try topoExpectEqual(DisplayIdentifyRouting.incoming(sent, senderHostId: "mac", receiver: win, resolved: resolved), sent.targets)
+            for invalid in [
+                identifyHost("win", [makeTopoDisplay(key: "w", isActive: false)]),
+                identifyHost("win", [makeTopoDisplay(key: "w", isBuiltin: true)]),
+                identifyHost("win", win.displays + win.displays)
+            ] {
+                try topoExpect(DisplayIdentifyRouting.incoming(sent, senderHostId: "mac", receiver: invalid, resolved: resolved).isEmpty)
+            }
+        }
+        manual.standaloneOverrides[0].ports[0].confirmed = false
+        let unconfirmed = try topoUnwrap(identifyTopology(mac, win, config: manual).monitors.first)
+        try topoExpect(!DisplayIdentifyRouting.participates(unconfirmed, hostId: "mac"))
+        try topoExpect(DisplayIdentifyRouting.destinationKey(for: unconfirmed, senderHostId: "mac", receiver: win) == nil)
+    }
+
     if failed > 0 {
         fputs("❌ PhysicalTopology 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

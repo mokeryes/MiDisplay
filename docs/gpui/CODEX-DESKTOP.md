@@ -16,6 +16,15 @@
 
 ## 验证
 
+### 工作台与跨机识别
+
+- 在两台电脑上各接一块独有屏，再共同连接一块外接屏。将共享屏保留在对端输入，从「桌面总览」和「空间排列」分别点「识别屏幕」。本机独有屏和共享屏应同时显示发起端的编号和名称，对端独有屏不弹卡。交换发起端再测一次。记录实际看到的识别卡，发送成功不代表对端已经绘制。
+- 覆盖同型号双屏、已拆分的屏幕，以及本机系统暂时没有显示器句柄但有已确认接线的情况。只按物理端点匹配。识别期间保持信号源、亮度、电源和排列不变。
+- 两端在已配对控制连接的 `TopologyHello` 中声明 `supportsDisplayIdentify`。只有当前连接支持时才发送 `0x18`，其中 `targets` 最多 32 项，每项包含接收端的 `displayKey`、发起端的 `number` 和 `name`。接收端复核共享关系和唯一活跃外接屏，禁止广播或转发。旧版本或断线时保留本地识别，远端占用的屏幕无法联动时提示用户。
+- 用名称旁的铅笔改名。核对重启后名称、总览、检查器、空间排列、连接拓扑、快捷面板与识别卡。总览名称列只显示名称，规格保留在检查器。保持设备已连接，锁定和解锁指针，工作台、快捷面板与协同页的键鼠共享开关应同步关闭和开启。
+
+### 构建与回归
+
 - 共享界面在 `ui-gpui` 下运行 `cargo test --release --locked --lib --features snapshots`。在 Mac 上设置 `MIDISPLAY_G2_SNAPSHOTS` 为独立输出目录，运行 `cargo run --release --locked --features snapshots --example glass_check`。检查输入、明暗外观与降低透明度。
 - macOS 在仓库根目录运行 `./test.sh`、`./build.sh`。对应用执行 `codesign --verify --deep --strict build/MiDisplay.app` 及 `codesign -dr - build/MiDisplay.app`，检查稳定签名要求不含 `cdhash`，并核对主程序与内置 adb 的双架构。
 - Windows 在 Mac 预检可用 `./scripts/test-windows-portable-macos.sh` 与 `python3 scripts/check-glass-hlsl.py`。推送后以 `gh workflow run release-windows.yml --ref codex/desktop/windows` 手动触发分支构建。下载该次运行的安装包和便携包，核对提交与校验和。
