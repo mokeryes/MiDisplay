@@ -368,7 +368,11 @@ impl Gestures {
                     dispatch(a);
                 }
                 w.refresh();
-                cx.stop_propagation();
+                // Keep GPUI's default mouse-to-keyboard focus transfer for
+                // the standalone view switcher. Nested controls still capture.
+                if g.as_ref() != "layout-view" {
+                    cx.stop_propagation();
+                }
             })
             .on_click(move |e, _, _| {
                 if matches!(e, ClickEvent::Keyboard(_))
@@ -377,7 +381,7 @@ impl Gestures {
                     dispatch(a);
                 }
             })
-            .on_key_down(move |e, _, cx| {
+            .on_key_down(move |e, w, cx| {
                 let direction = match e.keystroke.key.as_str() {
                     "left" | "down" => -1,
                     "right" | "up" => 1,
@@ -395,6 +399,15 @@ impl Gestures {
                             let mut j = i as i32 + direction;
                             while let Some(entry) = group_items.get(j as usize) {
                                 if let Some(a) = entry.action {
+                                    // The always-enabled workbench tabs stay adjacent
+                                    // in the focus chain and persist across pages.
+                                    if group.as_ref() == "layout-view" {
+                                        if direction > 0 {
+                                            w.focus_next(cx);
+                                        } else {
+                                            w.focus_prev(cx);
+                                        }
+                                    }
                                     dispatch(a);
                                     break;
                                 }

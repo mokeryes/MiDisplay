@@ -8,6 +8,14 @@ pub(crate) use sources::SourcePicker;
 use topology::{TopoMonitor, Topology};
 
 impl State {
+    pub(crate) fn inspector_key(&self) -> (&'static str, usize) {
+        if self.selected_topo != 0 {
+            ("inspect-topology", self.selected_topo as usize)
+        } else {
+            ("inspect-screen", self.selected as usize)
+        }
+    }
+
     /// The tray includes remote monitors in the same order as the host
     /// snapshot. Only the workbench filters and sorts by physical position.
     pub(crate) fn quick_panels(&self, power: bool, light: bool) -> Vec<panel::QuickPanel> {
@@ -242,13 +250,33 @@ impl ScreenRow {
     }
 }
 
-fn collect_rows(l: &State) -> Vec<ScreenRow> {
-    let mut rows = all_rows(l, true, true);
-    if let Some(topo) = l.topo() {
-        let local = overview_local_monitors(topo);
-        rows.retain(|r| local.iter().any(|m| m.id == r.key));
+/// Keep the physical desk identical to the local workbench. Other displays
+/// remain reachable without assigning them fabricated positions or ports.
+fn desk_rows(l: &State) -> (Vec<ScreenRow>, Vec<ScreenRow>) {
+    let rows = all_rows(l, true, true);
+    let (local, mut others): (Vec<_>, Vec<_>) = if let Some(topo) = l.topo() {
+        let here = overview_local_monitors(topo);
+        rows.into_iter()
+            .partition(|r| here.iter().any(|m| m.id == r.key))
+    } else {
+        (rows, vec![])
+    };
+    // Match the inspector's catalogue, including physical screens that are
+    // present in the display snapshot but not yet in the paired topology.
+    let topo = l.topo();
+    for screen in &l.snapshot.displays {
+        if !screen.physical()
+            || topo.is_some_and(|t| !t.monitors.iter().any(|m| m.display_key == screen.key))
+        {
+            others.push(ScreenRow::attached(l, screen, false, false));
+        }
     }
-    rows
+    (local, others)
+}
+
+#[cfg(test)]
+fn collect_rows(l: &State) -> Vec<ScreenRow> {
+    desk_rows(l).0
 }
 
 fn all_rows(l: &State, power: bool, light: bool) -> Vec<ScreenRow> {
@@ -263,10 +291,15 @@ fn all_rows(l: &State, power: bool, light: bool) -> Vec<ScreenRow> {
             .map(|s| ScreenRow::attached(l, s, power, light))
             .collect()
     };
+    number_rows(&mut rows);
+    rows
+}
+
+fn number_rows(rows: &mut [ScreenRow]) {
     // Assign numbers before spatial sorting. Preserve the suffixes of a pair
     // with the same model name, even when the #2 panel stands on the left.
     let mut used = HashSet::new();
-    for row in &mut rows {
+    for row in rows.iter_mut() {
         if let Some(n) = row
             .card
             .name
@@ -280,12 +313,11 @@ fn all_rows(l: &State, power: bool, light: bool) -> Vec<ScreenRow> {
         }
     }
     let mut ids = (1..).filter(|v| !used.contains(v));
-    for row in &mut rows {
+    for row in rows.iter_mut() {
         if row.number == 0 {
             row.number = ids.next().unwrap_or(0);
         }
     }
-    rows
 }
 
 #[derive(Default)]
@@ -411,18 +443,20 @@ impl Kit {
             })
     }
 
-    fn desk_header(&self, l: &State, count: usize, width: f32) -> Div {
-        let label = row()
+    pub(crate) fn desk_header(&self, l: &State, width: f32) -> Div {
+        let has_local = l.topo().map_or_else(
+            || l.snapshot.attached_screens(false).next().is_some(),
+            |t| !overview_local_monitors(t).is_empty(),
+        );
+        let tabs = self.layout_tabs(false);
+        let actions = row()
             .flex_none()
-            .child(bold("本机显示器", 14.))
-            .child(self.count(count));
-        if l.snapshot.layout.is_none() {
-            return label;
-        }
-        let nav = row()
-            .flex_none()
-            .gap(ui(if width < 540. { 4. } else { 8. }))
-            .when(count > 0, |d| {
+            .gap(ui(8.))
+            .when(
+                l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
+            )
+            .when(has_local && l.snapshot.layout.is_some(), |d| {
                 d.child(
                     self.pill(
                         "识别屏幕",
@@ -433,23 +467,80 @@ impl Kit {
                         b.bg(rgba(0)).text_color(self.sub).shadow(vec![])
                     }),
                 )
-            })
-            .child(self.pill("连接拓扑", Action::LayoutTab(1), "topology"))
-            .child(self.pill("空间排列", Action::LayoutTab(0), "layout"));
+            });
         if width < 575. {
-            col()
-                .gap(ui(6.))
-                .flex_none()
-                .child(label)
-                .child(nav.flex_wrap())
+            col().gap(ui(6.)).flex_none().child(tabs).child(actions)
         } else {
             row()
                 .h(ui(36.))
                 .flex_none()
                 .justify_between()
-                .child(label)
-                .child(nav)
+                .child(tabs)
+                .child(actions)
         }
+    }
+
+    fn desk_other_displays(&self, l: &State, rows: &[ScreenRow]) -> Div {
+        let open = self.m.desk_extras;
+        let header = self
+            .desk_link("desk-extras", Action::ToggleDeskExtras)
+            .h(ui(44.))
+            .w_full()
+            .px(ui(16.))
+            .gap(ui(8.))
+            .child(icon("monitor", 16.).text_color(self.sub))
+            .child(bold("其他显示器", 13.))
+            .child(self.count(rows.len()))
+            .child(div().flex_1())
+            .child(icon(if open { "chevron-down" } else { "right" }, 15.).text_color(self.sub));
+        let mut group = self.card().w_full().overflow_hidden().child(header);
+        if open {
+            for r in rows {
+                let name = r.card.name.clone();
+                let label = match r.select {
+                    Device(Op::Select(key)) => l
+                        .screen(key)
+                        .map_or("显示器", Screen::kind_label)
+                        .to_owned(),
+                    _ if r.card.asleep || r.needs_choice => r.host.clone(),
+                    _ => format!("远端 · {}", r.host),
+                };
+                group = group.child(
+                    self.desk_link(&format!("desk-extra-{}", r.card.id), r.select)
+                        .on_click(|_, _, _| dispatch(Page(1)))
+                        .w_full()
+                        .h(ui(45.))
+                        .px(ui(16.))
+                        .gap(ui(8.))
+                        .border_t_1()
+                        .border_color(self.line)
+                        .when(r.selected, |d| {
+                            d.bg(self.surface(Finish::Highlight))
+                                .text_color(self.accent)
+                        })
+                        .child(
+                            icon(
+                                if r.card.builtin_host.is_some() {
+                                    "laptop"
+                                } else {
+                                    "monitor"
+                                },
+                                16.,
+                            )
+                            .text_color(self.sub),
+                        )
+                        .child(bold(name, 13.).flex_1().min_w_0().truncate())
+                        .child(
+                            txt(label, 12.)
+                                .max_w(relative(0.4))
+                                .truncate()
+                                .text_color(self.sub),
+                        )
+                        .child(icon("right", 14.).text_color(self.sub)),
+                );
+            }
+        }
+        group
     }
 
     fn desk_canvas(
@@ -459,6 +550,7 @@ impl Kit {
         hover: Option<u32>,
         width: f32,
         height: f32,
+        drawer: bool,
     ) -> Div {
         let mut canvas = row()
             .relative()
@@ -466,7 +558,16 @@ impl Kit {
             .h(ui(height))
             .flex_none()
             .justify_center()
-            .child(super::grid::grid(self.sub, true));
+            .child(super::grid::grid(self.sub, true))
+            .when(drawer, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .id("desk-dismiss-drawer")
+                        .on_click(|_, _, _| dispatch(Page(0))),
+                )
+            });
         let Some(bounds) = scene.bounds else {
             return canvas.child(
                 col()
@@ -520,6 +621,7 @@ impl Kit {
             let key = r.key;
             let mut tile = self
                 .keycap(&format!("desk-map-{}", r.card.id), r.select)
+                .when(drawer, |d| d.occlude())
                 .absolute()
                 .left(ui(x))
                 .top(ui(y))
@@ -1195,8 +1297,8 @@ impl DeskLayout {
 }
 
 impl Kit {
-    pub(crate) fn live_workbench(&self, l: &State, width: f32, height: f32) -> Div {
-        let mut rows = collect_rows(l);
+    pub(crate) fn live_workbench(&self, l: &State, width: f32, height: f32, drawer: bool) -> Div {
+        let (mut rows, others) = desk_rows(l);
         let scene = Scene::arrange(&mut rows);
         let DeskLayout {
             columns,
@@ -1217,9 +1319,8 @@ impl Kit {
             .w_full()
             .flex_none()
             .gap(ui(gap))
-            .child(self.desk_header(l, rows.len(), width))
             .child(
-                self.desk_canvas(&rows, &scene, l.desk_hover, width, canvas_h)
+                self.desk_canvas(&rows, &scene, l.desk_hover, width, canvas_h, drawer)
                     .when(!status.is_empty(), |d| {
                         d.child(
                             txt(status, 12.)
@@ -1236,6 +1337,9 @@ impl Kit {
             )
             .when(!rows.is_empty(), |d| {
                 d.child(self.desk_table(&rows, l.desk_hover, &columns))
+            })
+            .when(!others.is_empty(), |d| {
+                d.child(self.desk_other_displays(l, &others))
             })
             .child(
                 deck.gap(ui(gap))

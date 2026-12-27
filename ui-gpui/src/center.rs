@@ -285,8 +285,8 @@ impl Kit {
         }
         wall
     }
-    fn overview(&self, width: f32, height: f32) -> Div {
-        if let Some(view) = live::with(|s| self.live_workbench(s, width, height)) {
+    fn overview(&self, width: f32, height: f32, drawer: bool) -> Div {
+        if let Some(view) = live::with(|s| self.live_workbench(s, width, height, drawer)) {
             return view;
         }
         let title = |s: &str, i, n: &str| {
@@ -378,10 +378,7 @@ impl Kit {
                 .child(audio),
         )
     }
-    fn manage(&self, width: f32) -> Div {
-        if let Some(view) = live::with(|s| self.live_manage(s, width)) {
-            return view;
-        }
+    fn preview_manage(&self) -> Div {
         let m = self.m;
         let s = m.current();
         let i = s.id as usize;
@@ -1913,7 +1910,7 @@ impl Kit {
             50..=54 => {
                 content = content
                     .child(m.screens[n - 50].name)
-                    .child("可在屏幕管理中重新唤醒。")
+                    .child("可在工作台重新唤醒。")
                     .child(self.btn("confirm", ScreenPower(n - 50), "power", "确认关闭", true))
             }
             _ => {}

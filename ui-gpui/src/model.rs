@@ -49,7 +49,7 @@ impl Screen {
 }
 pub const NAV: [(&str, &str); 12] = [
     ("grid", "工作台"),
-    ("monitor", "屏幕管理"),
+    ("monitor", "单屏检查器"),
     ("layout", "排列与校准"),
     ("link", "设备与连接"),
     ("mouse", "键鼠共享"),
@@ -103,6 +103,8 @@ pub struct Model {
     pub tab: usize,
     pub page: usize,
     pub sidebar_hidden: bool,
+    pub desk_extras: bool,
+    pub return_to_inspector: bool,
     pub settings_tab: usize,
     pub layout_tab: usize,
     pub topo_menu: Option<TopoMenu>,
@@ -207,6 +209,8 @@ impl Default for Model {
             tab: 0,
             page: 0,
             sidebar_hidden: false,
+            desk_extras: false,
+            return_to_inspector: false,
             settings_tab: 0,
             layout_tab: 0,
             topo_menu: None,
@@ -301,6 +305,8 @@ pub enum Action {
     SaveName,
     Window(u32),
     Sidebar,
+    ToggleInspector,
+    ToggleDeskExtras,
     SettingsTab(usize),
     Page(usize),
     LayoutTab(usize),
@@ -451,6 +457,13 @@ impl Model {
         match a {
             DismissNotice => self.dismissed = true,
             Sidebar => self.sidebar_hidden = !self.sidebar_hidden,
+            // Page 1 is still the native manage destination. It now means the
+            // same desk with details open, including tray and failure links.
+            ToggleInspector if self.page <= 1 && self.modal == 0 => {
+                self.page = 1 - self.page;
+                self.topo_menu = None;
+            }
+            ToggleDeskExtras if self.page <= 1 => self.desk_extras = !self.desk_extras,
             SettingsTab(index) if index <= 2 => {
                 self.page = 10;
                 self.settings_tab = index;
@@ -458,7 +471,11 @@ impl Model {
                 self.topo_menu = None;
             }
             Page(n) if n < NAV.len() => {
-                if n == 10 {
+                self.return_to_inspector = false;
+                if n == 2 {
+                    // Direct page requests from the host mean spatial arrangement.
+                    self.layout_tab = 0;
+                } else if n == 10 {
                     self.settings_tab = 0;
                 }
                 if self.page != n {
@@ -468,6 +485,9 @@ impl Model {
                 self.topo_menu = None;
             }
             LayoutTab(n) if n <= 1 => {
+                if self.page != 2 {
+                    self.return_to_inspector = self.page == 1;
+                }
                 self.page = 2;
                 self.layout_tab = n;
                 self.topo_menu = None;

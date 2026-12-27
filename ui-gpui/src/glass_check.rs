@@ -203,7 +203,7 @@ fn check_settings_selection(win: &mut Window, cx: &mut App, rx: &async_channel::
     };
     while rx.try_recv().is_ok() {}
     // Reverse direction before the prior selection has settled.
-    let audio = point(center.x, px(207. * scale));
+    let audio = point(center.x, px(169. * scale));
     select(center, 10);
     select(audio, 7);
     select(center, 10);
@@ -301,12 +301,29 @@ fn check_controls(
             "{events:?}"
         );
     } else if page == 1 {
-        let a = bounds("layout-tab-manage").center();
+        if gestures.test_target("inspector-display").is_some() {
+            sources::verify_inspector(gestures, win, cx, rx);
+        }
+        let a = bounds("layout-tab-overview").center();
         let b = bounds("layout-tab-topo").center();
         drag(win, cx, a, b);
         assert_eq!(actions(), [Action::LayoutTab(1)]);
         drag(win, cx, b, b + point(px(0.), px(65.)));
         assert!(actions().is_empty());
+        // Rebuild the page between keystrokes, just like the native event loop.
+        drag(win, cx, a, a);
+        assert_eq!(actions(), [Action::Page(1)]);
+        let view = win.root::<Surface>().flatten().unwrap();
+        for (key, action) in [
+            ("right", Action::LayoutTab(1)),
+            ("right", Action::LayoutTab(0)),
+            ("left", Action::LayoutTab(1)),
+        ] {
+            sources::key(win, cx, key);
+            assert_eq!(actions(), [action], "workbench keyboard {key}");
+            view.update(cx, |s, _| s.model.apply(action));
+            draw(win, cx);
+        }
     }
 }
 
@@ -348,6 +365,9 @@ pub fn run() {
                     (CENTER, 10, 2, dark),
                     (CENTER, 0, 3, dark),
                     (CENTER, 0, 4, dark),
+                    (CENTER, 1, 3, dark), // Wide, docked inspector.
+                    (CENTER, 1, 4, dark), // Smallest drawer and chooser.
+                    (CENTER, 2, 4, dark), // Narrow topology.
                     (CENTER, 8, 1, dark),
                 ]);
                 for tab in 0..5 {
@@ -415,7 +435,7 @@ pub fn run() {
                     },
                     layout_tab: usize::from(page == 2 && tab != 0),
                     settings_tab: if page == 10 { tab } else { 0 },
-                    sidebar_hidden: role == CENTER && tab == 3,
+                    sidebar_hidden: role == CENTER && page == 0 && tab == 3,
                     soft,
                     depth: if page == 8 && tab == 1 {
                         if dark { 100 } else { 0 }
@@ -444,8 +464,13 @@ pub fn run() {
                         origin: point(px(0.), px(0.)),
                         size: extent,
                     }));
+                } else if role == CENTER && page == 1 && tab == 3 {
+                    opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(1410.), px(880.)),
+                    }));
                 } else if role == RULERS
-                    || (role == CENTER && page == 0 && matches!(tab, 4 | sources::LONG_MENU))
+                    || (role == CENTER && (tab == 4 || tab == sources::LONG_MENU))
                 {
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(60.), px(60.)),
@@ -476,7 +501,7 @@ pub fn run() {
                 cx.update(|cx| {
                     cx.update_window(window.into(), |_, w, cx| {
                         #[cfg(windows)]
-                        if tones || bench.is_some() {
+                        if tones || bench.is_some() || (role == CENTER && matches!(tab, 3 | 4)) {
                             w.resize(requested);
                         }
                         if tones && role == CENTER && page == 0 && !dark && !soft {
@@ -584,6 +609,16 @@ pub fn run() {
                             && !material::Comfort::current().opaque
                         {
                             lift::verify(&gestures, w, cx, &rx, &out, dark);
+                        }
+                        if role == CENTER && page == 1 && tab == 3 {
+                            assert!(
+                                gestures.test_target("inspector-display").is_none(),
+                                "wide inspector should dock"
+                            );
+                            assert!(gestures.test_target("desk-trigger-topo-1").is_some());
+                        }
+                        if role == CENTER && page == 1 && tab == 4 {
+                            sources::verify_inspector(&gestures, w, cx, &rx);
                         }
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
                             check_controls(&gestures, role, page, w, cx, &rx);

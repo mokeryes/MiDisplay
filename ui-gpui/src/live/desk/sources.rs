@@ -320,16 +320,32 @@ impl ScreenRow {
 
 impl Kit {
     pub(super) fn source_trigger(&self, r: &ScreenRow, items: Rc<[V27Route]>) -> Button {
+        self.picker_trigger(
+            format!("desk-trigger-{}", r.card.id),
+            "选择当前输入",
+            r.pending,
+            items,
+        )
+    }
+
+    // Both pickers track the actual anchor and cancel on host changes. Their IDs
+    // and actions are distinct so switching the inspector never switches inputs.
+    pub(super) fn picker_trigger(
+        &self,
+        id: String,
+        placeholder: &'static str,
+        pending: bool,
+        items: Rc<[V27Route]>,
+    ) -> Button {
         let picker = &self.gestures.sources;
-        let id = format!("desk-trigger-{}", r.card.id);
-        let expanded = !r.pending && picker.reconcile(&id, &items);
+        let expanded = !pending && picker.reconcile(&id, &items);
         let active = items.iter().find(|item| item.active);
-        let (host, port) = if r.pending {
+        let (host, port) = if pending {
             ("正在切换…", "")
         } else if let Some(item) = active {
             (item.host.as_str(), item.label.as_str())
         } else {
-            ("选择当前输入", "")
+            (placeholder, "")
         };
         let accent = self.accent;
         let hover = self.surface(Finish::Pressed);
@@ -362,7 +378,7 @@ impl Kit {
                 d.shadow(vec![shade(2., 6., 0x102d241c)])
             })
             .when_else(
-                self.liquid() && !r.pending,
+                self.liquid() && !pending,
                 |b| self.plate(&id, b, material),
                 |b| b.bg(material),
             )
@@ -378,9 +394,9 @@ impl Kit {
             .when(!port.is_empty(), |d| {
                 d.child(txt(port.to_owned(), 12.).flex_none().text_color(self.sub))
             })
-            .child(icon(if r.pending { "reset" } else { "swap" }, 16.).text_color(accent))
+            .child(icon(if pending { "reset" } else { "swap" }, 16.).text_color(accent))
             .child(picker.measure(id.clone()));
-        if r.pending {
+        if pending {
             return button;
         }
         let (mouse, keys) = (picker.clone(), picker.clone());

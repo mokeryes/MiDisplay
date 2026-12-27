@@ -346,6 +346,25 @@ fn md_run_inner(callback: Event) {
             }
             if e.keystroke.key == "escape" {
                 gesture::cancel();
+                if let Some(view) = w.root::<Surface>().flatten() {
+                    let surface = view.read(cx);
+                    if surface.role == CENTER {
+                        if surface.gestures.sources.dismiss() {
+                            w.refresh();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if surface.model.page == 1
+                            && surface.model.modal == 0
+                            && surface.model.topo_menu.is_none()
+                            && !live::has_overlay()
+                        {
+                            dispatch(Action::ToggleInspector);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
                 dispatch(Action::Modal(0));
                 md_request(7, 0);
                 md_request(9, 0);
@@ -434,6 +453,7 @@ fn md_run_inner(callback: Event) {
                             a,
                             Action::Modal(0)
                                 | Action::Page(_)
+                                | Action::ToggleInspector
                                 | Action::LayoutTab(_)
                                 | Action::SettingsTab(_)
                                 | Action::Tab(_)

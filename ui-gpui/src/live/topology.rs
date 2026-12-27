@@ -458,30 +458,30 @@ struct PanelArtLayout {
 }
 
 fn panel_art_layout(mon: &TopoMonitor, unified_k: f32) -> Option<PanelArtLayout> {
-    if mon.mm_w > 0 && mon.mm_h > 0 {
-        let width = (mon.mm_w as f32 * unified_k).max(8.0);
-        let height = (mon.mm_h as f32 * unified_k).max(8.0);
-        let radius = 3.0_f32.min(width / 10.0).min(height / 10.0);
-        Some(PanelArtLayout {
-            width,
-            height,
-            radius,
-            caption: format!("{} × {} mm", mon.mm_w, mon.mm_h),
-        })
+    // Both native bridges send oriented dimensions. The common scale must
+    // survive even very different aspect ratios, including slim portrait panels.
+    let (width, height, caption) = if mon.mm_w > 0 && mon.mm_h > 0 {
+        (
+            mon.mm_w as f32 * unified_k,
+            mon.mm_h as f32 * unified_k,
+            format!("{} × {} mm", mon.mm_w, mon.mm_h),
+        )
     } else if mon.px_w > 0 && mon.px_h > 0 {
         let k = (138.0 / mon.px_w as f32).min(92.0 / mon.px_h as f32);
-        let width = (mon.px_w as f32 * k).max(8.0);
-        let height = (mon.px_h as f32 * k).max(8.0);
-        let radius = 3.0_f32.min(width / 10.0).min(height / 10.0);
-        Some(PanelArtLayout {
-            width,
-            height,
-            radius,
-            caption: "像素比例 · 估算".to_owned(),
-        })
+        (
+            mon.px_w as f32 * k,
+            mon.px_h as f32 * k,
+            "像素比例 · 估算".to_owned(),
+        )
     } else {
-        None
-    }
+        return None;
+    };
+    Some(PanelArtLayout {
+        width,
+        height,
+        radius: 4.0_f32.min(width / 10.0).min(height / 10.0),
+        caption,
+    })
 }
 
 pub(crate) fn detected_ports(mon: &TopoMonitor) -> Vec<&TopoPort> {
@@ -534,99 +534,123 @@ fn merge_candidates<'a>(monitors: &'a [TopoMonitor], target: &TopoMonitor) -> Ve
     same_pnp
 }
 
-fn dashed_rounded_border(color: Rgba, radius_logical: f32) -> Canvas<()> {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let scale = crate::layout::scale(window).max(0.5);
-            let inset = 0.5 * scale;
-            let x0 = f32::from(bounds.origin.x) + inset;
-            let y0 = f32::from(bounds.origin.y) + inset;
-            let x1 = f32::from(bounds.origin.x + bounds.size.width) - inset;
-            let y1 = f32::from(bounds.origin.y + bounds.size.height) - inset;
-            if x1 <= x0 || y1 <= y0 {
-                return;
-            }
-            let r = (radius_logical * scale)
-                .min((x1 - x0) * 0.5)
-                .min((y1 - y0) * 0.5);
-            let k = r * 0.552_284_8;
+/// Column widths are shared by every row, including possible matches.
+/// The host passes the content width inside the sheet's horizontal insets.
+#[derive(Clone, Copy, Debug)]
+struct TopologyColumns {
+    art: f32,
+    info: f32,
+    gap: f32,
+    socket: f32,
+    wire: f32,
+    stack_ports: bool,
+    trailing_split: bool,
+    show_current: bool,
+}
 
-            let mut builder = PathBuilder::stroke(px(1.0 * scale))
-                .dash_array(&[px(4.5 * scale), px(3.5 * scale)]);
-            builder.move_to(point(px(x0 + r), px(y0)));
-            builder.line_to(point(px(x1 - r), px(y0)));
-            builder.cubic_bezier_to(
-                point(px(x1), px(y0 + r)),
-                point(px(x1 - r + k), px(y0)),
-                point(px(x1), px(y0 + r - k)),
-            );
-            builder.line_to(point(px(x1), px(y1 - r)));
-            builder.cubic_bezier_to(
-                point(px(x1 - r), px(y1)),
-                point(px(x1), px(y1 - r + k)),
-                point(px(x1 - r + k), px(y1)),
-            );
-            builder.line_to(point(px(x0 + r), px(y1)));
-            builder.cubic_bezier_to(
-                point(px(x0), px(y1 - r)),
-                point(px(x0 + r - k), px(y1)),
-                point(px(x0), px(y1 - r + k)),
-            );
-            builder.line_to(point(px(x0), px(y0 + r)));
-            builder.cubic_bezier_to(
-                point(px(x0 + r), px(y0)),
-                point(px(x0), px(y0 + r - k)),
-                point(px(x0 + r - k), px(y0)),
-            );
-            builder.close();
+impl TopologyColumns {
+    const SPLIT: f32 = 102.;
+    fn new(width: f32) -> Self {
+        let wide = width >= 836.;
+        let stack_ports = width < 576.;
+        let trailing_split = wide || (stack_ports && width >= 376.);
+        let art = if wide {
+            (width * 0.14).clamp(108., 158.)
+        } else if stack_ports {
+            (width * 0.19).clamp(80., 104.)
+        } else {
+            104.
+        };
+        let info = (width * if wide { 0.26 } else { 0.30 }).max(158.);
+        let gap = (width * 0.02).clamp(12., 32.);
+        // Allow for insets on the outlined match group, even on regular rows.
+        let available = width - 20.;
+        let ports = if stack_ports {
+            available
+        } else {
+            available
+                - art
+                - info
+                - 2. * gap
+                - if trailing_split {
+                    Self::SPLIT + gap
+                } else {
+                    0.
+                }
+        };
+        let show_current = wide && ports >= 332.;
+        let socket = (width * 0.09).clamp(64., 100.);
+        // The host name gets the remaining width, with room for two lines.
+        let wire = (ports - socket - if show_current { 232. } else { 176. }).clamp(18., 150.);
+        Self {
+            art,
+            info,
+            gap,
+            socket,
+            wire,
+            stack_ports,
+            trailing_split,
+            show_current,
+        }
+    }
+}
 
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .size_full()
+fn current_input(mon: &TopoMonitor, port: &TopoPort) -> bool {
+    port.active && !mon.needs_active_choice && !mon.off && !mon.offline
 }
 
 impl Kit {
-    pub(crate) fn layout_tabs(&self) -> Div {
+    pub(crate) fn layout_tabs(&self, restore_inspector: bool) -> Div {
         let suspect_count = with(|s| s.topo().map_or(0, |t| t.suspect_count))
             .unwrap_or_else(|| preview_topology().suspect_count);
-        let topo_label = if suspect_count > 0 {
-            format!("连接拓扑 ({suspect_count})")
-        } else {
-            "连接拓扑".to_owned()
-        };
-        let tab = |id: &str, a: Action, label: String, on: bool| {
+        let tab = |id: &str, symbol: &'static str, a: Action, label: &'static str, on: bool| {
             self.segment("layout-view", id, a, on)
                 .flex_none()
                 .h_full()
+                .gap(ui(5.))
                 .px(ui(12.))
                 .rounded_full()
+                .child(icon(symbol, 14.).text_color(if on { self.accent } else { self.sub }))
                 .child(txt(label, 12.).font_weight(FontWeight::MEDIUM))
+        };
+        let overview = if self.m.page == 1 || restore_inspector {
+            Page(1)
+        } else {
+            Page(0)
         };
         self.track()
             .h(ui(34.))
             .flex_none()
             .child(tab(
-                "layout-tab-manage",
-                Page(1),
-                "屏幕管理".to_owned(),
-                self.m.page == 1,
+                "layout-tab-overview",
+                "grid",
+                overview,
+                "桌面总览",
+                self.m.page <= 1,
             ))
-            .child(tab(
-                "layout-tab-topo",
-                Action::LayoutTab(1),
-                topo_label,
-                self.m.page == 2 && self.m.layout_tab == 1,
-            ))
+            .child(
+                tab(
+                    "layout-tab-topo",
+                    "topology",
+                    Action::LayoutTab(1),
+                    "连接拓扑",
+                    self.m.page == 2 && self.m.layout_tab == 1,
+                )
+                .when(suspect_count > 0, |t| {
+                    t.child(
+                        bold(suspect_count.to_string(), 10.)
+                            .px(ui(5.))
+                            .rounded_full()
+                            .bg(self.jade)
+                            .text_color(rgb(0xffffff)),
+                    )
+                }),
+            )
             .child(tab(
                 "layout-tab-space",
+                "layout",
                 Action::LayoutTab(0),
-                "空间排列".to_owned(),
+                "空间排列",
                 self.m.page == 2 && self.m.layout_tab == 0,
             ))
     }
@@ -661,7 +685,7 @@ impl Kit {
     }
 
     pub(crate) fn topology_view(&self, topology: &Topology, is_live: bool, card_w: f32) -> Div {
-        let two_cols = card_w > 680.0;
+        let columns = TopologyColumns::new(card_w);
         let unified_k = ph_scale(&topology.monitors);
         let has_dual_active = topology
             .monitors
@@ -739,18 +763,23 @@ impl Kit {
             for (group_id, members) in suspect_groups {
                 let evidence = suspect_evidence_text(members[0]);
                 let group_header = row()
-                    .flex_wrap()
+                    .when(columns.stack_ports, |r| r.flex_col().items_start())
                     .justify_between()
                     .gap(ui(8.))
-                    .px(ui(14.))
-                    .py(ui(11.))
+                    .px(ui(16.))
+                    .py(ui(14.))
+                    .bg(self.jade.opacity(if self.m.dark { 0.14 } else { 0.08 }))
                     .child(
                         col()
-                            .flex_1()
+                            .when_else(columns.stack_ports, |d| d.w_full(), |d| d.flex_1())
                             .min_w_0()
-                            .child(bold("这两条记录是否来自同一块屏幕？", 14.).text_color(self.ink))
                             .child(
-                                txt(evidence, 11.)
+                                bold("这两条记录是否来自同一块屏幕？", 14.)
+                                    .text_color(self.ink)
+                                    .whitespace_normal(),
+                            )
+                            .child(
+                                txt(evidence, 12.)
                                     .text_color(self.sub)
                                     .mt(ui(2.))
                                     .whitespace_normal(),
@@ -801,44 +830,44 @@ impl Kit {
                     );
 
                 let group_box = col()
-                    .relative()
                     .w_full()
-                    .bg(self.pad)
+                    .flex_none()
                     .rounded(ui(20.))
-                    .px(ui(6.))
-                    .pb(ui(6.))
+                    .border_1()
+                    .border_color(self.jade)
+                    .overflow_hidden()
                     .mb(ui(12.))
-                    .child(dashed_rounded_border(self.sub, 20.0))
                     .child(group_header)
-                    .child(self.physical_card_grid(
-                        &members, topology, unified_k, two_cols, card_w, is_live,
-                    ));
+                    .child(
+                        self.physical_monitor_list(&members, topology, unified_k, columns, is_live),
+                    );
 
                 sheet = sheet.child(group_box);
             }
 
             if !regular_monitors.is_empty() {
-                sheet = sheet.child(self.physical_card_grid(
+                sheet = sheet.child(self.physical_monitor_list(
                     &regular_monitors,
                     topology,
                     unified_k,
-                    two_cols,
-                    card_w,
+                    columns,
                     is_live,
                 ));
             }
         }
 
         let footer = row()
-            .mt(ui(13.))
+            .border_t_1()
+            .border_color(self.line)
+            .pt(ui(14.))
             .w_full()
             .flex_wrap()
             .justify_between()
             .gap(ui(8.))
             .text_color(self.sub)
-            .child(txt("点击接口切换当前显示，右键管理连接", 11.))
+            .child(txt("点击接口切换当前显示，右键管理连接", 12.).whitespace_normal())
             .when(mergeable_external_count >= 2, |r| {
-                r.child(txt("点击屏幕名称可合并", 11.))
+                r.child(txt("点击屏幕名称可合并", 12.))
             });
 
         sheet.child(footer).when(is_live, |d| {
@@ -850,54 +879,27 @@ impl Kit {
         })
     }
 
-    fn physical_card_grid(
+    fn physical_monitor_list(
         &self,
         monitors: &[&TopoMonitor],
         topology: &Topology,
         unified_k: f32,
-        two_cols: bool,
-        card_w: f32,
+        columns: TopologyColumns,
         is_live: bool,
     ) -> Div {
-        let art_w = (if two_cols {
-            card_w * 0.16
-        } else {
-            card_w * 0.34
-        })
-        .clamp(88.0, 144.0);
-        let mut grid = col().w_full().gap(ui(10.));
-        if two_cols {
-            for chunk in monitors.chunks(2) {
-                let mut line = row().w_full().items_stretch().gap(ui(10.));
-                for mon in chunk {
-                    line = line.child(
-                        self.physical_monitor_card(mon, topology, unified_k, art_w, is_live)
-                            .flex_1()
-                            .min_w_0(),
-                    );
-                }
-                if chunk.len() == 1 {
-                    line = line.child(div().flex_1().min_w_0());
-                }
-                grid = grid.child(line);
-            }
-        } else {
-            for mon in monitors {
-                grid = grid.child(
-                    self.physical_monitor_card(mon, topology, unified_k, art_w, is_live)
-                        .w_full(),
-                );
-            }
-        }
-        grid
+        col().w_full().flex_none().children(
+            monitors
+                .iter()
+                .map(|mon| self.physical_monitor_row(mon, topology, unified_k, columns, is_live)),
+        )
     }
 
-    fn physical_monitor_card(
+    fn physical_monitor_row(
         &self,
         mon: &TopoMonitor,
         topology: &Topology,
         unified_k: f32,
-        art_w: f32,
+        columns: TopologyColumns,
         is_live: bool,
     ) -> Div {
         let mon_id = mon.id;
@@ -906,6 +908,12 @@ impl Kit {
         let art = panel_art_layout(mon, unified_k);
         let ports = detected_ports(mon);
 
+        let name = bold(display_name, 15.)
+            .text_color(self.ink)
+            .min_w_0()
+            .whitespace_normal()
+            .line_clamp(2)
+            .text_ellipsis();
         let title_left: AnyElement = if !mon.builtin && !mon.merged {
             row()
                 .id(("topo-mon", mon_id as usize))
@@ -926,12 +934,9 @@ impl Kit {
                     |b| b.active(|s| s.bg(self.pad).shadow(self.shadow(true))),
                     |b| b.active(|s| s.opacity(0.68)),
                 )
-                .child(
-                    bold(display_name, 14.)
-                        .text_color(self.ink)
-                        .min_w_0()
-                        .truncate(),
-                )
+                .gap(ui(4.))
+                .child(name)
+                .child(icon("chevron-down", 12.).text_color(self.sub))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |e, window, cx| {
                     cx.stop_propagation();
@@ -945,130 +950,130 @@ impl Kit {
                 })
                 .into_any_element()
         } else {
-            bold(display_name, 14.)
-                .text_color(self.ink)
-                .min_w_0()
-                .truncate()
-                .into_any_element()
+            name.into_any_element()
+        };
+        let split = || {
+            row()
+                .w(ui(TopologyColumns::SPLIT))
+                .flex_none()
+                .when(mon.merged, |r| {
+                    let id = format!("topo-split-{mon_id}");
+                    r.child(
+                        act_plain(&id, topo_action(is_live, mon_id, "layout.topo.split", 0))
+                            .flex_none()
+                            .rounded(ui(16.))
+                            .when(!self.liquid(), |b| b.bg(self.pad))
+                            .text_color(self.ink)
+                            .px(ui(10.))
+                            .py(ui(5.))
+                            .border_1()
+                            .border_color(rgba(0))
+                            .when_else(
+                                self.m.soft,
+                                |b| self.pressable(b.bg(self.surface(Finish::Control)), false),
+                                |b| {
+                                    if self.liquid() {
+                                        self.quiet_plate(&id, b, 16.)
+                                    } else {
+                                        b.hover(|s| s.border_color(self.sub))
+                                    }
+                                },
+                            )
+                            .child(txt("已合并 · 拆分", 12.).font_weight(FontWeight::MEDIUM)),
+                    )
+                })
         };
 
-        let title_bar = row()
-            .min_h(ui(25.))
-            .mb(ui(2.))
-            .justify_between()
-            .gap(ui(8.))
-            .child(title_left)
-            .when(mon.merged, |r| {
-                let id = format!("topo-split-{mon_id}");
-                r.child(
-                    act_plain(&id, topo_action(is_live, mon_id, "layout.topo.split", 0))
-                        .flex_none()
-                        .rounded(ui(16.))
-                        .when(!self.liquid(), |b| b.bg(self.pad))
-                        .text_color(self.ink)
-                        .px(ui(10.))
-                        .py(ui(5.))
-                        .border_1()
-                        .border_color(rgba(0))
-                        .when_else(
-                            self.m.soft,
-                            |b| self.pressable(b.bg(self.surface(Finish::Control)), false),
-                            |b| {
-                                if self.liquid() {
-                                    self.quiet_plate(&id, b, 16.)
-                                } else {
-                                    b.hover(|s| s.border_color(self.sub))
-                                }
-                            },
-                        )
-                        .child(txt("已合并 · 拆分", 11.).font_weight(FontWeight::MEDIUM)),
-                )
-            });
-
-        let specs = row()
-            .gap(ui(8.))
+        let mut info = col()
+            .min_w_0()
+            .when_else(
+                columns.stack_ports,
+                |c| c.flex_1(),
+                |c| c.w(ui(columns.info)).flex_none(),
+            )
+            .gap(ui(2.))
             .text_color(self.sub)
-            .child(txt(res, 12.))
-            .child(txt("·", 12.))
-            .child(txt(diag, 12.));
-
-        let art_scale = art_w / 144.0;
-        let art_h = 98.0 * art_scale;
-        let art_col = match art {
-            Some(layout) => col()
-                .w(ui(art_w))
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .gap(ui(6.))
-                .child(
-                    div()
-                        .w(ui(art_w))
-                        .h(ui(art_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(ui((layout.width * art_scale).max(6.0)))
-                                .h(ui((layout.height * art_scale).max(6.0)))
-                                .rounded(ui(layout.radius * art_scale))
-                                .border(ui(1.5))
-                                .border_color(rgb(0x19191b))
-                                .overflow_hidden()
-                                .child(
-                                    crate::kit::art(11)
-                                        .object_fit(ObjectFit::Cover)
-                                        .size_full()
-                                        .rounded(ui(layout.radius * art_scale)),
-                                ),
-                        ),
-                )
-                .child(txt(layout.caption, 11.).text_color(self.sub)),
-            None => col()
-                .w(ui(art_w))
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(ui(art_w))
-                        .h(ui(art_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(txt("未上报尺寸", 11.).text_color(self.sub)),
-                ),
-        };
-
-        let mut ports_col = col().flex_1().min_w_0().gap(ui(4.));
-        if ports.is_empty() {
-            ports_col = ports_col.child(txt("未读取到接口", 12.).text_color(self.sub));
+            .child(row().min_h(ui(26.)).child(title_left))
+            .child(txt(format!("{res} · {diag}"), 12.).whitespace_normal());
+        let scale = columns.art / 144.;
+        let art_box = row()
+            .w(ui(columns.art))
+            .h(ui(98. * scale))
+            .flex_none()
+            .justify_center();
+        let art_box = if let Some(panel) = art {
+            info = info.child(txt(panel.caption, 12.).whitespace_normal());
+            let radius = ui(panel.radius * scale);
+            art_box.child(
+                div()
+                    .w(ui(panel.width * scale))
+                    .h(ui(panel.height * scale))
+                    .rounded(radius)
+                    .border(ui(2.0_f32.min(panel.radius * scale)))
+                    .border_color(rgb(0x19191b))
+                    .overflow_hidden()
+                    .when(!self.resizing, |d| {
+                        d.shadow(vec![shade(2., 3., 0x00150f22)])
+                    })
+                    .child(
+                        crate::kit::art(11)
+                            .object_fit(ObjectFit::Cover)
+                            .size_full()
+                            .rounded(radius),
+                    ),
+            )
         } else {
-            for p in ports {
-                ports_col =
-                    ports_col.child(self.physical_port_row(mon, p, &topology.hosts, is_live));
+            art_box.child(txt("未上报尺寸", 12.).text_color(self.sub))
+        };
+        if mon.merged && !columns.trailing_split {
+            info = info.child(split());
+        }
+        let mut routes = col()
+            .when_else(
+                columns.stack_ports,
+                |c| c.w_full().flex_none(),
+                |c| c.flex_1(),
+            )
+            .min_w_0()
+            .gap(ui(if self.m.soft { 10. } else { 7. }));
+        if ports.is_empty() {
+            routes = routes.child(txt("未读取到接口", 12.).text_color(self.sub));
+        } else {
+            for port in ports {
+                routes = routes.child(self.physical_port_row(
+                    mon,
+                    port,
+                    &topology.hosts,
+                    columns,
+                    is_live,
+                ));
             }
         }
 
-        let meta = row()
-            .mt(ui(4.))
-            .min_h(ui(98.))
-            .items_center()
-            .gap(ui(12.))
-            .child(art_col)
-            .child(ports_col);
-
-        col()
-            .bg(self.face)
-            .rounded(ui(15.))
-            .p(ui(12.))
-            .border_1()
+        let line = row()
+            .w_full()
+            .gap(ui(columns.gap))
+            .child(art_box)
+            .child(info);
+        let mut item = col()
+            .w_full()
+            .flex_none()
+            .border_t_1()
             .border_color(self.line)
-            .min_w_0()
-            .child(title_bar)
-            .child(specs)
-            .child(meta)
+            .px(ui(8.))
+            .py(ui(if columns.stack_ports { 14. } else { 16. }));
+        if columns.stack_ports {
+            item = item
+                .gap(ui(10.))
+                .child(line.when(mon.merged && columns.trailing_split, |r| r.child(split())))
+                .child(routes);
+        } else {
+            item = item.child(
+                line.child(routes)
+                    .when(columns.trailing_split, |r| r.child(split())),
+            );
+        }
+        item
     }
 
     pub(super) fn connection_wire(&self, active: bool) -> Div {
@@ -1083,34 +1088,41 @@ impl Kit {
             .child(end())
     }
 
-    // Keep the whole row clickable. The short link points only to a host
-    // actually present in the snapshot, never to an inferred input.
-    fn glass_port_row(&self, port: &TopoPort, host: Option<&str>) -> Div {
-        let ink = if port.active { self.accent } else { self.ink };
+    // The host and wire only appear for a host actually present in the snapshot.
+    fn physical_port_row(
+        &self,
+        mon: &TopoMonitor,
+        port: &TopoPort,
+        hosts: &[TopoHost],
+        columns: TopologyColumns,
+        is_live: bool,
+    ) -> AnyElement {
+        let host = host_name_for(hosts, port.host);
+        let active = current_input(mon, port);
+        let ink = if active { self.accent } else { self.ink };
         let label = host.unwrap_or(if port.active {
             "已连接"
         } else {
             "未连接"
         });
+        let finish = if active {
+            Finish::Highlight
+        } else {
+            Finish::Control
+        };
         let socket = row()
-            .w(relative(0.32))
-            .max_w(ui(92.))
-            .min_w(ui(48.))
+            .w(ui(columns.socket))
             .flex_none()
             .justify_center()
             .h(ui(30.))
             .px(ui(4.))
             .rounded(ui(10.))
-            .bg(self.surface(if port.active {
-                Finish::Highlight
-            } else {
-                Finish::Control
-            }))
-            // The host and wire retain jade. The port name sits on a
-            // second layer of tint and needs the higher-contrast ink.
-            .text_color(self.ink)
+            .when(!self.m.soft, |d| d.bg(self.surface(finish)))
+            .when(self.comfort.contrast, |d| {
+                d.border_1().border_color(self.line)
+            })
             .child(
-                bold(port.label.clone(), 11.5)
+                bold(port.label.clone(), 12.)
                     .max_w_full()
                     .text_center()
                     .whitespace_normal()
@@ -1118,78 +1130,37 @@ impl Kit {
                     .line_clamp(2)
                     .text_ellipsis(),
             );
-        row()
+        let base = row()
             .w_full()
-            .h(ui(36.))
-            .px(ui(2.))
+            .h(ui(38.))
+            .flex_none()
+            .px(ui(8.))
             .rounded(ui(11.))
-            .gap(ui(5.))
+            .gap(ui(8.))
             .text_color(ink)
+            .when(self.m.soft, |r| r.bg(self.surface(finish)))
             .child(socket)
             .when(host.is_some(), |r| {
-                r.child(self.connection_wire(port.active))
+                r.child(self.connection_wire(active).w(ui(columns.wire)))
                     .child(self.logo(port.host as usize, 15.).text_color(ink))
             })
             .child(
-                txt(label.to_owned(), 11.5)
+                txt(label.to_owned(), 13.)
                     .font_weight(FontWeight::MEDIUM)
                     .min_w_0()
                     .flex_1()
                     .whitespace_normal()
-                    .line_height(ui(14.))
+                    .line_height(ui(16.))
                     .line_clamp(2)
                     .text_ellipsis()
-                    .when(host.is_none() && !port.active, |d| d.text_color(self.sub)),
+                    .when(host.is_none() && !active, |d| d.text_color(self.sub)),
             )
-            .when(port.active, |r| {
+            .when(active, |r| {
                 r.child(icon("check", 14.).text_color(self.accent))
-            })
-    }
-
-    fn physical_port_row(
-        &self,
-        mon: &TopoMonitor,
-        port: &TopoPort,
-        hosts: &[TopoHost],
-        is_live: bool,
-    ) -> AnyElement {
-        let host_name = host_name_for(hosts, port.host);
-        let base = if self.liquid() {
-            self.glass_port_row(port, host_name)
-        } else {
-            let right_text = if port.active {
-                format!("✓ {}", host_name.unwrap_or("已连接"))
-            } else {
-                host_name.unwrap_or("未连接").to_owned()
-            };
-
-            let left_label = txt(port.label.clone(), 12.)
-                .font_weight(FontWeight::MEDIUM)
-                .min_w_0()
-                .truncate();
-            let right_label = txt(right_text, 11.)
-                .font_weight(FontWeight::MEDIUM)
-                .flex_none()
-                .when(!port.active && port.host < 0, |d| d.text_color(self.sub));
-
-            row()
-                .w_full()
-                .h(ui(31.))
-                .px(ui(9.))
-                .rounded(ui(9.))
-                .justify_between()
-                .gap(ui(4.))
-                .when_else(
-                    port.active,
-                    |r| {
-                        r.bg(self.surface(Finish::Highlight))
-                            .text_color(self.accent)
-                    },
-                    |r| r.bg(self.surface(Finish::Control)).text_color(self.ink),
-                )
-                .child(left_label)
-                .child(right_label)
-        };
+                    .when(columns.show_current, |r| {
+                        r.child(txt("当前显示", 12.).flex_none())
+                    })
+            });
 
         if mon.builtin {
             return base.into_any_element();
@@ -1210,7 +1181,7 @@ impl Kit {
             .focus_visible(|s| s.border_color(self.sub))
             .when_else(
                 self.m.soft,
-                |b| self.pressable(b, port.active),
+                |b| self.pressable(b, active),
                 |b| {
                     if self.liquid() {
                         b.hover(|s| s.bg(self.surface(Finish::Highlight).opacity(0.48)))
@@ -1253,6 +1224,7 @@ fn menu_row(k: &Kit, id: &str, label: impl Into<SharedString>, action: Action) -
         .cursor_pointer()
         .w_full()
         .h(ui(32.))
+        .flex_none()
         .px(ui(10.))
         .rounded(ui(9.))
         .justify_start()
@@ -1396,7 +1368,7 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
     }
 
     let menu_w = 212.0;
-    let est_h = (items.len() as f32) * 32.0 + 18.0;
+    let est_h = (items.len() as f32) * 34.0 + 14.0;
     let scale = crate::layout::scale(window).max(0.01);
     let vp_w = f32::from(window.viewport_size().width) / scale;
     let vp_h = f32::from(window.viewport_size().height) / scale;
@@ -1409,6 +1381,8 @@ pub(crate) fn menu_overlay(k: &Kit, window: &Window) -> Option<Stateful<Div>> {
         .left(ui(left))
         .top(ui(top))
         .w(ui(menu_w))
+        .max_h(ui((vp_h - 24.).max(46.)))
+        .overflow_y_scroll()
         .rounded(ui(14.))
         .bg(k.surface(Finish::Popover))
         .border_1()
@@ -1629,6 +1603,76 @@ mod tests {
         assert!((k_uw - (138.0 / 1192.0)).abs() < 1e-5, "got {k_uw}");
         let uw_art = panel_art_layout(&ultrawide, k_uw).unwrap();
         assert!((uw_art.width - 138.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn topology_columns_leave_room_for_the_host_at_every_width() {
+        use super::TopologyColumns;
+        let narrow = TopologyColumns::new(320.);
+        assert!(narrow.stack_ports && !narrow.trailing_split);
+        let medium = TopologyColumns::new(680.);
+        assert!(!medium.stack_ports && !medium.trailing_split);
+        let wide = TopologyColumns::new(1060.);
+        assert!(!wide.stack_ports && wide.trailing_split && wide.show_current);
+
+        for width in 272..=2400 {
+            let c = TopologyColumns::new(width as f32);
+            let available = width as f32 - 20.;
+            let split = if c.trailing_split {
+                TopologyColumns::SPLIT + c.gap
+            } else {
+                0.
+            };
+            let ports = if c.stack_ports {
+                assert!(available - c.art - c.gap - split >= 145.);
+                available
+            } else {
+                available - c.art - c.info - 2. * c.gap - split
+            };
+            // The widest route includes horizontal padding and borders,
+            // four gaps, a host icon, a checkmark and optional status.
+            let host = ports
+                - c.socket
+                - c.wire
+                - 18.
+                - 32.
+                - 15.
+                - 14.
+                - if c.show_current { 56. } else { 0. };
+            assert!(host >= 88., "at {width} only {host} left for host name");
+        }
+    }
+
+    #[test]
+    fn thumbnail_scale_is_shared_even_for_small_and_square_panels() {
+        let mut strip = sample_monitor(1, vec![]);
+        strip.mm_w = 72;
+        strip.mm_h = 420;
+        let mut square = sample_monitor(2, vec![]);
+        square.mm_w = 1200;
+        square.mm_h = 1200;
+        let screens = [strip, square];
+        let k = ph_scale(&screens);
+        let strip = panel_art_layout(&screens[0], k).unwrap();
+        let square = panel_art_layout(&screens[1], k).unwrap();
+        assert!((square.width - square.height).abs() < 0.001);
+        assert!((strip.width / square.width - 72. / 1200.).abs() < 0.001);
+        assert!((strip.height / strip.width - 420. / 72.).abs() < 0.001);
+    }
+
+    #[test]
+    fn topology_never_marks_an_unresolved_or_disconnected_input_current() {
+        let port = sample_port(1, 0);
+        let mut mon = sample_monitor(1, vec![port.clone()]);
+        assert!(super::current_input(&mon, &port));
+        mon.needs_active_choice = true;
+        assert!(!super::current_input(&mon, &port));
+        mon.needs_active_choice = false;
+        mon.off = true;
+        assert!(!super::current_input(&mon, &port));
+        mon.off = false;
+        mon.offline = true;
+        assert!(!super::current_input(&mon, &port));
     }
 
     #[test]

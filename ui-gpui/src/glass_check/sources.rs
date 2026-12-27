@@ -50,7 +50,7 @@ fn activate(port: u32) -> Message {
     )))
 }
 
-fn key(w: &mut Window, cx: &mut App, name: &'static str) {
+pub(super) fn key(w: &mut Window, cx: &mut App, name: &'static str) {
     let keystroke = Keystroke::parse(name).unwrap();
     w.dispatch_event(
         PlatformInput::KeyDown(KeyDownEvent {
@@ -188,4 +188,31 @@ pub(super) fn select_last(
     drag(w, cx, p, p);
     assert_eq!(commands(rx), [activate(port)]);
     assert!(gestures.test_target(id).is_none());
+}
+
+/// The drawer uses the same menu mechanics, but never emits an input switch.
+pub(super) fn verify_inspector(
+    gestures: &gesture::Gestures,
+    w: &mut Window,
+    cx: &mut App,
+    rx: &async_channel::Receiver<Message>,
+) {
+    let trigger = gestures
+        .test_target("inspector-display")
+        .expect("drawer selector")
+        .center();
+    commands(rx);
+    drag(w, cx, trigger, trigger);
+    let row = gestures
+        .test_target("desk-inspect-topo-2")
+        .expect("other screen");
+    assert!(row.size.height > px(0.) && row.right() <= w.viewport_size().width);
+    key(w, cx, "escape");
+    assert!(gestures.test_target("desk-inspect-topo-2").is_none());
+    assert!(commands(rx).is_empty());
+    drag(w, cx, trigger, row.center());
+    assert_eq!(
+        commands(rx),
+        [Message::Ui(Action::Device(live::Op::SelectTopo(2)))]
+    );
 }

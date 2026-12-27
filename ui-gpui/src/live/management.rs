@@ -38,19 +38,18 @@ impl Screen {
 }
 
 impl Kit {
-    fn mapping_section(&self, title: &'static str) -> Div {
+    pub(super) fn inspector_section(&self, title: &'static str) -> Div {
         self.card()
-            .rounded(ui(17.))
-            .px(ui(20.))
-            .py(ui(12.))
-            .flex_1()
+            .rounded(ui(15.))
+            .px(ui(13.))
+            .py(ui(7.))
             .min_w_0()
-            .child(row().h(ui(42.)).child(bold(title, 15.)))
+            .child(row().h(ui(36.)).child(bold(title, 13.5)))
     }
 
     fn port_badge(&self, label: String, active: bool) -> Div {
         row()
-            .gap(ui(8.))
+            .gap(ui(6.))
             .min_w_0()
             .child(
                 bold(label, 12.)
@@ -68,7 +67,7 @@ impl Kit {
                         },
                         |d| d.bg(self.pad),
                     )
-                    .px(ui(10.))
+                    .px(ui(8.))
                     .py(ui(4.)),
             )
             .when(active, |d| {
@@ -79,15 +78,16 @@ impl Kit {
     pub(super) fn mapping(&self, s: &Screen) -> Div {
         let key = s.key;
         if s.builtin {
-            return self.mapping_section("内置屏幕").child(
-                self.item(46., true)
-                    .child(txt("所属设备", 13.).text_color(self.sub))
+            return self.inspector_section("内置屏幕").child(
+                self.item(42., true)
+                    .gap(ui(7.))
+                    .child(txt("所属设备", 12.).flex_none().text_color(self.sub))
                     .child(div().flex_1())
                     .child(self.logo(LOCAL, 20.))
                     .child(model::HOSTS[LOCAL]),
             );
         }
-        let mut map = self.mapping_section("信号源映射");
+        let mut map = self.inspector_section("信号源映射");
         let mut count = 0;
         for p in s.ports.iter().filter(|p| p.host >= 0 || p.code == s.input) {
             count += 1;
@@ -96,7 +96,8 @@ impl Kit {
                 .copied()
                 .unwrap_or("未分配");
             map = map.child(
-                self.item(46., true)
+                self.item(42., true)
+                    .gap(ui(7.))
                     .child(self.port_badge(p.label.clone(), !s.off && p.code == s.input))
                     .child(div().flex_1())
                     .child(
@@ -108,7 +109,7 @@ impl Kit {
                             false,
                         )
                         .h(ui(32.))
-                        .px(ui(10.))
+                        .px(ui(8.))
                         .flex_none()
                         .child(txt(name, 12.))
                         .child(self.icon("swap", 13.)),
@@ -137,7 +138,7 @@ impl Kit {
         topo: &topology::Topology,
         remote_only: bool,
     ) -> Div {
-        let mut card = self.mapping_section(if mon.builtin {
+        let mut card = self.inspector_section(if mon.builtin {
             "内置屏幕"
         } else {
             "信号源映射"
@@ -146,11 +147,12 @@ impl Kit {
             if mon.ports.iter().any(|p| p.host >= 0 && p.detected) || mon.active_on_local {
                 let (id, host) = topo_owner_host(mon, topo);
                 return card.child(
-                    self.item(46., true)
-                        .child(txt("所属设备", 13.).text_color(self.sub))
+                    self.item(42., true)
+                        .gap(ui(7.))
+                        .child(txt("所属设备", 12.).flex_none().text_color(self.sub))
                         .child(div().flex_1())
                         .child(self.logo(id, 18.))
-                        .child(txt(host, 13.).truncate()),
+                        .child(txt(host, 12.).min_w_0().truncate()),
                 );
             }
             return card.child(txt("未读取到所属设备", 12.).text_color(self.sub));
@@ -164,13 +166,22 @@ impl Kit {
                 .unwrap_or("未分配");
             let active = p.active && !mon.off && !mon.offline && !mon.needs_active_choice;
             card = card.child(
-                self.item(46., true)
+                self.item(42., true)
+                    .gap(ui(7.))
                     .justify_between()
-                    .child(self.port_badge(p.label.clone(), active))
+                    .child(
+                        self.port_badge(p.label.clone(), active)
+                            .max_w(relative(0.58)),
+                    )
                     .when(self.liquid() && reported.is_some(), |r| {
                         r.gap(ui(7.)).child(self.connection_wire(active))
                     })
-                    .child(txt(host.to_owned(), 12.5).max_w(relative(0.47)).truncate()),
+                    .child(
+                        txt(host.to_owned(), 12.)
+                            .min_w_0()
+                            .max_w(relative(0.46))
+                            .truncate(),
+                    ),
             );
         }
         let tip = if count == 0 {
@@ -178,9 +189,14 @@ impl Kit {
         } else if remote_only {
             "由对端电脑管理此屏幕。"
         } else {
-            "在「连接拓扑」中管理接口和合并关系。"
+            return card;
         };
-        card.child(txt(tip, 11.5).mt(ui(8.)).text_color(self.sub))
+        card.child(
+            txt(tip, 11.5)
+                .py(ui(6.))
+                .text_color(self.sub)
+                .whitespace_normal(),
+        )
     }
 
     // Hardware presets and custom ports remain configurable here. They are

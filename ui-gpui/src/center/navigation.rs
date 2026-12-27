@@ -1,9 +1,8 @@
 use super::*;
 
 // Keep the stable page numbers used by both native hosts and their shortcuts.
-const GROUPS: [(&str, &str, &[usize]); 6] = [
-    ("grid", "工作台", &[0]),
-    ("monitor", "显示器", &[1, 2]),
+const GROUPS: [(&str, &str, &[usize]); 5] = [
+    ("grid", "工作台", &[0, 1, 2]),
     ("wave", "音频路由", &[7]),
     ("topology", "设备与协同", &[3, 4]),
     ("transfer", "跨设备传输", &[5, 6]),
@@ -15,7 +14,36 @@ fn section(page: usize) -> usize {
 }
 
 const SIDEBAR_WIDTH: f32 = 194.;
-const SETTINGS_SECTION: usize = 5;
+const SETTINGS_SECTION: usize = GROUPS.len() - 1;
+
+#[derive(Clone, Copy)]
+struct Inspector {
+    width: f32,
+    overlay: bool,
+}
+
+impl Inspector {
+    const MARGIN: f32 = 12.;
+    const INSET: f32 = 12.;
+
+    fn fit(content: f32) -> Self {
+        // Leave space for real controls at the existing density. An overlay
+        // does not alter the desk's geometry, scroll origin or hit targets.
+        let overlay = content < 672. + 312. + Self::MARGIN;
+        Self {
+            width: if overlay { 320. } else { 312. },
+            overlay,
+        }
+    }
+
+    fn reserved(self) -> f32 {
+        if self.overlay {
+            0.
+        } else {
+            self.width + Self::MARGIN
+        }
+    }
+}
 
 // Keep the sidebar fixed. Grow the margins into the standard 22pt gutters
 // without moving the content backwards at a breakpoint.
@@ -170,10 +198,9 @@ impl Kit {
             .p(ui(6.))
             .child(self.nav_item(0))
             .child(self.nav_item(1))
-            .child(self.nav_item(2))
             .child(label("跨设备"))
+            .child(self.nav_item(2))
             .child(self.nav_item(3))
-            .child(self.nav_item(4))
             .child(label("电脑"))
             .child(computer(
                 if cfg!(windows) { "Windows" } else { "Mac" },
@@ -237,11 +264,20 @@ impl Kit {
                     .child(self.nav_item(SETTINGS_SECTION)),
             )
     }
-    fn section_tabs(&self) -> Option<Div> {
+    fn section_tabs(&self, inside: f32) -> Option<Div> {
         let group = section(self.m.page);
         let pages = GROUPS[group].2;
-        if group == 1 {
-            return Some(self.layout_tabs());
+        if group == 0 {
+            // Keep a single tab strip outside the page scroll view. Its focus
+            // path survives switching views and the controls never scroll away.
+            if self.m.page <= 1
+                && let Some(header) = live::with(|l| self.desk_header(l, inside))
+            {
+                return Some(header);
+            }
+            return Some(
+                self.layout_tabs(self.m.return_to_inspector && !Inspector::fit(inside).overlay),
+            );
         }
         if pages.len() == 1 {
             return None;
@@ -304,6 +340,9 @@ impl Kit {
         let m = self.m;
         let (pad, inside) = content_width(width, m.sidebar_hidden);
         let height = f32::from(window.viewport_size().height) / layout::scale(window);
+        let inspector = (m.page == 1 && live::enabled()).then(|| Inspector::fit(inside));
+        let inside = inside - inspector.map_or(0., Inspector::reserved);
+        let reveal = self.selection("inspector-reveal", inspector.is_some());
         let button_height = if self.liquid() { 35. } else { 32. };
         let head = row()
             .h(ui(50.))
@@ -331,7 +370,25 @@ impl Kit {
             .child(
                 self.btn("panel", Action::Window(PANEL), "center", "快捷面板", false)
                     .h(ui(button_height)),
-            );
+            )
+            .when(m.page <= 1 && live::enabled(), |d| {
+                let label = if inspector.is_some() {
+                    "收起屏幕详情"
+                } else {
+                    "显示屏幕详情"
+                };
+                d.child(
+                    self.btn("toggle-inspector", ToggleInspector, "inspector", "", false)
+                        .size(ui(button_height))
+                        .p_0()
+                        .when(inspector.is_some(), |button| {
+                            button
+                                .bg(self.surface(Finish::Highlight))
+                                .text_color(self.accent)
+                        })
+                        .tooltip(move |_, cx| cx.new(|_| CaptionHint(label)).into()),
+                )
+            });
         #[cfg(windows)]
         let head = head.child(self.caption_buttons(window.is_maximized()));
         let unavailable = live::with(|s| match m.page {
@@ -351,8 +408,12 @@ impl Kit {
                 .child(self.pill("重新读取", self.refresh_action(), "reset"))
         } else {
             match m.page {
-                0 => self.overview(inside, (height - 72.).max(300.)),
-                1 => self.manage(inside),
+                1 if inspector.is_none() => self.preview_manage(),
+                0 | 1 => self.overview(
+                    inside,
+                    (height - 72.).max(300.),
+                    inspector.is_some_and(|i| i.overlay),
+                ),
                 2 => self.layout(inside, height),
                 3 => self.collaboration(),
                 4 => self.kvm(),
@@ -366,7 +427,7 @@ impl Kit {
         };
         let refresh = self.refresh_action();
         let key = (
-            m.page,
+            if inspector.is_some() { 0 } else { m.page },
             match m.page {
                 2 => m.layout_tab,
                 10 => m.settings_tab,
@@ -385,35 +446,79 @@ impl Kit {
             .child(self.backdrop(false))
             .when(!m.sidebar_hidden, |d| d.child(self.sidebar(SIDEBAR_WIDTH)))
             .child(
-                col()
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
-                    .child(head)
-                    .children(self.section_tabs().map(|t| {
-                        row()
-                            .flex_none()
-                            .px(ui(pad))
-                            .pt(ui(4.))
-                            .pb(ui(12.))
-                            .child(t)
-                    }))
-                    .child(
-                        col()
-                            .id(("page", key.0 * 3 + key.1))
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px(ui(pad))
-                            .pt(ui(4.))
-                            .pb(ui(18.))
-                            .child(body.flex_none()),
-                    ),
+                col().h_full().flex_1().min_w_0().child(head).child(
+                    row()
+                        .relative()
+                        .items_stretch()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .children(self.section_tabs(inside).map(|t| {
+                                    row()
+                                        .flex_none()
+                                        .px(ui(pad))
+                                        .pt(ui(4.))
+                                        .pb(ui(if m.page <= 1 { 8. } else { 12. }))
+                                        .child(t)
+                                }))
+                                .child(
+                                    col()
+                                        .id(("page", key.0 * 3 + key.1))
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .px(ui(pad))
+                                        .pt(ui(4.))
+                                        .pb(ui(18.))
+                                        .child(body.flex_none()),
+                                ),
+                        )
+                        .children(inspector.and_then(|layout| {
+                            live::with(|state| {
+                                let detail = self.live_manage(
+                                    state,
+                                    layout.width - 2. * Inspector::INSET - 2.,
+                                    layout.overlay,
+                                );
+                                let key = state.inspector_key();
+                                col()
+                                    .id(key)
+                                    .flex_none()
+                                    .occlude()
+                                    .w(ui(layout.width))
+                                    .mt(ui(4.))
+                                    .mr(ui(Inspector::MARGIN))
+                                    .mb(ui(Inspector::MARGIN))
+                                    .p(ui(Inspector::INSET))
+                                    .rounded(ui(19.))
+                                    .bg(self.surface(Finish::Popover))
+                                    .border_1()
+                                    .border_color(self.popup_edge())
+                                    .when_else(
+                                        layout.overlay,
+                                        |d| {
+                                            d.absolute()
+                                                .right(ui(-12. * (1. - reveal)))
+                                                .top_0()
+                                                .bottom_0()
+                                                .shadow(self.floating())
+                                        },
+                                        |d| d.shadow(self.shadow(false)),
+                                    )
+                                    .overflow_y_scroll()
+                                    .child(detail.flex_none())
+                            })
+                        })),
+                ),
             )
             .on_key_down(move |event, _, cx| {
                 let mods = event.keystroke.modifiers;
                 if m.modal != 0
                     || m.topo_menu.is_some()
+                    || live::has_overlay()
                     || mods.alt
                     || mods.shift
                     || !(if cfg!(windows) {
@@ -442,7 +547,10 @@ impl Kit {
 
 #[cfg(test)]
 mod tests {
-    use super::{GROUPS, LayoutTab, Model, NAV, Page, Sidebar, content_width, section};
+    use super::{
+        GROUPS, Inspector, LayoutTab, Model, NAV, Page, Sidebar, ToggleInspector, content_width,
+        section,
+    };
 
     #[test]
     fn wider_windows_never_squeeze_the_content() {
@@ -457,6 +565,47 @@ mod tests {
                 last = next;
             }
         }
+    }
+
+    #[test]
+    fn inspector_only_reserves_space_after_the_controls_fit() {
+        for width in 962..=1920 {
+            let inside = content_width(width as f32, false).1;
+            let inspector = Inspector::fit(inside);
+            assert_eq!(inspector.overlay, width < 1240);
+            assert!(inside - inspector.reserved() >= 672.);
+            if inspector.overlay {
+                assert_eq!(inspector.reserved(), 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn native_manage_link_and_layout_tabs_share_one_sidebar_target() {
+        let mut m = Model::default();
+        for action in [
+            Page(1),
+            ToggleInspector,
+            ToggleInspector,
+            LayoutTab(1),
+            Page(2),
+            Page(0),
+        ] {
+            m.apply(action);
+            assert_eq!(section(m.page), 0);
+            if action == Page(2) {
+                assert_eq!(m.layout_tab, 0);
+            }
+        }
+        m.apply(Page(1));
+        m.apply(LayoutTab(1));
+        m.apply(LayoutTab(0));
+        assert!(m.return_to_inspector);
+        m.apply(Page(0));
+        assert!(!m.return_to_inspector);
+        m.apply(Page(7));
+        m.apply(ToggleInspector);
+        assert_eq!(m.page, 7);
     }
 
     #[test]

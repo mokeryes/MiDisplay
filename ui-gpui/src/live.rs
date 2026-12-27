@@ -165,6 +165,10 @@ pub(crate) fn sync_preferences(m: &mut model::Model) {
 pub fn has_layout() -> bool {
     with(|s| s.snapshot.layout.is_some()).unwrap_or(false)
 }
+pub(crate) fn has_overlay() -> bool {
+    with(|s| s.options.is_some() || s.tools.is_some() || s.confirm.is_some() || s.desk_outputs)
+        .unwrap_or(false)
+}
 pub fn can_calibrate() -> bool {
     with(|s| {
         s.snapshot
@@ -271,6 +275,17 @@ impl State {
             .and_then(|t| t.monitors.iter().find(|m| m.display_key == key))
             .map_or(0, |m| m.id)
     }
+    fn selected_in_extras(&self) -> bool {
+        if let Some(topo) = self.topo() {
+            (self.selected != 0 || self.selected_topo != 0)
+                && !overview_local_monitors(topo)
+                    .iter()
+                    .any(|m| m.id == self.selected_topo)
+        } else {
+            self.screen(self.selected).is_some_and(|s| !s.physical())
+        }
+    }
+
     fn select_topo_request(&mut self, mon_id: u32) -> Option<Request> {
         let display_key = self.topo_monitor(mon_id)?.display_key;
         self.selected_topo = mon_id;
@@ -396,6 +411,7 @@ impl State {
                         && !m.offline
                         && self.screen(m.display_key).is_some()
                 })
+                .or_else(|| overview_local_monitors(topo).into_iter().next())
                 .or_else(|| topo.monitors.first())
             {
                 return (mon.id, mon.display_key);
@@ -568,14 +584,16 @@ impl State {
                 }
                 return;
             }
-            Op::Select(k) => {
-                if let Some(req) = self.select_screen_request(k) {
-                    self.send(req, callback, cx);
-                }
-                return;
-            }
-            Op::SelectTopo(id) => {
-                if let Some(req) = self.select_topo_request(id) {
+            Op::Select(_) | Op::SelectTopo(_) => {
+                let req = match op {
+                    Op::Select(k) => self.select_screen_request(k),
+                    Op::SelectTopo(id) => self.select_topo_request(id),
+                    _ => unreachable!(),
+                };
+                // Reveal a drawer selection even after docking or closing it.
+                // Do this on explicit selection only, so manual collapse survives refresh.
+                model.desk_extras |= self.selected_in_extras();
+                if let Some(req) = req {
                     self.send(req, callback, cx);
                 }
                 return;
@@ -1311,7 +1329,7 @@ pub fn confirm(k: &Kit) -> Option<Div> {
                                 } else if matches!(s.confirm, Some(Op::Input(..))) {
                                     "切换后，本机画面可能暂时不可见。"
                                 } else {
-                                    "可在屏幕管理中重新唤醒。"
+                                    "可在工作台重新唤醒。"
                                 },
                                 13.,
                             )
@@ -2258,6 +2276,33 @@ mod tests {
         assert_eq!(req.key, 1);
         assert_eq!(state.selected, 1);
         assert_eq!(state.selected_topo, 10);
+    }
+
+    #[test]
+    fn sleeping_local_display_precedes_remote_default_but_extras_remain_selectable() {
+        let mut base = snapshot(2);
+        base.displays[0].off = true;
+        base.displays[1].detail.kind = "virtual".into();
+        let mut remote = v27_topo_monitor(10, "Remote");
+        remote.display_key = 0;
+        remote.ports.clear();
+        let mut local = v27_topo_monitor(20, "Sleeping");
+        local.display_key = 1;
+        local.off = true;
+        let mut s = State::default();
+        s.apply(snapshot_with_topology(
+            base.displays,
+            vec![remote, local],
+            v27_hosts(),
+        ));
+        assert_eq!((s.selected_topo, s.selected), (20, 1));
+        assert!(!s.selected_in_extras());
+        s.select_topo_request(10);
+        assert!(s.selected_in_extras());
+        s.select_screen_request(2);
+        assert!(s.selected_in_extras());
+        s.select_screen_request(1);
+        assert!(!s.selected_in_extras());
     }
 
     #[test]
