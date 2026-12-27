@@ -443,6 +443,13 @@ final class GPUIHost: NSObject {
               return nil
             }
             if e.keyCode == 53 && self.modal == 30 { send(18, 0); return nil }
+            // GPUI owns the workbench's picker, overlays and inspector. Let
+            // it dismiss only the topmost layer, in the same order as Windows.
+            if e.keyCode == 53, let window = e.window, window == self.center,
+              self.activeCenterPage == 1, self.modal == 0, self.panel?.isVisible != true
+            {
+              return e
+            }
             if e.keyCode == 53 {
               send(18, 0)
               self.outside()
