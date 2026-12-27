@@ -870,6 +870,32 @@ func runClipboardAndFileSyncTests() {
         try cfExpectEqual(commitDecoded, commit)
     }
 
+    test("旧拖拽的取消和投放不清理新会话，匹配的终止帧只消费一次") {
+        let current = DragSessionSyncPayload.makeControlAction(dragId: "B", kvmSessionId: 42, action: "enter")
+        var pending: DragSessionSyncPayload? = current
+        func finish(_ id: String, _ sid: UInt32, live: UInt32 = 42, cancel: Bool = false) -> DragSessionSyncPayload? {
+            DragSessionSyncPayload.takeMatchingInbound(
+                &pending, dragId: id, kvmSessionId: sid, currentSessionId: live, allowAnonymousCancel: cancel
+            )
+        }
+        for cancel in [true, false] {
+            try cfExpect(finish("A", 42, cancel: cancel) == nil)
+            try cfExpect(finish("B", 41, cancel: cancel) == nil)
+            try cfExpect(finish("B", 42, live: 43, cancel: cancel) == nil)
+            try cfExpect(finish("B", 0, live: 43, cancel: cancel) == nil)
+            try cfExpect(finish("", 41, cancel: cancel) == nil)
+            try cfExpect(finish("", 0, cancel: cancel) == nil)
+            try cfExpectEqual(pending, current)
+            try cfExpectEqual(finish("B", 42, cancel: cancel), current)
+            try cfExpect(pending == nil && finish("B", 42, cancel: !cancel) == nil)
+            pending = current
+        }
+        try cfExpect(finish("", 42) == nil)
+        try cfExpectEqual(finish("", 42, cancel: true), current)
+        pending = current
+        try cfExpectEqual(finish("B", 0), current)
+    }
+
     // 9. FileStreamEngine Drag Token Slot Isolation (authorize / consume / expire / revoke without polluting clipboard)
     test("FileStreamEngine 拖拽令牌槽与常规剪贴板令牌完全隔离（授权/单次消费/过期/吊销零污染）") {
         let fm = FileManager.default

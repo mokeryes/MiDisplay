@@ -662,6 +662,34 @@ public enum SourceDragEscapeCancelPolicy {
     }
 }
 
+extension DragSessionSyncPayload {
+    /// 先匹配并取走对应的入站拖拽，再清理浮标和继承的左键。旧端的会话号 0 表示未知。
+    static func takeMatchingInbound(
+        _ pending: inout Self?,
+        dragId: String,
+        kvmSessionId: UInt32,
+        currentSessionId: UInt32?,
+        allowAnonymousCancel: Bool = false
+    ) -> Self? {
+        guard let session = pending else { return nil }
+        if dragId.isEmpty {
+            // 兼容省略 dragId 的取消帧，但它至少要能定位到本次穿屏。
+            guard allowAnonymousCancel, kvmSessionId != 0, kvmSessionId == session.kvmSessionId else { return nil }
+        } else if dragId != session.dragId {
+            return nil
+        }
+        guard kvmSessionId == 0 || session.kvmSessionId == 0 || session.kvmSessionId == kvmSessionId else {
+            return nil
+        }
+        let effectiveSessionId = kvmSessionId == 0 ? session.kvmSessionId : kvmSessionId
+        if let currentSessionId, currentSessionId != 0, effectiveSessionId != 0, currentSessionId != effectiveSessionId {
+            return nil
+        }
+        pending = nil
+        return session
+    }
+}
+
 /// 延迟取消（Deferred Source-Drag Cancellation）源端三路闭环纯逻辑状态机。
 struct DeferredSourceDragStateMachine: Equatable, Sendable {
     struct ActiveOutboundDragSession: Equatable, Sendable {

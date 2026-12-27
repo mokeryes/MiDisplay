@@ -736,6 +736,29 @@ namespace
         EXPECT_TRUE(!ClipboardSync::ParseDragDropCommit(R"({"dragId":"","kvmSessionId":42})").has_value());
     }
 
+    void TestInboundDragTermination()
+    {
+        using ClipboardAndFileSync::TakeMatchingInboundDrag;
+        ClipboardSync::DragSessionSyncPayload current{};
+        current.dragId = "B";
+        current.kvmSessionId = 42;
+        current.action = "enter";
+        current.token = "token-B";
+        std::optional<ClipboardSync::DragSessionSyncPayload> pending = current;
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "A", 42));
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "B", 41));
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "", 42));
+        EXPECT_TRUE(pending && *pending == current);
+        auto matched = TakeMatchingInboundDrag(pending, "B", 42);
+        EXPECT_TRUE(matched && *matched == current && !pending);
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "B", 42));
+        pending = current;
+        EXPECT_TRUE(TakeMatchingInboundDrag(pending, "B", 0));
+        pending = current;
+        pending->kvmSessionId = 0;
+        EXPECT_TRUE(TakeMatchingInboundDrag(pending, "B", 42));
+    }
+
     void TestIsolatedDragFileTokenSlotAndZeroClipboardPollution()
     {
         // 1) 常规剪贴板状态机先武装一个 Ctrl+V RemoteFileIndex，同时记录本机复制文件令牌
@@ -2354,6 +2377,7 @@ int main()
     RunTest("End-to-End FS Streaming, Symlink Guard, Rollback, Space Precheck & Name(1)", TestEndToEndFilesystemStreaming);
     RunTest("EWMA Speed/ETA Smoothing & Persistent Transfer Capsule State Machine", TestEwmaAndCapsuleStateMachine);
     RunTest("0x2B/0x2C Cross-Device Drag Payloads & 10-Category DragFileIconKind Coverage", TestDragSessionPayloadsAndIconKinds);
+    RunTest("Stale cancel/drop keeps the current drag intact and matching termination is single-use", TestInboundDragTermination);
     RunTest("Isolated DragFileTokenSlot (30s TTL) & Zero Clipboard Pollution", TestIsolatedDragFileTokenSlotAndZeroClipboardPollution);
     RunTest("Fallback-Default 6.0s Amber Capsule Notice & Path Summary", TestFallbackDefaultCapsuleNoticeAndPathSummary);
     RunTest("0x2A Pause/Resume Codec Round-Trip & TransferPhase::Paused(5) Helpers", TestPauseResumeControlCodecAndPhaseEnum);

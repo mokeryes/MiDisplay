@@ -340,18 +340,19 @@ final class ClipboardSyncController: ObservableObject {
             }
 
         case DragSessionSyncPayload.actionCancel:
-            let matchedInbound = activeInboundDragSession != nil
-                && (payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId)
-            if matchedInbound {
-                activeInboundDragSession = nil
+            if DragSessionSyncPayload.takeMatchingInbound(
+                &activeInboundDragSession,
+                dragId: payload.dragId,
+                kvmSessionId: payload.kvmSessionId,
+                currentSessionId: kvmActiveSessionIdProvider?() ?? kvmState.activeSessionId,
+                allowAnonymousCancel: true
+            ) != nil {
                 onInboundDragOverlayChanged?(.none)
+                onInboundRemoteDragTerminated?("drag_sync_cancel")
                 AppLogger.shared.info(
                     "跨设备文件拖拽已取消: dragId=\(payload.dragId), session=#\(payload.kvmSessionId)",
                     category: .peer
                 )
-            }
-            if matchedInbound || kvmState.isPooledLocalFocus {
-                onInboundRemoteDragTerminated?("drag_sync_cancel")
             }
             onReverseDragSyncReceived?(payload)
 
@@ -365,33 +366,20 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func handleIncomingDragDropCommit(_ payload: DragDropCommitPayload) {
-        onInboundDragOverlayChanged?(.none)
-        onInboundRemoteDragTerminated?("drag_drop_commit")
-        guard let session = activeInboundDragSession, session.dragId == payload.dragId else {
+        guard let session = DragSessionSyncPayload.takeMatchingInbound(
+            &activeInboundDragSession,
+            dragId: payload.dragId,
+            kvmSessionId: payload.kvmSessionId,
+            currentSessionId: kvmActiveSessionIdProvider?() ?? kvmStateProvider?().activeSessionId
+        ) else {
+            AppLogger.shared.warning(
+                "忽略无匹配入站会话的投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId)",
+                category: .peer
+            )
             return
         }
-        // B5：校验 kvmSessionId（非 0 时须与当前入站会话及受控态一致）
-        if payload.kvmSessionId != 0 {
-            if session.kvmSessionId != 0 && session.kvmSessionId != payload.kvmSessionId {
-                AppLogger.shared.warning(
-                    "忽略会话不匹配的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), expected=#\(session.kvmSessionId)",
-                    category: .peer
-                )
-                return
-            }
-            if let kvmState = kvmStateProvider?(),
-               kvmState.isPooledLocalFocus,
-               let currentSessionId = kvmActiveSessionIdProvider?() ?? kvmState.activeSessionId,
-               currentSessionId != 0,
-               currentSessionId != payload.kvmSessionId {
-                AppLogger.shared.warning(
-                    "忽略过期活跃会话的跨设备拖拽投放提交: dragId=\(payload.dragId), payloadSession=#\(payload.kvmSessionId), activeSession=#\(currentSessionId)",
-                    category: .peer
-                )
-                return
-            }
-        }
-        activeInboundDragSession = nil
+        onInboundDragOverlayChanged?(.none)
+        onInboundRemoteDragTerminated?("drag_drop_commit")
 
         let dropPoint = currentDropCursorProvider?() ?? CGEvent(source: nil)?.location ?? .zero
         executeDragDropPull(session: session, dropPoint: dropPoint)

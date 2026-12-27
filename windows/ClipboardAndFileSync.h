@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -60,6 +61,20 @@ namespace ClipboardAndFileSync
         Explorer = 1,
         FallbackDefault = 2,
     };
+
+    // Only consume the drag that owns this cancel/drop. Older peers can omit the session ID.
+    inline std::optional<ClipboardSync::DragSessionSyncPayload> TakeMatchingInboundDrag(
+        std::optional<ClipboardSync::DragSessionSyncPayload>& pending,
+        std::string_view dragId,
+        uint32_t kvmSessionId)
+    {
+        if (!pending || dragId.empty() || pending->dragId != dragId
+            || (kvmSessionId != 0 && pending->kvmSessionId != 0 && pending->kvmSessionId != kvmSessionId))
+        {
+            return std::nullopt;
+        }
+        return std::exchange(pending, std::nullopt);
+    }
 
     // 独立于常规剪贴板状态机的跨设备拖拽文件令牌槽（30s 过期，零剪贴板污染）
     struct DragFileTokenEntry

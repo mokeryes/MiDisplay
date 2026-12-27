@@ -3388,11 +3388,8 @@ namespace ClipboardAndFileSync
             }
             else if (pkt.action == "cancel")
             {
-                if (!m_impl->activeRemoteDrag.has_value()
-                    || m_impl->activeRemoteDrag->dragId == pkt.dragId
-                    || pkt.dragId.empty())
+                if (TakeMatchingInboundDrag(m_impl->activeRemoteDrag, pkt.dragId, pkt.kvmSessionId))
                 {
-                    m_impl->activeRemoteDrag.reset();
                     m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
                 }
             }
@@ -3407,17 +3404,15 @@ namespace ClipboardAndFileSync
                 "[DRAG-SYNC] clip_recv_0x2C dragId=" + commit.dragId
                 + " sid=#" + std::to_string(commit.kvmSessionId),
                 MiDisplay::LogCategory::App);
-            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
-            if (!m_impl->activeRemoteDrag.has_value()
-                || m_impl->activeRemoteDrag->dragId != commit.dragId)
+            auto drag = TakeMatchingInboundDrag(m_impl->activeRemoteDrag, commit.dragId, commit.kvmSessionId);
+            if (!drag)
             {
                 MiDisplay::AppLogger::Shared().Warn(
                     "[DRAG-SYNC] clip_recv_0x2C_ignored no_matching_active_drag dragId=" + commit.dragId,
                     MiDisplay::LogCategory::App);
                 return;
             }
-            auto drag = std::move(*m_impl->activeRemoteDrag);
-            m_impl->activeRemoteDrag.reset();
+            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
 
             POINT curPt{};
             if (GetCursorPos(&curPt) == FALSE)
@@ -3425,11 +3420,11 @@ namespace ClipboardAndFileSync
                 std::wstring fallback = m_impl->defaultPasteDir.empty()
                     ? DefaultPasteDirectoryPath()
                     : m_impl->defaultPasteDir;
-                m_impl->TriggerDragDropReceive(drag, Impl::DetectedDropTarget{ DropTargetKind::FallbackDefault, fallback });
+                m_impl->TriggerDragDropReceive(*drag, Impl::DetectedDropTarget{ DropTargetKind::FallbackDefault, fallback });
                 break;
             }
             auto dropTarget = m_impl->DetectDropTargetAtPoint(curPt);
-            m_impl->TriggerDragDropReceive(drag, dropTarget);
+            m_impl->TriggerDragDropReceive(*drag, dropTarget);
             break;
         }
         default:
