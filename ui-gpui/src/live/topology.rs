@@ -80,6 +80,14 @@ pub(crate) struct TopoMonitor {
 }
 
 impl TopoMonitor {
+    pub(super) fn shared_rename_handle(&self) -> Option<u32> {
+        (self.connected_locally
+            && !self.builtin
+            && self.display_key == 0
+            && (1..super::TOPOLOGY_HANDLE_FLAG).contains(&self.id))
+        .then_some(self.id | super::TOPOLOGY_HANDLE_FLAG)
+    }
+
     pub(crate) fn has_hardware_switch(&self) -> bool {
         !self.hardware_switch_kind.is_empty() && self.hardware_switch_kind != "none"
     }

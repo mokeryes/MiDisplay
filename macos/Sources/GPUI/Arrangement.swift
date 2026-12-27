@@ -80,6 +80,12 @@ extension DisplaySession {
     return allocated
   }
 
+  func localEndpointKey(_ monitor: ResolvedPhysicalMonitor) -> String? {
+    let keys = monitor.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+      .filter { $0.hostId == state.peerLink.localHostId }
+    return keys.count == 1 ? keys.first?.displayKey : nil
+  }
+
   private func buildTopologySnapshot(
     localDisplayKeys: [String: UInt32],
     localDisplayNames: [UInt32: String],
@@ -110,14 +116,12 @@ extension DisplaySession {
     }
     // Switching inputs can remove the sender's OS display. Only use a saved
     // name for an exact, unambiguous local endpoint of the merged panel.
-    let localHost = state.peerLink.localHostId
     var savedNames: [String: String]?
     func savedName(_ mon: ResolvedPhysicalMonitor) -> String? {
-      let keys = mon.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
-        .filter { $0.hostId == localHost }
-      guard keys.count == 1, let key = keys.first?.displayKey else { return nil }
+      guard let key = localEndpointKey(mon) else { return nil }
+      if let name = aliases[key] { return name }
       if savedNames == nil {
-        var names = aliases
+        var names = [String: String]()
         for settings in DdcSettingsStore.shared.allSettings() where !settings.customName.isEmpty {
           names[settings.displayKey] = settings.customName
         }
@@ -168,7 +172,8 @@ extension DisplaySession {
           canActivate: port.canActivate
         )
       }
-      let overrideName = displayKey == 0 ? savedName(mon) : localDisplayNames[displayKey]
+      let overrideName = aliases["topology:" + mon.stableKey]
+        ?? (displayKey == 0 ? savedName(mon) : localDisplayNames[displayKey])
       let resolvedName = overrideName.map { String($0.prefix(64)) } ?? mon.name
       if overrideName != nil {
         for endpoint in mon.endpointKeys { endpointNames[endpoint] = resolvedName }

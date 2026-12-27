@@ -152,6 +152,7 @@ struct ScreenRow {
     key: u32,
     select: Action,
     local: Option<u32>,
+    shared_rename: bool,
     selected: bool,
     pending: bool,
     needs_choice: bool,
@@ -212,6 +213,7 @@ impl ScreenRow {
             key: mon.id,
             select: Device(Op::SelectTopo(mon.id)),
             local: local.map(|s| s.key),
+            shared_rename: mon.shared_rename_handle().is_some(),
             selected: l.selected_topo == mon.id,
             pending,
             needs_choice: mon.needs_active_choice,
@@ -247,6 +249,7 @@ impl ScreenRow {
             key: s.key,
             select: Device(Op::Select(s.key)),
             local: Some(s.key),
+            shared_rename: false,
             selected: l.selected_topo == 0 && l.selected == s.key,
             pending: l.pending_for(s.key, "input").is_some(),
             needs_choice: false,
@@ -989,9 +992,9 @@ impl Kit {
             .flex_none()
             .child(number)
             .child(name)
-            .when_some(r.local, |d, key| {
+            .when(r.local.is_some() || r.shared_rename, |d| {
                 d.child(
-                    self.desk_link(&format!("desk-rename-{key}"), Device(Op::Select(key)))
+                    self.desk_link(&format!("desk-rename-{}", r.card.id), r.select)
                         .on_click(|_, _, _| dispatch(Action::Modal(30)))
                         .size(ui(30.))
                         .flex_none()

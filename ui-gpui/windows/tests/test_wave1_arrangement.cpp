@@ -2137,6 +2137,77 @@ void TestWindowsDisplayNames()
     assert(ctrl.Placements() == base);
 }
 
+void TestDetachedDisplayRename()
+{
+    constexpr uint32_t handle = kTopologyRenameFlag | 37u;
+    std::string full;
+    for (int i = 0; i < 16; ++i) full += "\xf0\xa0\x80\x80";
+    CommandJson cmd{ kProtocolVersion, 2, 1, handle, 0, "profileName", 0, full };
+    auto encoded = BuildCommandJson(cmd);
+    assert(encoded && encoded->size() <= kMaxGpuiCommandJsonBytes);
+    auto parsed = ParseCommandJson(*encoded);
+    assert(parsed && parsed->key == handle && parsed->request == 0 && parsed->text == full);
+    assert(NormalizeDisplayName(parsed->text) == full);
+
+    std::unordered_map<uint32_t, std::string> keys{{37u, "grp:shared"}};
+    std::unordered_map<uint32_t, uint32_t> screens{{37u, 0u}};
+    PhysicalTopology::ResolvedPhysicalTopology topology;
+    auto& m = topology.monitors.emplace_back();
+    m.stableKey = "grp:shared";
+    m.name = "Mi Monitor";
+    m.endpointKeys = {"mac|M"};
+    auto rename = [&] { return DetachedRenameTarget(handle, keys, screens, topology, "win"); };
+    assert(!rename()); // peer only
+    auto& port = m.ports.emplace_back();
+    port.hostId = "win";
+    assert(!rename()); // unconfirmed hint
+    port.confirmed = true;
+    auto fallback = rename();
+    assert(fallback && fallback->localKey.empty() && fallback->topologyKey == "topology:grp:shared");
+    std::unordered_map<std::string, std::string> aliases;
+    fallback->Set(aliases, "Shared");
+    auto snapshot = [&] {
+        DisplayNameOverrides names("win");
+        for (auto const& [key, value] : aliases) names.Add(key, value);
+        names.Bind(m);
+        return names;
+    };
+    auto names = snapshot();
+    assert(names.MonitorName(m.endpointKeys, false, m.name) == "Shared");
+    std::string tile = "Old";
+    names.ApplyToTile("mac|M", tile);
+    assert(tile == "Shared");
+    m.endpointKeys.push_back("win|W");
+    m.localDisplayKey = "W";
+    screens[37] = 16u;
+    assert(!rename()); // a live screen must use its own handle
+    names = snapshot();
+    assert(names.FindLocal("W") && *names.FindLocal("W") == "Shared");
+    DisplayAliasTarget{"topology:grp:shared", "W"}.Set(aliases, "Online");
+    assert(!aliases.contains("topology:grp:shared"));
+    assert(snapshot().MonitorName(m.endpointKeys, false, m.name) == "Online");
+
+    screens[37] = 0u;
+    m.localDisplayKey.clear();
+    auto stored = rename();
+    assert(stored && stored->localKey == "W");
+    stored->Set(aliases, "Detached");
+    assert(aliases.size() == 1 && aliases.at("W") == "Detached");
+    m.endpointKeys = {"mac|M"};
+    port.endpointKey = "win|w";
+    assert(rename()->localKey == "w");
+    assert(snapshot().MonitorName(m.endpointKeys, false, m.name) == "Detached");
+    m.endpointKeys.push_back("win|X");
+    assert(rename()->localKey.empty()); // ambiguous local keys cannot overwrite either display
+    m.builtin = true;
+    assert(!rename());
+    m.builtin = false;
+    m.stableKey = "grp:replacement";
+    assert(!rename());
+    keys.clear();
+    assert(!rename());
+}
+
 } // namespace
 
 int main()
@@ -2154,6 +2225,7 @@ int main()
     TestPhysicalTopologyPanelControlFieldsAllStates();
     TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering();
     TestWindowsDisplayNames();
+    TestDetachedDisplayRename();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }

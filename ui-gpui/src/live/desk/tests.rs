@@ -132,6 +132,22 @@ fn identify_numbers_match_the_initiating_desk_even_when_the_peer_drives_a_panel(
 }
 
 #[test]
+fn rename_shared_panel_targets_only_its_topology_handle_while_the_other_input_is_active() {
+    let mut l = state(json!([
+        {"id":9,"name":"竖屏","connectedLocally":true,"ports":[port(9,"HDMI",0,true)]},
+        {"id":5,"name":"另一台电脑的屏幕","ports":[port(5,"HDMI",0,true)]},
+        {"id":8,"name":"笔记本","connectedLocally":true,"builtin":true}
+    ]));
+    assert!(collect_rows(&l)[0].shared_rename);
+    l.select_topo_request(9);
+    assert_eq!(l.rename_target(), Some(("竖屏".into(), 0x8000_0009)));
+    for id in [5, 8] {
+        l.select_topo_request(id);
+        assert_eq!(l.rename_target(), None);
+    }
+}
+
+#[test]
 fn identify_limits_label_bytes_without_splitting_unicode_or_leaking_controls() {
     let l = state(
         json!([{"id":6,"displayKey":22,"name":format!("\n\u{2028}\u{2029}{}\u{7f}", "竖".repeat(200))}]),

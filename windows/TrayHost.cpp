@@ -1349,6 +1349,8 @@ namespace
             std::string const localHostId = state->LocalPeerHostId();
             DisplayNameOverrides names(localHostId);
             for (auto const& [key, name] : displayAliases) names.Add(key, name);
+            auto const resolved = state->BuildResolvedPhysicalTopology();
+            for (auto const& monitor : resolved.monitors) names.Bind(monitor);
             auto const allMonitorDetails = state->GetAllMonitorDetails();
             bool const canRebuild = state->CanRebuildDisplayTopology();
             bool const canProvision = BleProvisioner::BundledApkPath().has_value()
@@ -1446,9 +1448,9 @@ namespace
                 std::string const aliasKey = dto.builtin
                     ? std::string("builtin")
                     : (!stableKeyUtf8.empty() ? stableKeyUtf8 : dto.stableId);
-                if (auto alIt = displayAliases.find(aliasKey); alIt != displayAliases.end() && !alIt->second.empty())
+                if (auto alias = names.FindLocal(aliasKey))
                 {
-                    dto.name = alIt->second;
+                    dto.name = *alias;
                 }
                 else if (auto profile = profileById.find(dto.monitorId); profile != profileById.end())
                 {
@@ -1799,7 +1801,7 @@ namespace
                     placements.push_back(std::move(p));
                 }
             }
-            auto topologyDto = BuildTopologyDto(*state, snapshot, names);
+            auto topologyDto = BuildTopologyDto(*state, snapshot, resolved, names);
             outArrangement = arrangementCtrl_.SyncFromHost(
                 placements,
                 state->IsLocalSeamWarpEnabled(),
@@ -2220,6 +2222,20 @@ namespace
             (void)prefsCtrl_.BuildState(prefsIn, gpuiBridge_.IdTable());
         }
 
+        bool DisplayNameTaken(uint32_t handle, std::string const& name) const
+        {
+            for (auto const& d : gpuiBridge_.Displays())
+                if (d.key != handle && d.dto.online && d.dto.name == name) return true;
+            for (auto const& [id, label] : topoNameById_)
+            {
+                auto screen = topoScreenByMonitorId_.find(id);
+                auto key = screen != topoScreenByMonitorId_.end() && screen->second
+                    ? screen->second : (kTopologyRenameFlag | id);
+                if (key != handle && label == name) return true;
+            }
+            return false;
+        }
+
         bool HandleGpuiCommand(std::string_view rawJson)
         {
             if (gpuiBridge_.Generation() == 0u)
@@ -2231,14 +2247,27 @@ namespace
                 RefreshAllBridgeModels(snap, a, c, au);
             }
 
-            // Host-synthesized online screen rename (from GPUI event code 109) carries request == 0
+            // Host-synthesized screen rename (from GPUI event code 109) carries request == 0
             // so it never desynchronizes GPUI's monotonic request sequence counter.
             if (auto parsed = ParseCommandJson(rawJson);
                 parsed && parsed->op == "profileName" && parsed->request == 0u)
             {
                 if (parsed->version != kProtocolVersion ||
                     parsed->session != static_cast<uint64_t>(GetCurrentProcessId()) ||
-                    parsed->generation != gpuiBridge_.Generation()) return false;
+                    parsed->generation != gpuiBridge_.Generation() || parsed->value || !parsed->text2.empty()) return false;
+                if (parsed->key & kTopologyRenameFlag)
+                {
+                    if (gpuiBridge_.FindByKey(parsed->key)) return false;
+                    auto const target = DetachedRenameTarget(parsed->key, topoMonitorKeyById_, topoScreenByMonitorId_,
+                        state->BuildResolvedPhysicalTopology(), state->LocalPeerHostId());
+                    auto const name = NormalizeDisplayName(parsed->text);
+                    if (!target || !name || DisplayNameTaken(parsed->key, *name)) return false;
+                    auto aliases = Config::LoadDisplayAliases();
+                    target->Set(aliases, *name);
+                    if (!Config::SaveDisplayAliases(aliases)) return false;
+                    QueuePublish();
+                    return true;
+                }
                 if (const auto* target = gpuiBridge_.FindByKey(parsed->key))
                 {
                     DisplayTargetRef ref{};
@@ -3655,17 +3684,28 @@ namespace
                 auto const normalized = NormalizeDisplayName(cmd.text);
                 if (!normalized) return "denied";
                 auto const& nextName = *normalized;
-                for (auto const& d : gpuiBridge_.Displays())
-                {
-                    if (d.key != target->key && d.dto.online && d.dto.name == nextName)
-                    {
-                        return "denied";
-                    }
-                }
+                if (DisplayNameTaken(target->key, nextName)) return "denied";
                 std::string const stableKeyUtf8 = Util::WideToUtf8(stableKeyW);
                 std::string const aliasKey = target->builtin
                     ? std::string("builtin")
                     : (!stableKeyUtf8.empty() ? stableKeyUtf8 : target->stableId);
+                auto saveAlias = [&](std::string const& key) {
+                    auto aliases = Config::LoadDisplayAliases();
+                    DisplayAliasTarget binding{ {}, key };
+                    // Once the real local handle returns, an online rename
+                    // supersedes any earlier topology-only label for this panel.
+                    for (auto const& [id, screen] : topoScreenByMonitorId_)
+                    {
+                        if (screen != target->key) continue;
+                        if (auto it = topoMonitorKeyById_.find(id); it != topoMonitorKeyById_.end())
+                        {
+                            if (!binding.topologyKey.empty()) return false;
+                            binding.topologyKey = "topology:" + it->second;
+                        }
+                    }
+                    binding.Set(aliases, nextName);
+                    return Config::SaveDisplayAliases(aliases);
+                };
 
                 if (auto* prof = findProfile())
                 {
@@ -3675,24 +3715,16 @@ namespace
                     prof->name = Util::Utf8ToWide(nextName);
                     if (!Config::SaveMonitors(monitors)) return "denied";
                     auto const key = stableKeyUtf8.empty() ? Util::WideToUtf8(prof->linkedDisplayKey) : stableKeyUtf8;
-                    if (!key.empty())
+                    if (!key.empty() && !saveAlias(key))
                     {
-                        auto aliases = Config::LoadDisplayAliases();
-                        aliases[key] = nextName;
-                        if (!Config::SaveDisplayAliases(aliases))
-                        {
-                            prof->name = previous;
-                            if (!Config::SaveMonitors(monitors)) state->DeviceChanged();
-                            return "denied";
-                        }
+                        prof->name = previous;
+                        if (!Config::SaveMonitors(monitors)) state->DeviceChanged();
+                        return "denied";
                     }
                     state->DeviceChanged();
                     return "ok";
                 }
-                if (aliasKey.empty()) return "denied";
-                auto aliases = Config::LoadDisplayAliases();
-                aliases[aliasKey] = nextName;
-                if (!Config::SaveDisplayAliases(aliases)) return "denied";
+                if (aliasKey.empty() || !saveAlias(aliasKey)) return "denied";
                 QueuePublish();
                 return "ok";
             }
@@ -4763,9 +4795,9 @@ namespace
             return allocated;
         }
 
-        TopologyStateDto BuildTopologyDto(AppState& app, TrayProtocol::Snapshot const& snapshot, DisplayNameOverrides& names)
+        TopologyStateDto BuildTopologyDto(AppState& app, TrayProtocol::Snapshot const& snapshot,
+            PhysicalTopology::ResolvedPhysicalTopology const& resolved, DisplayNameOverrides& names)
         {
-            auto const resolved = app.BuildResolvedPhysicalTopology();
             auto const localHostId = app.LocalPeerHostId();
             app.PruneStaleUndoMergeGroupId(resolved);
             auto const lastMergedGroupId = app.LastMergedTopologyGroupId();
@@ -4844,6 +4876,7 @@ namespace
             };
 
             std::unordered_map<uint32_t, std::string> monKeyById;
+            std::unordered_map<uint32_t, std::string> nameById;
             std::unordered_map<uint32_t, uint32_t> screenByMonitorId;
             std::unordered_map<uint32_t, TopoPortRef> portRefById;
             std::unordered_set<std::string> activeMonKeys;
@@ -4866,6 +4899,7 @@ namespace
                 TopoMonitorDto md{};
                 md.id = monId;
                 md.name = names.MonitorName(m.endpointKeys, m.builtin, m.name);
+                nameById[monId] = md.name;
                 md.pnp = m.pnp;
                 md.week = m.week;
                 md.year = m.year;
@@ -4916,6 +4950,7 @@ namespace
             }
 
             topoMonitorKeyById_ = std::move(monKeyById);
+            topoNameById_ = std::move(nameById);
             topoScreenByMonitorId_ = std::move(screenByMonitorId);
             topoPortRefById_ = std::move(portRefById);
             if (topoMonitorHandles_.size() > activeMonKeys.size() + 64u)
@@ -4950,6 +4985,7 @@ namespace
         std::unordered_map<std::string, uint32_t> topoMonitorHandles_;
         std::unordered_map<std::string, uint32_t> topoPortHandles_;
         std::unordered_map<uint32_t, std::string> topoMonitorKeyById_;
+        std::unordered_map<uint32_t, std::string> topoNameById_;
         std::unordered_map<uint32_t, uint32_t> topoScreenByMonitorId_;
         std::unordered_map<uint32_t, TopoPortRef> topoPortRefById_;
         std::vector<SystemDisplay::DisplayInfo> cachedDisplays_;

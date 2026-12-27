@@ -47,8 +47,10 @@ constexpr wchar_t kPrefsRegValue[] = L"GpuiPreferences";
 
 struct PendingRenamePrompt
 {
-    uint32_t screenKey{ 0u };
+    uint32_t screenKey{ 0u }; // Full unsigned handle, including the topology flag.
     std::string currentName;
+    uint64_t session{};
+    uint32_t generation{};
 };
 
 std::deque<std::string> pendingJsonCommands;
@@ -965,21 +967,19 @@ LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             HWND const dialogOwner = (centerWin && IsWindowVisible(centerWin)) ? centerWin : hwnd;
             // The modal loop can receive new snapshots. Bind the rename to
             // the device generation the user actually started editing.
-            auto const session = lastSnapshotSession;
-            auto const generation = lastSnapshotGeneration;
             ModalDialogGuard modalGuard;
             auto res = PromptDisplayName(dialogOwner, reqInfo.currentName);
             if (res.confirmed)
             {
                 bool saved = false;
-                if (session != 0u && generation != 0u)
+                if (reqInfo.session != 0u && reqInfo.generation != 0u)
                 {
                     MiDisplay::GpuiIpc::CommandJson cmd{};
                     cmd.version = MiDisplay::GpuiIpc::kProtocolVersion;
-                    cmd.session = session;
-                    cmd.generation = generation;
+                    cmd.session = reqInfo.session;
+                    cmd.generation = reqInfo.generation;
                     cmd.key = reqInfo.screenKey;
-                    cmd.request = 0u; // Synthetic online rename: does not advance GPUI seq counter
+                    cmd.request = 0u; // Native prompt does not advance the GPUI sequence.
                     cmd.op = "profileName";
                     cmd.value = 0u;
                     cmd.text = res.utf8Value;
@@ -1153,9 +1153,12 @@ void events(uint32_t code, uintptr_t raw, uint32_t value)
         }
         if (code == 109 && raw)
         {
+            if (value == 0u || value == MiDisplay::GpuiIpc::kTopologyRenameFlag) return;
             pendingRenamePrompt = PendingRenamePrompt{
                 value,
-                std::string(reinterpret_cast<const char *>(raw))
+                std::string(reinterpret_cast<const char *>(raw)),
+                lastSnapshotSession,
+                lastSnapshotGeneration
             };
             PostMessageW(endpoint, OpenRenamePrompt, 0, 0);
             return;

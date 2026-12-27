@@ -100,6 +100,7 @@ impl Kit {
         let kind: &str = match local {
             Some(s) => s.kind_label(),
             None if r.card.asleep || r.needs_choice => r.host.as_str(),
+            None if r.shared_rename => "共享显示器",
             None => "对端显示器",
         };
         let badge = row()
@@ -133,15 +134,20 @@ impl Kit {
                     )
                     .child(txt(kind.to_owned(), 11.5).text_color(self.sub)),
             )
-            .when_some(local.and_then(rename_action), |d, action| {
-                d.child(
-                    self.desk_link("inspector-rename", action)
-                        .size(ui(30.))
-                        .rounded_full()
-                        .flex_none()
-                        .child(icon("pencil", 15.).text_color(self.sub)),
-                )
-            })
+            .when_some(
+                local
+                    .and_then(rename_action)
+                    .or_else(|| r.shared_rename.then_some(Action::Modal(30))),
+                |d, action| {
+                    d.child(
+                        self.desk_link("inspector-rename", action)
+                            .size(ui(30.))
+                            .rounded_full()
+                            .flex_none()
+                            .child(icon("pencil", 15.).text_color(self.sub)),
+                    )
+                },
+            )
             .child(self.inspector_close())
     }
 

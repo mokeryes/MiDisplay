@@ -16,7 +16,9 @@ mod tools;
 pub(crate) mod topology;
 pub(crate) use management::options;
 const LOCAL: usize = if cfg!(target_os = "windows") { 0 } else { 1 };
-const REMOTE_LIGHT_FLAG: u32 = 0x8000_0000;
+// On the brightness and rename bridges this distinguishes a physical topology
+// monitor from an OS display. The two native handle tables can overlap.
+const TOPOLOGY_HANDLE_FLAG: u32 = 0x8000_0000;
 const SMART_PAIRING_SWITCH_HINT: &str = "需先配对智能显示器（BLE / 无线 ADB）以启用硬件切源";
 const DDC_DISABLED_SWITCH_HINT: &str = "显示器未开启 DDC/CI，请在显示器 OSD 开启后重试";
 use std::{
@@ -464,8 +466,8 @@ impl State {
     }
     fn translate_op_light(k: u32, v: u32) -> (u32, &'static str, u32) {
         let clamped = v.clamp(1, 100);
-        if (k & REMOTE_LIGHT_FLAG) != 0 {
-            (k & !REMOTE_LIGHT_FLAG, "layout.topo.light", clamped)
+        if (k & TOPOLOGY_HANDLE_FLAG) != 0 {
+            (k & !TOPOLOGY_HANDLE_FLAG, "layout.topo.light", clamped)
         } else {
             (k, "light", clamped)
         }
@@ -749,7 +751,21 @@ pub fn rebuild_target() -> Option<u32> {
     with(State::rebuild_target).flatten()
 }
 pub fn selected_name() -> Option<(String, u32)> {
-    with(|l| l.screen(l.selected).map(|s| (s.name.clone(), s.key))).flatten()
+    with(State::rename_target).flatten()
+}
+impl State {
+    fn rename_target(&self) -> Option<(String, u32)> {
+        if let Some(mon) = self.topo_monitor(self.selected_topo)
+            && mon.display_key == 0
+        {
+            return mon
+                .shared_rename_handle()
+                .map(|key| (mon.name.clone(), key));
+        }
+        self.screen(self.selected)
+            .filter(|s| s.physical())
+            .map(|s| (s.name.clone(), s.key))
+    }
 }
 pub fn hud() -> Option<(String, u32)> {
     with(|l| {
@@ -927,7 +943,7 @@ fn resolve_topo_brightness(
             return panel::V27Brightness::Available {
                 slider_id: format!("lum-{}", mon.id),
                 value: remote.min(100) as u32,
-                target: panel::V27LightTarget::Live(REMOTE_LIGHT_FLAG | mon.id),
+                target: panel::V27LightTarget::Live(TOPOLOGY_HANDLE_FLAG | mon.id),
             };
         }
     }
