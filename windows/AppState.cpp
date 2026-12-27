@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "AppState.h"
+#include "SharedDisplayNames.h"
 #include "RustAudioSyncBridge.h"
 #include "Adb.h"
 #include "AppLogger.h"
@@ -9302,13 +9303,25 @@ void AppState::StartPeerLink()
     {
         m_physicalTopology = PeerProtocol::PhysicalTopologyConfig{};
     }
-    m_lastReconciledTopologyRevision = m_physicalTopology.revision;
     bool needSave = false;
     if (!m_peerConfig.HasLocalIdentity())
     {
         m_peerConfig.localHostId = Config::GenerateId();
         needSave = true;
     }
+    if (m_peerConfig.IsPaired() && !m_physicalTopology.mergedGroups.empty())
+    {
+        if (auto migrated = PhysicalTopology::ImportLegacyDisplayNames(
+                m_physicalTopology, Config::LoadDisplayAliases(), LocalPeerHostId(),
+                m_peerConfig.trustedPeer->peerHostId))
+        {
+            m_physicalTopology = std::move(*migrated);
+            m_peerConfig.physicalTopology = m_physicalTopology;
+            m_peerConfig.unifiedLayout.physicalTopology = m_physicalTopology;
+            needSave = true;
+        }
+    }
+    m_lastReconciledTopologyRevision = m_physicalTopology.revision;
     if (m_peerConfig.unifiedLayout.IsEmpty() && !m_displays.empty())
     {
         auto localTopo = BuildLocalPeerTopology();
@@ -10200,7 +10213,9 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
         SendPeerTopologyIfConnected();
         // 重连前先以当前真实本机拓扑清洗磁盘/内存里的陈旧布局，绝不把已软断开/拔出的幽灵屏推回对端
         SanitizeUnifiedLayoutAgainstLocalTopology();
-        if (!m_peerConfig.unifiedLayout.IsEmpty() && m_peerConfig.unifiedLayout.updatedAtMs > 0)
+        if ((!m_peerConfig.unifiedLayout.IsEmpty() && m_peerConfig.unifiedLayout.updatedAtMs > 0)
+            || std::any_of(m_physicalTopology.mergedGroups.begin(), m_physicalTopology.mergedGroups.end(),
+                           [](auto const& group) { return group.sharedName.has_value(); }))
         {
             SendPeerLayoutIfConnected(false);
         }
@@ -10443,6 +10458,23 @@ void AppState::HandlePeerControlMessage(
     {
         if (auto remote = PeerProtocol::ParseUnifiedWorkspaceLayout(json))
         {
+            // Names have independent clocks per persistent group. Merge even
+            // when a reconnect carries an equal or older wiring revision.
+            bool const acceptWiring = !remote->sharedNamesOnly && remote->physicalTopology
+                && !remote->physicalTopology->IsEmpty()
+                && PhysicalTopology::ShouldAcceptPhysicalTopology(*remote->physicalTopology, m_physicalTopology);
+            bool namesChanged = false;
+            if (remote->physicalTopology && !acceptWiring)
+            {
+                auto next = m_physicalTopology;
+                if (PhysicalTopology::PreserveSharedDisplayNames(*remote->physicalTopology, next))
+                    namesChanged = SaveSharedDisplayNames(next);
+            }
+            if (remote->sharedNamesOnly)
+            {
+                if (namesChanged) Notify();
+                break;
+            }
             // 1. 独立执行 PhysicalTopologyConfig 的 LWW 仲裁（不受 UnifiedWorkspaceLayout.updatedAtMs 胜负影响）
             bool physicalTopologyAccepted = false;
             bool shouldEchoNewerLocalPhysicalTopology = false;
@@ -10450,8 +10482,9 @@ void AppState::HandlePeerControlMessage(
             PeerProtocol::PhysicalTopologyConfig prevPhysicalTopology = m_physicalTopology;
             if (remote->physicalTopology.has_value() && !remote->physicalTopology->IsEmpty())
             {
-                if (PhysicalTopology::ShouldAcceptPhysicalTopology(*remote->physicalTopology, m_physicalTopology))
+                if (acceptWiring)
                 {
+                    PhysicalTopology::PreserveSharedDisplayNames(m_physicalTopology, *remote->physicalTopology);
                     m_physicalTopology = *remote->physicalTopology;
                     m_peerConfig.physicalTopology = m_physicalTopology;
                     if (m_lastMergedTopologyGroupId.has_value())
@@ -10491,7 +10524,7 @@ void AppState::HandlePeerControlMessage(
 
             // 2. 执行 UnifiedWorkspaceLayout 坐标 LWW 仲裁与去重
             bool echoedLayout = false;
-            bool needNotify = physicalTopologyAccepted;
+            bool needNotify = physicalTopologyAccepted || namesChanged;
             std::optional<PeerProtocol::UnifiedWorkspaceLayout> localOpt =
                 m_peerConfig.unifiedLayout.IsEmpty()
                     ? std::nullopt
@@ -14989,6 +15022,45 @@ void AppState::PruneStaleUndoMergeGroupId(PhysicalTopology::ResolvedPhysicalTopo
     {
         m_lastMergedTopologyGroupId.reset();
     }
+}
+
+bool AppState::SaveSharedDisplayNames(PeerProtocol::PhysicalTopologyConfig const& next)
+{
+    auto config = m_peerConfig;
+    config.physicalTopology = next;
+    config.unifiedLayout.physicalTopology = next;
+    if (!Config::SavePeerLinkConfig(config)) return false;
+    m_peerConfig = std::move(config);
+    m_physicalTopology = next;
+    return true;
+}
+
+bool AppState::RenameSharedDisplay(std::string const& monitorKey, std::string const& name)
+{
+    auto const resolved = BuildResolvedPhysicalTopology();
+    PhysicalTopology::ResolvedPhysicalMonitor const* match = nullptr;
+    for (auto const& monitor : resolved.monitors)
+    {
+        if (monitor.stableKey != monitorKey) continue;
+        if (match) return false;
+        match = &monitor;
+    }
+    if (!match) return false;
+    // Do not take the geometry timestamp as the floor for an unrelated name.
+    auto const now = m_peerLink ? m_peerLink->CanonicalNowMs() : CanonicalNowMs();
+    auto const next = PhysicalTopology::WithSharedDisplayName(
+        m_physicalTopology, *match, name, LocalPeerHostId(), now);
+    if (!next) return false;
+    if (*next == m_physicalTopology) return true;
+    if (!SaveSharedDisplayNames(*next)) return false;
+    if (m_peerLink && m_peerState.controlConnected)
+    {
+        auto const wire = PhysicalTopology::NamesOnlyMessage(m_physicalTopology, LocalPeerHostId());
+        m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::SharedLayoutSync,
+                                    PeerProtocol::SerializeUnifiedWorkspaceLayout(wire));
+    }
+    Notify();
+    return true;
 }
 
 void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer)

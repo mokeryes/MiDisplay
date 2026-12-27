@@ -1027,6 +1027,41 @@ final class PeerLinkController: ObservableObject {
         )
     }
 
+    // Store labels without touching the wiring revision or the coordinate clock.
+    func renameSharedMonitor(_ monitor: ResolvedPhysicalMonitor, name: String) -> Bool {
+        guard let next = PhysicalTopologyEngine.renameSharedMonitor(
+            monitor, name: name, in: physicalTopology, localHostId: localHostId,
+            nowMs: clockCalibrator.canonicalNowMs()
+        ) else { return false }
+        if next == physicalTopology { return true }
+        guard storeSharedNames(next) else { return false }
+        if isConnected {
+            let wire = UnifiedWorkspaceLayout(
+                updatedAtMs: 0, updatedByHostId: localHostId, applyToSystem: false,
+                displays: [], physicalTopology: next, sharedNamesOnly: true)
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: wire)
+        }
+        return true
+    }
+
+    private func mergeIncomingSharedNames(from source: PhysicalTopologyConfig) {
+        var next = physicalTopology
+        if next.mergeSharedNames(from: source) {
+            _ = storeSharedNames(next)
+        }
+    }
+
+    private func storeSharedNames(_ next: PhysicalTopologyConfig) -> Bool {
+        guard identityStore.workspaceStore.savePhysicalTopology(next) else {
+            // The store stages the new value in memory before the disk write.
+            identityStore.workspaceStore.savePhysicalTopology(physicalTopology)
+            return false
+        }
+        physicalTopology = next
+        unifiedLayout?.physicalTopology = next
+        return true
+    }
+
     func commitPhysicalTopology(_ nextConfig: PhysicalTopologyConfig, broadcastToPeer: Bool = true) {
         physicalTopology = nextConfig
         if let lastId = lastMergedPhysicalGroupId,
@@ -2088,20 +2123,13 @@ final class PeerLinkController: ObservableObject {
         }
 
         sendLocalTopologyWithCurrentTransport()
-        if var layout = unifiedLayout, (!layout.displays.isEmpty || !physicalTopology.isDefaultEmpty) {
-            layout.applyToSystem = false
-            layout.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: layout)
-        } else if !physicalTopology.isDefaultEmpty {
-            let topoOnly = UnifiedWorkspaceLayout(
-                v: PeerWireConstants.protocolVersion,
-                updatedAtMs: canonicalNowMs(),
-                updatedByHostId: identityStore.hostId,
-                applyToSystem: false,
-                displays: [],
-                physicalTopology: physicalTopology
-            )
-            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: topoOnly)
+        if unifiedLayout?.displays.isEmpty == false || !physicalTopology.isDefaultEmpty {
+            var wire = unifiedLayout ?? UnifiedWorkspaceLayout(
+                updatedAtMs: 0, updatedByHostId: localHostId, displays: [])
+            wire.sharedNamesOnly = nil
+            wire.applyToSystem = false
+            wire.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
+            _ = connection.sendControlJSON(msgType: .sharedLayoutSync, value: wire)
         }
     }
 
@@ -2711,14 +2739,22 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleIncomingUnifiedLayout(_ remote: UnifiedWorkspaceLayout) {
+        // A rename carries group identity for matching only. Never adopt its
+        // ports, coordinate data or apply flag, even if its revision is higher.
+        if remote.sharedNamesOnly == true {
+            if let source = remote.physicalTopology { mergeIncomingSharedNames(from: source) }
+            return
+        }
+
         // 1. 独立执行 PhysicalTopologyConfig 的 LWW 仲裁（不受 UnifiedWorkspaceLayout.updatedAtMs 胜负影响）
         var physicalTopologyAccepted = false
         var shouldEchoNewerLocalPhysicalTopology = false
         var pendingChangedActiveGroups: [PhysicalMergedGroup] = []
         let prevPhysicalTopology = physicalTopology
-        if let incomingTopo = remote.physicalTopology, !incomingTopo.isDefaultEmpty {
-            if PhysicalTopologyConfig.shouldAccept(incoming: incomingTopo, over: physicalTopology) {
+        if let received = remote.physicalTopology, !received.isDefaultEmpty {
+            if PhysicalTopologyConfig.shouldAccept(incoming: received, over: physicalTopology) {
                 let prevTopo = physicalTopology
+                let incomingTopo = received.preservingSharedNames(from: prevTopo)
                 physicalTopology = incomingTopo
                 if let lastId = lastMergedPhysicalGroupId,
                    !incomingTopo.mergedGroups.contains(where: { $0.groupId == lastId }) {
@@ -2733,8 +2769,11 @@ final class PeerLinkController: ObservableObject {
                     )
                     lastReconciledTopologyRevision = incomingTopo.revision
                 }
-            } else if PhysicalTopologyConfig.shouldAccept(incoming: physicalTopology, over: incomingTopo) {
-                shouldEchoNewerLocalPhysicalTopology = true
+            } else {
+                // A peer with identical or older wiring can have newer labels.
+                mergeIncomingSharedNames(from: received)
+                shouldEchoNewerLocalPhysicalTopology =
+                    PhysicalTopologyConfig.shouldAccept(incoming: physicalTopology, over: received)
             }
         } else if !physicalTopology.isDefaultEmpty {
             shouldEchoNewerLocalPhysicalTopology = true

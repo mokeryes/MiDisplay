@@ -331,6 +331,7 @@ namespace PhysicalTopology
         HardwareSwitchKind hardwareSwitchKind{ HardwareSwitchKind::None };
         bool needsSmartPairing{ false };
         int remoteLight{ -1 };
+        std::optional<std::string> sharedName;
 
         bool operator==(ResolvedPhysicalMonitor const&) const = default;
     };
@@ -373,6 +374,35 @@ namespace PhysicalTopology
     // =========================================================================
     // 3. Internal Helpers
     // =========================================================================
+
+    namespace Detail
+    {
+        // The same model, or the same group id after rewiring, is insufficient.
+        // An active input change or a different endpoint order is harmless.
+        inline std::optional<size_t> UniqueSharedGroup(
+            PeerProtocol::PhysicalTopologyConfig const& cfg,
+            std::string const& groupId, std::vector<std::string> const& keys)
+        {
+            if (groupId.empty() || keys.empty()) return std::nullopt;
+            std::unordered_set<std::string> const endpoints(keys.begin(), keys.end());
+            if (endpoints.size() != keys.size() || std::any_of(keys.begin(), keys.end(),
+                [](auto const& key) { return !ParseEndpointKey(key); })) return std::nullopt;
+            std::optional<size_t> result;
+            for (size_t i = 0; i < cfg.mergedGroups.size(); ++i)
+            {
+                auto const& group = cfg.mergedGroups[i];
+                if (group.groupId == groupId)
+                {
+                    if (result || !std::is_permutation(keys.begin(), keys.end(),
+                        group.endpointKeys.begin(), group.endpointKeys.end())) return std::nullopt;
+                    result = i;
+                }
+                else if (std::any_of(group.endpointKeys.begin(), group.endpointKeys.end(),
+                    [&](auto const& key) { return endpoints.contains(key); })) return std::nullopt;
+            }
+            return result;
+        }
+    }
 
     namespace Detail
     {
@@ -1328,6 +1358,12 @@ namespace PhysicalTopology
                     group.activePortId,
                     true))
             {
+                if (!mon->builtin && group.sharedName
+                    && Detail::UniqueSharedGroup(config, group.groupId, mon->endpointKeys))
+                {
+                    mon->sharedName = PeerProtocol::NormalizeSharedDisplayName(*group.sharedName);
+                    if (mon->sharedName) mon->name = *mon->sharedName;
+                }
                 out.monitors.push_back(std::move(*mon));
                 for (auto const& epKey : group.endpointKeys)
                 {
@@ -1691,7 +1727,8 @@ namespace PhysicalTopology
             for (size_t idx = 0u; idx < out.monitors.size(); ++idx)
             {
                 auto const& mon = out.monitors[idx];
-                if (mon.builtin) continue;
+                // Explicit names may contain a deliberate suffix such as "Desk (2)".
+                if (mon.builtin || mon.sharedName) continue;
                 std::string const raw = trimAsciiCopy(mon.name);
                 if (raw.empty()) continue;
                 std::string const base = StripOsDuplicateOrdinalSuffix(raw);
@@ -1747,8 +1784,67 @@ namespace PhysicalTopology
     }
 
     // =========================================================================
-    // 5. Pure Config Mutations (Bumping Revision + Timestamp)
+    // 5. Pure Config Mutations
     // =========================================================================
+
+    inline std::optional<PeerProtocol::PhysicalTopologyConfig> WithSharedDisplayName(
+        PeerProtocol::PhysicalTopologyConfig const& cfg, ResolvedPhysicalMonitor const& mon,
+        std::string const& name, std::string const& localHostId, int64_t nowMs)
+    {
+        if (!mon.merged || mon.builtin || !mon.groupId || localHostId.empty()
+            || mon.stableKey != "grp:" + *mon.groupId) return std::nullopt;
+        auto const normalized = PeerProtocol::NormalizeSharedDisplayName(name);
+        if (!normalized) return std::nullopt;
+        auto const index = Detail::UniqueSharedGroup(cfg, *mon.groupId, mon.endpointKeys);
+        if (!index) return std::nullopt;
+        bool local = false;
+        for (auto const& key : mon.endpointKeys)
+        {
+            auto const ep = ParseEndpointKey(key);
+            if (!ep) return std::nullopt;
+            if (ep->first == localHostId) local = true;
+        }
+        // The OS may not expose a local handle while the peer owns this panel.
+        if (!local && !std::any_of(mon.ports.begin(), mon.ports.end(), [&](auto const& port) {
+                return port.confirmed && port.hostId == localHostId;
+            })) return std::nullopt;
+
+        if (cfg.mergedGroups[*index].sharedName == normalized) return cfg;
+        // Labels have independent clocks. A rename must not win a wiring conflict.
+        // Timestamp 1 is reserved for imported legacy aliases.
+        auto const last = PeerProtocol::SharedNameTime(cfg.mergedGroups[*index].sharedNameUpdatedAtMs);
+        if (last == PeerProtocol::kMaxSharedNameTime || nowMs > PeerProtocol::kMaxSharedNameTime)
+            return std::nullopt;
+        auto next = cfg;
+        auto& group = next.mergedGroups[*index];
+        group.sharedName = *normalized;
+        group.sharedNameUpdatedAtMs = (std::max)({ int64_t{2}, nowMs, last + 1 });
+        return next;
+    }
+
+    inline bool PreserveSharedDisplayNames(
+        PeerProtocol::PhysicalTopologyConfig const& source, PeerProtocol::PhysicalTopologyConfig& target)
+    {
+        // Merge per panel even when the two peers have the same wiring revision.
+        // std::string compares UTF-8 bytes, giving both peers the same tie-break.
+        bool changed = false;
+        for (auto& group : target.mergedGroups)
+        {
+            auto const index = Detail::UniqueSharedGroup(source, group.groupId, group.endpointKeys);
+            if (!index || !Detail::UniqueSharedGroup(target, group.groupId, group.endpointKeys)) continue;
+            auto const& other = source.mergedGroups[*index];
+            if (!other.sharedName) continue;
+            auto const name = PeerProtocol::NormalizeSharedDisplayName(*other.sharedName);
+            if (!name) continue;
+            auto const stamp = PeerProtocol::SharedNameTime(other.sharedNameUpdatedAtMs);
+            auto const local = PeerProtocol::SharedNameTime(group.sharedNameUpdatedAtMs);
+            if (group.sharedName && (stamp < local || (stamp == local && *name <= *group.sharedName))) continue;
+            group.sharedName = *name;
+            group.sharedNameUpdatedAtMs = stamp;
+            changed = true;
+        }
+        return changed;
+    }
 
     inline std::optional<PeerProtocol::PhysicalTopologyConfig> MergeEndpoints(
         std::string const& monitorKeyA,

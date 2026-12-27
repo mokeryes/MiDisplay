@@ -106,22 +106,45 @@ struct PhysicalMergedGroup: Codable, Equatable, Sendable {
     var endpointKeys: [String]
     var activePortId: String?
     var ports: [PhysicalPortEntry]
+    var sharedName: String?
+    var sharedNameUpdatedAtMs: Int64
+
+    // Keep the wire clock exact for JSON decoders that use doubles.
+    static let maxNameTimestamp: Int64 = 9_007_199_254_740_991
+
+    private static func nameTimestamp(_ stamp: Int64, for name: String?) -> Int64 {
+        name != nil && (1...maxNameTimestamp).contains(stamp) ? stamp : 0
+    }
+
+    static func normalizedName(_ raw: String?) -> String? {
+        guard let name = raw?.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n")),
+              PeerDisplayIdentifyTarget.validText(name, maxBytes: 64), name.unicodeScalars.count <= 16,
+              name.rangeOfCharacter(from: CharacterSet(charactersIn: "<>&\"'")) == nil else { return nil }
+        return name
+    }
 
     enum CodingKeys: String, CodingKey {
         case groupId
         case endpointKeys
         case activePortId
         case ports
+        case sharedName
+        case sharedNameUpdatedAtMs
     }
 
     init(
         groupId: String,
         endpointKeys: [String],
         activePortId: String? = nil,
-        ports: [PhysicalPortEntry] = []
+        ports: [PhysicalPortEntry] = [],
+        sharedName: String? = nil,
+        sharedNameUpdatedAtMs: Int64 = 0
     ) {
         self.groupId = groupId
         self.endpointKeys = endpointKeys
+        let name = Self.normalizedName(sharedName)
+        self.sharedName = name
+        self.sharedNameUpdatedAtMs = Self.nameTimestamp(sharedNameUpdatedAtMs, for: name)
         self.activePortId = PhysicalPortEntry.normalizeOptionalString(activePortId)
         self.ports = Array(ports.prefix(8))
     }
@@ -130,6 +153,10 @@ struct PhysicalMergedGroup: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.groupId = try c.decodeIfPresent(String.self, forKey: .groupId) ?? "grp-\(UUID().uuidString.prefix(8).lowercased())"
         self.endpointKeys = try c.decodeIfPresent([String].self, forKey: .endpointKeys) ?? []
+        let name = Self.normalizedName(try? c.decode(String.self, forKey: .sharedName))
+        let stamp = (try? c.decode(Int64.self, forKey: .sharedNameUpdatedAtMs)) ?? 0
+        self.sharedName = name
+        self.sharedNameUpdatedAtMs = Self.nameTimestamp(stamp, for: name)
         self.activePortId = PhysicalPortEntry.normalizeOptionalString(try c.decodeIfPresent(String.self, forKey: .activePortId))
         self.ports = Array((try c.decodeIfPresent([PhysicalPortEntry].self, forKey: .ports) ?? []).prefix(8))
     }
@@ -138,6 +165,12 @@ struct PhysicalMergedGroup: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(groupId, forKey: .groupId)
         try c.encode(endpointKeys, forKey: .endpointKeys)
+        if let name = Self.normalizedName(sharedName) {
+            try c.encode(name, forKey: .sharedName)
+            if (1...Self.maxNameTimestamp).contains(sharedNameUpdatedAtMs) {
+                try c.encode(sharedNameUpdatedAtMs, forKey: .sharedNameUpdatedAtMs)
+            }
+        }
         try c.encodeIfPresent(PhysicalPortEntry.normalizeOptionalString(activePortId), forKey: .activePortId)
         try c.encode(Array(ports.prefix(8)), forKey: .ports)
     }
@@ -309,6 +342,66 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
 
     func mergedGroup(containingEndpoint ep: String) -> PhysicalMergedGroup? {
         mergedGroups.first { $0.endpointKeys.contains(ep) }
+    }
+
+    // Never turn an inferred hard match into a persisted group by renaming it.
+    private func sharedGroupIndex(id: String, endpoints: [String]) -> Int? {
+        let keys = Set(endpoints)
+        guard !id.isEmpty, !keys.isEmpty, keys.count == endpoints.count,
+              keys.allSatisfy({ Self.parseEndpointKey($0) != nil }) else { return nil }
+        let matches = mergedGroups.indices.filter {
+            mergedGroups[$0].groupId == id || !keys.isDisjoint(with: mergedGroups[$0].endpointKeys)
+        }
+        guard matches.count == 1, let index = matches.first,
+              mergedGroups[index].groupId == id, mergedGroups[index].endpointKeys.count == keys.count,
+              Set(mergedGroups[index].endpointKeys) == keys else { return nil }
+        return index
+    }
+
+    func sharedGroupIndex(for monitor: ResolvedPhysicalMonitor) -> Int? {
+        guard monitor.merged, !monitor.builtin, let id = monitor.groupId,
+              monitor.stableKey == "grp:" + id else { return nil }
+        return sharedGroupIndex(id: id, endpoints: monitor.endpointKeys)
+    }
+
+    func sharedName(for monitor: ResolvedPhysicalMonitor) -> String? {
+        guard let index = sharedGroupIndex(for: monitor) else { return nil }
+        return mergedGroups[index].sharedName
+    }
+
+    func sharedName(forEndpoint endpoint: String) -> String? {
+        guard let group = mergedGroup(containingEndpoint: endpoint), let name = group.sharedName,
+              sharedGroupIndex(id: group.groupId, endpoints: group.endpointKeys) != nil else { return nil }
+        return name
+    }
+
+    // Labels have per-group clocks independent of cabling and layout. Compare
+    // the raw UTF-8 bytes on ties; Swift String equality normalizes Unicode.
+    @discardableResult
+    mutating func mergeSharedNames(from source: Self) -> Bool {
+        var changed = false
+        for (i, group) in mergedGroups.enumerated() {
+            guard sharedGroupIndex(id: group.groupId, endpoints: group.endpointKeys) == i,
+                  let index = source.sharedGroupIndex(id: group.groupId, endpoints: group.endpointKeys),
+                  let name = source.mergedGroups[index].sharedName
+            else { continue }
+            let stamp = source.mergedGroups[index].sharedNameUpdatedAtMs
+            if let local = group.sharedName {
+                guard stamp > group.sharedNameUpdatedAtMs ||
+                    (stamp == group.sharedNameUpdatedAtMs && local.utf8.lexicographicallyPrecedes(name.utf8))
+                else { continue }
+            }
+            mergedGroups[i].sharedName = name
+            mergedGroups[i].sharedNameUpdatedAtMs = stamp
+            changed = true
+        }
+        return changed
+    }
+
+    func preservingSharedNames(from source: Self) -> Self {
+        var result = self
+        result.mergeSharedNames(from: source)
+        return result
     }
 }
 
@@ -1370,6 +1463,11 @@ enum PhysicalTopologyEngine {
         for idx in monitors.indices {
             let mon = monitors[idx]
             guard !mon.builtin else { continue }
+            // Explicit labels, including an intentional "(2)", are not OS suffixes.
+            if let shared = config.sharedName(for: mon) {
+                monitors[idx] = mon.withName(shared)
+                continue
+            }
             let raw = trimAsciiWhitespace(mon.name)
             guard !raw.isEmpty else { continue }
             let base = stripOsDuplicateOrdinalSuffix(raw)
@@ -1432,6 +1530,24 @@ enum PhysicalTopologyEngine {
             return true
         }
         return false
+    }
+
+    // A label edit must never win a concurrent input switch or layout edit.
+    static func renameSharedMonitor(
+        _ monitor: ResolvedPhysicalMonitor, name: String, in config: PhysicalTopologyConfig,
+        localHostId: String, nowMs: Int64
+    ) -> PhysicalTopologyConfig? {
+        guard let index = config.sharedGroupIndex(for: monitor),
+              DisplayIdentifyRouting.participates(monitor, hostId: localHostId),
+              let normalized = PhysicalMergedGroup.normalizedName(name) else { return nil }
+        let old = config.mergedGroups[index]
+        if old.sharedName?.utf8.elementsEqual(normalized.utf8) == true { return config }
+        guard old.sharedNameUpdatedAtMs < PhysicalMergedGroup.maxNameTimestamp,
+              nowMs <= PhysicalMergedGroup.maxNameTimestamp else { return nil }
+        var next = config
+        next.mergedGroups[index].sharedName = normalized
+        next.mergedGroups[index].sharedNameUpdatedAtMs = max(2, nowMs, old.sharedNameUpdatedAtMs + 1)
+        return next
     }
 
     // MARK: - Config Mutations (Pure Functions Bumping Revision + Timestamp)

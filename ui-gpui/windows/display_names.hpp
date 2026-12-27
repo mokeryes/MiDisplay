@@ -19,18 +19,7 @@ inline constexpr uint32_t kTopologyRenameFlag = 0x80000000u;
 // UTF-16 edit-control units, so supplementary characters fit on either path.
 inline std::optional<std::string> NormalizeDisplayName(std::string_view text)
 {
-    constexpr std::string_view spaces = " \t\r\n";
-    auto const first = text.find_first_not_of(spaces);
-    if (first == text.npos) return std::nullopt;
-    text = text.substr(first, text.find_last_not_of(spaces) - first + 1u);
-    if (!DisplayIdentify::ValidText(text, kDisplayNameMaxCodePoints * 4u) || text.find_first_of("<>&\"'") != text.npos)
-        return std::nullopt;
-    size_t count = 0u;
-    for (unsigned char ch : text)
-    {
-        if ((ch & 0xc0u) != 0x80u && ++count > kDisplayNameMaxCodePoints) return std::nullopt;
-    }
-    return std::string(text);
+    return PeerProtocol::NormalizeSharedDisplayName(text);
 }
 
 // The OS can temporarily drop the local handle when the peer owns the input.
@@ -125,15 +114,17 @@ public:
 
     void Bind(PhysicalTopology::ResolvedPhysicalMonitor const& monitor)
     {
-        if (monitor.builtin || (local_.empty() && topology_.empty())
-            || !DisplayIdentify::Participates(monitor, host_)) return;
+        if (monitor.builtin || !DisplayIdentify::Participates(monitor, host_)) return;
+        auto const key = SingleLocalDisplayKey(monitor, host_);
         std::string label;
-        if (auto fallback = topology_.find("topology:" + monitor.stableKey); fallback != topology_.end())
+        if (monitor.sharedName) label = *monitor.sharedName;
+        else if (auto fallback = topology_.find("topology:" + monitor.stableKey); fallback != topology_.end())
             label = fallback->second;
-        else if (auto it = local_.find(FoldKey(SingleLocalDisplayKey(monitor, host_))); it != local_.end())
+        else if (auto it = local_.find(FoldKey(key)); it != local_.end())
             label = it->second;
         if (label.empty()) return;
         for (auto const& endpoint : monitor.endpointKeys) labels_[endpoint] = label;
+        if (!key.empty()) local_[FoldKey(key)] = label;
         if (!monitor.localDisplayKey.empty()) local_[FoldKey(monitor.localDisplayKey)] = label;
     }
 

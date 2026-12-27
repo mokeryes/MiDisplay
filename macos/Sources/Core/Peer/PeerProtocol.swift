@@ -1436,6 +1436,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
     var applyToSystem: Bool
     var displays: [UnifiedDisplayPlacement]
     var physicalTopology: PhysicalTopologyConfig?
+    var sharedNamesOnly: Bool?
 
     enum CodingKeys: String, CodingKey {
         case v
@@ -1444,6 +1445,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         case applyToSystem
         case displays
         case physicalTopology
+        case sharedNamesOnly
     }
 
     init(
@@ -1452,7 +1454,8 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         updatedByHostId: String,
         applyToSystem: Bool = false,
         displays: [UnifiedDisplayPlacement],
-        physicalTopology: PhysicalTopologyConfig? = nil
+        physicalTopology: PhysicalTopologyConfig? = nil,
+        sharedNamesOnly: Bool? = nil
     ) {
         self.v = v
         self.updatedAtMs = updatedAtMs
@@ -1460,6 +1463,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         self.applyToSystem = applyToSystem
         self.displays = displays
         self.physicalTopology = (physicalTopology?.isDefaultEmpty ?? true) ? nil : physicalTopology
+        self.sharedNamesOnly = sharedNamesOnly
     }
 
     init(from decoder: Decoder) throws {
@@ -1471,6 +1475,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         self.displays = try c.decode([UnifiedDisplayPlacement].self, forKey: .displays)
         let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
         self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
+        self.sharedNamesOnly = try c.decodeIfPresent(Bool.self, forKey: .sharedNamesOnly)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1480,6 +1485,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         try c.encode(updatedByHostId, forKey: .updatedByHostId)
         try c.encode(applyToSystem, forKey: .applyToSystem)
         try c.encode(displays, forKey: .displays)
+        try c.encodeIfPresent(sharedNamesOnly, forKey: .sharedNamesOnly)
         if let physicalTopology, !physicalTopology.isDefaultEmpty {
             try c.encode(physicalTopology, forKey: .physicalTopology)
         }
@@ -1603,13 +1609,14 @@ struct PeerDisplayIdentifyTarget: Encodable, Equatable, Sendable {
     let number: Int        // 沿用发起端的工作台编号及显示名
     let name: String
 
-    var isValid: Bool {
-        func validText(_ text: String, maxBytes: Int) -> Bool {
-            (1...maxBytes).contains(text.utf8.count) && !text.unicodeScalars.contains {
-                $0.value < 0x20 || (0x7f...0x9f).contains($0.value) || $0.value == 0x2028 || $0.value == 0x2029
-            }
+    static func validText(_ text: String, maxBytes: Int) -> Bool {
+        (1...maxBytes).contains(text.utf8.count) && !text.unicodeScalars.contains {
+            $0.value < 0x20 || (0x7f...0x9f).contains($0.value) || $0.value == 0x2028 || $0.value == 0x2029
         }
-        return (1...32).contains(number) && validText(displayKey, maxBytes: 512) && validText(name, maxBytes: 256)
+    }
+
+    var isValid: Bool {
+        (1...32).contains(number) && Self.validText(displayKey, maxBytes: 512) && Self.validText(name, maxBytes: 256)
     }
 }
 

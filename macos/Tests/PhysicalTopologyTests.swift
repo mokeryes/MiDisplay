@@ -86,6 +86,148 @@ func runPhysicalTopologyTests() {
         }
     }
 
+    test("共享名称按 Unicode 标量校验，兼容旧端、错误类型和无效名称") {
+        let valid = String(repeating: "🖥", count: 16)
+        try topoExpectEqual(PhysicalMergedGroup.normalizedName(" \t\(valid)\r\n"), valid)
+        try topoExpectEqual(PhysicalMergedGroup.normalizedName("开发👩‍💻"), "开发👩‍💻")
+        try topoExpect(PeerDisplayIdentifyTarget.validText("开发👩‍💻", maxBytes: 256))
+        for invalid in [valid + "字", "", " \r\n", "A\nB", "A\u{7F}B", "A\u{85}B",
+                        "A\u{2028}B", "A\u{2029}B", "<", ">", "&", "\"", "'"] {
+            try topoExpect(PhysicalMergedGroup.normalizedName(invalid) == nil)
+        }
+        for extra in ["", ",\"sharedName\":false", ",\"sharedName\":\"A&B\""] {
+            let json = "{\"groupId\":\"g\",\"endpointKeys\":[\"Mac|1\",\"Win|1\"],\"sharedNameUpdatedAtMs\":55\(extra)}"
+            let group = try JSONDecoder().decode(PhysicalMergedGroup.self, from: Data(json.utf8))
+            try topoExpect(group.sharedName == nil)
+            try topoExpectEqual(group.sharedNameUpdatedAtMs, 0)
+            try topoExpectEqual(group.endpointKeys, ["Mac|1", "Win|1"])
+            let encoded = try JSONEncoder().encode(group)
+            try topoExpect(!String(decoding: encoded, as: UTF8.self).contains("sharedName"))
+        }
+        for stamp in ["null", "\"25\"", "false", "1.5", "-1", "9007199254740992"] {
+            let json = "{\"groupId\":\"g\",\"sharedName\":\"屏幕\",\"sharedNameUpdatedAtMs\":\(stamp)}"
+            let group = try JSONDecoder().decode(PhysicalMergedGroup.self, from: Data(json.utf8))
+            try topoExpectEqual(group.sharedName, "屏幕")
+            try topoExpectEqual(group.sharedNameUpdatedAtMs, 0)
+            let output = try JSONEncoder().encode(group)
+            try topoExpect(!String(decoding: output, as: UTF8.self).contains("sharedNameUpdatedAtMs"))
+        }
+    }
+
+    test("已合并屏幕名称按唯一物理端点同步，改名不切源，断开本机画面后仍可改名") {
+        let endpoints = ["Mac|land", "Win|land"]
+        let group = PhysicalMergedGroup(groupId: "land", endpointKeys: endpoints, activePortId: "win",
+            ports: [PhysicalPortEntry(portId: "win", kind: "hdmi", label: "HDMI", hostId: "Win",
+                                      endpointKey: endpoints[1], confirmed: true, detected: true)])
+        let original = PhysicalTopologyConfig(revision: 4, updatedAtMs: 99, originHostId: "Win",
+            mergedGroups: [group], manualAttributionOnly: true)
+        func resolve(_ config: PhysicalTopologyConfig, detached: Bool) -> ResolvedPhysicalTopology {
+            let local = PeerHostTopology(hostId: "Mac", hostName: "Mac", os: "macos",
+                activeDisplayCount: detached ? 0 : 1,
+                displays: detached ? [] : [makeTopoDisplay(key: "land", name: "Mac 本地名")])
+            let peer = PeerHostTopology(hostId: "Win", hostName: "mpc", os: "windows", activeDisplayCount: 2,
+                displays: [makeTopoDisplay(key: "land", name: "Win 本地名"), makeTopoDisplay(key: "portrait")])
+            return PhysicalTopologyEngine.resolve(localTopology: local, peerTopology: peer, localHostId: "Mac",
+                localHostName: "Mac", peerHostId: "Win", peerHostName: "mpc", peerOnline: true,
+                config: config, activeLocalPhysicalCount: local.activeDisplayCount)
+        }
+        guard let panel = resolve(original, detached: true).monitors.first(where: { $0.groupId == "land" }),
+              let next = PhysicalTopologyEngine.renameSharedMonitor(
+                panel, name: " 画布 (2) ", in: original, localHostId: "Mac", nowMs: 70)
+        else { throw PhysicalTopologyTestError(description: "no detached target") }
+        var expected = original
+        expected.mergedGroups[0].sharedName = "画布 (2)"
+        expected.mergedGroups[0].sharedNameUpdatedAtMs = 70
+        try topoExpectEqual(next, expected)
+        let again = PhysicalTopologyEngine.renameSharedMonitor(
+            panel, name: "画布", in: next, localHostId: "Mac", nowMs: 5)
+        try topoExpectEqual(again?.mergedGroups[0].sharedNameUpdatedAtMs, 71)
+        let first = PhysicalTopologyEngine.renameSharedMonitor(
+            panel, name: "画布", in: original, localHostId: "Mac", nowMs: 0)
+        try topoExpectEqual(first?.mergedGroups[0].sharedNameUpdatedAtMs, 2)
+        var exhausted = next
+        exhausted.mergedGroups[0].sharedNameUpdatedAtMs = PhysicalMergedGroup.maxNameTimestamp
+        try topoExpect(PhysicalTopologyEngine.renameSharedMonitor(
+            panel, name: "画布", in: exhausted, localHostId: "Mac", nowMs: 71) == nil)
+        try topoExpect(PhysicalTopologyEngine.changedActivePortGroups(from: original, to: next).isEmpty)
+        try topoExpectEqual(next.sharedName(forEndpoint: endpoints[0]), "画布 (2)")
+        try topoExpect(next.sharedName(forEndpoint: "Win|portrait") == nil)
+        for detached in [true, false] {
+            let rows = resolve(next, detached: detached).monitors
+            try topoExpectEqual(rows.first { $0.groupId == "land" }?.name, "画布 (2)")
+            try topoExpectEqual(rows.filter { $0.name == "画布 (2)" }.count, 1)
+        }
+        let wire = UnifiedWorkspaceLayout(updatedAtMs: 0, updatedByHostId: "Mac",
+            displays: [], physicalTopology: next, sharedNamesOnly: true)
+        let data = try JSONEncoder().encode(wire)
+        try topoExpectEqual(try JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: data), wire)
+        let normal = UnifiedWorkspaceLayout(updatedAtMs: 77, updatedByHostId: "Mac",
+            displays: [], physicalTopology: next)
+        let normalData = try JSONEncoder().encode(normal)
+        try topoExpect(!String(decoding: normalData, as: UTF8.self).contains("sharedNamesOnly"))
+        try topoExpectEqual(try JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: normalData), normal)
+        var legacy = original
+        legacy.revision = 6
+        legacy.mergedGroups[0].endpointKeys.reverse()
+        try topoExpectEqual(legacy.preservingSharedNames(from: next).mergedGroups[0].sharedName, "画布 (2)")
+        legacy.mergedGroups[0].endpointKeys[0] = "Win|other"
+        try topoExpect(legacy.preservingSharedNames(from: next).mergedGroups[0].sharedName == nil)
+        var ambiguous = original
+        ambiguous.mergedGroups.append(group)
+        try topoExpect(!ambiguous.mergeSharedNames(from: next))
+        for config in [ambiguous, legacy, .empty] {
+            try topoExpect(PhysicalTopologyEngine.renameSharedMonitor(
+                panel, name: "错误目标", in: config, localHostId: "Mac", nowMs: 100) == nil)
+        }
+    }
+
+    test("断线后各自改名，同版接线双向合并，不覆盖较新端口") {
+        let initial = PhysicalTopologyConfig(revision: 8, updatedAtMs: 700, originHostId: "Win",
+            mergedGroups: [
+                PhysicalMergedGroup(groupId: "a", endpointKeys: ["Mac|1", "Win|1"], activePortId: "win"),
+                PhysicalMergedGroup(groupId: "b", endpointKeys: ["Mac|2", "Win|2"], activePortId: "mac")
+            ])
+        var mac = initial
+        var win = initial
+        mac.mergedGroups[0].sharedName = "横屏"
+        mac.mergedGroups[0].sharedNameUpdatedAtMs = 40
+        win.mergedGroups[1].sharedName = "竖屏"
+        win.mergedGroups[1].sharedNameUpdatedAtMs = 50
+        try topoExpect(!PhysicalTopologyConfig.shouldAccept(incoming: mac, over: win))
+        try topoExpect(!PhysicalTopologyConfig.shouldAccept(incoming: win, over: mac))
+        let merged = mac.preservingSharedNames(from: win)
+        try topoExpectEqual(merged, win.preservingSharedNames(from: mac))
+        try topoExpectEqual(merged.mergedGroups.compactMap(\.sharedName), ["横屏", "竖屏"])
+        try topoExpectEqual(merged.mergedGroups.map(\.sharedNameUpdatedAtMs), [40, 50])
+        var switched = win
+        switched.revision += 1
+        switched.mergedGroups[0].activePortId = "mac"
+        try topoExpect(switched.mergeSharedNames(from: mac))
+        try topoExpect(!switched.mergeSharedNames(from: mac))
+        try topoExpectEqual(switched.revision, 9)
+        try topoExpectEqual(switched.mergedGroups[0].activePortId, "mac")
+        try topoExpectEqual(switched.mergedGroups[0].sharedName, "横屏")
+    }
+
+    test("组名同毫秒以 UTF-8 字节仲裁，缺时间及迁移旧名优先级低") {
+        func config(_ name: String, _ stamp: Int64) -> PhysicalTopologyConfig {
+            PhysicalTopologyConfig(mergedGroups: [PhysicalMergedGroup(
+                groupId: "g", endpointKeys: ["Mac|1", "Win|1"], sharedName: name, sharedNameUpdatedAtMs: stamp)])
+        }
+        let older = config("高", 1)
+        let newer = config("A", 2)
+        try topoExpectEqual(older.preservingSharedNames(from: newer), newer)
+        try topoExpectEqual(newer.preservingSharedNames(from: older), newer)
+        try topoExpectEqual(newer.preservingSharedNames(from: config("另一个名字", 0)), newer)
+        let winner = config("中", 2)
+        try topoExpectEqual(newer.preservingSharedNames(from: winner), winner)
+        try topoExpectEqual(winner.preservingSharedNames(from: newer), winner)
+        var decomposed = config("e\u{301}", 3)
+        let composed = config("é", 3)
+        try topoExpect(decomposed.mergeSharedNames(from: composed))
+        try topoExpect(decomposed.mergedGroups[0].sharedName?.utf8.elementsEqual("é".utf8) == true)
+    }
+
     // 1. PeerDisplayDescriptor JSON round-trip with & without EDID week/year/transportFamily
     test("PeerDisplayDescriptor JSON 编解码兼容旧端省略字段与新端 manufactureWeek/Year/transportFamily") {
         let rich = makeTopoDisplay(

@@ -2316,12 +2316,39 @@ namespace PeerProtocol
         bool operator==(PhysicalPortEntry const&) const = default;
     };
 
+    // A shared label is user input, not an EDID name. Validate before using it
+    // locally as well as when decoding a peer's saved topology.
+    inline std::optional<std::string> NormalizeSharedDisplayName(std::string_view text)
+    {
+        constexpr size_t maxScalars = 16;
+        constexpr std::string_view spaces = " \t\r\n";
+        auto const first = text.find_first_not_of(spaces);
+        if (first == text.npos) return std::nullopt;
+        text = text.substr(first, text.find_last_not_of(spaces) - first + 1);
+        if (!DisplayIdentify::ValidText(text, maxScalars * 4) || text.find_first_of("<>&\"'") != text.npos)
+            return std::nullopt;
+        size_t count = 0;
+        for (unsigned char ch : text)
+            if ((ch & 0xc0u) != 0x80u && ++count > maxScalars) return std::nullopt;
+        return std::string(text);
+    }
+
+    // Keep the wire clock exact for peers that represent JSON numbers as doubles.
+    inline constexpr int64_t kMaxSharedNameTime = 9007199254740991LL;
+
+    inline constexpr int64_t SharedNameTime(int64_t value) noexcept
+    {
+        return value > 0 && value <= kMaxSharedNameTime ? value : 0;
+    }
+
     struct PhysicalMergedGroup
     {
         std::string groupId;
         std::vector<std::string> endpointKeys;
         std::optional<std::string> activePortId;
         std::vector<PhysicalPortEntry> ports;
+        std::optional<std::string> sharedName;
+        int64_t sharedNameUpdatedAtMs{ 0 };
 
         bool operator==(PhysicalMergedGroup const&) const = default;
     };
@@ -2429,6 +2456,15 @@ namespace PeerProtocol
     {
         Json::Object obj;
         obj["groupId"] = group.groupId;
+        if (group.sharedName)
+        {
+            if (auto name = NormalizeSharedDisplayName(*group.sharedName))
+            {
+                obj["sharedName"] = *name;
+                if (auto const stamp = SharedNameTime(group.sharedNameUpdatedAtMs))
+                    obj["sharedNameUpdatedAtMs"] = stamp;
+            }
+        }
         Json::Array eps;
         eps.reserve(group.endpointKeys.size());
         for (auto const& ep : group.endpointKeys)
@@ -2460,13 +2496,18 @@ namespace PeerProtocol
             out.groupId = std::string(BleProtocol::Detail::TrimAscii(p->AsString()));
         }
         if (out.groupId.empty()) return std::nullopt;
+        if (auto const* p = v.Get("sharedName"); p && p->IsString())
+            out.sharedName = NormalizeSharedDisplayName(p->AsString());
+        if (auto const* p = v.Get("sharedNameUpdatedAtMs"); out.sharedName && p && p->IsInt())
+            out.sharedNameUpdatedAtMs = SharedNameTime(p->AsInt64());
         if (auto const* p = v.Get("endpointKeys"); p && p->AsArray())
         {
             for (auto const& item : *p->AsArray())
             {
                 if (item.IsString())
                 {
-                    auto trimmed = BleProtocol::Detail::TrimAscii(item.AsString());
+                    auto const endpoint = item.AsString();
+                    auto const trimmed = BleProtocol::Detail::TrimAscii(endpoint);
                     if (!trimmed.empty())
                     {
                         out.endpointKeys.emplace_back(trimmed);
@@ -2681,6 +2722,7 @@ namespace PeerProtocol
         bool applyToSystem{ false };
         std::vector<UnifiedDisplayPlacement> displays;
         std::optional<PhysicalTopologyConfig> physicalTopology;
+        bool sharedNamesOnly{ false };
 
         bool IsEmpty() const noexcept { return displays.empty(); }
 
@@ -2745,6 +2787,7 @@ namespace PeerProtocol
         obj["updatedAtMs"] = layout.updatedAtMs;
         obj["updatedByHostId"] = layout.updatedByHostId;
         obj["applyToSystem"] = layout.applyToSystem;
+        if (layout.sharedNamesOnly) obj["sharedNamesOnly"] = true;
         Json::Array arr;
         arr.reserve(layout.displays.size());
         for (auto const& d : layout.displays)
@@ -2774,6 +2817,7 @@ namespace PeerProtocol
         if (auto const* p = v.Get("updatedAtMs")) out.updatedAtMs = p->AsInt64();
         if (auto const* p = v.Get("updatedByHostId")) out.updatedByHostId = p->AsString();
         if (auto const* p = v.Get("applyToSystem")) out.applyToSystem = p->AsBool(false);
+        if (auto const* p = v.Get("sharedNamesOnly")) out.sharedNamesOnly = p->AsBool(false);
         for (auto const& item : *displaysVal->AsArray())
         {
             if (auto parsed = ParseUnifiedDisplayPlacement(item))

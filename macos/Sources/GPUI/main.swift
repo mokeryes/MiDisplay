@@ -544,10 +544,7 @@ final class GPUIHost: NSObject {
   }
   @objc func saveName() {
     guard let field = editor else { return }
-    let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !value.isEmpty && value.count <= 16 && value.utf8.count <= 64 else {
-      NSSound.beep(); field.selectText(nil); return
-    }
+    let value = field.stringValue
     if MainActor.assumeIsolated({ editingGeneration == hardware?.generation && hardware?.rename(editingScreen, value) == true }) {
       send(18, 0)
     } else {

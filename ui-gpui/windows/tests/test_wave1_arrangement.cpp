@@ -2093,6 +2093,227 @@ void TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering()
     }
 }
 
+void TestSharedDisplayNames()
+{
+    using namespace PhysicalTopology;
+    using PeerProtocol::NormalizeSharedDisplayName;
+    std::string full;
+    for (int i = 0; i < 16; ++i) full += "\xf0\xa0\x80\x80";
+    assert(NormalizeSharedDisplayName("\t" + full + "\r\n") == full);
+    assert(!NormalizeSharedDisplayName(full + "x"));
+    for (auto bad : {"", " \t", "A\nB", "A&B", "A'B", "<A>", "A\xff", "A\xe2\x80\xa8"})
+        assert(!NormalizeSharedDisplayName(bad));
+
+    PeerProtocol::PhysicalTopologyConfig cfg;
+    cfg.revision = 5;
+    cfg.updatedAtMs = 123;
+    cfg.originHostId = "mac";
+    cfg.manualAttributionOnly = true;
+    auto& group = cfg.mergedGroups.emplace_back();
+    group.groupId = "shared";
+    group.endpointKeys = {"win|W", "mac|long-hardware-endpoint-key"};
+    assert(PeerProtocol::SerializePhysicalTopologyConfig(cfg).find("sharedName") == std::string::npos);
+    for (auto json : {R"({"groupId":"shared"})", R"({"groupId":"shared","sharedName":123})",
+                      R"({"groupId":"shared","sharedName":"A&B"})"})
+    {
+        auto value = PeerProtocol::Json::Parse(json);
+        assert(value);
+        auto parsed = PeerProtocol::ParsePhysicalMergedGroup(*value);
+        assert(parsed && parsed->groupId == group.groupId && !parsed->sharedName && !parsed->sharedNameUpdatedAtMs);
+    }
+
+    PeerProtocol::PeerHostTopology win, mac;
+    win.hostId = "win";
+    mac.hostId = "mac";
+    auto& w = win.displays.emplace_back();
+    w.displayKey = "W";
+    w.name = "Windows";
+    w.isActive = false;
+    auto& m = mac.displays.emplace_back();
+    m.displayKey = "long-hardware-endpoint-key";
+    m.name = "Mi Monitor";
+    m.isActive = true;
+    auto resolve = [&](auto const& config, bool fromWin) {
+        return fromWin
+            ? ResolvePhysicalTopology(win, mac, "win", "mpc", "mac", "Mac", "macos", true, config)
+            : ResolvePhysicalTopology(mac, win, "mac", "Mac", "win", "mpc", "windows", true, config, "macos");
+    };
+    auto const old = resolve(cfg, true);
+    assert(old.monitors.size() == 1 && !old.monitors[0].sharedName);
+    auto const& mon = old.monitors[0];
+    auto const next = WithSharedDisplayName(cfg, mon, " Desk (2) ", "win", 99);
+    assert(next && !group.sharedName);
+    auto expected = cfg;
+    expected.mergedGroups[0].sharedName = "Desk (2)";
+    expected.mergedGroups[0].sharedNameUpdatedAtMs = 99;
+    assert(*next == expected);
+    auto const wire = PeerProtocol::SerializePhysicalTopologyConfig(*next);
+    assert(wire.find(R"("sharedName":)") != std::string::npos);
+    auto const decoded = PeerProtocol::ParsePhysicalTopologyConfig(wire);
+    assert(decoded && *decoded == *next);
+
+    for (bool winActive : {false, true})
+    {
+        w.isActive = winActive;
+        m.isActive = !winActive;
+        for (bool fromWin : {false, true})
+        {
+            auto const result = resolve(*decoded, fromWin);
+            assert(result.monitors.size() == 1);
+            auto const& screen = result.monitors.front();
+            assert(screen.sharedName == "Desk (2)" && screen.name == "Desk (2)");
+            DisplayNameOverrides names(fromWin ? "win" : "mac");
+            names.Add(screen.localDisplayKey, "Old local");
+            names.Add("topology:" + screen.stableKey, "Old topology");
+            names.Bind(screen);
+            auto const* local = names.FindLocal(screen.localDisplayKey);
+            assert(local && *local == "Desk (2)");
+            assert(names.MonitorName(screen.endpointKeys, false, screen.name) == "Desk (2)");
+            for (auto const& endpoint : screen.endpointKeys)
+            {
+                std::string title = "Old";
+                names.ApplyToTile(endpoint, title);
+                assert(title == "Desk (2)");
+            }
+        }
+    }
+    assert(w.name == "Windows" && m.name == "Mi Monitor");
+
+    auto legacy = cfg;
+    std::reverse(legacy.mergedGroups[0].endpointKeys.begin(), legacy.mergedGroups[0].endpointKeys.end());
+    legacy.mergedGroups[0].activePortId = "other-input";
+    assert(PreserveSharedDisplayNames(*next, legacy));
+    assert(legacy.mergedGroups[0].sharedName == "Desk (2)" && legacy.mergedGroups[0].sharedNameUpdatedAtMs == 99);
+    assert(legacy.mergedGroups[0].activePortId == "other-input");
+    legacy.mergedGroups[0].sharedName = "New";
+    legacy.mergedGroups[0].sharedNameUpdatedAtMs = 100;
+    assert(!PreserveSharedDisplayNames(*next, legacy));
+    assert(legacy.mergedGroups[0].sharedName == "New");
+    auto rewired = cfg;
+    rewired.mergedGroups[0].endpointKeys[1] = "mac|Other";
+    assert(!PreserveSharedDisplayNames(*next, rewired));
+    assert(!rewired.mergedGroups[0].sharedName);
+    assert(!WithSharedDisplayName(rewired, mon, "Desk", "win", 200));
+    auto ambiguous = cfg;
+    ambiguous.mergedGroups.push_back(group);
+    assert(!WithSharedDisplayName(ambiguous, mon, "Desk", "win", 200));
+    ambiguous.mergedGroups[1].groupId = "other";
+    assert(!WithSharedDisplayName(ambiguous, mon, "Desk", "win", 200));
+    assert(!PreserveSharedDisplayNames(*next, ambiguous));
+    assert(!ambiguous.mergedGroups[0].sharedName);
+    assert(!WithSharedDisplayName(cfg, mon, "bad&name", "win", 200));
+    assert(!WithSharedDisplayName(cfg, mon, "Desk", "unrelated", 200));
+    auto temporary = mon;
+    temporary.stableKey = "hard:shared";
+    assert(!WithSharedDisplayName(cfg, temporary, "Desk", "win", 200));
+    auto builtin = mon;
+    builtin.builtin = true;
+    assert(!WithSharedDisplayName(cfg, builtin, "Desk", "win", 200));
+    // A confirmed cable can prove participation without a live Windows endpoint.
+    auto detached = cfg;
+    detached.mergedGroups[0].endpointKeys.erase(detached.mergedGroups[0].endpointKeys.begin());
+    auto peerOnly = mon;
+    peerOnly.endpointKeys = detached.mergedGroups[0].endpointKeys;
+    peerOnly.localDisplayKey.clear();
+    peerOnly.ports.clear();
+    auto& cable = peerOnly.ports.emplace_back();
+    cable.hostId = "win";
+    assert(!WithSharedDisplayName(detached, peerOnly, "Desk", "win", 200));
+    cable.confirmed = true;
+    assert(WithSharedDisplayName(detached, peerOnly, "Desk", "win", 200));
+}
+
+void TestSharedNameWireClock()
+{
+    PeerProtocol::PhysicalMergedGroup group;
+    group.groupId = "group";
+    group.endpointKeys = {"win|w", "mac|m"};
+    group.sharedNameUpdatedAtMs = 12;
+    assert(!PeerProtocol::ToJson(group).Get("sharedNameUpdatedAtMs"));
+    group.sharedName = "Desk";
+    for (auto const invalid : {"null", "true", R"("5")", "-1", "0", "3.5", "9007199254740992"})
+    {
+        auto json = std::string(R"({"groupId":"group","sharedName":"Desk","sharedNameUpdatedAtMs":)") + invalid + "}";
+        auto value = PeerProtocol::Json::Parse(json);
+        assert(value);
+        auto parsed = PeerProtocol::ParsePhysicalMergedGroup(*value);
+        assert(parsed && parsed->sharedName == "Desk" && parsed->sharedNameUpdatedAtMs == 0);
+    }
+    group.sharedNameUpdatedAtMs = PeerProtocol::kMaxSharedNameTime + 1;
+    assert(!PeerProtocol::ToJson(group).Get("sharedNameUpdatedAtMs"));
+    group.sharedNameUpdatedAtMs = 0;
+    auto const legacy = PeerProtocol::ParsePhysicalMergedGroup(PeerProtocol::ToJson(group));
+    assert(legacy && *legacy == group);
+    group.sharedNameUpdatedAtMs = PeerProtocol::kMaxSharedNameTime;
+    PeerProtocol::UnifiedWorkspaceLayout layout;
+    layout.physicalTopology.emplace().mergedGroups.push_back(group);
+    assert(!PeerProtocol::ToJson(layout).Get("sharedNamesOnly"));
+    auto old = PeerProtocol::ParseUnifiedWorkspaceLayout(R"({"displays":[]})");
+    assert(old && !old->sharedNamesOnly);
+    auto malformed = PeerProtocol::ParseUnifiedWorkspaceLayout(R"({"displays":[],"sharedNamesOnly":1})");
+    assert(malformed && !malformed->sharedNamesOnly);
+    layout.sharedNamesOnly = true;
+    auto wire = PeerProtocol::SerializeUnifiedWorkspaceLayout(layout);
+    auto decoded = PeerProtocol::ParseUnifiedWorkspaceLayout(wire);
+    assert(decoded && *decoded == layout);
+}
+
+void TestSharedNameConvergence()
+{
+    using namespace PhysicalTopology;
+    PeerProtocol::PhysicalTopologyConfig base;
+    base.revision = 4;
+    base.updatedAtMs = 120;
+    base.originHostId = "win";
+    base.manualAttributionOnly = true;
+    for (std::string const id : {"A", "B"})
+    {
+        auto& group = base.mergedGroups.emplace_back();
+        group.groupId = id;
+        group.endpointKeys = {"win|" + id, "mac|" + id};
+    }
+    auto panel = [&](size_t i) {
+        ResolvedPhysicalMonitor mon;
+        mon.merged = true;
+        mon.groupId = base.mergedGroups[i].groupId;
+        mon.stableKey = "grp:" + *mon.groupId;
+        mon.endpointKeys = base.mergedGroups[i].endpointKeys;
+        return mon;
+    };
+    // Independent offline edits must converge even at identical wiring versions.
+    auto win = WithSharedDisplayName(base, panel(0), "Left", "win", 200);
+    auto mac = WithSharedDisplayName(base, panel(1), "Right", "mac", 210);
+    assert(win && mac && !ShouldAcceptPhysicalTopology(*win, *mac) && !ShouldAcceptPhysicalTopology(*mac, *win));
+    auto winMerged = *win;
+    auto macMerged = *mac;
+    assert(PreserveSharedDisplayNames(*mac, winMerged));
+    assert(PreserveSharedDisplayNames(*win, macMerged));
+    assert(winMerged == macMerged && winMerged.mergedGroups[0].sharedName == "Left"
+        && winMerged.mergedGroups[1].sharedName == "Right");
+    assert(!PreserveSharedDisplayNames(*mac, winMerged));
+    // Same millisecond, different UTF-8 byte sequences. Never use locale collation.
+    auto tie = WithSharedDisplayName(base, panel(0), "左", "mac", 200);
+    assert(tie && !PreserveSharedDisplayNames(*win, *tie));
+    assert(PreserveSharedDisplayNames(*tie, *win) && *win == *tie);
+    assert(win->mergedGroups[0].sharedName == "左");
+    auto backwards = WithSharedDisplayName(*win, panel(0), "A", "win", 30);
+    assert(backwards && backwards->mergedGroups[0].sharedNameUpdatedAtMs == 201);
+    assert(PreserveSharedDisplayNames(*backwards, *win) && *win == *backwards);
+    assert(WithSharedDisplayName(*win, panel(0), "A", "win", 500) == win);
+    auto minimum = WithSharedDisplayName(base, panel(0), "First", "win", 0);
+    assert(minimum && minimum->mergedGroups[0].sharedNameUpdatedAtMs == 2);
+    win->mergedGroups[0].sharedNameUpdatedAtMs = PeerProtocol::kMaxSharedNameTime;
+    assert(!WithSharedDisplayName(*win, panel(0), "Different", "win", 300));
+    // A newer wiring update can switch inputs without reverting a label or
+    // having the disconnected writer restore a stale active input.
+    auto switched = base;
+    switched.revision++;
+    switched.mergedGroups[0].activePortId = "mac-hdmi";
+    assert(PreserveSharedDisplayNames(winMerged, switched));
+    assert(switched.revision == 5 && switched.mergedGroups[0].activePortId == "mac-hdmi");
+    assert(switched.mergedGroups[0].sharedName == "Left");
+}
+
 void TestWindowsDisplayNames()
 {
     assert(!NormalizeDisplayName("  \t\n"));
@@ -2224,6 +2445,9 @@ int main()
     TestPhysicalTopologyDualActiveNeedsChoiceAndManualToggleSync();
     TestPhysicalTopologyPanelControlFieldsAllStates();
     TestCanonicalPhysicalTopologyNamingAndOrdinalNumbering();
+    TestSharedDisplayNames();
+    TestSharedNameWireClock();
+    TestSharedNameConvergence();
     TestWindowsDisplayNames();
     TestDetachedDisplayRename();
     std::printf("ALL test_wave1_arrangement tests passed!\n");

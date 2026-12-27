@@ -172,7 +172,8 @@ extension DisplaySession {
           canActivate: port.canActivate
         )
       }
-      let overrideName = aliases["topology:" + mon.stableKey]
+      let overrideName = state.peerLink.physicalTopology.sharedName(for: mon)
+        ?? aliases["topology:" + mon.stableKey]
         ?? (displayKey == 0 ? savedName(mon) : localDisplayNames[displayKey])
       let resolvedName = overrideName.map { String($0.prefix(64)) } ?? mon.name
       if overrideName != nil {
@@ -314,8 +315,7 @@ extension DisplaySession {
     var numbers = Set<Int>()
     for label in labels {
       guard (1...32).contains(label.number), numbers.insert(label.number).inserted,
-        (1...256).contains(label.name.utf8.count),
-        label.name.rangeOfCharacter(from: .controlCharacters) == nil else { return "layoutDenied" }
+        PeerDisplayIdentifyTarget.validText(label.name, maxBytes: 256) else { return "layoutDenied" }
       let id = ids[label.screen]
       if label.monitor != 0 {
         guard let key = topoMonitorKeyById[label.monitor],

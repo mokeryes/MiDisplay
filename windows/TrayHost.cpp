@@ -2263,6 +2263,9 @@ namespace
                         state->BuildResolvedPhysicalTopology(), state->LocalPeerHostId());
                     auto const name = NormalizeDisplayName(parsed->text);
                     if (!target || !name || DisplayNameTaken(parsed->key, *name)) return false;
+                    auto const& monitorKey = topoMonitorKeyById_.at(parsed->key & ~kTopologyRenameFlag);
+                    if (monitorKey.starts_with("grp:"))
+                        return state->RenameSharedDisplay(monitorKey, *name);
                     auto aliases = Config::LoadDisplayAliases();
                     target->Set(aliases, *name);
                     if (!Config::SaveDisplayAliases(aliases)) return false;
@@ -3686,6 +3689,18 @@ namespace
                 if (!normalized) return "denied";
                 auto const& nextName = *normalized;
                 if (DisplayNameTaken(target->key, nextName)) return "denied";
+                // Both the online and peer-owned editors address the same persisted
+                // group. Never pick a monitor by its model, name or slot order.
+                std::string monitorKey;
+                for (auto const& [id, screen] : topoScreenByMonitorId_)
+                {
+                    if (!screen || screen != target->key) continue;
+                    auto const it = topoMonitorKeyById_.find(id);
+                    if (it == topoMonitorKeyById_.end() || !monitorKey.empty()) return "denied";
+                    monitorKey = it->second;
+                }
+                if (monitorKey.starts_with("grp:"))
+                    return state->RenameSharedDisplay(monitorKey, nextName) ? "ok" : "denied";
                 std::string const stableKeyUtf8 = Util::WideToUtf8(stableKeyW);
                 std::string const aliasKey = target->builtin
                     ? std::string("builtin")
@@ -3695,15 +3710,7 @@ namespace
                     DisplayAliasTarget binding{ {}, key };
                     // Once the real local handle returns, an online rename
                     // supersedes any earlier topology-only label for this panel.
-                    for (auto const& [id, screen] : topoScreenByMonitorId_)
-                    {
-                        if (screen != target->key) continue;
-                        if (auto it = topoMonitorKeyById_.find(id); it != topoMonitorKeyById_.end())
-                        {
-                            if (!binding.topologyKey.empty()) return false;
-                            binding.topologyKey = "topology:" + it->second;
-                        }
-                    }
+                    if (!monitorKey.empty()) binding.topologyKey = "topology:" + monitorKey;
                     binding.Set(aliases, nextName);
                     return Config::SaveDisplayAliases(aliases);
                 };
