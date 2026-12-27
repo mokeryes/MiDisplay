@@ -26,10 +26,33 @@ enum SynergyWireConstants {
     static let progressReportIntervalSeconds: TimeInterval = 0.2
 }
 
+/// Decode as Decimal too: JSONDecoder can round a fractional JSON number
+/// before returning UInt64. A rounded clock must never win arbitration.
+@propertyWrapper
+struct ClipboardWireClock: Codable, Equatable, Sendable {
+    let wrappedValue: UInt64
+
+    init(wrappedValue: UInt64) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        let n = try field.decode(UInt64.self)
+        guard n <= PeerHostTopology.maxClipboardClock, try field.decode(Decimal.self) == Decimal(n) else {
+            throw DecodingError.dataCorruptedError(in: field, debugDescription: "Invalid clipboard clock")
+        }
+        wrappedValue = n
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var field = encoder.singleValueContainer()
+        try field.encode(wrappedValue)
+    }
+}
+
 // MARK: - 0x20 ClipboardText (Control)
 
 struct ClipboardTextPayload: Codable, Equatable, Sendable {
-    let clock: UInt64
+    @ClipboardWireClock var clock: UInt64
     let originHostId: String
     let text: String
 }
@@ -37,7 +60,7 @@ struct ClipboardTextPayload: Codable, Equatable, Sendable {
 // MARK: - 0x21..0x23 ClipboardBlob (Bulk: image/png 或 >768KB text/plain)
 
 struct ClipboardBlobStartPayload: Codable, Equatable, Sendable {
-    let clock: UInt64
+    @ClipboardWireClock var clock: UInt64
     let originHostId: String
     let mime: String
     let totalBytes: UInt64
@@ -45,7 +68,7 @@ struct ClipboardBlobStartPayload: Codable, Equatable, Sendable {
 }
 
 struct ClipboardBlobEndPayload: Codable, Equatable, Sendable {
-    let clock: UInt64
+    @ClipboardWireClock var clock: UInt64
     let ok: Bool
 }
 
@@ -60,7 +83,7 @@ struct RemoteFileIndexItem: Codable, Equatable, Sendable {
 typealias RemoteFileTopEntry = RemoteFileIndexItem
 
 struct RemoteFileIndexPayload: Codable, Equatable, Sendable {
-    let clock: UInt64
+    @ClipboardWireClock var clock: UInt64
     let originHostId: String
     let cleared: Bool
     let token: String

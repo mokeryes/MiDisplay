@@ -23,7 +23,8 @@ final class ClipboardSyncController: ObservableObject {
             if transferEngineBackend == .rustCoreV3 {
                 rustBridge?.setClipboardSyncEnabled(isEnabled)
             }
-            reconcilePasteboardTimer()
+            if !isEnabled { clearPresentedFileIndex() }
+            restartPasteboardPolling(refresh: true)
             reconcileCmdVInterception()
             AppLogger.shared.info("双机剪贴板与跨机文件粘贴同步已\(isEnabled ? "开启" : "关闭")", category: .peer)
         }
@@ -93,7 +94,10 @@ final class ClipboardSyncController: ObservableObject {
     private var nextRustTransferNumericId: UInt64 = 1
 
     private var pasteboardTimer: Timer?
-    private var peerLinkCancellable: AnyCancellable?
+    private var clockGate = ClipboardClockGate()
+    private var clockTimeout: Timer?
+    private var pollingSession: UInt64 = 0
+    private var waitingBulkChangeCount: Int?
     private var lastObservedChangeCount: Int
     private var isResolvingPasteTarget = false
     private var activePasteDirectoryPanel: NSOpenPanel?
@@ -162,10 +166,17 @@ final class ClipboardSyncController: ObservableObject {
         self.engine.isEnabled = initialEnabled
         // Old peers omit the watermark. Seed outgoing copies only, so their
         // first incoming copy can still be accepted after a local restart.
-        engine.observeClock(UInt64(max(0, Date().timeIntervalSince1970 * 1000)))
-        if let clock = peerLink.peerTopology?.clipboardClock { engine.observeClock(clock) }
+        let seed = Date().timeIntervalSince1970 * 1000
+        if seed.isFinite, seed >= 0, seed <= Double(PeerHostTopology.maxClipboardClock) {
+            engine.observeClock(UInt64(seed))
+        }
         peerLink.clipboardClockProvider = { [weak engine] in engine?.clockWatermark ?? 0 }
-        peerLink.onPeerClipboardClock = { [weak engine] clock in engine?.observeClock(clock) }
+        peerLink.onPeerClipboardClock = { [weak self] clock, reply in
+            guard let self, self.engine.observeClock(clock), self.clockGate.receiveHello(reply: reply) else { return }
+            self.clockTimeout?.invalidate()
+            self.clockTimeout = nil
+            self.pollPasteboardIfNeeded()
+        }
 
         wireEngineCallbacks()
         wireCapsuleCallbacks()
@@ -174,7 +185,7 @@ final class ClipboardSyncController: ObservableObject {
         wireCrossDeviceDragHandlers()
         Self.cleanupLegacyPasteStagingAsync()
 
-        reconcilePasteboardTimer()
+        restartPasteboardPolling(refresh: peerLink.isConnected)
         reconcileCmdVInterception()
     }
 
@@ -196,8 +207,11 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     func stop() {
-        pasteboardTimer?.invalidate()
-        pasteboardTimer = nil
+        peerLink.onClipboardSessionChanged = nil
+        peerLink.onPeerClipboardClock = nil
+        peerLink.clipboardClockProvider = nil
+        stopPasteboardPolling()
+        engine.isEnabled = false
         replayRearmWorkItem?.cancel()
         replayRearmWorkItem = nil
         for (_, work) in autoFadeWorkItems {
@@ -674,23 +688,29 @@ final class ClipboardSyncController: ObservableObject {
     // MARK: - 回调接线
 
     private func wireEngineCallbacks() {
-        engine.onApplyRemoteText = { [weak self] text in
-            Task { @MainActor [weak self] in
-                self?.applyRemoteTextToPasteboard(text)
-                self?.receivedContent?(text, nil)
+        engine.onApplyRemoteText = { [weak self] text, revision in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canApplyRemoteContent, self.engine.isCurrentRevision(revision) else { return }
+                self.applyRemoteTextToPasteboard(text)
+                self.receivedContent?(text, nil)
             }
         }
 
-        engine.onApplyRemoteImage = { [weak self] pngData in
-            Task { @MainActor [weak self] in
-                self?.applyRemoteImageToPasteboard(pngData)
-                self?.receivedContent?(nil, pngData)
+        engine.onApplyRemoteImage = { [weak self] pngData, revision in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canApplyRemoteContent, self.engine.isCurrentRevision(revision) else { return }
+                self.applyRemoteImageToPasteboard(pngData)
+                self.receivedContent?(nil, pngData)
             }
         }
 
         engine.onArmedRemoteFileIndexChanged = { [weak self] index in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.engine.armedRemoteFileIndex == index else { return }
+                if index != nil && !self.canApplyRemoteContent {
+                    self.engine.clearArmedRemoteFileIndex()
+                    return
+                }
                 self.armedRemoteFileIndex = index
                 if self.transferEngineBackend == .rustCoreV3 {
                     self.mirrorRemoteFileIndexToRust(index)
@@ -732,111 +752,145 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func wirePeerLinkObservers() {
-        peerLinkCancellable = peerLink.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.reconcilePasteboardTimer()
-                    self.reconcileCmdVInterception()
-                    if !self.peerLink.isConnected {
-                        self.engine.handleTransportDisconnected()
-                        self.clearInboundDragSession()
-                        if self.transferEngineBackend == .rustCoreV3 {
-                            self.rustBridge?.clearRemoteFileIndex()
-                            self.rustBridge?.revokeDrag(dragId: nil)
-                        }
-                    }
-                }
+        peerLink.onClipboardSessionChanged = { [weak self] connected in
+            guard let self else { return }
+            if connected && self.pollingSession != 0 {
+                self.engine.handleControlSessionReplaced()
+                self.clearPresentedFileIndex()
+            } else if !connected {
+                self.engine.handleTransportDisconnected()
+                self.clearPresentedFileIndex()
+                self.clearInboundDragSession()
+                self.rustBridge?.revokeDrag(dragId: nil)
             }
+            self.restartPasteboardPolling(refresh: false)
+            self.reconcileCmdVInterception()
+        }
 
         let prevBulkDisconnect = peerLink.connection.onBulkDisconnected
-        peerLink.connection.onBulkDisconnected = { [weak self] remoteIP, reason in
+        peerLink.connection.onBulkDisconnected = { [weak engine] remoteIP, reason in
             prevBulkDisconnect?(remoteIP, reason)
-            Task { @MainActor [weak self] in
-                self?.engine.fileStream.handleTransportDisconnected()
-            }
+            engine?.handleBulkDisconnected()
         }
     }
 
-    // MARK: - NSPasteboard 250ms 轻量轮询
+    private func clearPresentedFileIndex() {
+        armedRemoteFileIndex = nil
+        rustBridge?.clearRemoteFileIndex()
+    }
 
-    private func reconcilePasteboardTimer() {
-        let shouldPoll = isEnabled && peerLink.isConnected
-        if shouldPoll {
-            if pasteboardTimer == nil {
-                lastObservedChangeCount = NSPasteboard.general.changeCount
-                let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.pollPasteboardIfNeeded()
-                    }
-                }
-                timer.tolerance = 0.35
-                RunLoop.main.add(timer, forMode: .common)
-                pasteboardTimer = timer
-            }
+    // MARK: - NSPasteboard polling and clock synchronization
+
+    private func stopPasteboardPolling() {
+        pollingSession = 0
+        waitingBulkChangeCount = nil
+        pasteboardTimer?.invalidate()
+        pasteboardTimer = nil
+        clockTimeout?.invalidate()
+        clockTimeout = nil
+        clockGate.cancel()
+    }
+
+    private func restartPasteboardPolling(refresh: Bool) {
+        stopPasteboardPolling()
+        guard isEnabled, peerLink.isConnected else { return }
+        pollingSession = peerLink.connection.activeControlSessionGeneration
+        guard pollingSession != 0 else { return }
+
+        // Ignore content copied while off. Keep this baseline fixed while
+        // waiting so a new user copy is read once, with fresh privacy flags.
+        lastObservedChangeCount = NSPasteboard.general.changeCount
+        if refresh {
+            let id = UInt64.random(in: 1...PeerHostTopology.maxClipboardClock)
+            clockGate.requestRefresh(id)
+            peerLink.requestClipboardClock(id)
         } else {
-            pasteboardTimer?.invalidate()
-            pasteboardTimer = nil
+            clockGate.startSession()
         }
+
+        // Older versions ignore request IDs, or omit the clock entirely.
+        let timeout = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.clockTimeout = nil
+                self.clockGate.cancel()
+                self.pollPasteboardIfNeeded()
+            }
+        }
+        RunLoop.main.add(timeout, forMode: .common)
+        clockTimeout = timeout
+
+        let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollPasteboardIfNeeded() }
+        }
+        timer.tolerance = 0.35
+        RunLoop.main.add(timer, forMode: .common)
+        pasteboardTimer = timer
+    }
+
+    private var isPollingSessionCurrent: Bool {
+        isEnabled && peerLink.isConnected && pollingSession != 0
+            && pollingSession == peerLink.connection.activeControlSessionGeneration
+    }
+
+    private var canApplyRemoteContent: Bool {
+        isPollingSessionCurrent && ((!clockGate.isWaiting && waitingBulkChangeCount == nil)
+            || NSPasteboard.general.changeCount == lastObservedChangeCount)
     }
 
     private func pollPasteboardIfNeeded() {
-        guard isEnabled else { return }
+        guard isPollingSessionCurrent, !clockGate.isWaiting else { return }
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastObservedChangeCount else { return }
-        lastObservedChangeCount = currentCount
-
+        if waitingBulkChangeCount == currentCount, !peerLink.connection.isBulkConnected { return }
+        waitingBulkChangeCount = nil
+        engine.clearArmedRemoteFileIndex()
         let typeNames = pb.types?.map(\.rawValue) ?? []
         if ClipboardPrivacyFilter.shouldSkip(pasteboardTypes: typeNames) {
-            engine.clearArmedRemoteFileIndex()
+            lastObservedChangeCount = currentCount
             return
         }
 
-        // 1. 优先识别文件/文件夹 URL（1B..10GB+ 全部仅发 <1KB 索引，绝不读文件内容）
-        let urlReadOptions: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        if let rawURLs = pb.readObjects(forClasses: [NSURL.self], options: urlReadOptions) as? [URL] {
-            let fileURLs = rawURLs.filter(\.isFileURL)
-            if !fileURLs.isEmpty {
-                _ = engine.handleLocalCopy(
-                    changeCount: currentCount,
-                    pasteboardTypes: typeNames,
-                    payload: .fileURLs(fileURLs)
-                )
+        // Hello can arrive before the Bulk socket. Leave the change count
+        // pending instead of consuming a first image / large text too soon.
+        func publish(_ payload: LocalClipboardPayload, needsBulk: Bool = false) {
+            guard pb.changeCount == currentCount, isPollingSessionCurrent else { return }
+            if needsBulk && !peerLink.connection.isBulkConnected {
+                waitingBulkChangeCount = currentCount
+                // Never reserve the clipboard indefinitely on a Control-only
+                // link, or publish an old image after a late Bulk reconnect.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, self.waitingBulkChangeCount == currentCount else { return }
+                    self.waitingBulkChangeCount = nil
+                    if !self.peerLink.connection.isBulkConnected {
+                        self.lastObservedChangeCount = currentCount
+                    }
+                    self.pollPasteboardIfNeeded()
+                }
                 return
             }
+            lastObservedChangeCount = currentCount
+            engine.handleLocalCopy(changeCount: currentCount, pasteboardTypes: typeNames, payload: payload)
         }
 
-        // 2. 其次识别内存图像（PNG 优先，否则 TIFF 转无损 PNG）
-        if let pngData = pb.data(forType: .png), !pngData.isEmpty {
-            _ = engine.handleLocalCopy(
-                changeCount: currentCount,
-                pasteboardTypes: typeNames,
-                payload: .pngImage(pngData)
-            )
-            return
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL] {
+            let files = urls.filter(\.isFileURL)
+            if !files.isEmpty { return publish(.fileURLs(files)) }
         }
-        if let tiffData = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiffData),
-           let pngData = rep.representation(using: .png, properties: [:]),
-           !pngData.isEmpty {
-            _ = engine.handleLocalCopy(
-                changeCount: currentCount,
-                pasteboardTypes: typeNames,
-                payload: .pngImage(pngData)
-            )
-            return
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return publish(.pngImage(png), needsBulk: true)
         }
-
-        // 3. 最后识别纯 UTF-8 文本
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]), !png.isEmpty {
+            return publish(.pngImage(png), needsBulk: true)
+        }
         if let text = pb.string(forType: .string), !text.isEmpty {
-            _ = engine.handleLocalCopy(
-                changeCount: currentCount,
-                pasteboardTypes: typeNames,
-                payload: .plainText(text)
-            )
+            return publish(.plainText(text), needsBulk: text.utf8.count > SynergyWireConstants.inlineTextMaxBytes)
         }
+        lastObservedChangeCount = currentCount
     }
 
     // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
@@ -854,10 +908,7 @@ final class ClipboardSyncController: ObservableObject {
         pb.setString(text, forType: .string)
         let cc = pb.changeCount
         lastObservedChangeCount = cc
-        engine.markLocalSelfWrite(
-            changeCount: cc,
-            contentDigest: ClipboardSyncEngine.digestHex(forText: text)
-        )
+        engine.markLocalSelfWrite(changeCount: cc)
     }
 
     private func applyRemoteImageToPasteboard(_ pngData: Data) {
@@ -869,10 +920,7 @@ final class ClipboardSyncController: ObservableObject {
         }
         let cc = pb.changeCount
         lastObservedChangeCount = cc
-        engine.markLocalSelfWrite(
-            changeCount: cc,
-            contentDigest: ClipboardSyncEngine.digestHex(forData: pngData)
-        )
+        engine.markLocalSelfWrite(changeCount: cc)
     }
 
     /// 收到对端 `0x24 RemoteFileIndex` 时严格遵循「纯索引零预拉」原则：
@@ -887,7 +935,7 @@ final class ClipboardSyncController: ObservableObject {
         pb.clearContents()
         let cc = pb.changeCount
         lastObservedChangeCount = cc
-        engine.markLocalSelfWrite(changeCount: cc, contentDigest: nil)
+        engine.markLocalSelfWrite(changeCount: cc)
     }
 
     /// 清理旧版本遗留的 `PasteStaging` 缓存目录，确保磁盘零残留
@@ -1310,10 +1358,7 @@ final class ClipboardSyncController: ObservableObject {
         pb.writeObjects(urls as [NSURL])
         let cc = pb.changeCount
         lastObservedChangeCount = cc
-        engine.markLocalSelfWrite(
-            changeCount: cc,
-            contentDigest: ClipboardSyncEngine.digestHex(forFileURLs: urls)
-        )
+        engine.markLocalSelfWrite(changeCount: cc)
 
         isReplayDisarmed = true
         reconcileCmdVInterception()

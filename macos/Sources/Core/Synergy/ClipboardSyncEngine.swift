@@ -53,6 +53,23 @@ enum ClipboardStateKind: Equatable, Sendable {
     case remoteFileIndex(RemoteFileIndexPayload)
 }
 
+/// Start a new session on its first valid Hello. A refresh on an existing
+/// connection needs the reply to *this* request, not a queued topology update.
+struct ClipboardClockGate {
+    private var pending: UInt64?
+    var isWaiting: Bool { pending != nil }
+
+    mutating func startSession() { pending = 0 }
+    mutating func requestRefresh(_ request: UInt64) { pending = request }
+    mutating func cancel() { pending = nil }
+
+    mutating func receiveHello(reply: UInt64?) -> Bool {
+        guard let pending, pending == 0 || pending == reply else { return false }
+        cancel()
+        return true
+    }
+}
+
 final class ClipboardSyncEngine {
     let localHostId: String
     let transport: SynergyTransport
@@ -72,20 +89,42 @@ final class ClipboardSyncEngine {
         return max(_logicalClock, nextCopyFloor)
     }
 
-    func observeClock(_ clock: UInt64) {
-        guard clock < (1 << 53) else { return }
-        lock.lock()
-        nextCopyFloor = max(nextCopyFloor, clock)
-        lock.unlock()
+    // Both hosts may seed from Unix milliseconds. Allow a fresh epoch seed,
+    // but reject jumps of more than ~139 years, even within JSON's safe range.
+    private func isPlausibleLocked(_ clock: UInt64) -> Bool {
+        clock <= PeerHostTopology.maxClipboardClock &&
+            clock <= max(_logicalClock, nextCopyFloor) + (1 << 42)
     }
+
+    @discardableResult
+    func observeClock(_ clock: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isPlausibleLocked(clock) else { return false }
+        nextCopyFloor = max(nextCopyFloor, clock)
+        return true
+    }
+
+    // Session invalidates work spanning a toggle/disconnect. Revision also
+    // invalidates earlier main-thread writes when newer content has arrived.
+    private var session: UInt64 = 0
+    private var bulkSession: UInt64 = 0
+    private var revision: UInt64 = 0
+
+    func isCurrentRevision(_ value: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isEnabled && revision == value
+    }
+
     private var _currentOriginHostId: String = ""
     private var _currentState: ClipboardStateKind = .none
     private var _isEnabled: Bool = true
     private var nextBlobStreamId: UInt16 = 1
+    private var queuedBlobStreams: Set<UInt16> = []
 
-    /// 自写防回环记录：记录最近一次由本引擎写入本地剪贴板的 `changeCount` 与内容摘要
+    // A second copy of identical bytes is a new user action.
     private var selfWriteChangeCount: Int?
-    private var selfWriteDigestHex: String?
 
     /// 正在接收的 Bulk 剪贴板 Blob 缓冲（按 `streamId` 索引）
     private final class IncomingBlobBuffer {
@@ -105,8 +144,8 @@ final class ClipboardSyncEngine {
     private var incomingBlobs: [UInt16: IncomingBlobBuffer] = [:]
 
     // 对外回调（由 App 层 `ClipboardSyncController` 或单元测试接线）
-    var onApplyRemoteText: ((String) -> Void)?
-    var onApplyRemoteImage: ((Data) -> Void)?
+    var onApplyRemoteText: ((String, UInt64) -> Void)?
+    var onApplyRemoteImage: ((Data, UInt64) -> Void)?
     var onArmedRemoteFileIndexChanged: ((RemoteFileIndexPayload?) -> Void)?
 
     init(
@@ -158,18 +197,29 @@ final class ClipboardSyncEngine {
             return _isEnabled
         }
         set {
-            var shouldDisarm = false
             lock.lock()
+            guard _isEnabled != newValue else { lock.unlock(); return }
             _isEnabled = newValue
-            if !newValue, case .remoteFileIndex = _currentState {
-                _currentState = .none
-                shouldDisarm = true
-            }
-            lock.unlock()
-            if shouldDisarm {
-                onArmedRemoteFileIndexChanged?(nil)
-            }
+            invalidateSessionAndUnlock()
         }
+    }
+
+    private func invalidateSessionAndUnlock() {
+        session &+= 1
+        revision &+= 1
+        let streams = invalidateBulkLocked()
+        selfWriteChangeCount = nil
+        let disarmed: Bool
+        if case .remoteFileIndex = _currentState {
+            _currentState = .none
+            disarmed = true
+        } else {
+            disarmed = false
+        }
+        lock.unlock()
+        // Queue cancellation can wake a blocked writer. Never call out under lock.
+        for streamId in streams { transport.purgeBulkStream(streamId: streamId) }
+        if disarmed { onArmedRemoteFileIndexChanged?(nil) }
     }
 
     // MARK: - 绑定 PeerConnectionEngine（一键注册 0x20..0x2A Control & Bulk 处理器）
@@ -190,57 +240,36 @@ final class ClipboardSyncEngine {
         }
     }
 
-    func handleTransportDisconnected() {
-        var didDisarm = false
+    func handleControlSessionReplaced() {
         lock.lock()
-        incomingBlobs.removeAll()
-        if case .remoteFileIndex = _currentState {
-            _currentState = .none
-            didDisarm = true
-        }
-        lock.unlock()
-        if didDisarm {
-            onArmedRemoteFileIndexChanged?(nil)
-        }
+        invalidateSessionAndUnlock()
+    }
+
+    func handleTransportDisconnected() {
+        handleControlSessionReplaced()
         fileStream.handleTransportDisconnected()
     }
 
-    // MARK: - 自写防回环跟踪
+    private func invalidateBulkLocked() -> Set<UInt16> {
+        bulkSession &+= 1
+        incomingBlobs.removeAll()
+        let streams = queuedBlobStreams
+        queuedBlobStreams.removeAll()
+        return streams
+    }
 
-    func markLocalSelfWrite(changeCount: Int, contentDigest: String?) {
+    func handleBulkDisconnected() {
+        lock.lock()
+        let streams = invalidateBulkLocked()
+        lock.unlock()
+        for streamId in streams { transport.purgeBulkStream(streamId: streamId) }
+        fileStream.handleTransportDisconnected()
+    }
+
+    func markLocalSelfWrite(changeCount: Int) {
         lock.lock()
         selfWriteChangeCount = changeCount
-        selfWriteDigestHex = contentDigest
         lock.unlock()
-    }
-
-    static func digestHex(forText text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).peerHexLowercased
-    }
-
-    static func digestHex(forData data: Data) -> String {
-        SHA256.hash(data: data).peerHexLowercased
-    }
-
-    static func digestHex(forFileURLs urls: [URL]) -> String {
-        let joined = urls.map { $0.standardizedFileURL.path }.joined(separator: "\n")
-        return SHA256.hash(data: Data(joined.utf8)).peerHexLowercased
-    }
-
-    func shouldIgnorePasteboardChange(changeCount: Int, payloadDigest: String?) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if let expectedCount = selfWriteChangeCount, expectedCount == changeCount {
-            return true
-        }
-        if let expectedDigest = selfWriteDigestHex,
-           let payloadDigest,
-           expectedDigest == payloadDigest {
-            // 同摘要且仅紧随自写后消费一次
-            selfWriteDigestHex = nil
-            return true
-        }
-        return false
     }
 
     // MARK: - 解除当前待粘贴远程文件索引
@@ -275,36 +304,29 @@ final class ClipboardSyncEngine {
             return false
         }
 
-        // 2. 自写防回环
-        let payloadDigest: String
-        switch payload {
-        case .fileURLs(let urls):
-            payloadDigest = Self.digestHex(forFileURLs: urls)
-        case .pngImage(let data):
-            payloadDigest = Self.digestHex(forData: data)
-        case .plainText(let text):
-            payloadDigest = Self.digestHex(forText: text)
-        }
-        if shouldIgnorePasteboardChange(changeCount: changeCount, payloadDigest: payloadDigest) {
-            return false
-        }
-
-        // 3. 推进逻辑时钟并解除任何既有远程文件索引
-        let newClock: UInt64
+        // Compare the pasteboard sequence and advance the clock atomically.
         var disarmedRemoteIndex = false
         lock.lock()
+        let floor = max(_logicalClock, nextCopyFloor)
+        guard _isEnabled, changeCount != selfWriteChangeCount,
+              floor < PeerHostTopology.maxClipboardClock else {
+            lock.unlock()
+            return false
+        }
+        revision &+= 1
+        let localRevision = revision
+        let localBulkSession = bulkSession
         if case .remoteFileIndex = _currentState {
             disarmedRemoteIndex = true
         }
-        _logicalClock = max(_logicalClock, nextCopyFloor) &+ 1
-        newClock = _logicalClock
+        let newClock = floor + 1
+        _logicalClock = newClock
         _currentOriginHostId = localHostId
         selfWriteChangeCount = nil
-        selfWriteDigestHex = nil
 
         switch payload {
         case .fileURLs:
-            break
+            _currentState = .none
         case .pngImage:
             _currentState = .localImage
         case .plainText:
@@ -327,40 +349,54 @@ final class ClipboardSyncEngine {
                 return false
             }
             lock.lock()
+            guard _isEnabled, revision == localRevision else { lock.unlock(); return false }
             _currentState = .localFileIndex(token: built.payload.token)
             lock.unlock()
             fileStream.authorizeToken(built.payload.token, roots: built.roots)
-            guard transport.isControlConnected else { return false }
+            guard transport.isControlConnected, isCurrentRevision(localRevision) else { return false }
             return transport.sendControlJSON(msgType: .remoteFileIndex, streamId: 0, value: built.payload)
 
         case .pngImage(let pngData):
             // 仅清除待粘贴远程文件索引提示（上方已完成 disarm），不清空近期已签发文件 Token 与拖拽 Token
             guard !pngData.isEmpty else { return false }
-            sendClipboardBlobAsync(clock: newClock, mime: "image/png", data: pngData)
+            sendClipboardBlobAsync(revision: localRevision, bulk: localBulkSession, clock: newClock, mime: "image/png", data: pngData)
             return true
 
         case .plainText(let text):
             // 仅清除待粘贴远程文件索引提示（上方已完成 disarm），不清空近期已签发文件 Token 与拖拽 Token
             let utf8Data = Data(text.utf8)
             if utf8Data.count <= SynergyWireConstants.inlineTextMaxBytes {
-                guard transport.isControlConnected else { return false }
+                guard transport.isControlConnected, isCurrentRevision(localRevision) else { return false }
                 let msg = ClipboardTextPayload(clock: newClock, originHostId: localHostId, text: text)
                 return transport.sendControlJSON(msgType: .clipboardText, streamId: 0, value: msg)
             } else {
-                sendClipboardBlobAsync(clock: newClock, mime: "text/plain", data: utf8Data)
+                sendClipboardBlobAsync(revision: localRevision, bulk: localBulkSession, clock: newClock, mime: "text/plain", data: utf8Data)
                 return true
             }
         }
     }
 
-    private func sendClipboardBlobAsync(clock: UInt64, mime: String, data: Data) {
+    private func canSendBlob(_ revision: UInt64, _ bulk: UInt64) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        return _isEnabled && self.revision == revision && bulkSession == bulk
+    }
+
+    private func sendClipboardBlobAsync(revision: UInt64, bulk: UInt64, clock: UInt64, mime: String, data: Data) {
+        lock.lock()
+        guard self.revision == revision, bulkSession == bulk else { lock.unlock(); return }
         nextBlobStreamId = nextBlobStreamId >= 99 ? 1 : (nextBlobStreamId + 1)
         let streamId = nextBlobStreamId
+        queuedBlobStreams.insert(streamId)
         lock.unlock()
 
         bulkSendQueue.async { [weak self] in
-            guard let self, self.transport.isBulkConnected else { return }
+            guard let self, self.transport.isBulkConnected, self.canSendBlob(revision, bulk) else { return }
+            // The serial queue owns this stream until its final frame. A
+            // cancelled write can have been inside enqueue during a toggle.
+            defer {
+                if !self.canSendBlob(revision, bulk) { self.transport.purgeBulkStream(streamId: streamId) }
+            }
             let sha256Hex = SHA256.hash(data: data).peerHexLowercased
             let start = ClipboardBlobStartPayload(
                 clock: clock,
@@ -369,11 +405,13 @@ final class ClipboardSyncEngine {
                 totalBytes: UInt64(data.count),
                 sha256: sha256Hex
             )
-            guard self.transport.sendBulkJSON(msgType: .clipboardBlobStart, streamId: streamId, value: start) else {
+            guard self.canSendBlob(revision, bulk),
+                  self.transport.sendBulkJSON(msgType: .clipboardBlobStart, streamId: streamId, value: start) else {
                 return
             }
             var offset = 0
             while offset < data.count {
+                guard self.canSendBlob(revision, bulk) else { return }
                 let end = min(offset + SynergyWireConstants.chunkSizeBytes, data.count)
                 let slice = Data(data[offset..<end])
                 guard self.transport.sendBulk(
@@ -382,6 +420,7 @@ final class ClipboardSyncEngine {
                     payload: slice,
                     priority: .p0Control
                 ) else {
+                    guard self.canSendBlob(revision, bulk) else { return }
                     _ = self.transport.sendBulkJSON(
                         msgType: .clipboardBlobEnd,
                         streamId: streamId,
@@ -391,6 +430,7 @@ final class ClipboardSyncEngine {
                 }
                 offset = end
             }
+            guard self.canSendBlob(revision, bulk) else { return }
             _ = self.transport.sendBulkJSON(
                 msgType: .clipboardBlobEnd,
                 streamId: streamId,
@@ -409,21 +449,32 @@ final class ClipboardSyncEngine {
 
     // MARK: - 入站帧处理（0x20..0x2A）
 
+    /// Keep the next local clock current while sharing is off, even when
+    /// talking to an older host that cannot answer a refresh request.
+    private func receivingSession(_ payload: Data, bulk: Bool = false) -> UInt64? {
+        lock.lock()
+        let active = _isEnabled ? (bulk ? bulkSession : session) : nil
+        lock.unlock()
+        if active == nil {
+            struct Envelope: Decodable { @ClipboardWireClock var clock: UInt64 }
+            if let header = try? JSONDecoder().decode(Envelope.self, from: payload) {
+                observeClock(header.clock)
+            }
+        }
+        return active
+    }
+
     func handleIncomingControlFrame(msgType: PeerMessageType, streamId: UInt16, payload: Data) {
         switch msgType {
         case .clipboardText:
-            guard isEnabled,
-                  let msg = try? JSONDecoder().decode(ClipboardTextPayload.self, from: payload) else {
-                return
-            }
-            handleIncomingClipboardText(msg)
+            guard let active = receivingSession(payload),
+                  let msg = try? JSONDecoder().decode(ClipboardTextPayload.self, from: payload) else { return }
+            applyRemoteContent(clock: msg.clock, origin: msg.originHostId, session: active, content: .plainText(msg.text))
 
         case .remoteFileIndex:
-            guard isEnabled,
-                  let msg = try? JSONDecoder().decode(RemoteFileIndexPayload.self, from: payload) else {
-                return
-            }
-            handleIncomingRemoteFileIndex(msg)
+            guard let active = receivingSession(payload),
+                  let msg = try? JSONDecoder().decode(RemoteFileIndexPayload.self, from: payload) else { return }
+            handleIncomingRemoteFileIndex(msg, session: active)
 
         case .filePullRequest, .fileTransferControl:
             fileStream.handleIncomingControlFrame(msgType: msgType, payload: payload)
@@ -436,34 +487,44 @@ final class ClipboardSyncEngine {
     func handleIncomingBulkFrame(msgType: PeerMessageType, streamId: UInt16, payload: Data) {
         switch msgType {
         case .clipboardBlobStart:
-            guard isEnabled,
-                  let start = try? JSONDecoder().decode(ClipboardBlobStartPayload.self, from: payload) else {
-                return
-            }
+            guard let active = receivingSession(payload, bulk: true) else { return }
+            let start = try? JSONDecoder().decode(ClipboardBlobStartPayload.self, from: payload)
             lock.lock()
+            defer { lock.unlock() }
+            guard active == bulkSession else { return }
+            incomingBlobs[streamId] = nil
+            guard let start, start.mime == "image/png" || start.mime == "text/plain",
+                  shouldAcceptIncomingLocked(clock: start.clock, originHostId: start.originHostId) else { return }
+            nextCopyFloor = max(nextCopyFloor, start.clock)
             incomingBlobs[streamId] = IncomingBlobBuffer(start: start)
-            lock.unlock()
 
         case .clipboardBlobChunk:
             lock.lock()
-            if let buf = incomingBlobs[streamId] {
-                buf.data.append(payload)
-                buf.hasher.update(data: payload)
-            }
-            lock.unlock()
-
-        case .clipboardBlobEnd:
-            guard let end = try? JSONDecoder().decode(ClipboardBlobEndPayload.self, from: payload) else {
+            defer { lock.unlock() }
+            guard let buf = incomingBlobs[streamId] else { return }
+            guard UInt64(buf.data.count) + UInt64(payload.count) <= buf.start.totalBytes else {
+                incomingBlobs[streamId] = nil
                 return
             }
+            buf.data.append(payload)
+            buf.hasher.update(data: payload)
+
+        case .clipboardBlobEnd:
             lock.lock()
+            let active = bulkSession
             let buf = incomingBlobs.removeValue(forKey: streamId)
             lock.unlock()
-            guard isEnabled, end.ok, let buf else { return }
-            guard UInt64(buf.data.count) == buf.start.totalBytes else { return }
-            let actualSha = buf.hasher.finalize().peerHexLowercased
-            guard actualSha == buf.start.sha256.lowercased() else { return }
-            handleIncomingVerifiedBlob(start: buf.start, data: buf.data)
+            guard let buf, let end = try? JSONDecoder().decode(ClipboardBlobEndPayload.self, from: payload),
+                  end.ok, end.clock == buf.start.clock, UInt64(buf.data.count) == buf.start.totalBytes,
+                  buf.hasher.finalize().peerHexLowercased == buf.start.sha256.lowercased() else { return }
+            let content: LocalClipboardPayload
+            if buf.start.mime == "text/plain" {
+                guard let text = String(data: buf.data, encoding: .utf8) else { return }
+                content = .plainText(text)
+            } else {
+                content = .pngImage(buf.data)
+            }
+            applyRemoteContent(clock: buf.start.clock, origin: buf.start.originHostId, session: active, bulk: true, content: content)
 
         case .filePullRequest, .fileStreamManifest, .fileTreeEntry, .fileChunkData, .fileStreamEnd:
             fileStream.handleIncomingBulkFrame(msgType: msgType, streamId: streamId, payload: payload)
@@ -476,70 +537,43 @@ final class ClipboardSyncEngine {
     // MARK: - Last-Copy-Wins 仲裁实现
 
     private func shouldAcceptIncomingLocked(clock: UInt64, originHostId: String) -> Bool {
-        if clock > _logicalClock {
-            return true
-        }
-        if clock == _logicalClock && originHostId > _currentOriginHostId {
-            return true
-        }
-        return false
+        guard _isEnabled, isPlausibleLocked(clock) else { return false }
+        return clock > _logicalClock || (clock == _logicalClock && originHostId > _currentOriginHostId)
     }
 
-    private func handleIncomingClipboardText(_ msg: ClipboardTextPayload) {
-        var didDisarm = false
+    private func applyRemoteContent(clock: UInt64, origin: String, session active: UInt64, bulk: Bool = false, content: LocalClipboardPayload) {
         lock.lock()
-        guard shouldAcceptIncomingLocked(clock: msg.clock, originHostId: msg.originHostId) else {
+        guard active == (bulk ? bulkSession : session), shouldAcceptIncomingLocked(clock: clock, originHostId: origin) else {
             lock.unlock()
             return
         }
-        if case .remoteFileIndex = _currentState {
-            didDisarm = true
+        let disarm: Bool
+        if case .remoteFileIndex = _currentState { disarm = true } else { disarm = false }
+        switch content {
+        case .plainText: _currentState = .remoteText
+        case .pngImage: _currentState = .remoteImage
+        case .fileURLs: lock.unlock(); return
         }
-        _logicalClock = msg.clock
-        _currentOriginHostId = msg.originHostId
-        _currentState = .remoteText
+        revision &+= 1
+        let accepted = revision
+        _logicalClock = clock
+        _currentOriginHostId = origin
         lock.unlock()
 
-        if didDisarm {
-            onArmedRemoteFileIndexChanged?(nil)
-        }
-        onApplyRemoteText?(msg.text)
-    }
-
-    private func handleIncomingVerifiedBlob(start: ClipboardBlobStartPayload, data: Data) {
-        var didDisarm = false
-        lock.lock()
-        guard shouldAcceptIncomingLocked(clock: start.clock, originHostId: start.originHostId) else {
-            lock.unlock()
-            return
-        }
-        if case .remoteFileIndex = _currentState {
-            didDisarm = true
-        }
-        _logicalClock = start.clock
-        _currentOriginHostId = start.originHostId
-        _currentState = (start.mime == "text/plain") ? .remoteText : .remoteImage
-        lock.unlock()
-
-        if didDisarm {
-            onArmedRemoteFileIndexChanged?(nil)
-        }
-
-        if start.mime == "text/plain" {
-            if let str = String(data: data, encoding: .utf8) {
-                onApplyRemoteText?(str)
-            }
-        } else if start.mime == "image/png" {
-            onApplyRemoteImage?(data)
+        if disarm { onArmedRemoteFileIndexChanged?(nil) }
+        switch content {
+        case .plainText(let text): onApplyRemoteText?(text, accepted)
+        case .pngImage(let data): onApplyRemoteImage?(data, accepted)
+        case .fileURLs: break
         }
     }
 
-    private func handleIncomingRemoteFileIndex(_ msg: RemoteFileIndexPayload) {
+    private func handleIncomingRemoteFileIndex(_ msg: RemoteFileIndexPayload, session active: UInt64) {
         var nextArmed: RemoteFileIndexPayload?
         var shouldNotify = false
 
         lock.lock()
-        guard shouldAcceptIncomingLocked(clock: msg.clock, originHostId: msg.originHostId) else {
+        guard active == session, shouldAcceptIncomingLocked(clock: msg.clock, originHostId: msg.originHostId) else {
             lock.unlock()
             return
         }
@@ -549,6 +583,7 @@ final class ClipboardSyncEngine {
         } else {
             wasArmed = false
         }
+        revision &+= 1
         _logicalClock = msg.clock
         _currentOriginHostId = msg.originHostId
 

@@ -9304,6 +9304,8 @@ void AppState::StartPeerLink()
         Config::SavePeerLinkConfig(m_peerConfig);
     }
 
+    // 在启动网络线程之前固定 Manager 的生命周期。托盘窗口随后再注册监听器。
+    if (!m_clipSync) m_clipSync = std::make_unique<ClipboardAndFileSync::Manager>();
     m_peerLink = std::make_unique<PeerLink::Manager>();
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
@@ -9311,16 +9313,22 @@ void AppState::StartPeerLink()
     PeerLink::Callbacks cbs{};
     cbs.onStateChanged = [weakSelf, dispatch](PeerLink::StateSnapshot const& snap) {
         dispatch([weakSelf, snap]() {
-            if (auto self = weakSelf.lock())
+            if (auto self = weakSelf.lock(); self && !self->m_shutdownPrepared)
             {
-                self->HandlePeerStateChanged(snap);
+                // 网络线程异步排入的旧快照不得把已经更换的连接回退到上一代。
+                if (!self->m_peerLink->IsCurrentSession(false, snap.controlSessionGeneration)
+                    || !self->m_peerLink->IsCurrentSession(true, snap.bulkSessionGeneration))
+                    self->HandlePeerStateChanged(self->m_peerLink->GetStateSnapshot());
+                else
+                    self->HandlePeerStateChanged(snap);
             }
         });
     };
     cbs.onControlMessage = [weakSelf, dispatch](
         PeerProtocol::PeerMessageType msgType,
         uint16_t streamId,
-        std::vector<uint8_t> const& payload) {
+        std::vector<uint8_t> const& payload,
+        uint64_t session) {
         // Phase 4 Soft KVM (0x30..0x34) 直接进入低延迟输入引擎，避免 0x32 高频鼠标/键盘帧经托盘 UI 队列排队抖动
         if (msgType == PeerProtocol::PeerMessageType::KvmCrossEnter
             || msgType == PeerProtocol::PeerMessageType::KvmCrossLeave
@@ -9364,6 +9372,43 @@ void AppState::StartPeerLink()
             }
             return;
         }
+        bool const clipboard = msgType == PeerProtocol::PeerMessageType::ClipboardText
+            || msgType == PeerProtocol::PeerMessageType::RemoteFileIndex;
+        if (clipboard || msgType == PeerProtocol::PeerMessageType::TopologyHello)
+        {
+            auto self = weakSelf.lock();
+            if (!self || !session) return;
+            uint64_t const epoch = self->m_clipSync->ClipboardEnabledEpoch();
+            // 关闭期间只转交水位。排队后才关闭或再次开启的消息也只能贡献水位。
+            if (clipboard && !epoch)
+            {
+                auto clock = ClipboardSync::ParseClipboardClock(
+                    std::string_view(reinterpret_cast<char const*>(payload.data()), payload.size()));
+                if (clock) dispatch([weakSelf, session, clock = *clock]() {
+                    if (auto app = weakSelf.lock(); app && !app->m_shutdownPrepared
+                        && session == app->m_lastPeerControlSessionGen
+                        && app->m_peerLink->IsCurrentSession(false, session))
+                    {
+                        app->m_clipSync->ObserveClock(clock);
+                    }
+                });
+                return;
+            }
+            dispatch([weakSelf, session, epoch, clipboard, msgType, streamId, payload]() {
+                auto app = weakSelf.lock();
+                if (!app || app->m_shutdownPrepared || session != app->m_lastPeerControlSessionGen
+                    || !app->m_peerLink->IsCurrentSession(false, session)) return;
+                if (clipboard && epoch != app->m_clipSync->ClipboardEnabledEpoch())
+                {
+                    if (auto clock = ClipboardSync::ParseClipboardClock(
+                            std::string_view(reinterpret_cast<char const*>(payload.data()), payload.size())))
+                        app->m_clipSync->ObserveClock(*clock);
+                    return;
+                }
+                app->HandlePeerControlMessage(msgType, streamId, payload);
+            });
+            return;
+        }
         dispatch([weakSelf, msgType, streamId, payload]() {
             if (auto self = weakSelf.lock())
             {
@@ -9374,13 +9419,14 @@ void AppState::StartPeerLink()
     cbs.onBulkMessage = [weakSelf](
         PeerProtocol::PeerMessageType msgType,
         uint16_t streamId,
-        std::vector<uint8_t> const& payload) {
+        std::vector<uint8_t> const& payload,
+        uint64_t session) {
         // Bulk 大文件/大图片直接由 ClipboardAndFileSync 线程安全处理，避免阻塞托盘 UI 消息队列
         if (auto self = weakSelf.lock())
         {
             if (self->m_clipSync)
             {
-                self->m_clipSync->HandleBulkMessage(msgType, streamId, payload);
+                self->m_clipSync->HandleBulkMessage(msgType, streamId, payload, session);
             }
         }
     };
@@ -9828,13 +9874,22 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
     return topo;
 }
 
-void AppState::SendPeerTopologyIfConnected()
+void AppState::SendPeerTopologyIfConnected(uint64_t clipboardClockRequest, uint64_t clipboardClockReply)
 {
-    SyncSoftKvmContext();
+    bool const clockExchange = clipboardClockRequest || clipboardClockReply;
+    if (!clockExchange) SyncSoftKvmContext();
+    else if (!m_peerLink || !m_lastPeerControlSessionGen
+             || !m_peerLink->IsCurrentSession(false, m_lastPeerControlSessionGen)) return;
     auto topo = BuildLocalPeerTopology();
-    m_lastPublishedPeerTopologySig = BuildPeerTopologyVisibilitySignature(topo);
+    if (!clockExchange) m_lastPublishedPeerTopologySig = BuildPeerTopologyVisibilitySignature(topo);
     if (!m_peerLink || !m_peerState.controlConnected) return;
-    if (m_clipSync) topo.clipboardClock = m_clipSync->ClockWatermark();
+    if (m_clipSync)
+    {
+        topo.clipboardClock = m_clipSync->ClockWatermark();
+        topo.hasClipboardClock = true;
+        topo.clipboardClockRequest = clipboardClockRequest;
+        topo.clipboardClockReply = clipboardClockReply;
+    }
     std::string json = PeerProtocol::SerializePeerHostTopology(topo);
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::TopologyHello, json);
 }
@@ -10062,6 +10117,13 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     m_lastPeerControlSessionGen = snap.controlConnected ? snap.controlSessionGeneration : 0u;
     m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
+    if (justConnected || controlSessionReplaced || justDisconnected) m_lastClipboardClockRequest = 0;
+    if (m_clipSync)
+    {
+        m_clipSync->SetPeerConnectionState(snap.controlConnected, snap.bulkConnected, snap.peerOs,
+                                           snap.controlSessionGeneration, snap.bulkSessionGeneration);
+        m_clipSync->SyncClipboardHistoryOwner(snap.peerHostId, Config::ClipboardSyncEnabled());
+    }
     if (m_audioEngine && snap.controlConnected)
     {
         m_audioEngine->UpdateMediaClock(snap.peerHostId, AudioMixer::MediaClockOffset(
@@ -10174,11 +10236,6 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
             ReconcileOffHostDisconnect();
         }
     }
-    if (m_clipSync)
-    {
-        m_clipSync->SetPeerConnectionState(snap.controlConnected, snap.bulkConnected, snap.peerOs);
-        m_clipSync->SyncClipboardHistoryOwner(snap.peerHostId, Config::ClipboardSyncEnabled());
-    }
     SyncSoftKvmContext();
     Notify();
 }
@@ -10275,6 +10332,23 @@ void AppState::HandlePeerControlMessage(
     {
         if (auto topo = PeerProtocol::ParsePeerHostTopology(json))
         {
+            bool const clockExchange = topo->clipboardClockRequest || topo->clipboardClockReply;
+            if (m_clipSync && m_peerState.controlConnected && topo->hostId == m_peerState.peerHostId)
+            {
+                if (topo->hasClipboardClock)
+                    m_clipSync->HandleClipboardClockHello(topo->clipboardClock, topo->clipboardClockReply);
+                // 请求与回应永不搭载在同一帧。关闭同步时也可以回应，且仅发送本机水位。
+                if (topo->clipboardClockRequest && !topo->clipboardClockReply
+                    && topo->clipboardClockRequest != m_lastClipboardClockRequest)
+                {
+                    m_lastClipboardClockRequest = topo->clipboardClockRequest;
+                    SendPeerTopologyIfConnected(0, topo->clipboardClockRequest);
+                }
+            }
+            // 握手字段只对本次接收有效。拓扑未变时跳过屏幕、音频与 UI 的重复刷新。
+            topo->hasClipboardClock = false;
+            topo->clipboardClock = topo->clipboardClockRequest = topo->clipboardClockReply = 0;
+            if (clockExchange && m_peerTopology && *m_peerTopology == *topo) break;
             // 对端带内通告的物理网卡端点与连接介质：交给 PeerLink 做有线升轨与快照暴露
             if (m_peerLink)
             {
@@ -10284,7 +10358,6 @@ void AppState::HandlePeerControlMessage(
                 else if (topo->localTransport == "wifi") peerKind = PeerLink::TransportKind::Wifi;
                 m_peerLink->SetPeerTransport(peerKind);
             }
-            if (m_clipSync) m_clipSync->ObserveClock(topo->clipboardClock);
             m_peerTopology = std::move(*topo);
             ReconcilePeerDdcMatches();
             if (m_initialized)
@@ -11195,8 +11268,17 @@ void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
     auto dispatch = m_dispatch;
 
     ClipboardAndFileSync::Callbacks cbs{};
-    cbs.dispatchToTray = [dispatch](std::function<void()> fn) {
-        if (dispatch) dispatch(std::move(fn));
+    cbs.dispatchToTray = [weakSelf, dispatch](std::function<void()> fn) {
+        if (dispatch) dispatch([weakSelf, fn = std::move(fn)]() {
+            if (auto self = weakSelf.lock(); self && !self->m_shutdownPrepared) fn();
+        });
+    };
+    cbs.isCurrentSession = [weakSelf](bool bulk, uint64_t generation) {
+        auto self = weakSelf.lock();
+        return self && self->m_peerLink && self->m_peerLink->IsCurrentSession(bulk, generation);
+    };
+    cbs.requestClipboardClock = [weakSelf](uint64_t requestId) {
+        if (auto self = weakSelf.lock()) self->SendPeerTopologyIfConnected(requestId, 0);
     };
     cbs.sendControlJson = [weakSelf](PeerProtocol::PeerMessageType type, std::string_view json, uint16_t streamId) -> bool {
         if (auto self = weakSelf.lock())
@@ -11298,7 +11380,8 @@ void AppState::StartClipboardAndFileSync(HWND listenerHwnd)
         Config::ClipboardSyncEnabled(),
         Config::DefaultPasteDirectory(),
         std::move(cbs));
-    m_clipSync->SetPeerConnectionState(m_peerState.controlConnected, m_peerState.bulkConnected, m_peerState.peerOs);
+    m_clipSync->SetPeerConnectionState(m_peerState.controlConnected, m_peerState.bulkConnected, m_peerState.peerOs,
+                                       m_peerState.controlSessionGeneration, m_peerState.bulkSessionGeneration);
     m_clipSync->SyncClipboardHistoryOwner(m_peerState.peerHostId, Config::ClipboardSyncEnabled());
     Notify();
 }

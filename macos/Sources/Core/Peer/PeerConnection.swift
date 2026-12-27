@@ -2420,10 +2420,10 @@ final class PeerConnectionEngine {
         var oldSession: PeerChannelSession?
         let nowMs = PeerLayoutEngine.currentEpochMs()
 
-        session.onFrame = { [weak self] header, payload in
+        session.onFrame = { [weak self, weak session] header, payload in
+            guard let session else { return }
             self?.dispatchIncomingFrame(
-                channel: session.channel,
-                peerHostId: session.peerRecord.peerHostId,
+                from: session,
                 header: header,
                 payload: payload
             )
@@ -2433,7 +2433,8 @@ final class PeerConnectionEngine {
                 self?.handleIncomingClockSyncOnReadThread(pkt, recvMonoUs: recvMonoUs)
             }
         }
-        session.onDisconnected = { [weak self] reason in
+        session.onDisconnected = { [weak self, weak session] reason in
+            guard let session else { return }
             self?.handleSessionDisconnected(session: session, reason: reason)
         }
 
@@ -2457,6 +2458,9 @@ final class PeerConnectionEngine {
 
         oldSession?.onDisconnected = nil
         oldSession?.close()
+        // Publish the new session before the reader can deliver a buffered
+        // Hello. Otherwise the first copy can wait on a Hello we already saw.
+        notifyStatusChanged()
         session.startReading()
         if session.channel == .control {
             // 建连后立即发一帧携带 kvmSymVer=2 的心跳以在首个 RTT 内完成 v2 能力协商并启动 8×25ms 突发采样
@@ -2465,7 +2469,6 @@ final class PeerConnectionEngine {
         if session.channel == .bulk {
             resolveBulkWaiters(true)
         }
-        notifyStatusChanged()
     }
 
     private func handleSessionDisconnected(session: PeerChannelSession, reason: String?) {
@@ -2511,14 +2514,15 @@ final class PeerConnectionEngine {
     }
 
     private func dispatchIncomingFrame(
-        channel: PeerChannelKind,
-        peerHostId: String,
+        from session: PeerChannelSession,
         header: PeerFrameHeader,
         payload: Data
     ) {
-        if channel == .control {
+        if session.channel == .control {
+            let peerHostId = session.peerRecord.peerHostId
             let nowMs = PeerLayoutEngine.currentEpochMs()
             stateLock.lock()
+            guard controlSession === session else { stateLock.unlock(); return }
             lastControlActivityMs = nowMs
             let handlers = controlHandlers[header.msgType] ?? []
             stateLock.unlock()
@@ -2593,6 +2597,7 @@ final class PeerConnectionEngine {
             onControlFrame?(header, payload)
         } else {
             stateLock.lock()
+            guard bulkSession === session else { stateLock.unlock(); return }
             let handlers = bulkHandlers[header.msgType] ?? []
             stateLock.unlock()
 

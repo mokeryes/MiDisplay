@@ -302,9 +302,18 @@ namespace ClipboardSync
         }
     } // namespace Detail
 
+    // Disabled or pending synchronization still needs the peer's watermark.
+    inline std::optional<uint64_t> ParseClipboardClock(std::string_view json)
+    {
+        auto root = PeerProtocol::Json::Parse(json);
+        if (!root || !root->IsObject()) return std::nullopt;
+        return PeerProtocol::ParseClipboardClockValue(root->Get("clock"));
+    }
+
     // 0x20 ClipboardText
     inline std::string SerializeClipboardText(ClipboardTextPayload const& pkt)
     {
+        if (pkt.clock > PeerProtocol::kMaxClipboardClock) return {};
         PeerProtocol::Json::Object obj;
         obj["clock"] = pkt.clock;
         obj["originHostId"] = pkt.originHostId;
@@ -317,11 +326,11 @@ namespace ClipboardSync
         auto root = PeerProtocol::Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         ClipboardTextPayload out{};
-        auto const* clk = root->Get("clock");
+        auto clk = PeerProtocol::ParseClipboardClockValue(root->Get("clock"));
         auto const* host = root->Get("originHostId");
         auto const* txt = root->Get("text");
         if (!clk || !host || !txt || !host->IsString() || !txt->IsString()) return std::nullopt;
-        out.clock = Detail::NonNegativeU64(clk);
+        out.clock = *clk;
         out.originHostId = host->AsString();
         out.text = txt->AsString();
         return out;
@@ -330,6 +339,7 @@ namespace ClipboardSync
     // 0x21 ClipboardBlobStart
     inline std::string SerializeClipboardBlobStart(ClipboardBlobStartPayload const& pkt)
     {
+        if (pkt.clock > PeerProtocol::kMaxClipboardClock) return {};
         PeerProtocol::Json::Object obj;
         obj["clock"] = pkt.clock;
         obj["originHostId"] = pkt.originHostId;
@@ -344,13 +354,13 @@ namespace ClipboardSync
         auto root = PeerProtocol::Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         ClipboardBlobStartPayload out{};
-        auto const* clk = root->Get("clock");
+        auto clk = PeerProtocol::ParseClipboardClockValue(root->Get("clock"));
         auto const* host = root->Get("originHostId");
         auto const* mime = root->Get("mime");
         auto const* total = root->Get("totalBytes");
         auto const* sha = root->Get("sha256");
         if (!clk || !host || !mime || !total || !sha) return std::nullopt;
-        out.clock = Detail::NonNegativeU64(clk);
+        out.clock = *clk;
         out.originHostId = host->AsString();
         out.mime = mime->AsString();
         out.totalBytes = Detail::NonNegativeU64(total);
@@ -362,6 +372,7 @@ namespace ClipboardSync
     // 0x23 ClipboardBlobEnd
     inline std::string SerializeClipboardBlobEnd(ClipboardBlobEndPayload const& pkt)
     {
+        if (pkt.clock > PeerProtocol::kMaxClipboardClock) return {};
         PeerProtocol::Json::Object obj;
         obj["clock"] = pkt.clock;
         obj["ok"] = pkt.ok;
@@ -373,15 +384,18 @@ namespace ClipboardSync
         auto root = PeerProtocol::Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         ClipboardBlobEndPayload out{};
-        if (auto const* p = root->Get("clock")) out.clock = Detail::NonNegativeU64(p);
-        if (auto const* p = root->Get("ok")) out.ok = p->AsBool();
-        else return std::nullopt;
+        auto clk = PeerProtocol::ParseClipboardClockValue(root->Get("clock"));
+        auto const* ok = root->Get("ok");
+        if (!clk || !ok || !ok->IsBool()) return std::nullopt;
+        out.clock = *clk;
+        out.ok = ok->AsBool();
         return out;
     }
 
     // 0x24 RemoteFileIndex
     inline std::string SerializeRemoteFileIndex(RemoteFileIndexPayload const& pkt)
     {
+        if (pkt.clock > PeerProtocol::kMaxClipboardClock) return {};
         PeerProtocol::Json::Object obj;
         obj["clock"] = pkt.clock;
         obj["originHostId"] = pkt.originHostId;
@@ -409,10 +423,10 @@ namespace ClipboardSync
         auto root = PeerProtocol::Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         RemoteFileIndexPayload out{};
-        auto const* clk = root->Get("clock");
+        auto clk = PeerProtocol::ParseClipboardClockValue(root->Get("clock"));
         auto const* host = root->Get("originHostId");
         if (!clk || !host) return std::nullopt;
-        out.clock = Detail::NonNegativeU64(clk);
+        out.clock = *clk;
         out.originHostId = host->AsString();
         if (auto const* p = root->Get("cleared")) out.cleared = p->AsBool();
         if (auto const* p = root->Get("token")) out.token = p->AsString();
@@ -851,6 +865,48 @@ namespace ClipboardSync
         RemoteFileIndex = 6,
     };
 
+    // One gate per connection/enable cycle. Only the host owns the fallback timer.
+    class ClipboardClockHandshake
+    {
+    public:
+        void Begin(uint64_t requestId) noexcept
+        {
+            m_requestId = requestId;
+            m_phase = Phase::Waiting;
+        }
+
+        void Reset() noexcept
+        {
+            m_requestId = 0;
+            m_phase = Phase::Offline;
+        }
+
+        bool Ready() const noexcept { return m_phase == Phase::Ready; }
+        uint64_t RequestId() const noexcept { return m_requestId; }
+
+        // Call only after observing a valid hello watermark. A new connection
+        // can accept any such hello, re-enabling requires our own nonce.
+        bool AcceptReply(uint64_t reply) noexcept
+        {
+            if (reply > PeerProtocol::kMaxClipboardClockId || (m_requestId && reply != m_requestId))
+                return false;
+            return AllowLegacy();
+        }
+
+        bool AllowLegacy() noexcept
+        {
+            if (m_phase != Phase::Waiting) return false;
+            m_requestId = 0;
+            m_phase = Phase::Ready;
+            return true;
+        }
+
+    private:
+        enum class Phase { Offline, Waiting, Ready };
+        Phase m_phase{ Phase::Offline };
+        uint64_t m_requestId{ 0 };
+    };
+
     class ClipboardStateMachine
     {
     public:
@@ -869,23 +925,28 @@ namespace ClipboardSync
         // A hello is not a clipboard mutation. An in-flight payload with the
         // advertised clock must still be eligible for normal LWW arbitration.
         uint64_t ClockWatermark() const noexcept { return (std::max)(m_currentClock, m_lastSeenPeerClock); }
-        void ObserveClock(uint64_t clock) noexcept
+        bool ObserveClock(uint64_t clock) noexcept
         {
-            if (clock < (1ULL << 53)) m_lastSeenPeerClock = (std::max)(m_lastSeenPeerClock, clock);
+            if (!IsPlausibleClock(clock)) return false;
+            m_lastSeenPeerClock = (std::max)(m_lastSeenPeerClock, clock);
+            return true;
         }
         std::string const& CurrentOriginHostId() const noexcept { return m_currentOriginHostId; }
         ClipboardStateKind ActiveKind() const noexcept { return m_activeKind; }
 
         bool ShouldAcceptRemote(uint64_t msgClock, std::string_view originHostId) const noexcept
         {
+            if (!IsPlausibleClock(msgClock)) return false;
             if (msgClock > m_currentClock) return true;
             if (msgClock == m_currentClock && originHostId > m_currentOriginHostId) return true;
             return false;
         }
 
+        // Local clocks start at 1. A zero result means no new version is
+        // representable and the caller must not publish a payload.
         uint64_t OnLocalCopyText()
         {
-            AdvanceLocalClock();
+            if (!AdvanceLocalClock()) return 0;
             m_activeKind = ClipboardStateKind::LocalText;
             m_armedRemoteIndex.reset();
             m_localFileToken.clear();
@@ -895,7 +956,7 @@ namespace ClipboardSync
 
         uint64_t OnLocalCopyBlob()
         {
-            AdvanceLocalClock();
+            if (!AdvanceLocalClock()) return 0;
             m_activeKind = ClipboardStateKind::LocalBlob;
             m_armedRemoteIndex.reset();
             m_localFileToken.clear();
@@ -905,7 +966,7 @@ namespace ClipboardSync
 
         uint64_t OnLocalCopyFiles(std::string token, std::vector<std::filesystem::path> topLevelPaths)
         {
-            AdvanceLocalClock();
+            if (!AdvanceLocalClock()) return 0;
             m_activeKind = ClipboardStateKind::LocalFileIndex;
             m_armedRemoteIndex.reset();
             m_localFileToken = std::move(token);
@@ -927,7 +988,6 @@ namespace ClipboardSync
 
         bool OnRemoteText(ClipboardTextPayload const& msg)
         {
-            m_lastSeenPeerClock = (std::max)(m_lastSeenPeerClock, msg.clock);
             if (!ShouldAcceptRemote(msg.clock, msg.originHostId)) return false;
             m_currentClock = msg.clock;
             m_currentOriginHostId = msg.originHostId;
@@ -940,7 +1000,6 @@ namespace ClipboardSync
 
         bool OnRemoteBlob(ClipboardBlobStartPayload const& msg)
         {
-            m_lastSeenPeerClock = (std::max)(m_lastSeenPeerClock, msg.clock);
             if (!ShouldAcceptRemote(msg.clock, msg.originHostId)) return false;
             m_currentClock = msg.clock;
             m_currentOriginHostId = msg.originHostId;
@@ -953,7 +1012,6 @@ namespace ClipboardSync
 
         bool OnRemoteFileIndex(RemoteFileIndexPayload const& msg)
         {
-            m_lastSeenPeerClock = (std::max)(m_lastSeenPeerClock, msg.clock);
             if (!ShouldAcceptRemote(msg.clock, msg.originHostId)) return false;
             m_currentClock = msg.clock;
             m_currentOriginHostId = msg.originHostId;
@@ -1011,38 +1069,35 @@ namespace ClipboardSync
             return m_localFilePaths;
         }
 
-        // 自写抑制守卫：记录本程序写入剪贴板后的 sequenceNumber 与内容哈希，阻断回环广播
-        void RecordSelfWrite(uint32_t clipboardSeq, std::string contentHashHex = {})
+        // Only the exact write is an echo. Recopying the same bytes is a new event.
+        void RecordSelfWrite(uint32_t clipboardSeq) noexcept
         {
-            m_hasSelfWriteGuard = true;
             m_lastSelfWriteSeq = clipboardSeq;
-            m_lastSelfWriteHash = std::move(contentHashHex);
         }
 
-        bool IsSelfWrite(uint32_t clipboardSeq, std::string_view contentHashHex = {}) const noexcept
+        bool IsSelfWrite(uint32_t clipboardSeq) const noexcept
         {
-            if (!m_hasSelfWriteGuard) return false;
-            if (clipboardSeq != 0 && m_lastSelfWriteSeq != 0 && clipboardSeq == m_lastSelfWriteSeq)
-            {
-                return true;
-            }
-            if (!contentHashHex.empty() && !m_lastSelfWriteHash.empty() && contentHashHex == m_lastSelfWriteHash)
-            {
-                return true;
-            }
-            return false;
-        }
-
-        void ClearSelfWriteHashOnly()
-        {
-            m_lastSelfWriteHash.clear();
+            return clipboardSeq != 0 && clipboardSeq == m_lastSelfWriteSeq;
         }
 
     private:
-        void AdvanceLocalClock()
+        bool IsPlausibleClock(uint64_t clock) const noexcept
         {
-            m_currentClock = ClockWatermark() + 1;
+            // Allow a millisecond epoch seed even on a fresh process, but
+            // don't let a single distant peer clock consume all future ticks.
+            constexpr uint64_t maxAdvance = 1ULL << 42;
+            const uint64_t watermark = ClockWatermark();
+            return clock <= PeerProtocol::kMaxClipboardClock
+                && (clock <= watermark || clock - watermark <= maxAdvance);
+        }
+
+        bool AdvanceLocalClock()
+        {
+            const uint64_t watermark = ClockWatermark();
+            if (watermark >= PeerProtocol::kMaxClipboardClock) return false;
+            m_currentClock = watermark + 1;
             m_currentOriginHostId = m_localHostId;
+            return true;
         }
 
         std::string m_localHostId;
@@ -1055,9 +1110,7 @@ namespace ClipboardSync
         std::string m_localFileToken;
         std::vector<std::filesystem::path> m_localFilePaths;
 
-        bool m_hasSelfWriteGuard{ false };
         uint32_t m_lastSelfWriteSeq{ 0 };
-        std::string m_lastSelfWriteHash;
     };
 
     // =========================================================================
@@ -1070,7 +1123,8 @@ namespace ClipboardSync
         bool Start(uint16_t streamId, ClipboardBlobStartPayload const& meta)
         {
             Reset();
-            if (meta.totalBytes > kMaxClipboardBlobBytes || meta.sha256.size() != 64)
+            if (meta.clock > PeerProtocol::kMaxClipboardClock
+                || meta.totalBytes > kMaxClipboardBlobBytes || meta.sha256.size() != 64)
             {
                 return false;
             }
@@ -1086,7 +1140,7 @@ namespace ClipboardSync
         bool AppendChunk(uint16_t streamId, uint8_t const* bytes, size_t len)
         {
             if (!m_active || streamId != m_streamId) return false;
-            if (m_data.size() + len > m_meta.totalBytes || m_data.size() + len > kMaxClipboardBlobBytes)
+            if ((!bytes && len) || len > m_meta.totalBytes - m_data.size())
             {
                 Reset();
                 return false;
@@ -1129,6 +1183,11 @@ namespace ClipboardSync
 
         bool Active() const noexcept { return m_active; }
         uint16_t StreamId() const noexcept { return m_streamId; }
+
+        void Reset(uint16_t streamId)
+        {
+            if (m_active && streamId == m_streamId) Reset();
+        }
 
         void Reset()
         {

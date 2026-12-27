@@ -229,6 +229,188 @@ namespace
         EXPECT_EQ(first.OnLocalCopyBlob(), 91u);
     }
 
+    void TestClipboardClockWireValidation()
+    {
+        using namespace ClipboardSync;
+        // Reject the entire payload on a malformed clock. Never reinterpret it as legacy zero.
+        for (std::string value : { "-1", "1.0", "1e0", "1.5", "true", "null", "\"42\"", "[]", "{}",
+                                   "9007199254740992", "9223372036854775807", "18446744073709551615" })
+        {
+            auto prefix = R"({"clock":)" + value;
+            EXPECT_TRUE(!ParseClipboardClock(prefix + "}"));
+            EXPECT_TRUE(!ParseClipboardText(prefix + R"(,"originHostId":"mac","text":"x"})"));
+            EXPECT_TRUE(!ParseClipboardBlobStart(prefix + R"(,"originHostId":"mac","mime":"image/png","totalBytes":1,"sha256":")"
+                                                 + std::string(64, 'a') + R"("})"));
+            EXPECT_TRUE(!ParseClipboardBlobEnd(prefix + R"(,"ok":true})"));
+            EXPECT_TRUE(!ParseRemoteFileIndex(prefix + R"(,"originHostId":"mac","cleared":true})"));
+            auto hello = PeerProtocol::ParsePeerHostTopology(R"({"hostId":"mac","clipboardClock":)" + value
+                + R"(,"clipboardClockRequest":)" + value + R"(,"clipboardClockReply":)" + value + "}");
+            EXPECT_TRUE(hello && !hello->hasClipboardClock && hello->clipboardClock == 0);
+            EXPECT_TRUE(!hello->clipboardClockRequest && !hello->clipboardClockReply);
+        }
+        EXPECT_TRUE(!ParseClipboardBlobEnd(R"({"ok":true})"));
+        EXPECT_TRUE(!ParseClipboardText(R"({"clock":01,"originHostId":"mac","text":"x"})"));
+        EXPECT_TRUE(!ParseClipboardText(R"({"clock":-01,"originHostId":"mac","text":"x"})"));
+        for (uint64_t clock : { 0ULL, 9007199254740991ULL })
+        {
+            EXPECT_EQ(ParseClipboardClock(SerializeClipboardText({clock, "mac", "x"})), clock);
+            auto text = ParseClipboardText(SerializeClipboardText({clock, "mac", "x"}));
+            auto blob = ParseClipboardBlobStart(SerializeClipboardBlobStart(
+                {clock, "mac", "image/png", 1, std::string(64, 'a')}));
+            auto end = ParseClipboardBlobEnd(SerializeClipboardBlobEnd({clock, true}));
+            RemoteFileIndexPayload index{};
+            index.clock = clock;
+            index.originHostId = "mac";
+            auto files = ParseRemoteFileIndex(SerializeRemoteFileIndex(index));
+            EXPECT_TRUE(text && text->clock == clock && blob && blob->clock == clock);
+            EXPECT_TRUE(end && end->clock == clock && files && files->clock == clock);
+        }
+        auto zero = PeerProtocol::ParsePeerHostTopology(
+            R"({"hostId":"mac","clipboardClock":0,"clipboardClockRequest":0,"clipboardClockReply":0})");
+        EXPECT_TRUE(zero && zero->hasClipboardClock && !zero->clipboardClockRequest && !zero->clipboardClockReply);
+        EXPECT_TRUE(SerializeClipboardText({UINT64_MAX, "win", "x"}).empty());
+        EXPECT_TRUE(SerializeClipboardBlobStart({UINT64_MAX, "win", "image/png", 1, std::string(64, 'a')}).empty());
+        EXPECT_TRUE(SerializeClipboardBlobEnd({UINT64_MAX, true}).empty());
+        RemoteFileIndexPayload badIndex{};
+        badIndex.clock = UINT64_MAX;
+        EXPECT_TRUE(SerializeRemoteFileIndex(badIndex).empty());
+        PeerProtocol::PeerHostTopology badHello{};
+        badHello.hostId = "win";
+        badHello.clipboardClock = badHello.clipboardClockRequest = badHello.clipboardClockReply = UINT64_MAX;
+        EXPECT_EQ(PeerProtocol::SerializePeerHostTopology(badHello).find("clipboardClock"), std::string::npos);
+    }
+
+    void TestClipboardClockStateValidation()
+    {
+        using namespace ClipboardSync;
+        ClipboardStateMachine sm("win");
+        EXPECT_EQ(sm.OnLocalCopyFiles("file", { "sample.txt" }), 1u);
+        for (uint64_t invalid : { (1ULL << 42) + 2, 9007199254740991ULL, 18446744073709551615ULL })
+        {
+            EXPECT_TRUE(!sm.ObserveClock(invalid));
+            EXPECT_TRUE(!sm.ShouldAcceptRemote(invalid, "mac"));
+            EXPECT_TRUE(!sm.OnRemoteText({invalid, "mac", "x"}));
+            EXPECT_TRUE(!sm.OnRemoteBlob({invalid, "mac", "image/png", 1, std::string(64, 'a')}));
+            RemoteFileIndexPayload index{};
+            index.clock = invalid;
+            index.originHostId = "mac";
+            EXPECT_TRUE(!sm.OnRemoteFileIndex(index));
+            EXPECT_EQ(sm.ClockWatermark(), 1u);
+            EXPECT_TRUE(sm.ValidatePullToken("file"));
+        }
+        EXPECT_TRUE(sm.ObserveClock((1ULL << 42) + 1));
+        EXPECT_EQ(sm.OnLocalCopyBlob(), (1ULL << 42) + 2);
+        EXPECT_EQ(sm.OnLocalCopyText(), (1ULL << 42) + 3);
+
+        // Repeated plausible increments must never overflow the JSON-safe range.
+        for (uint64_t step = 2; step < 2048; ++step)
+            EXPECT_TRUE(sm.ObserveClock(step << 42));
+        EXPECT_TRUE(sm.ObserveClock(9007199254740990ULL));
+        EXPECT_EQ(sm.OnLocalCopyText(), 9007199254740991ULL);
+        EXPECT_EQ(sm.OnLocalCopyBlob(), 0u);
+        EXPECT_EQ(sm.OnLocalCopyFiles("fresh", { "test" }), 0u);
+        EXPECT_EQ(sm.OnLocalCopyText(), 0u);
+        EXPECT_EQ(sm.CurrentClock(), 9007199254740991ULL);
+        EXPECT_EQ(sm.ActiveKind(), ClipboardStateKind::LocalText);
+        EXPECT_TRUE(!sm.ValidatePullToken("fresh"));
+    }
+
+    void TestClipboardClockHandshake()
+    {
+        ClipboardSync::ClipboardStateMachine win("win"), mac("mac");
+        ClipboardSync::ClipboardClockHandshake gate;
+        auto receiveHello = [&](PeerProtocol::PeerHostTopology const& hello) {
+            return hello.hasClipboardClock && win.ObserveClock(hello.clipboardClock)
+                && gate.AcceptReply(hello.clipboardClockReply);
+        };
+        auto wire = [](PeerProtocol::PeerHostTopology const& hello) {
+            return PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(hello));
+        };
+        EXPECT_TRUE(!gate.Ready() && !gate.AcceptReply(0) && !gate.AllowLegacy());
+        gate.Begin(0);
+        PeerProtocol::PeerHostTopology hello{};
+        hello.hostId = "mac";
+        auto legacy = wire(hello);
+        EXPECT_TRUE(legacy && !legacy->hasClipboardClock && !receiveHello(*legacy));
+        EXPECT_TRUE(gate.AllowLegacy() && gate.Ready() && !gate.AllowLegacy());
+
+        // Re-enable after the peer made copies during the disabled interval.
+        gate.Begin(1);
+        EXPECT_TRUE(!gate.Ready() && gate.RequestId() == 1);
+        EXPECT_TRUE(mac.ObserveClock(1700000000123ULL));
+        hello.clipboardClock = mac.OnLocalCopyBlob();
+        auto stale = wire(hello);
+        EXPECT_TRUE(stale && !receiveHello(*stale) && !gate.Ready());
+        gate.Reset();
+        EXPECT_TRUE(!gate.Ready() && !gate.AcceptReply(1));
+        gate.Begin(9007199254740991ULL);
+        PeerProtocol::PeerHostTopology request{};
+        request.hostId = "win";
+        request.clipboardClockRequest = gate.RequestId();
+        auto parsed = wire(request);
+        EXPECT_TRUE(parsed && parsed->clipboardClockRequest == 9007199254740991ULL && !parsed->clipboardClockReply);
+
+        hello.clipboardClockReply = 1; // late reply from the previous generation
+        auto late = wire(hello);
+        EXPECT_TRUE(late && !receiveHello(*late) && !gate.Ready());
+        hello.clipboardClockReply = parsed->clipboardClockRequest;
+        hello.clipboardClock = 0;
+        auto missing = wire(hello);
+        EXPECT_TRUE(missing && !receiveHello(*missing) && !gate.Ready());
+        hello.clipboardClock = 9007199254740991ULL;
+        auto implausible = wire(hello);
+        EXPECT_TRUE(implausible && !receiveHello(*implausible) && !gate.Ready());
+        hello.clipboardClock = mac.OnLocalCopyText();
+        auto reply = wire(hello);
+        EXPECT_TRUE(reply && !reply->clipboardClockRequest && receiveHello(*reply));
+        EXPECT_TRUE(gate.Ready() && !receiveHello(*reply) && !gate.AllowLegacy());
+        EXPECT_EQ(win.CurrentClock(), 0u);
+        EXPECT_TRUE(mac.OnRemoteText({win.OnLocalCopyText(), "win", "pending"}));
+        EXPECT_TRUE(!win.OnRemoteText({hello.clipboardClock, "mac", "late copy"}));
+
+        gate.Begin(0);
+        EXPECT_TRUE(!gate.Ready() && receiveHello(*stale) && gate.Ready());
+        EXPECT_EQ(win.ClockWatermark(), mac.ClockWatermark());
+        // A simultaneous copy is resolved identically on both peers.
+        auto w = win.OnLocalCopyText(), m = mac.OnLocalCopyText();
+        EXPECT_EQ(w, m);
+        EXPECT_TRUE(mac.OnRemoteText({w, "win", "winner"}));
+        EXPECT_TRUE(!win.OnRemoteText({m, "mac", "loser"}));
+        EXPECT_EQ(win.CurrentOriginHostId(), mac.CurrentOriginHostId());
+    }
+
+    void TestClipboardDisabledObservation()
+    {
+        using namespace ClipboardSync;
+        ClipboardStateMachine win("win"), mac("mac");
+        ClipboardClockHandshake gate;
+        auto text = SerializeClipboardText({mac.OnLocalCopyText(), "mac", "disabled"});
+        RemoteFileIndexPayload files{};
+        files.clock = mac.OnLocalCopyFiles("token", { "sample.txt" });
+        files.originHostId = "mac";
+        files.token = "token";
+        files.itemCount = 1;
+        ClipboardBlobStartPayload image{mac.OnLocalCopyBlob(), "mac", "image/png", 1, Sha256Hex("x")};
+        for (auto const& packet : {text, SerializeRemoteFileIndex(files), SerializeClipboardBlobStart(image)})
+        {
+            auto clock = ParseClipboardClock(packet);
+            EXPECT_TRUE(clock && win.ObserveClock(*clock));
+            EXPECT_EQ(win.CurrentClock(), 0u);
+            EXPECT_EQ(win.ActiveKind(), ClipboardStateKind::None);
+            EXPECT_TRUE(!win.IsRemoteFileIndexArmed() && !gate.Ready());
+        }
+        EXPECT_EQ(win.ClockWatermark(), 3u);
+        gate.Begin(4);
+        EXPECT_TRUE(!gate.AcceptReply(3) && !gate.Ready());
+        EXPECT_TRUE(gate.AllowLegacy());
+        auto first = win.OnLocalCopyText();
+        EXPECT_EQ(first, 4u);
+        EXPECT_TRUE(mac.OnRemoteText({first, "win", "new"}));
+        EXPECT_TRUE(!win.OnRemoteBlob(image));
+        EXPECT_TRUE(!win.OnRemoteFileIndex(files) && !win.IsRemoteFileIndexArmed());
+        EXPECT_EQ(win.ActiveKind(), ClipboardStateKind::LocalText);
+    }
+
     void TestLastCopyWinsAndInvalidation()
     {
         ClipboardSync::ClipboardStateMachine sm("host-b");
@@ -290,11 +472,18 @@ namespace
         sm.OnLocalCopyBlob();
         EXPECT_TRUE(!sm.ValidatePullToken(tok).has_value());
 
-        // 自写守卫校验（序列号与内容哈希双重抑制）
-        sm.RecordSelfWrite(42u, "abc123");
-        EXPECT_TRUE(sm.IsSelfWrite(42u, "other"));
-        EXPECT_TRUE(sm.IsSelfWrite(43u, "abc123"));
-        EXPECT_TRUE(!sm.IsSelfWrite(43u, "different"));
+        // 相同内容在新序列中是用户重新复制。
+        sm.RecordSelfWrite(42u);
+        EXPECT_TRUE(sm.IsSelfWrite(42u));
+        EXPECT_TRUE(!sm.IsSelfWrite(43u));
+        sm.RecordSelfWrite(0u);
+        EXPECT_TRUE(!sm.IsSelfWrite(0u));
+        EXPECT_TRUE(sm.OnRemoteText({20, "mac", "same text"}));
+        sm.RecordSelfWrite(123u);
+        ClipboardSync::ClipboardStateMachine peer("mac");
+        peer.ObserveClock(sm.CurrentClock());
+        EXPECT_TRUE(!sm.IsSelfWrite(124u));
+        EXPECT_TRUE(peer.OnRemoteText({sm.OnLocalCopyText(), "host-b", "same text"}));
     }
 
     // 3. 剪贴板二进制 Blob 流重组与 SHA-256 校验
@@ -322,6 +511,28 @@ namespace
         corrupted[100] ^= 0x01;
         EXPECT_TRUE(rx.AppendChunk(10, corrupted.data(), corrupted.size()));
         EXPECT_TRUE(!rx.Finish(10, { 20, true }).has_value());
+
+        EXPECT_TRUE(rx.Start(11, start));
+        EXPECT_TRUE(rx.AppendChunk(11, pngData.data(), pngData.size()));
+        EXPECT_TRUE(!rx.Finish(11, { 21, true }));
+        EXPECT_TRUE(!rx.Active());
+        EXPECT_TRUE(rx.Start(12, start));
+        EXPECT_TRUE(rx.AppendChunk(12, pngData.data(), 512));
+        rx.Reset(11);
+        EXPECT_TRUE(rx.Active());
+        rx.Reset(12); // malformed end for this stream
+        EXPECT_TRUE(!rx.Active() && !rx.Finish(12, { 20, true }));
+        EXPECT_TRUE(rx.Start(13, start));
+        EXPECT_TRUE(rx.AppendChunk(13, pngData.data(), pngData.size()));
+        rx.Reset(); // disable or reconnect before end
+        EXPECT_TRUE(!rx.AppendChunk(13, pngData.data(), 1));
+        EXPECT_TRUE(!rx.Finish(13, { 20, true }));
+        EXPECT_TRUE(rx.Start(14, start));
+        EXPECT_TRUE(rx.AppendChunk(14, pngData.data(), 1));
+        EXPECT_TRUE(!rx.AppendChunk(14, pngData.data(), SIZE_MAX));
+        EXPECT_TRUE(!rx.Active());
+        start.clock = UINT64_MAX;
+        EXPECT_TRUE(!rx.Start(12, start));
     }
 
     // 4. 路径穿越拒绝 + Windows 非法字符/保留设备名清洗 + .DS_Store 过滤
@@ -2408,6 +2619,10 @@ int main()
     std::cout << "Clipboard & Unlimited File Sync (Windows Portable Suite):\n";
     RunTest("0x20..0x2A Wire Enums & JSON/Binary Codec Round-Trip", TestWireEnumsAndCodecs);
     RunTest("Clipboard clock restart, topology round-trip and reconnect", TestClockRestartAndReconnect);
+    RunTest("Strict clipboard clock JSON for text, blob start/end, files and hello", TestClipboardClockWireValidation);
+    RunTest("Invalid clocks preserve local state and leave increment headroom", TestClipboardClockStateValidation);
+    RunTest("Clock handshake rejects late replies and preserves legacy and concurrent copies", TestClipboardClockHandshake);
+    RunTest("Disabled text, files and image only advance the next copy floor", TestClipboardDisabledObservation);
     RunTest("Last-Copy-Wins Clock Arbitration, Self-Write Guard & Index Invalidation", TestLastCopyWinsAndInvalidation);
     RunTest("Clipboard Blob Multi-Chunk Reassembly & SHA-256 Verification", TestClipboardBlobReassembly);
     RunTest("Path Traversal Rejection, Windows Sanitizer & .DS_Store Filter", TestPathSanitizationAndTraversal);

@@ -1148,6 +1148,8 @@ namespace ClipboardAndFileSync
         std::function<void(uint16_t /*streamId*/)> unblockBulkStream;
         std::function<void(uint16_t /*streamId*/)> removeBulkStream;
         std::function<bool()> shouldUseSmallBulkChunks;
+        std::function<bool(bool /*bulk*/, uint64_t /*generation*/)> isCurrentSession;
+        std::function<void(uint64_t /*requestId*/)> requestClipboardClock;
     };
 
     // 在 Windows 资源管理器中打开并高亮选中文件/文件夹（供胶囊与主面板「打开所在文件夹」复用）
@@ -1180,7 +1182,8 @@ namespace ClipboardAndFileSync
 
         void SetEnabled(bool enabled);
         void SetDefaultPasteDirectory(std::wstring dir);
-        void SetPeerConnectionState(bool controlConnected, bool bulkConnected, std::string peerOs);
+        void SetPeerConnectionState(bool controlConnected, bool bulkConnected, std::string peerOs,
+                                    uint64_t controlSessionGeneration, uint64_t bulkSessionGeneration);
 
         // Phase 2 Rust Core 灰度开关与协议协商（MIDISPLAY_TRANSFER_ENGINE=legacy 时自动走全量 C++ 旧路径）
         TransferEngineBackend GetTransferEngineBackend() const noexcept;
@@ -1200,9 +1203,13 @@ namespace ClipboardAndFileSync
             int dropX,
             int dropY);
 
+        // 在 Control 读线程取快照。0 表示关闭，非零值只在这一次开启期间有效。
+        uint64_t ClipboardEnabledEpoch() const noexcept;
+
         // 在托盘线程调用（响应 TrayHost 的 WM_CLIPBOARDUPDATE / WM_HOTKEY / 定时器）
         uint64_t ClockWatermark() const;
         void ObserveClock(uint64_t clock);
+        void HandleClipboardClockHello(uint64_t clock, uint64_t reply);
         void HandleClipboardUpdate();
         bool HandleHotkey(int hotkeyId);
         void Tick();
@@ -1217,7 +1224,8 @@ namespace ClipboardAndFileSync
         void HandleBulkMessage(
             PeerProtocol::PeerMessageType msgType,
             uint16_t streamId,
-            std::vector<uint8_t> const& payload);
+            std::vector<uint8_t> const& payload,
+            uint64_t bulkSessionGeneration);
 
         // 用户主动面板/胶囊交互指令（托盘线程调用）
         void TriggerPasteToDefaultFolder();

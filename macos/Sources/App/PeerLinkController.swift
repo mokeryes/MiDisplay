@@ -61,7 +61,9 @@ final class PeerLinkController: ObservableObject {
     /// 由 `AppState` 注入本机已配对且在线的智能显示器绑定本地 displayKey 集合（覆盖仅 ADB 配对场景）
     var pairedSmartLocalDisplayKeysProvider: (() -> Set<String>)?
     var clipboardClockProvider: (() -> UInt64)?
-    var onPeerClipboardClock: ((UInt64) -> Void)?
+    var onPeerClipboardClock: ((UInt64, UInt64?) -> Void)?
+    var onClipboardSessionChanged: ((Bool) -> Void)?
+    private var lastClipboardClockRequest: UInt64?
     /// 由宿主注入：当前协同设置页是否处于前台可见状态（替代已退役的旧设置窗口标题检测）
     var isSynergyPageVisibleProvider: (() -> Bool)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
@@ -632,7 +634,9 @@ final class PeerLinkController: ObservableObject {
         lastMergedPhysicalGroupId = nil
         connectionError = nil
         pendingTrustRequest = nil
+        let wasConnected = isConnected
         linkStatus = .unpaired
+        if wasConnected { onClipboardSessionChanged?(false) }
         lastConnectedRemoteIP = nil
         lastConnectedLocalInterface = nil
         peerReportedTransport = .unknown
@@ -1530,8 +1534,9 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
+        // Session changes and Hello frames must reach the main queue in wire order.
         connection.onStatusChanged = { [weak self] status in
-            Task { @MainActor [weak self] in
+            DispatchQueue.main.async { [weak self] in
                 self?.handleConnectionStatusChanged(status)
             }
         }
@@ -1556,10 +1561,12 @@ final class PeerLinkController: ObservableObject {
             }
         }
 
-        connection.registerControlHandler(for: .topologyHello) { [weak self] _, payload in
-            guard let topo = try? JSONDecoder().decode(PeerHostTopology.self, from: payload) else { return }
-            Task { @MainActor [weak self] in
-                self?.handleIncomingTopology(topo)
+        connection.registerControlHandler(for: .topologyHello) { [weak self, weak connection] _, payload in
+            guard let generation = connection?.activeControlSessionGeneration, generation != 0,
+                  let topo = try? JSONDecoder().decode(PeerHostTopology.self, from: payload) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.connection.activeControlSessionGeneration else { return }
+                self.handleIncomingTopology(topo)
             }
         }
 
@@ -1656,7 +1663,12 @@ final class PeerLinkController: ObservableObject {
         let currentLocalIface = connection.activeControlLocalInterface
         let currentDialTarget = connection.activeControlDialTarget
         let currentControlGen = connection.activeControlSessionGeneration
-        var controlSessionReplaced = false
+        let controlSessionReplaced = isConnected && wasConnected && currentControlGen != 0
+            && currentControlGen != lastConnectedControlGeneration
+        if isConnected != wasConnected || controlSessionReplaced {
+            lastClipboardClockRequest = nil
+            onClipboardSessionChanged?(isConnected)
+        }
 
         if isConnected && !wasConnected {
             lastConnectedRemoteIP = currentRemoteIP
@@ -1678,8 +1690,7 @@ final class PeerLinkController: ObservableObject {
         } else if isConnected && wasConnected {
             // 1) 对端重启并快速重连导致 Control TCP 会话被原地静默替换（connected 始终为 true）：
             //    必须重新发送拓扑/布局并触发完整音频 0x40 握手，杜绝新对端陷入 peers=0 半开状态。
-            if currentControlGen != 0 && currentControlGen != lastConnectedControlGeneration {
-                controlSessionReplaced = true
+            if controlSessionReplaced {
                 lastConnectedControlGeneration = currentControlGen
                 lastConnectedRemoteIP = currentRemoteIP
                 lastConnectedLocalInterface = currentLocalIface
@@ -1972,7 +1983,14 @@ final class PeerLinkController: ObservableObject {
         return result
     }
 
-    private func sendLocalTopologyWithCurrentTransport() {
+    func requestClipboardClock(_ request: UInt64) {
+        sendLocalTopologyWithCurrentTransport(clipboardClockRequest: request)
+    }
+
+    private func sendLocalTopologyWithCurrentTransport(
+        clipboardClockRequest: UInt64? = nil,
+        clipboardClockReply: UInt64? = nil
+    ) {
         guard let current = localTopology else { return }
         let transportStr = isConnected ? linkDiagnostics.transport.rawValue : nil
         let linkLocalFlag = isConnected ? linkDiagnostics.isLinkLocal : nil
@@ -1994,6 +2012,8 @@ final class PeerLinkController: ObservableObject {
         if isConnected {
             var hello = updated
             hello.clipboardClock = clipboardClockProvider?()
+            hello.clipboardClockRequest = clipboardClockRequest
+            hello.clipboardClockReply = clipboardClockReply
             _ = connection.sendControlJSON(msgType: .topologyHello, value: hello)
             lastSentTransportKey = "\(linkDiagnostics.transport.rawValue)|\(linkDiagnostics.isLinkLocal)"
         }
@@ -2575,8 +2595,24 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
-    private func handleIncomingTopology(_ topo: PeerHostTopology) {
-        if let clock = topo.clipboardClock { onPeerClipboardClock?(clock) }
+    private func handleIncomingTopology(_ hello: PeerHostTopology) {
+        if isConnected, pairedPeer?.peerHostId == hello.hostId {
+            if let clock = hello.clipboardClock {
+                onPeerClipboardClock?(clock, hello.clipboardClockReply)
+            }
+            if let request = hello.clipboardClockRequest, hello.clipboardClockReply == nil,
+               request != lastClipboardClockRequest {
+                lastClipboardClockRequest = request
+                sendLocalTopologyWithCurrentTransport(clipboardClockReply: request)
+            }
+        }
+        // A refresh carries a full Hello for legacy clients. Its transient fields
+        // must not change display equality or trigger layout / audio negotiation.
+        var topo = hello
+        topo.clipboardClock = nil
+        topo.clipboardClockRequest = nil
+        topo.clipboardClockReply = nil
+        if (hello.clipboardClockRequest != nil || hello.clipboardClockReply != nil), topo == peerTopology { return }
         peerTopology = topo
         peerReportedTransport = PeerTransportKind.parse(topo.localTransport)
         peerReportedLinkLocal = topo.localLinkLocal ?? false

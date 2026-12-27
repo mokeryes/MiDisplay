@@ -722,7 +722,7 @@ private:
     // Peer Link 双机协同内部协调
     PeerProtocol::PeerHostTopology BuildLocalPeerTopology() const;
     int64_t CanonicalNowMs() const;
-    void SendPeerTopologyIfConnected();
+    void SendPeerTopologyIfConnected(uint64_t clipboardClockRequest = 0, uint64_t clipboardClockReply = 0);
     void SendPeerLayoutIfConnected(bool applyToSystem = false);
     void SyncLocalOsLayoutChangeToUnified(
         bool refreshLocalPositionsFromOs = true,
@@ -991,6 +991,7 @@ private:
     std::optional<std::pair<std::string, std::string>> m_activePeerSmartRelayTarget;
     bool m_wasPeerControlConnected{ false };
     uint64_t m_lastPeerControlSessionGen{ 0 };
+    uint64_t m_lastClipboardClockRequest{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
     std::string m_hostId;

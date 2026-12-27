@@ -736,6 +736,7 @@ namespace PeerLink
             }
             snap.controlConnected = (controlChannel != nullptr && controlChannel->sock != INVALID_SOCKET);
             snap.bulkConnected = (bulkChannel != nullptr && bulkChannel->sock != INVALID_SOCKET);
+            if (snap.bulkConnected) snap.bulkSessionGeneration = bulkChannel->generation;
             if (!snap.paired)
             {
                 snap.state = connecting ? ConnectionState::Connecting : ConnectionState::Unpaired;
@@ -1206,7 +1207,7 @@ namespace PeerLink
                     }
                 }
 
-                std::function<void(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&)> cb;
+                Callbacks::MessageHandler cb;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     cb = isBulk ? callbacks.onBulkMessage : callbacks.onControlMessage;
@@ -1388,7 +1389,7 @@ namespace PeerLink
 
                     if (cb)
                     {
-                        cb(hdr.msgType, hdr.streamId, payload);
+                        cb(hdr.msgType, hdr.streamId, payload, ch->generation);
                     }
                 }
             }
@@ -3475,6 +3476,13 @@ namespace PeerLink
         return m_impl->BuildSnapshotUnlocked();
     }
 
+    bool Manager::IsCurrentSession(bool isBulk, uint64_t generation) const
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        auto const& channel = isBulk ? m_impl->bulkChannel : m_impl->controlChannel;
+        return generation == (channel && channel->sock != INVALID_SOCKET ? channel->generation : 0);
+    }
+
     void Manager::AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge* bridge) noexcept
     {
         if (!m_impl) return;
@@ -3565,6 +3573,11 @@ namespace PeerLink
     void Manager::TriggerClockSyncWarmupBurst(int) {}
     void Manager::SetClockSyncHighRate(bool pooledActive) noexcept { m_impl->clockHighRate = pooledActive; }
     StateSnapshot Manager::GetStateSnapshot() const { return m_impl->snapshot; }
+    bool Manager::IsCurrentSession(bool isBulk, uint64_t generation) const
+    {
+        auto const& snap = m_impl->snapshot;
+        return generation == (isBulk ? snap.bulkSessionGeneration : snap.controlSessionGeneration);
+    }
     void Manager::AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge*) noexcept {}
 } // namespace PeerLink
 
