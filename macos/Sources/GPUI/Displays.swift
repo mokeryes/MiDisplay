@@ -47,31 +47,38 @@ import Combine
   var handles = [String: UInt32]()
   var aliases =
     UserDefaults.standard.dictionary(forKey: "g3-display-aliases") as? [String: String] ?? [:]
-  func rename(_ key: UInt32, _ name: String) -> Bool {
+  func rename(_ key: UInt32, _ rawName: String) -> Bool {
     let topologyFlag: UInt32 = 0x8000_0000
-    let shared = key & topologyFlag != 0
+    let detached = key & topologyFlag != 0
     let monitors = lastLayout?.topology?.monitors ?? []
-    let monitor = monitors.first { shared ? $0.id == (key & ~topologyFlag) : $0.displayKey == key }
-    guard !last.contains(where: { $0.key != key && $0.name == name }),
-      !monitors.contains(where: { $0.id != monitor?.id && $0.name == name }),
-      !name.isEmpty, name.unicodeScalars.count <= 16, name.utf8.count <= 64,
-      name.rangeOfCharacter(from: .controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "<>&\"'"))) == nil
+    let candidates = monitors.filter { detached ? $0.id == (key & ~topologyFlag) : $0.displayKey == key }
+    let monitor = candidates.first
+    guard candidates.count <= 1, let name = PhysicalMergedGroup.normalizedName(rawName),
+      !last.contains(where: { $0.key != key && $0.name == name }),
+      !monitors.contains(where: { $0.id != monitor?.id && $0.name == name })
     else { return false }
-    if shared {
-      // The peer owns the picture. This edits our label only; never target
-      // the previously selected CGDirectDisplayID or change the signal source.
-      guard let monitor, monitor.connectedLocally, !monitor.builtin, monitor.displayKey == 0,
+    if detached || monitor?.merged == true {
+      guard let monitor, monitor.connectedLocally, !monitor.builtin,
+        !detached || monitor.displayKey == 0,
         let stable = topoMonitorKeyById[monitor.id] else { return false }
       let count = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
       let current = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: count)
       guard let panel = current.monitors.first(where: { $0.stableKey == stable }),
         state.peerLink.participatesInDisplayIdentify(panel) else { return false }
-      let token = localEndpointKey(panel) ?? "topology:" + stable
-      aliases["topology:" + stable] = nil
-      aliases[token] = name
-      UserDefaults.standard.set(aliases, forKey: "g3-display-aliases")
-      publish(force: true)
-      return true
+      if stable.hasPrefix("grp:") {
+        guard state.peerLink.renameSharedMonitor(panel, name: name) else { return false }
+        publish(force: true)
+        return true
+      }
+      if detached {
+        // Implicit matches have no agreed persistent group. Keep a local label.
+        let token = localEndpointKey(panel) ?? "topology:" + stable
+        aliases["topology:" + stable] = nil
+        aliases[token] = name
+        UserDefaults.standard.set(aliases, forKey: "g3-display-aliases")
+        publish(force: true)
+        return true
+      }
     }
     guard let token = handles.first(where: { $0.value == key })?.key,
       let id = ids[key], let d = state.systemDisplays.first(where: { $0.id == id }) else {
@@ -259,7 +266,10 @@ import Combine
   }
   func describe(_ d: SystemDisplayInfo, key: UInt32, token: String, names: inout [UInt32: String]) -> Screen {
     let off = state.displayManager.isTrackedDisabled(d.id) || !d.isActive
-    var customName = aliases[token]
+    let endpoint = PhysicalTopologyConfig.endpointKey(
+      hostId: state.peerLink.localHostId, displayKey: d.stableSettingsKey)
+    let sharedName = d.isBuiltin ? nil : state.peerLink.physicalTopology.sharedName(forEndpoint: endpoint)
+    var customName = sharedName ?? aliases[token]
     var channel = "不可用"
     var light = -1
     var ports = [Port]()

@@ -302,6 +302,7 @@ public:
         SwitchUnavailable = 3,
     };
     PhysicalTopology::ResolvedPhysicalTopology BuildResolvedPhysicalTopology() const;
+    bool RenameSharedDisplay(std::string const& monitorKey, std::string const& name);
     std::optional<std::string> LastMergedTopologyGroupId() const { return m_lastMergedTopologyGroupId; }
     void PruneStaleUndoMergeGroupId(PhysicalTopology::ResolvedPhysicalTopology const& resolved);
     bool HandlePhysicalTopologyMerge(
@@ -784,6 +785,7 @@ private:
     void HandlePeerRemoteUnpaired();
     void ReconcilePeerDdcMatches();
     void CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next, bool broadcastToPeer = true);
+    bool SaveSharedDisplayNames(PeerProtocol::PhysicalTopologyConfig const& next);
     void SyncManualDisplayToggleToPhysicalTopology(std::string const& displayKey, bool enabled);
     enum class HardwareSwitchDispatchKind
     {
