@@ -83,7 +83,7 @@ struct PreferencesStateDto
     bool devices{ true };
     bool approval{ false };
     std::string loginError;
-    bool access{ false };
+    InputServicePresentation inputService;
     bool bluetooth{ false };
     std::string network;
     bool tap{ false };
@@ -155,7 +155,7 @@ struct PreferencesHostSnapshot
     bool hudEnabled{ true };
     bool filesNoticeEnabled{ true };
     bool devicesNoticeEnabled{ true };
-    bool inputServiceAccess{ false };
+    InputServicePresentation inputService;
     bool bluetoothRadioReady{ false };
     bool firewallAllowed{ false };
     bool firewallChecking{ false };
@@ -361,7 +361,12 @@ inline bool SerializePreferencesSection(JsonWriter& w, const PreferencesStateDto
     w.KeyBool("devices", p.devices);
     w.KeyBool("approval", p.approval);
     w.KeyString("loginError", p.loginError);
-    w.KeyBool("access", p.access);
+    w.KeyBool("access", p.inputService.access);
+    w.Key("inputService");
+    w.BeginObject();
+    w.KeyString("detail", p.inputService.detail);
+    w.KeyString("action", p.inputService.actionLabel);
+    w.EndObject();
     w.KeyBool("bluetooth", p.bluetooth);
     w.KeyString("network", p.network);
     w.KeyBool("tap", p.tap);
@@ -716,7 +721,7 @@ public:
         dto.devices = in.devicesNoticeEnabled;
         dto.approval = in.approval;
         dto.loginError = in.loginError;
-        dto.access = in.inputServiceAccess;
+        dto.inputService = in.inputService;
         dto.bluetooth = in.bluetoothRadioReady;
         dto.network = in.firewallAllowed ? "已放行" : (in.firewallChecking ? "检测中" : "需要放行");
         dto.tap = in.brightnessHookActive;
@@ -867,6 +872,8 @@ public:
         }
         if (op == "access")
         {
+            // Ignore stale clicks after a successful update or while UAC is pending.
+            if (lastState_.inputService.actionLabel.empty()) return "denied";
             return backend.ConfigureInputServiceAccess() ? "ok" : "denied";
         }
         if (op == "bluetooth")

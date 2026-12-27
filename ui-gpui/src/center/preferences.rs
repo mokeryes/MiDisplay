@@ -36,6 +36,13 @@ pub(crate) struct EngineDiagnostics {
 }
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+struct InputService {
+    detail: String,
+    action: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Preferences {
     login: bool,
     #[allow(dead_code)]
@@ -48,6 +55,7 @@ pub(crate) struct Preferences {
     approval: bool,
     login_error: String,
     access: bool,
+    input_service: Option<InputService>,
     bluetooth: bool,
     network: String,
     tap: bool,
@@ -69,6 +77,22 @@ pub(crate) struct Preferences {
     #[serde(default)]
     pub engine: Option<EngineDiagnostics>,
 }
+impl Preferences {
+    fn permission_row<'a>(
+        &'a self,
+        windows: bool,
+        op: &str,
+        fallback: &'a str,
+    ) -> (&'a str, &'a str) {
+        if windows && op == "pref.access" {
+            if let Some(service) = &self.input_service {
+                return (&service.detail, &service.action);
+            }
+        }
+        (fallback, "系统设置")
+    }
+}
+
 #[allow(dead_code)]
 fn windows_brightness_key_labels<'a>(
     brightness_enabled: bool,
@@ -277,11 +301,14 @@ impl Kit {
                 ("本地网络", "pref.network", p.network.as_str()),
             ]
         };
-        for (name, op, status) in perm_items {
+        for (name, op, fallback) in perm_items {
+            let (status, action) = p.permission_row(cfg!(windows), op, fallback);
             permissions = permissions.child(
                 self.detail_row(66., true)
                     .child(self.detail_line(name, status))
-                    .child(self.btn(op, pref(op, 0), "right", "系统设置", false)),
+                    .when(!action.is_empty(), |r| {
+                        r.child(self.btn(op, pref(op, 0), "right", action, false))
+                    }),
             );
         }
         col()
@@ -419,6 +446,40 @@ mod tests {
         assert!(prefs.brightness_up_key.is_empty() && prefs.brightness_down_key.is_empty());
         assert!(prefs.engine.is_none());
         assert_eq!(prefs.selected, prefs.targets[0].id);
+    }
+    #[test]
+    fn input_service_status_is_windows_only_and_suppresses_stale_actions() {
+        let mut snapshot = serde_json::json!({
+            "login":false,"dock":true,"brightness":false,"debug":false,"hud":true,
+            "files":true,"devices":true,"approval":false,"loginError":"","access":true,
+            "bluetooth":false,"network":"","tap":false,"version":"0","update":"",
+            "action":"check","size":"","feedback":"","targets":[],"selected":0
+        });
+        let legacy: Preferences = serde_json::from_value(snapshot.clone()).unwrap();
+        assert_eq!(
+            legacy.permission_row(true, "pref.access", "已授权"),
+            ("已授权", "系统设置")
+        );
+        for (detail, action) in [
+            ("服务版本不兼容 · 需要更新", "更新服务"),
+            ("正在配置系统输入服务…", ""),
+            ("运行中", ""),
+        ] {
+            snapshot["inputService"] = serde_json::json!({"detail":detail, "action":action});
+            let prefs: Preferences = serde_json::from_value(snapshot.clone()).unwrap();
+            assert_eq!(
+                prefs.permission_row(true, "pref.access", "已授权"),
+                (detail, action)
+            );
+            assert_eq!(
+                prefs.permission_row(false, "pref.access", "已授权"),
+                ("已授权", "系统设置")
+            );
+            assert_eq!(
+                prefs.permission_row(true, "pref.bluetooth", "尚未授权"),
+                ("尚未授权", "系统设置")
+            );
+        }
     }
     #[test]
     fn windows_hotkeys_and_engine_diagnostics_deserialize_together_or_omit() {

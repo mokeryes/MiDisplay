@@ -1,4 +1,6 @@
 #include "bridge_collaboration.hpp"
+#include "bridge_preferences.hpp"
+#include "InputServiceProtocol.h"
 #include "bridge_displays.hpp"
 #include "ipc_protocol.hpp"
 
@@ -724,7 +726,8 @@ void TestK06InputServiceAndKvmVariantsAndCaps()
     assert(sB.keyboard[5].detail == "正在配置系统输入服务…");
     assert(sB.keyboard[5].actions.size() == 1u && sB.keyboard[5].actions[0] == "check");
 
-    // Case C: K06 UIPI blocked hint
+    // Case C: K06 UIPI blocked hint, no installed service
+    in.kvm.serviceUpdateState = 0;
     in.kvm.serviceBusy = false;
     in.kvm.serviceUipiBlockedHint = true;
     auto sC = controller.BuildState(in, ids);
@@ -755,6 +758,64 @@ void TestK06InputServiceAndKvmVariantsAndCaps()
     JsonWriter w;
     SerializeCollaborationSection(w, sF, SnapshotTrimLevel::Full, &ids);
     assert(IsValidJson(w.Take()));
+}
+
+void TestInputServiceUpgradeAcrossPages()
+{
+    namespace Service = MiDisplay::InputService;
+    CollaborationController peers;
+    PreferencesController prefs;
+    StableIdTable ids;
+    MockCollabBackend backend;
+    CollaborationHostSnapshot in{};
+    auto& k = in.kvm;
+    k.serviceInstalled = k.serviceRunning = true;
+    k.serviceUpdateState = static_cast<int32_t>(Service::ServiceVersionPolicy::EvaluateServiceVersion(
+        true, 1u, Service::kProtocolVersion, "", ""));
+    assert(k.serviceUpdateState == 3);
+
+    auto check = [&](bool access, std::string_view detail, std::string_view action) {
+        const auto model = peers.BuildState(in, ids);
+        const auto* row = FindByStableKey(model.keyboard, "permission");
+        assert(row && row->detail == detail && row->permissionLabel == action);
+        assert(HasAction(*row, "permission") == !action.empty());
+        assert(HasAction(*row, "check"));
+        PreferencesHostSnapshot input{};
+        input.inputService = k.InputService();
+        const auto page = prefs.BuildState(input, ids);
+        assert(page.inputService.access == access);
+        assert(page.inputService.detail == row->detail && page.inputService.actionLabel == action);
+        JsonWriter pw, cw;
+        SerializePreferencesSection(pw, page);
+        SerializeCollaborationSection(cw, model, SnapshotTrimLevel::Full, &ids);
+        auto settings = pw.Take();
+        auto collaboration = cw.Take();
+        assert(IsValidJson(settings) && IsValidJson(collaboration));
+        assert(settings.find(access ? R"("access":true)" : R"("access":false)") != std::string::npos);
+        assert(settings.find(R"("inputService":{"detail":")" + row->detail + R"(","action":")" +
+                             row->permissionLabel + R"("})") != std::string::npos);
+        assert((collaboration.find(R"("permissionLabel":")" + row->permissionLabel + R"(")") != std::string::npos)
+               == !action.empty());
+        return row->id;
+    };
+
+    const auto id = check(false, "服务版本不兼容 · 需要更新", "更新服务");
+    const auto request = MakePeerCmd("peer.permission", id);
+    assert(peers.HandleCommand(request, backend) == "ok");
+    k.serviceBusy = true;
+    check(false, "正在配置系统输入服务…", "");
+    assert(peers.HandleCommand(request, backend) == "denied");
+    k.serviceBusy = false; // User cancelled elevation, retry is still available.
+    check(false, "服务版本不兼容 · 需要更新", "更新服务");
+    k.serviceUpdateState = 1;
+    check(false, "服务正在运行 · 尚未连接", "修复服务");
+    k.serviceRunning = false;
+    check(false, "服务已安装 · 未运行", "修复服务");
+    k.serviceRunning = k.serviceConnected = true;
+    check(true, "运行中 · SYSTEM（支持 UAC / 任务管理器）", "");
+    assert(peers.HandleCommand(request, backend) == "denied");
+    k.serviceUpdateState = 2;
+    check(true, "服务需更新版本", "更新服务");
 }
 
 void TestOrderedTrimmingInSnapshotSerializer()
@@ -996,8 +1057,9 @@ int main()
 {
     TestFullTenListProjectionAndParity();
     TestK06InputServiceAndKvmVariantsAndCaps();
+    TestInputServiceUpgradeAcrossPages();
     TestOrderedTrimmingInSnapshotSerializer();
     TestStrictActionAllowlistAndBackendDispatch();
-    std::printf("test_wave2_collaboration: all 4 suites passed\n");
+    std::printf("test_wave2_collaboration: all 5 suites passed\n");
     return 0;
 }

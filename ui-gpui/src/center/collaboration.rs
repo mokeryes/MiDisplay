@@ -9,9 +9,20 @@ struct Entry {
     host: i32,
     link: String,
     actions: Vec<String>,
+    #[serde(rename = "permissionLabel")]
+    permission_label: Option<String>,
     enabled: Option<bool>,
     progress: Option<i32>,
 }
+impl Entry {
+    fn action_label<'a>(&'a self, op: &str, fallback: &'a str) -> &'a str {
+        if op == "permission" {
+            return self.permission_label.as_deref().unwrap_or(fallback);
+        }
+        fallback
+    }
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct Peers {
     active: Vec<Entry>,
@@ -135,7 +146,7 @@ impl Kit {
                     self.btn(&id, action, "", "", false)
                         .h(ui(34.))
                         .px(ui(12.))
-                        .child(txt(label, 12.))
+                        .child(txt(e.action_label(op, label).to_owned(), 12.))
                 });
             }
         }
@@ -489,6 +500,21 @@ mod tests {
         assert!(matches!(
             control("resume", 42),
             Some((_, Device(live::Op::Setting(0, "peer.resume", 42))))
+        ));
+    }
+    #[test]
+    fn service_upgrade_reuses_the_allowlisted_permission_command() {
+        let entry: super::Entry = serde_json::from_value(serde_json::json!({
+            "id":42,"title":"系统输入服务","detail":"需要更新","host":-1,"link":"",
+            "actions":["permission","check"],"permissionLabel":"更新服务"
+        }))
+        .unwrap();
+        let (label, action) = control("permission", entry.id).unwrap();
+        assert_eq!(entry.action_label("permission", label), "更新服务");
+        assert_eq!(entry.action_label("check", "刷新"), "刷新");
+        assert!(matches!(
+            action,
+            Device(live::Op::Setting(0, "peer.permission", 42))
         ));
     }
     #[test]

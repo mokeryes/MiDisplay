@@ -84,6 +84,8 @@ UninstalledAll=已成功从您的计算机中卸载 %1。
 CreateDesktopIcon=创建桌面快捷方式
 AdditionalIcons=附加快捷方式：
 LaunchProgram=运行 %1
+InputServiceUpdate=Update the input service in MiDisplay under Settings → Permissions and diagnostics → System input service.
+zhcn.InputServiceUpdate=请在 MiDisplay 中更新旧版输入服务。%n设置 → 权限与诊断 → 系统输入服务 → 更新服务
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -202,6 +204,34 @@ begin
     Exec(ExpandConstant('{app}\MiDisplay.exe'), '', ExpandConstant('{app}'),
       SW_SHOWNORMAL, ewNoWait, ResultCode);
   end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+const
+  ServiceKey = 'SOFTWARE\MiDisplay\InputService';
+var
+  ProtocolVersion, StartMode: Cardinal;
+  TrustedClient: String;
+  ExtraHeight: Integer;
+begin
+  if (CurPageID <> wpFinished) or WizardSilent() or not WizardForm.RunList.Visible then
+    Exit;
+
+  { A v1 service needs explicit consent to upgrade. Keep elevation inside the app,
+    and leave disabled services and services owned by other installations alone. }
+  if not RegQueryDWordValue(HKLM, ServiceKey, 'ProtocolVersion', ProtocolVersion) or
+     (ProtocolVersion <> 1) or
+     not RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Services\MiDisplayInputService', 'Start', StartMode) or
+     (StartMode = 4) or
+     not RegQueryStringValue(HKLM, ServiceKey, 'TrustedClientExe', TrustedClient) or
+     (CompareText(TrustedClient, ExpandConstant('{app}\MiDisplay.exe')) <> 0) then
+    Exit;
+
+  WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+    ExpandConstant('{cm:InputServiceUpdate}');
+  ExtraHeight := WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  if ExtraHeight > 0 then
+    WizardForm.IncTopDecHeight(WizardForm.RunList, ExtraHeight);
 end;
 
 procedure UninstallInputServiceIfPresent;

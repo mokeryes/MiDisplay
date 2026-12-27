@@ -768,7 +768,7 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
     in.approval = true;
     in.brightnessEnabled = true;
     in.brightnessHookActive = true;
-    in.inputServiceAccess = true;
+    in.inputService = { false, "服务版本不兼容 · 需要更新", "更新服务" };
     in.bluetoothRadioReady = true;
     in.firewallAllowed = true;
     in.debugLogging = true;
@@ -815,6 +815,9 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
     assert(controller.HandleCommand(MakePrefCmd("pref.refresh"), backend) == "ok");
     assert(controller.HandleCommand(MakePrefCmd("pref.approval"), backend) == "ok");
     assert(controller.HandleCommand(MakePrefCmd("pref.access"), backend) == "ok");
+    in.inputService = { true, "运行中", {} };
+    controller.BuildState(in, ids);
+    assert(controller.HandleCommand(MakePrefCmd("pref.access"), backend) == "denied");
     assert(controller.HandleCommand(MakePrefCmd("pref.bluetooth"), backend) == "ok");
     assert(controller.HandleCommand(MakePrefCmd("pref.network"), backend) == "ok");
     assert(controller.HandleCommand(MakePrefCmd("pref.logs"), backend) == "ok");

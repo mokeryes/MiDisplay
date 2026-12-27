@@ -22,6 +22,14 @@ function Invoke-Installer([string]$Executable, [string[]]$Arguments) {
     if ($installer.ExitCode -ne 0) { throw "Installer exit code: $($installer.ExitCode)" }
 }
 
+function Assert-NoInputService {
+    if ((Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\MiDisplayInputService') -or
+        (Test-Path -LiteralPath 'HKLM:\SOFTWARE\MiDisplay\InputService')) {
+        throw 'Silent per-user installation must leave the optional system input service uninstalled on this clean runner.'
+    }
+}
+
+Assert-NoInputService
 $installDir = Join-Path $env:RUNNER_TEMP 'MiDisplay install test'
 $logDir = Join-Path $env:RUNNER_TEMP 'MiDisplay-installer-logs'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -33,12 +41,14 @@ if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out
 Set-ItemProperty -LiteralPath $runKey -Name MiDisplay -Value $startupCommand -Type String
 # Installing a second time must update the same installation successfully.
 Invoke-Installer $SetupPath ($installArgs + "/LOG=$logDir\upgrade.log")
+Assert-NoInputService
 if ((Get-ItemPropertyValue -LiteralPath $runKey -Name MiDisplay) -ne $startupCommand) {
     throw 'Upgrade changed the startup preference.'
 }
 
 foreach ($name in @(
-    'MiDisplay.exe', 'MiDisplayUI.exe', 'NotoSansSC-OFL.txt', 'unins000.exe', 'vcruntime140.dll',
+    'MiDisplay.exe', 'MiDisplayUI.exe', 'MiDisplayInputService.exe',
+    'NotoSansSC-OFL.txt', 'unins000.exe', 'vcruntime140.dll',
     'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
     'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar'
 )) {
@@ -124,6 +134,7 @@ try {
     if (-not $relaunched) {
         throw 'Setup.exe with /LAUNCHAFTERINSTALL did not auto-relaunch MiDisplay.exe after silent upgrade.'
     }
+    Assert-NoInputService
 }
 finally {
     foreach ($residual in @(Get-Process -Name 'MiDisplay', 'MiDisplayUI' -ErrorAction SilentlyContinue |

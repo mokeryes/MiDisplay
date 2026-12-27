@@ -39,6 +39,7 @@ struct PeerEntryDto
     std::optional<bool> enabled;
     std::optional<int32_t> progress;
     bool isActiveTransfer{ false };
+    std::string permissionLabel;
 };
 
 struct CollaborationStateDto
@@ -121,9 +122,27 @@ struct KvmInputState
     bool serviceInstalled{ false };
     bool serviceRunning{ false };
     bool serviceConnected{ false };
-    int32_t serviceUpdateState{ 0 }; // 0 = ok, 1 = unknown, 2/3 = needs update
+    int32_t serviceUpdateState{ 0 }; // ServiceUpdateState: absent, current, compatible, incompatible
     bool serviceUipiBlockedHint{ false };
     bool serviceBusy{ false };
+
+    InputServicePresentation InputService() const
+    {
+        if (serviceBusy) return { false, "正在配置系统输入服务…", {} };
+        // A protocol mismatch can prevent HelloAck entirely. Check the
+        // version reported by the host even when the pipe is disconnected.
+        if (serviceUpdateState == 3)
+            return { false, "服务版本不兼容 · 需要更新", "更新服务" };
+        if (serviceUpdateState == 2)
+            return { serviceConnected, "服务需更新版本", "更新服务" };
+        if (serviceConnected)
+            return { true, "运行中 · SYSTEM（支持 UAC / 任务管理器）", {} };
+        if (serviceInstalled)
+            return { false, serviceRunning ? "服务正在运行 · 尚未连接" : "服务已安装 · 未运行", "修复服务" };
+        return { false, serviceUipiBlockedHint
+            ? "检测到管理员窗口/UAC受限 · 建议启用系统输入服务"
+            : "未启用 · 遇到管理员窗口或 UAC 时受限", "启用服务" };
+    }
 };
 
 struct ClipboardHistorySummaryInput
@@ -514,6 +533,7 @@ inline void WritePeerEntry(JsonWriter& w, const PeerEntryDto& e, uint32_t fallba
         w.String(a);
     }
     w.EndArray();
+    if (!e.permissionLabel.empty()) w.KeyString("permissionLabel", e.permissionLabel);
     if (e.enabled.has_value())
     {
         w.KeyBool("enabled", *e.enabled);
@@ -920,39 +940,16 @@ public:
                 : "按当前系统键位发送",
             {}));
 
-        std::string serviceDetail;
-        std::vector<std::string> serviceActions;
-        if (k.serviceConnected)
-        {
-            if (k.serviceUpdateState >= 2)
-            {
-                serviceDetail = "服务需更新版本";
-                serviceActions = { "permission", "check" };
-            }
-            else
-            {
-                serviceDetail = "运行中 · SYSTEM（支持 UAC / 任务管理器）";
-                serviceActions = { "check" };
-            }
-        }
-        else if (k.serviceBusy)
-        {
-            serviceDetail = "正在配置系统输入服务…";
-            serviceActions = { "check" };
-        }
-        else
-        {
-            serviceDetail = k.serviceUipiBlockedHint
-                ? "检测到管理员窗口/UAC受限 · 建议启用系统输入服务"
-                : "未启用 · 遇到管理员窗口或 UAC 时受限";
-            serviceActions = { "permission", "check" };
-        }
-        model.keyboard.push_back(makeRow(
+        auto service = k.InputService();
+        auto permission = makeRow(
             EntryGroup::Keyboard,
             "permission",
             "系统输入服务 (UAC / 任务管理器)",
-            serviceDetail,
-            std::move(serviceActions)));
+            service.detail,
+            service.actionLabel.empty() ? std::vector<std::string>{ "check" }
+                                        : std::vector<std::string>{ "permission", "check" });
+        permission.permissionLabel = std::move(service.actionLabel);
+        model.keyboard.push_back(std::move(permission));
 
         // 7. sharing
         const auto& c = in.clipboardAndSharing;

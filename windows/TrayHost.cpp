@@ -2127,7 +2127,7 @@ namespace
             prefsIn.hudEnabled = hudEnabled_;
             prefsIn.filesNoticeEnabled = filesNoticeEnabled_;
             prefsIn.devicesNoticeEnabled = devicesNoticeEnabled_;
-            prefsIn.inputServiceAccess = snapshot.kvmInputServiceConnected || snapshot.kvmInputServiceRunning;
+            prefsIn.inputService = collabIn.kvm.InputService();
             prefsIn.bluetoothRadioReady = bluetoothRadioReady_;
             prefsIn.firewallAllowed = snapshot.kvmFirewallAllowed;
             prefsIn.firewallChecking = snapshot.kvmFirewallBusy;
@@ -3045,7 +3045,8 @@ namespace
                         }
                         bool ConfigureInputServiceAccess() override
                         {
-                            app.SetInputServiceEnabled(true);
+                            if (app.Snapshot().kvmInputServiceUpdateState >= 2) app.UpdateInputService();
+                            else app.SetInputServiceEnabled(true);
                             return true;
                         }
                         bool OpenBluetoothSettings() override

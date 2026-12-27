@@ -16,6 +16,15 @@ enum class SnapshotTrimLevel : uint8_t
     TrimInactiveTransfersAndClipboard = 2,
 };
 
+// Both pages project the same input-service handshake. A running process
+// alone does not guarantee that this client can use the service.
+struct InputServicePresentation
+{
+    bool access{ false };
+    std::string detail;
+    std::string actionLabel;
+};
+
 struct PortDto
 {
     uint32_t code{ 0u };
