@@ -484,27 +484,44 @@ enum PeerLinkSystemProbe {
         )
     }
 
+    private static let transportCacheLock = NSLock()
+    private static var cachedTransportByBSDName: [String: PeerTransportKind] = [:]
+    private static var cachedTransportUptime: TimeInterval = -1000
+
     /// 通过 SystemConfiguration 同步识别 BSD 网卡的物理介质类型（Wi-Fi vs 有线），杜绝刚建连时尚无 Wi-Fi 快照的误判。
     static func interfaceTransportKind(forBSDName bsdName: String?) -> PeerTransportKind? {
         guard let name = bsdName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty,
-              let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
+              !name.isEmpty else {
             return nil
         }
-        for iface in list {
-            guard let ifaceName = SCNetworkInterfaceGetBSDName(iface) as String?,
-                  ifaceName == name,
-                  let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
-                continue
-            }
-            if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
-                return .wifi
-            }
-            if type == (kSCNetworkInterfaceTypeEthernet as String) {
-                return .wired
+        let now = ProcessInfo.processInfo.systemUptime
+        transportCacheLock.lock()
+        if now - cachedTransportUptime < 15.0 {
+            let hit = cachedTransportByBSDName[name]
+            transportCacheLock.unlock()
+            return hit
+        }
+        transportCacheLock.unlock()
+
+        var map: [String: PeerTransportKind] = [:]
+        if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for iface in list {
+                guard let ifaceName = SCNetworkInterfaceGetBSDName(iface) as String?,
+                      let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
+                    continue
+                }
+                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                    map[ifaceName] = .wifi
+                } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                    map[ifaceName] = .wired
+                }
             }
         }
-        return nil
+        transportCacheLock.lock()
+        cachedTransportByBSDName = map
+        cachedTransportUptime = now
+        transportCacheLock.unlock()
+        return map[name]
     }
 
     static func interfaceName(forIfIndex ifIndex: UInt32) -> String? {

@@ -204,7 +204,8 @@ public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
     public func toEndpointDescriptors(
         hostId: String,
         hostShortName: String,
-        linkedDisplayKey: String? = nil
+        linkedDisplayKey: String? = nil,
+        physicalDisplayKey: String? = nil
     ) -> (mic: AudioEndpointDescriptor?, output: AudioEndpointDescriptor?) {
         guard !isFilteredFromStandardCatalog else { return (nil, nil) }
 
@@ -218,6 +219,7 @@ public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
                 kind: kind,
                 gainMode: .pureSoftwareDigital,
                 linkedDisplayKey: nil,
+                physicalDisplayKey: nil,
                 isOnline: true,
                 isSuspendedByDisconnect: false
             )
@@ -233,6 +235,7 @@ public struct LocalAudioEndpointSnapshot: Equatable, Sendable {
                 kind: kind,
                 gainMode: recommendedOutputGainMode,
                 linkedDisplayKey: kind == .displaySpeaker ? linkedDisplayKey : nil,
+                physicalDisplayKey: kind == .displaySpeaker ? physicalDisplayKey : nil,
                 isOnline: true,
                 isSuspendedByDisconnect: false
             )
@@ -273,6 +276,7 @@ public enum AudioEndpointClassifier {
         "cable output",
         "existentialaudio",
         "soundflower",
+        "midisplay virtual",
         "midisplay virtual mic",
     ]
 
@@ -344,16 +348,23 @@ public enum AudioEndpointClassifier {
 
 // MARK: - 250ms Self-Write Echo Suppression Guard (§3.3)
 
-/// 主动写硬件音量/静音后的 250ms 回声抑制令牌。
-/// 窗口内收到差值 <= 2% 的系统音量回调判定为自身回显忽略；窗口外或差值 > 2% 作为外部硬件操作（如 AirPods 耳机柄）上报。
+/// 主动写硬件音量/静音后的回声抑制令牌。
+/// 默认窗口 `250ms / 2%`；蓝牙设备自动放宽至 `650ms / 8%` 并支持解静音过渡期 `250ms` 旧音量容错，
+/// 消除蓝牙 A2DP/AVRCP 异步量化回弹引发的静音自锁与回声震荡。
 public final class SelfWriteEchoGuard: @unchecked Sendable {
     public static let defaultWindowMs: Int64 = 250
     public static let defaultTolerancePercent: Int = 2
+    public static let bluetoothWindowMs: Int64 = 650
+    public static let bluetoothTolerancePercent: Int = 8
+    public static let unmuteTransitionWindowMs: Int64 = 250
 
     private struct Token {
         let targetVolumePercent: Int?
         let targetMuted: Bool?
+        let tolerancePercent: Int
         let expireAtMs: Int64
+        let priorVolumePercent: Int?
+        let priorVolumeExpireAtMs: Int64
     }
 
     public let windowMs: Int64
@@ -378,18 +389,47 @@ public final class SelfWriteEchoGuard: @unchecked Sendable {
         deviceUid: String,
         targetVolumePercent: Int?,
         targetMuted: Bool? = nil,
+        windowMs: Int64? = nil,
+        tolerancePercent: Int? = nil,
+        priorVolumePercent: Int? = nil,
         nowMs: Int64? = nil
     ) {
         let now = nowMs ?? Self.currentMonotonicMs()
         let clampedVol = targetVolumePercent.map { max(0, min(100, $0)) }
+        let clampedPrior = priorVolumePercent.map { max(0, min(100, $0)) }
         lock.lock()
         let existing = tokensByDeviceUid[deviceUid]
-        let mergedVol = clampedVol ?? (existing.flatMap { now <= $0.expireAtMs ? $0.targetVolumePercent : nil })
-        let mergedMute = targetMuted ?? (existing.flatMap { now <= $0.expireAtMs ? $0.targetMuted : nil })
+        let unexpired = existing.flatMap { now <= $0.expireAtMs ? $0 : nil }
+        let muteReversed = (targetMuted != nil && unexpired?.targetMuted != nil && targetMuted != unexpired?.targetMuted)
+        let effWin = max(1, windowMs ?? self.windowMs)
+        let effTol = max(0, tolerancePercent ?? unexpired?.tolerancePercent ?? self.tolerancePercent)
+        let mergedVol = clampedVol ?? (muteReversed ? nil : unexpired?.targetVolumePercent)
+        let mergedMute = targetMuted ?? unexpired?.targetMuted
+        let expireAt = max(unexpired?.expireAtMs ?? Int64.min, now &+ effWin)
+
+        let resolvedPriorVol: Int?
+        let resolvedPriorExpireAt: Int64
+        if let clampedPrior {
+            resolvedPriorVol = clampedPrior
+            resolvedPriorExpireAt = now &+ Self.unmuteTransitionWindowMs
+        } else if !muteReversed,
+                  let unexpired,
+                  let oldPrior = unexpired.priorVolumePercent,
+                  now <= unexpired.priorVolumeExpireAtMs {
+            resolvedPriorVol = oldPrior
+            resolvedPriorExpireAt = unexpired.priorVolumeExpireAtMs
+        } else {
+            resolvedPriorVol = nil
+            resolvedPriorExpireAt = Int64.min
+        }
+
         tokensByDeviceUid[deviceUid] = Token(
             targetVolumePercent: mergedVol,
             targetMuted: mergedMute,
-            expireAtMs: now &+ windowMs
+            tolerancePercent: effTol,
+            expireAtMs: expireAt,
+            priorVolumePercent: resolvedPriorVol,
+            priorVolumeExpireAtMs: resolvedPriorExpireAt
         )
         lock.unlock()
     }
@@ -413,10 +453,21 @@ public final class SelfWriteEchoGuard: @unchecked Sendable {
         if let expectedMute = token.targetMuted, let observedMuted, expectedMute != observedMuted {
             return false
         }
+        if token.targetMuted == nil, observedMuted == true {
+            return false
+        }
 
+        let clampedObserved = max(0, min(100, observedVolumePercent))
         if let expectedVol = token.targetVolumePercent {
-            let diff = abs(max(0, min(100, observedVolumePercent)) - expectedVol)
-            return diff <= tolerancePercent
+            if abs(clampedObserved - expectedVol) <= token.tolerancePercent {
+                return true
+            }
+            if let priorVol = token.priorVolumePercent,
+               now <= token.priorVolumeExpireAtMs,
+               abs(clampedObserved - priorVol) <= token.tolerancePercent {
+                return true
+            }
+            return false
         }
 
         return token.targetMuted != nil
@@ -1424,7 +1475,14 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         return standardCatalog
     }
 
-    /// 主动写入指定输出设备的硬件音量，并预先注册 250ms `SelfWriteEchoGuard` 回声抑制令牌。
+    private func echoGuardParams(for snapshot: LocalAudioEndpointSnapshot) -> (windowMs: Int64, tolerancePercent: Int) {
+        if snapshot.transport == .bluetooth {
+            return (SelfWriteEchoGuard.bluetoothWindowMs, SelfWriteEchoGuard.bluetoothTolerancePercent)
+        }
+        return (echoGuard.windowMs, echoGuard.tolerancePercent)
+    }
+
+    /// 主动写入指定输出设备的硬件音量，并预先注册适配设备类型的 `SelfWriteEchoGuard` 回声抑制令牌（蓝牙 650ms / 8%，有线 250ms / 2%）。
     @discardableResult
     public func setHardwareVolume(
         deviceUid: String,
@@ -1435,11 +1493,18 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isOutput else {
             return false
         }
-        echoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clamped, nowMs: nowMs)
+        let (winMs, tolPct) = echoGuardParams(for: endpoint)
+        echoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: clamped,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
         return catalogReader.writeHardwareVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
     }
 
-    /// 主动写入指定输出设备的硬件静音位，并预先注册 250ms `SelfWriteEchoGuard` 回声抑制令牌。
+    /// 主动写入指定输出设备的硬件静音位，并预先注册适配设备类型的 `SelfWriteEchoGuard` 回声抑制令牌（蓝牙 650ms / 8%，有线 250ms / 2%）。
     @discardableResult
     public func setHardwareMute(
         deviceUid: String,
@@ -1449,11 +1514,180 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isOutput else {
             return false
         }
-        echoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: nil, targetMuted: muted, nowMs: nowMs)
+        let (winMs, tolPct) = echoGuardParams(for: endpoint)
+        echoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: nil,
+            targetMuted: muted,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
         return catalogReader.writeHardwareMute(deviceId: endpoint.deviceId, muted: muted)
     }
 
-    /// 主动写入指定输入设备的硬件音量，并预先注册独立 `inputEchoGuard` 250ms 回声抑制令牌。
+    /// 原子化写入指定输出设备的硬件静音状态与音量：
+    /// - 解静音路径严格先写 `Mute=false` 再写 `Volume=target`，并在写入前后刷新含过渡期旧音量容错的回声令牌；
+    /// - 静音路径仅写 `Mute=true` 并刷新令牌；
+    /// - 蓝牙设备自动采用 650ms / 8% 宽容度，消除 A2DP/AVRCP 异步回弹造成的静音自锁与震荡风暴。
+    @discardableResult
+    public func setHardwareVolumeAndMute(
+        deviceUid: String,
+        volumePercent: Int,
+        muted: Bool,
+        nowMs: Int64? = nil
+    ) -> Bool {
+        guard let snapshot = endpointSnapshot(forUid: deviceUid), snapshot.isOutput else {
+            return false
+        }
+        let clamped = max(0, min(100, volumePercent))
+        let (winMs, tolPct) = echoGuardParams(for: snapshot)
+        let priorVol: Int? = (!muted && snapshot.volumePercent != clamped) ? snapshot.volumePercent : nil
+
+        echoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: muted ? nil : clamped,
+            targetMuted: muted,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            priorVolumePercent: priorVol,
+            nowMs: nowMs
+        )
+
+        if !muted {
+            let muteOk = catalogReader.writeHardwareMute(deviceId: snapshot.deviceId, muted: false)
+            let volOk = catalogReader.writeHardwareVolume(deviceId: snapshot.deviceId, volumePercent: clamped)
+            echoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: clamped,
+                targetMuted: false,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                priorVolumePercent: priorVol,
+                nowMs: nowMs
+            )
+            if muteOk || volOk {
+                updateCachedOutputVolumeAndMute(
+                    deviceUid: deviceUid,
+                    volumePercent: volOk ? clamped : nil,
+                    isMuted: muteOk ? false : nil
+                )
+            }
+            return muteOk || volOk
+        } else {
+            let muteOk = catalogReader.writeHardwareMute(deviceId: snapshot.deviceId, muted: true)
+            echoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: nil,
+                targetMuted: true,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                nowMs: nowMs
+            )
+            if muteOk {
+                updateCachedOutputVolumeAndMute(
+                    deviceUid: deviceUid,
+                    volumePercent: nil,
+                    isMuted: true
+                )
+            }
+            return muteOk
+        }
+    }
+
+    /// 从底层 CoreAudio HAL 实时复核指定输出设备的当前音量与静音态（供后台控制队列 100ms 蓝牙瞬态防抖复查，不阻塞主线程）。
+    public func readCurrentHardwareOutputVolumeAndMute(
+        deviceUid: String
+    ) -> (volumePercent: Int, isMuted: Bool)? {
+        guard let snapshot = endpointSnapshot(forUid: deviceUid), snapshot.isOutput else {
+            return nil
+        }
+        let (vol, muted, _) = catalogReader.readEndpointVolumeAndMute(deviceId: snapshot.deviceId)
+        let clampedVol = max(0, min(100, vol))
+        updateCachedOutputVolumeAndMute(
+            deviceUid: deviceUid,
+            volumePercent: clampedVol,
+            isMuted: muted
+        )
+        return (volumePercent: clampedVol, isMuted: muted)
+    }
+
+    private func updateCachedOutputVolumeAndMute(
+        deviceUid: String,
+        volumePercent: Int?,
+        isMuted: Bool?
+    ) {
+        lock.lock()
+        if let idx = _allEndpoints.firstIndex(where: { $0.deviceUid == deviceUid }) {
+            let old = _allEndpoints[idx]
+            _allEndpoints[idx] = LocalAudioEndpointSnapshot(
+                deviceId: old.deviceId,
+                deviceUid: old.deviceUid,
+                name: old.name,
+                isInput: old.isInput,
+                isOutput: old.isOutput,
+                transport: old.transport,
+                dataSourceCode: old.dataSourceCode,
+                inputChannelCount: old.inputChannelCount,
+                outputChannelCount: old.outputChannelCount,
+                channelCount: old.channelCount,
+                nominalSampleRate: old.nominalSampleRate,
+                supportsHardwareVolume: old.supportsHardwareVolume,
+                volumePercent: volumePercent ?? old.volumePercent,
+                isMuted: isMuted ?? old.isMuted,
+                isVirtualLoopback: old.isVirtualLoopback,
+                isPrivateAggregate: old.isPrivateAggregate,
+                supportsHardwareInputVolume: old.supportsHardwareInputVolume,
+                supportsHardwareInputMute: old.supportsHardwareInputMute,
+                inputVolumePercent: old.inputVolumePercent,
+                isInputMuted: old.isInputMuted
+            )
+        }
+        lock.unlock()
+    }
+
+    private func updateCachedInputVolumeAndMute(
+        deviceUid: String,
+        inputVolumePercent: Int?,
+        isInputMuted: Bool?
+    ) {
+        lock.lock()
+        if let idx = _allEndpoints.firstIndex(where: { $0.deviceUid == deviceUid && $0.isInput }) {
+            let old = _allEndpoints[idx]
+            _allEndpoints[idx] = LocalAudioEndpointSnapshot(
+                deviceId: old.deviceId,
+                deviceUid: old.deviceUid,
+                name: old.name,
+                isInput: old.isInput,
+                isOutput: old.isOutput,
+                transport: old.transport,
+                dataSourceCode: old.dataSourceCode,
+                inputChannelCount: old.inputChannelCount,
+                outputChannelCount: old.outputChannelCount,
+                channelCount: old.channelCount,
+                nominalSampleRate: old.nominalSampleRate,
+                supportsHardwareVolume: old.supportsHardwareVolume,
+                volumePercent: old.volumePercent,
+                isMuted: old.isMuted,
+                isVirtualLoopback: old.isVirtualLoopback,
+                isPrivateAggregate: old.isPrivateAggregate,
+                supportsHardwareInputVolume: old.supportsHardwareInputVolume,
+                supportsHardwareInputMute: old.supportsHardwareInputMute,
+                inputVolumePercent: inputVolumePercent ?? old.inputVolumePercent,
+                isInputMuted: isInputMuted ?? old.isInputMuted
+            )
+        }
+        lock.unlock()
+    }
+
+    private func inputEchoGuardParams(for snapshot: LocalAudioEndpointSnapshot) -> (windowMs: Int64, tolerancePercent: Int) {
+        if snapshot.transport == .bluetooth {
+            return (SelfWriteEchoGuard.bluetoothWindowMs, SelfWriteEchoGuard.bluetoothTolerancePercent)
+        }
+        return (inputEchoGuard.windowMs, inputEchoGuard.tolerancePercent)
+    }
+
+    /// 主动写入指定输入设备的硬件音量，并预先注册独立 `inputEchoGuard` 回声抑制令牌（蓝牙 650ms / 8%，有线 250ms / 2%）。
     @discardableResult
     public func setHardwareInputVolume(
         deviceUid: String,
@@ -1461,7 +1695,12 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         nowMs: Int64? = nil
     ) -> Bool {
         let clamped = max(0, min(100, volumePercent))
-        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput else {
+        let endpoint: LocalAudioEndpointSnapshot
+        if let cached = endpointSnapshot(forUid: deviceUid), cached.isInput {
+            endpoint = cached
+        } else if let live = catalogReader.readAllEndpoints().first(where: { $0.deviceUid == deviceUid && $0.isInput }) {
+            endpoint = live
+        } else {
             return false
         }
         if clamped > 0 {
@@ -1469,12 +1708,26 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
             simulatedMutedInputUids.remove(deviceUid)
             lock.unlock()
         }
-        inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clamped, targetMuted: nil, nowMs: nowMs)
-        return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
+        let (winMs, tolPct) = inputEchoGuardParams(for: endpoint)
+        inputEchoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: clamped,
+            targetMuted: nil,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
+        let ok = catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clamped)
+        if ok {
+            updateCachedInputVolumeAndMute(deviceUid: deviceUid, inputVolumePercent: clamped, isInputMuted: nil)
+        }
+        return ok
     }
 
     /// 主动写入指定输入设备的硬件静音位；若设备（如 Apple Silicon 内置麦）不支持可写 `kAudioDevicePropertyMute`，
     /// 自动降级为静音时写 `VolumeScalar=0`、解静音时恢复 `restoreVolumePercent` 并在 `inputEchoGuard` 登记抑制令牌。
+    /// 当缓存未命中（热重连瞬态）时自动回退查询实时目录；当 `muted == false` 且缓存显示不支持硬件静音时亦会实时探测一次 HAL，
+    /// 确保 AirPods HFP 等仅有可写输入静音位而无输入音量属性的设备可被可靠单向解静音。
     @discardableResult
     public func setHardwareInputMute(
         deviceUid: String,
@@ -1482,47 +1735,126 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
         restoreVolumePercent: Int = 100,
         nowMs: Int64? = nil
     ) -> Bool {
-        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput else {
+        let endpoint: LocalAudioEndpointSnapshot
+        if let cached = endpointSnapshot(forUid: deviceUid), cached.isInput {
+            endpoint = cached
+        } else if let live = catalogReader.readAllEndpoints().first(where: { $0.deviceUid == deviceUid && $0.isInput }) {
+            endpoint = live
+        } else {
             return false
         }
         let clampedRestore = max(0, min(100, restoreVolumePercent))
+        let (winMs, tolPct) = inputEchoGuardParams(for: endpoint)
 
-        if endpoint.supportsHardwareInputMute {
-            inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: nil, targetMuted: muted, nowMs: nowMs)
-            if catalogReader.writeHardwareInputMute(deviceId: endpoint.deviceId, muted: muted) {
-                var wasSimulated = false
-                lock.lock()
-                wasSimulated = (simulatedMutedInputUids.remove(deviceUid) != nil)
-                lock.unlock()
-                if !muted && wasSimulated {
+        if !muted {
+            var shouldTryNativeMute = endpoint.supportsHardwareInputMute
+            var liveSupportsVol = endpoint.supportsHardwareInputVolume
+            if !shouldTryNativeMute {
+                let liveState = catalogReader.readInputEndpointVolumeAndMute(deviceId: endpoint.deviceId)
+                liveSupportsVol = liveSupportsVol || liveState.supportsHardwareVolume
+                if liveState.supportsHardwareMute || liveState.isMuted {
+                    shouldTryNativeMute = true
+                }
+            }
+
+            var nativeUnmuteSucceeded = false
+            if shouldTryNativeMute {
+                inputEchoGuard.recordSelfWrite(
+                    deviceUid: deviceUid,
+                    targetVolumePercent: nil,
+                    targetMuted: false,
+                    windowMs: winMs,
+                    tolerancePercent: tolPct,
+                    nowMs: nowMs
+                )
+                if catalogReader.writeHardwareInputMute(deviceId: endpoint.deviceId, muted: false) {
+                    nativeUnmuteSucceeded = true
+                    updateCachedInputVolumeAndMute(
+                        deviceUid: deviceUid,
+                        inputVolumePercent: nil,
+                        isInputMuted: false
+                    )
+                } else {
+                    inputEchoGuard.clear(deviceUid: deviceUid)
+                }
+            }
+
+            lock.lock()
+            let wasSimulated = (simulatedMutedInputUids.remove(deviceUid) != nil)
+            lock.unlock()
+
+            if nativeUnmuteSucceeded {
+                if wasSimulated {
                     inputEchoGuard.recordSelfWrite(
                         deviceUid: deviceUid,
                         targetVolumePercent: clampedRestore,
                         targetMuted: false,
+                        windowMs: winMs,
+                        tolerancePercent: tolPct,
                         nowMs: nowMs
                     )
-                    _ = catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
+                    if catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore) {
+                        updateCachedInputVolumeAndMute(
+                            deviceUid: deviceUid,
+                            inputVolumePercent: clampedRestore,
+                            isInputMuted: false
+                        )
+                    }
                 }
                 return true
             }
-            // 原生静音写入失败时清理旧令牌并继续走 VolumeScalar 兜底
+
+            guard wasSimulated || endpoint.supportsHardwareInputVolume || liveSupportsVol else {
+                return false
+            }
+            inputEchoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: clampedRestore,
+                targetMuted: false,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                nowMs: nowMs
+            )
+            let volOk = catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
+            if volOk {
+                updateCachedInputVolumeAndMute(
+                    deviceUid: deviceUid,
+                    inputVolumePercent: clampedRestore,
+                    isInputMuted: false
+                )
+            }
+            return volOk
+        }
+
+        if endpoint.supportsHardwareInputMute {
+            inputEchoGuard.recordSelfWrite(
+                deviceUid: deviceUid,
+                targetVolumePercent: nil,
+                targetMuted: true,
+                windowMs: winMs,
+                tolerancePercent: tolPct,
+                nowMs: nowMs
+            )
+            if catalogReader.writeHardwareInputMute(deviceId: endpoint.deviceId, muted: true) {
+                updateCachedInputVolumeAndMute(deviceUid: deviceUid, inputVolumePercent: nil, isInputMuted: true)
+                return true
+            }
             inputEchoGuard.clear(deviceUid: deviceUid)
         }
 
-        if muted {
-            lock.lock()
-            simulatedMutedInputUids.insert(deviceUid)
-            lock.unlock()
-            // 设备无原生 Mute 属性时 CoreAudio 回告为 (vol=0, muted=false)，需按 targetMuted=false 登记防回环
-            inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: 0, targetMuted: false, nowMs: nowMs)
-            return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: 0)
-        } else {
-            lock.lock()
-            simulatedMutedInputUids.remove(deviceUid)
-            lock.unlock()
-            inputEchoGuard.recordSelfWrite(deviceUid: deviceUid, targetVolumePercent: clampedRestore, targetMuted: false, nowMs: nowMs)
-            return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: clampedRestore)
-        }
+        lock.lock()
+        simulatedMutedInputUids.insert(deviceUid)
+        lock.unlock()
+        // 设备无原生 Mute 属性时 CoreAudio 回告为 (vol=0, muted=false)，需按 targetMuted=false 登记防回环
+        inputEchoGuard.recordSelfWrite(
+            deviceUid: deviceUid,
+            targetVolumePercent: 0,
+            targetMuted: false,
+            windowMs: winMs,
+            tolerancePercent: tolPct,
+            nowMs: nowMs
+        )
+        return catalogReader.writeHardwareInputVolume(deviceId: endpoint.deviceId, volumePercent: 0)
     }
 
     /// 读取当前 macOS 系统默认输入设备 UID（`kAudioHardwarePropertyDefaultInputDevice`）。
@@ -1532,12 +1864,26 @@ public final class SystemAudioOutputMonitor: @unchecked Sendable {
     }
 
     /// 切换 macOS 系统默认输入设备（`kAudioHardwarePropertyDefaultInputDevice`，公开稳定 CoreAudio API）。
+    /// 当缓存尚未初始化（如启动崩溃 WAL 恢复）或刚完成热插拔时自动回退查询实时 CoreAudio 端点目录。
     @discardableResult
     public func setDefaultInputDevice(deviceUid: String) -> Bool {
-        guard let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput else {
+        if let endpoint = endpointSnapshot(forUid: deviceUid), endpoint.isInput {
+            return catalogReader.writeDefaultInputDevice(deviceId: endpoint.deviceId)
+        }
+        let liveEndpoints = catalogReader.readAllEndpoints()
+        guard let live = liveEndpoints.first(where: { $0.deviceUid == deviceUid && $0.isInput }) else {
             return false
         }
-        return catalogReader.writeDefaultInputDevice(deviceId: endpoint.deviceId)
+        return catalogReader.writeDefaultInputDevice(deviceId: live.deviceId)
+    }
+
+    /// 读取当前在线的非虚拟物理输入设备 UID 列表（供默认输入设备还原兜底使用，请在后台队列调用）。
+    public func readOnlineNonVirtualInputDeviceUids() -> [String] {
+        let cached = cachedAllEndpoints
+        let source = cached.isEmpty ? catalogReader.readAllEndpoints() : cached
+        return source
+            .filter { $0.isInput && !$0.isVirtualLoopback && !$0.isPrivateAggregate }
+            .map(\.deviceUid)
     }
 
     /// 处理单台输入设备上报的硬件输入音量/静音变更；受独立 `inputEchoGuard` 与模拟静音保护。
@@ -1981,6 +2327,8 @@ public struct SmartDisplayAudioCandidate: Equatable, Sendable {
     /// `true` = HDMI 下游链路，`false` = DisplayPort 下游链路，`nil` = 未知
     public let linkedTransportIsHdmi: Bool?
     public let isAutoSoftDisconnected: Bool
+    /// 包含 Off-Host 自动软断连与用户/拓扑手动软断开两种状态。
+    public let isSoftDisconnected: Bool
     public let online: Bool
     public let hasKnownVolume: Bool
 
@@ -1995,6 +2343,7 @@ public struct SmartDisplayAudioCandidate: Equatable, Sendable {
         linkedManufactureYear: Int? = nil,
         linkedTransportIsHdmi: Bool? = nil,
         isAutoSoftDisconnected: Bool = false,
+        isSoftDisconnected: Bool? = nil,
         online: Bool,
         hasKnownVolume: Bool = true
     ) {
@@ -2008,8 +2357,50 @@ public struct SmartDisplayAudioCandidate: Equatable, Sendable {
         self.linkedManufactureYear = linkedManufactureYear
         self.linkedTransportIsHdmi = linkedTransportIsHdmi
         self.isAutoSoftDisconnected = isAutoSoftDisconnected
+        self.isSoftDisconnected = isSoftDisconnected ?? isAutoSoftDisconnected
         self.online = online
         self.hasKnownVolume = hasKnownVolume
+    }
+}
+
+public struct SystemDisplayAudioCandidate: Equatable, Sendable {
+    public let stableSettingsKey: String
+    public let displayId: UInt32
+    public let name: String
+    public let vendorId: UInt32
+    public let modelId: UInt32
+    public let manufactureWeek: Int?
+    public let manufactureYear: Int?
+    /// `true` = HDMI 下游链路，`false` = DisplayPort 下游链路，`nil` = 未知
+    public let transportIsHdmi: Bool?
+    public let isActive: Bool
+    public let isOnline: Bool
+    public let isPhysicalExternal: Bool
+
+    public init(
+        stableSettingsKey: String,
+        displayId: UInt32,
+        name: String,
+        vendorId: UInt32 = 0,
+        modelId: UInt32 = 0,
+        manufactureWeek: Int? = nil,
+        manufactureYear: Int? = nil,
+        transportIsHdmi: Bool? = nil,
+        isActive: Bool = true,
+        isOnline: Bool = true,
+        isPhysicalExternal: Bool = true
+    ) {
+        self.stableSettingsKey = stableSettingsKey
+        self.displayId = displayId
+        self.name = name
+        self.vendorId = vendorId
+        self.modelId = modelId
+        self.manufactureWeek = manufactureWeek
+        self.manufactureYear = manufactureYear
+        self.transportIsHdmi = transportIsHdmi
+        self.isActive = isActive
+        self.isOnline = isOnline
+        self.isPhysicalExternal = isPhysicalExternal
     }
 }
 
@@ -2024,6 +2415,7 @@ public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
     /// `true` = HDMI 下游链路，`false` = DisplayPort 下游链路，`nil` = 未知
     public let transportIsHdmi: Bool?
     public let isPhysicallyPresent: Bool
+    public let isActive: Bool
     public let online: Bool
 
     public init(
@@ -2036,6 +2428,7 @@ public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
         manufactureYear: Int? = nil,
         transportIsHdmi: Bool? = nil,
         isPhysicallyPresent: Bool = true,
+        isActive: Bool = true,
         online: Bool = true
     ) {
         self.displayKey = displayKey
@@ -2047,6 +2440,7 @@ public struct ExternalDisplayAudioCandidate: Equatable, Sendable {
         self.manufactureYear = manufactureYear
         self.transportIsHdmi = transportIsHdmi
         self.isPhysicallyPresent = isPhysicallyPresent
+        self.isActive = isActive
         self.online = online
     }
 }
@@ -2106,19 +2500,50 @@ public enum DisplayAudioControllerMatcher {
         }
     }
 
+    private static func hasExplicitEdidDateConflict(
+        endpoint: LocalAudioEndpointSnapshot,
+        week: Int?,
+        year: Int?
+    ) -> Bool {
+        edidDateMatchesDeviceUid(week: week, year: year, deviceUid: endpoint.deviceUid) == false
+    }
+
+    private static func hasExactEdidDateMatch(
+        endpoint: LocalAudioEndpointSnapshot,
+        week: Int?,
+        year: Int?
+    ) -> Bool {
+        edidDateMatchesDeviceUid(week: week, year: year, deviceUid: endpoint.deviceUid) == true
+    }
+
     private static func hasExplicitHardwareConflict(
         endpoint: LocalAudioEndpointSnapshot,
         week: Int?,
         year: Int?,
         transportIsHdmi: Bool?
     ) -> Bool {
-        if edidDateMatchesDeviceUid(week: week, year: year, deviceUid: endpoint.deviceUid) == false {
+        if hasExplicitEdidDateConflict(endpoint: endpoint, week: week, year: year) {
             return true
         }
         if transportMatches(endpointTransport: endpoint.transport, linkedTransportIsHdmi: transportIsHdmi) == false {
             return true
         }
         return false
+    }
+
+    /// 检测某端点是否与指定物理参数存在冲突无关的精确 EDID 生产周/年匹配（用于保护软断开同型号屏精确归属）。
+    public static func hasConflictFreeExactEdidDateMatch(
+        endpoint: LocalAudioEndpointSnapshot,
+        week: Int?,
+        year: Int?,
+        transportIsHdmi: Bool?
+    ) -> Bool {
+        !hasExplicitHardwareConflict(
+            endpoint: endpoint,
+            week: week,
+            year: year,
+            transportIsHdmi: transportIsHdmi
+        ) && hasExactEdidDateMatch(endpoint: endpoint, week: week, year: year)
     }
 
     private static func hardwareSpecificityScore(
@@ -2150,16 +2575,17 @@ public enum DisplayAudioControllerMatcher {
         return a == b || a.contains(b) || b.contains(a)
     }
 
-    /// 检测某 CoreAudio 外接显示器音频端点是否精确归属于一台已 Off-Host 自动软断连的智能显示器。
+    /// 检测某 CoreAudio 外接显示器音频端点是否精确归属于一台已软断连（自动或手动）的智能显示器。
     /// 用于同型号多屏场景（例如 1 台 DP 竖屏已切至 Windows 软断连 + 1 台 HDMI 横屏在线）：
-    /// 防止软断连屏的残留 CoreAudio 端点被张冠李戴绑定到另一台在线同型号显示器，或作为幽灵设备暴露给用户。
+    /// 防止软断连屏的残留 CoreAudio 端点被张冠李戴绑定到另一台在线同型号显示器。
     public static func matchSoftDisconnectedSmartDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         candidates allCandidates: [SmartDisplayAudioCandidate],
-        excluding usedIds: Set<UUID> = []
+        excluding usedIds: Set<UUID> = [],
+        hasOtherUnboundActiveExternalDisplays: Bool = false
     ) -> SmartDisplayAudioCandidate? {
         let softDisconnected = allCandidates.filter {
-            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && $0.isAutoSoftDisconnected
+            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && $0.isSoftDisconnected
         }
         guard !softDisconnected.isEmpty else { return nil }
 
@@ -2177,11 +2603,11 @@ public enum DisplayAudioControllerMatcher {
                     year: cand.linkedManufactureYear,
                     transportIsHdmi: cand.linkedTransportIsHdmi
                 ) else { return false }
-                let dateOk = edidDateMatchesDeviceUid(
+                let dateOk = hasExactEdidDateMatch(
+                    endpoint: endpoint,
                     week: cand.linkedManufactureWeek,
-                    year: cand.linkedManufactureYear,
-                    deviceUid: endpoint.deviceUid
-                ) == true
+                    year: cand.linkedManufactureYear
+                )
                 let transportOk = transportMatches(
                     endpointTransport: endpoint.transport,
                     linkedTransportIsHdmi: cand.linkedTransportIsHdmi
@@ -2209,9 +2635,11 @@ public enum DisplayAudioControllerMatcher {
             return best
         }
 
-        // 2. 若所有在线活跃智能屏均与该端点存在明确硬件冲突（或已全部被占用），且某软断连屏 EDID 命中且无冲突，也归属该软断连屏
+        // 2. 若所有在线活跃智能屏均与该端点存在明确硬件冲突（或已全部被占用），且不存在其他未绑定非智能活跃外接屏，
+        //    且某软断连屏 EDID 命中且无冲突，也归属该软断连屏
+        guard !hasOtherUnboundActiveExternalDisplays else { return nil }
         let activeUnbound = allCandidates.filter {
-            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isAutoSoftDisconnected
+            !usedIds.contains($0.id) && $0.linkedDisplayId != nil && !$0.isSoftDisconnected
         }
         let hasCompatibleActive = activeUnbound.contains { cand in
             edidMatchesDeviceUid(
@@ -2242,33 +2670,10 @@ public enum DisplayAudioControllerMatcher {
         return nil
     }
 
-    public static func matchSmartDisplay(
+    private static func matchSmartDisplayPool(
         for endpoint: LocalAudioEndpointSnapshot,
-        candidates allCandidates: [SmartDisplayAudioCandidate],
-        excluding usedIds: Set<UUID> = []
+        pool candidates: [SmartDisplayAudioCandidate]
     ) -> SmartDisplayAudioCandidate? {
-        // 若端点精确归属于某台已软断连的智能屏，绝不将其误配给另一台同型号在线屏
-        if matchSoftDisconnectedSmartDisplay(
-            for: endpoint,
-            candidates: allCandidates,
-            excluding: usedIds
-        ) != nil {
-            return nil
-        }
-
-        // Hard filter: strictly physically attached to this Mac, not auto-soft-disconnected, not already bound,
-        // and no explicit EDID date or HDMI/DP transport conflict.
-        let candidates = allCandidates.filter {
-            !usedIds.contains($0.id)
-                && $0.linkedDisplayId != nil
-                && !$0.isAutoSoftDisconnected
-                && !hasExplicitHardwareConflict(
-                    endpoint: endpoint,
-                    week: $0.linkedManufactureWeek,
-                    year: $0.linkedManufactureYear,
-                    transportIsHdmi: $0.linkedTransportIsHdmi
-                )
-        }
         guard !candidates.isEmpty else { return nil }
 
         // 1. EDID vendor/model (+ exact EDID date / HDMI-vs-DP transport disambiguation) or linked system display name
@@ -2322,29 +2727,102 @@ public enum DisplayAudioControllerMatcher {
         return nil
     }
 
+    public static func matchSmartDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        candidates allCandidates: [SmartDisplayAudioCandidate],
+        excluding usedIds: Set<UUID> = [],
+        allowTransportConflictFallback: Bool = false
+    ) -> SmartDisplayAudioCandidate? {
+        let activeSmart = allCandidates.filter {
+            !usedIds.contains($0.id)
+                && $0.linkedDisplayId != nil
+                && !$0.isSoftDisconnected
+        }
+        guard !activeSmart.isEmpty else { return nil }
+
+        // Strict conflict-free active smart display match first
+        let strictCandidates = activeSmart.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.linkedManufactureWeek,
+                year: $0.linkedManufactureYear,
+                transportIsHdmi: $0.linkedTransportIsHdmi
+            )
+        }
+        if let best = matchSmartDisplayPool(for: endpoint, pool: strictCandidates) {
+            let bestHasExactDate = hasExactEdidDateMatch(
+                endpoint: endpoint,
+                week: best.linkedManufactureWeek,
+                year: best.linkedManufactureYear
+            )
+            // 仅当存在无冲突且精确命中 EDID 生产日期的软断连智能屏、而活跃智能屏未命中生产日期时才让路返回 nil；
+            // 双同接口（如双 USB-C/DP）同批次或无日期 UID 时，无冲突活跃智能屏严格优先，避免退化丢失 BLE/ADB 控音。
+            let hasSoftConflictFreeExactDateMatch = allCandidates.contains { cand in
+                !usedIds.contains(cand.id)
+                    && cand.linkedDisplayId != nil
+                    && cand.isSoftDisconnected
+                    && hasConflictFreeExactEdidDateMatch(
+                        endpoint: endpoint,
+                        week: cand.linkedManufactureWeek,
+                        year: cand.linkedManufactureYear,
+                        transportIsHdmi: cand.linkedTransportIsHdmi
+                    )
+            }
+            if hasSoftConflictFreeExactDateMatch && !bestHasExactDate {
+                return nil
+            }
+            return best
+        }
+
+        // Optional safe transport-conflict-relaxed fallback (e.g., USB-C/HDMI dock misreporting DP)
+        guard allowTransportConflictFallback else { return nil }
+
+        // 放宽传输冲突回退时，仍绝不抢占精确命中 EDID 生产日期的软断连智能屏
+        let hasSoftExactDateMatch = allCandidates.contains { cand in
+            !usedIds.contains(cand.id)
+                && cand.linkedDisplayId != nil
+                && cand.isSoftDisconnected
+                && hasExactEdidDateMatch(
+                    endpoint: endpoint,
+                    week: cand.linkedManufactureWeek,
+                    year: cand.linkedManufactureYear
+                )
+        }
+        if hasSoftExactDateMatch {
+            return nil
+        }
+
+        let relaxedCandidates = activeSmart.filter {
+            !hasExplicitEdidDateConflict(
+                endpoint: endpoint,
+                week: $0.linkedManufactureWeek,
+                year: $0.linkedManufactureYear
+            )
+        }
+        if let best = matchSmartDisplayPool(for: endpoint, pool: relaxedCandidates) {
+            return best
+        }
+
+        return nil
+    }
+
     public static func matchExternalDisplay(
         for endpoint: LocalAudioEndpointSnapshot,
         candidates allCandidates: [ExternalDisplayAudioCandidate],
-        excluding usedKeys: Set<String> = []
+        excluding usedKeys: Set<String> = [],
+        allowTransportConflictFallback: Bool = true
     ) -> ExternalDisplayAudioCandidate? {
-        let candidates = allCandidates.filter {
-            !usedKeys.contains($0.displayKey)
-                && $0.isPhysicallyPresent
-                && !hasExplicitHardwareConflict(
-                    endpoint: endpoint,
-                    week: $0.manufactureWeek,
-                    year: $0.manufactureYear,
-                    transportIsHdmi: $0.transportIsHdmi
-                )
+        let eligible = allCandidates.filter {
+            $0.isPhysicallyPresent && !usedKeys.contains($0.displayKey)
         }
-        guard !candidates.isEmpty else { return nil }
+        guard !eligible.isEmpty else { return nil }
 
-        let edidOrSysMatches = candidates
-            .filter { cand in
-                edidMatchesDeviceUid(vendorId: cand.vendorId, modelId: cand.modelId, deviceUid: endpoint.deviceUid)
-                    || namesMatch(endpoint.name, cand.systemDisplayName)
-            }
-            .sorted { a, b in
+        let activePool = eligible.filter(\.isActive)
+        let inactivePool = eligible.filter { !$0.isActive }
+        let isExternalDisplayEndpoint = (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio)
+
+        func sortExternal(_ pool: [ExternalDisplayAudioCandidate]) -> [ExternalDisplayAudioCandidate] {
+            pool.sorted { a, b in
                 let sa = hardwareSpecificityScore(
                     endpoint: endpoint,
                     vendorId: a.vendorId,
@@ -2363,21 +2841,256 @@ public enum DisplayAudioControllerMatcher {
                 )
                 if sa != sb { return sa > sb }
                 if a.online != b.online { return a.online }
-                return false
+                return a.displayKey < b.displayKey
             }
-        if let best = edidOrSysMatches.first {
+        }
+
+        func matchWithinPool(_ pool: [ExternalDisplayAudioCandidate]) -> ExternalDisplayAudioCandidate? {
+            guard !pool.isEmpty else { return nil }
+            let edidOrSysMatches = sortExternal(pool.filter { cand in
+                edidMatchesDeviceUid(vendorId: cand.vendorId, modelId: cand.modelId, deviceUid: endpoint.deviceUid)
+                    || namesMatch(endpoint.name, cand.systemDisplayName)
+            })
+            if let best = edidOrSysMatches.first {
+                return best
+            }
+            let nameMatches = pool.filter { namesMatch(endpoint.name, $0.displayName) }
+            if let best = nameMatches.first(where: \.online) ?? nameMatches.first {
+                return best
+            }
+            if pool.count == 1 && isExternalDisplayEndpoint {
+                return pool[0]
+            }
+            return nil
+        }
+
+        // Step 1: Conflict-free active external displays (highest priority)
+        let activeNoConflict = activePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        if let best = matchWithinPool(activeNoConflict) {
             return best
         }
 
-        let nameMatches = candidates.filter { namesMatch(endpoint.name, $0.displayName) }
-        if let best = nameMatches.first(where: \.online) ?? nameMatches.first {
+        // Step 2: Exact EDID manufacture date match on conflict-free soft-disconnected/inactive display
+        let inactiveExactDate = inactivePool.filter { cand in
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear,
+                transportIsHdmi: cand.transportIsHdmi
+            ) && hasExactEdidDateMatch(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear
+            )
+        }
+        if let best = sortExternal(inactiveExactDate).first {
             return best
         }
 
-        if candidates.count == 1 && (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio) {
-            return candidates[0]
+        // Step 3: Safe transport-conflict fallback for active pool (handles HDMI/DP adapter misreporting)
+        if allowTransportConflictFallback && !activePool.isEmpty {
+            let activeNoDateConflict = activePool.filter {
+                !hasExplicitEdidDateConflict(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if let best = matchWithinPool(activeNoDateConflict) {
+                return best
+            }
+            let hasInactiveExactDate = inactivePool.contains {
+                hasExactEdidDateMatch(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if activePool.count == 1 && !hasInactiveExactDate && isExternalDisplayEndpoint {
+                return activePool[0]
+            }
+        }
+
+        // Step 4: Remaining conflict-free inactive displays fallback
+        let inactiveNoConflict = inactivePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        return matchWithinPool(inactiveNoConflict)
+    }
+
+    /// 匹配本机缓存的全部外接物理显示器（包含 `isActive == false / isOnline == false` 的未配对或非智能软断开屏）：
+    /// 严格遵循「活跃外接物理屏优先 + 精确 EDID 日期保护软断开屏 + 活跃池传输冲突安全降级回退」。
+    public static func matchSystemDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        candidates allCandidates: [SystemDisplayAudioCandidate],
+        excluding usedKeys: Set<String> = [],
+        allowTransportConflictFallback: Bool = true
+    ) -> SystemDisplayAudioCandidate? {
+        let eligible = allCandidates.filter { cand in
+            cand.isPhysicalExternal
+                && !cand.stableSettingsKey.isEmpty
+                && !usedKeys.contains(cand.stableSettingsKey)
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        let activePool = eligible.filter(\.isActive)
+        let inactivePool = eligible.filter { !$0.isActive }
+        let isExternalDisplayEndpoint = (endpoint.outputKind == .displaySpeaker || endpoint.transport.isExternalDisplayAudio)
+
+        func matchesEdidOrName(_ cand: SystemDisplayAudioCandidate) -> Bool {
+            edidMatchesDeviceUid(
+                vendorId: cand.vendorId,
+                modelId: cand.modelId,
+                deviceUid: endpoint.deviceUid
+            ) || namesMatch(endpoint.name, cand.name)
+        }
+
+        func sortSystem(_ pool: [SystemDisplayAudioCandidate]) -> [SystemDisplayAudioCandidate] {
+            pool.sorted { a, b in
+                let sa = hardwareSpecificityScore(
+                    endpoint: endpoint,
+                    vendorId: a.vendorId,
+                    modelId: a.modelId,
+                    week: a.manufactureWeek,
+                    year: a.manufactureYear,
+                    transportIsHdmi: a.transportIsHdmi
+                )
+                let sb = hardwareSpecificityScore(
+                    endpoint: endpoint,
+                    vendorId: b.vendorId,
+                    modelId: b.modelId,
+                    week: b.manufactureWeek,
+                    year: b.manufactureYear,
+                    transportIsHdmi: b.transportIsHdmi
+                )
+                if sa != sb { return sa > sb }
+                if a.isOnline != b.isOnline { return a.isOnline }
+                return a.stableSettingsKey < b.stableSettingsKey
+            }
+        }
+
+        // Step 1: Conflict-free active external displays (highest priority)
+        let activeNoConflict = activePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        if let best = sortSystem(activeNoConflict.filter(matchesEdidOrName)).first {
+            return best
+        }
+        if activeNoConflict.count == 1 && isExternalDisplayEndpoint {
+            return activeNoConflict[0]
+        }
+
+        // Step 2: Exact EDID manufacture date match on conflict-free soft-disconnected/inactive display
+        let inactiveExactDate = inactivePool.filter { cand in
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear,
+                transportIsHdmi: cand.transportIsHdmi
+            ) && hasExactEdidDateMatch(
+                endpoint: endpoint,
+                week: cand.manufactureWeek,
+                year: cand.manufactureYear
+            )
+        }
+        if let best = sortSystem(inactiveExactDate).first {
+            return best
+        }
+
+        // Step 3: Safe transport-conflict fallback for active pool (handles HDMI/DP adapter misreporting)
+        if allowTransportConflictFallback && !activePool.isEmpty {
+            // Step 3a: Relax HDMI/DP transport conflict only; still respect explicit EDID date conflict
+            let activeNoDateConflict = activePool.filter {
+                !hasExplicitEdidDateConflict(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if let best = sortSystem(activeNoDateConflict.filter(matchesEdidOrName)).first {
+                return best
+            }
+            if activeNoDateConflict.count == 1 && isExternalDisplayEndpoint {
+                return activeNoDateConflict[0]
+            }
+            // Step 3b: Unique unbound active external physical display fallback when no inactive exact date match exists
+            let hasInactiveExactDate = inactivePool.contains {
+                hasExactEdidDateMatch(
+                    endpoint: endpoint,
+                    week: $0.manufactureWeek,
+                    year: $0.manufactureYear
+                )
+            }
+            if activePool.count == 1 && !hasInactiveExactDate && isExternalDisplayEndpoint {
+                return activePool[0]
+            }
+        }
+
+        // Step 4: Remaining conflict-free inactive displays fallback
+        let inactiveNoConflict = inactivePool.filter {
+            !hasExplicitHardwareConflict(
+                endpoint: endpoint,
+                week: $0.manufactureWeek,
+                year: $0.manufactureYear,
+                transportIsHdmi: $0.transportIsHdmi
+            )
+        }
+        if let best = sortSystem(inactiveNoConflict.filter(matchesEdidOrName)).first {
+            return best
+        }
+        if inactiveNoConflict.count == 1 && isExternalDisplayEndpoint {
+            return inactiveNoConflict[0]
         }
 
         return nil
+    }
+
+    static func matchSystemDisplay(
+        for endpoint: LocalAudioEndpointSnapshot,
+        systemDisplays: [SystemDisplayInfo],
+        excluding usedKeys: Set<String> = [],
+        allowTransportConflictFallback: Bool = true
+    ) -> SystemDisplayInfo? {
+        let candidates: [SystemDisplayAudioCandidate] = systemDisplays.map { disp in
+            SystemDisplayAudioCandidate(
+                stableSettingsKey: disp.stableSettingsKey,
+                displayId: disp.id,
+                name: disp.name,
+                vendorId: disp.vendorId,
+                modelId: disp.modelId,
+                manufactureWeek: disp.manufactureWeek,
+                manufactureYear: disp.manufactureYear,
+                transportIsHdmi: disp.transportFamily.map { $0 == .hdmi },
+                isActive: disp.isActive,
+                isOnline: disp.isOnline,
+                isPhysicalExternal: disp.isPhysicalExternal
+            )
+        }
+        guard let matched = matchSystemDisplay(
+            for: endpoint,
+            candidates: candidates,
+            excluding: usedKeys,
+            allowTransportConflictFallback: allowTransportConflictFallback
+        ) else {
+            return nil
+        }
+        return systemDisplays.first(where: { $0.stableSettingsKey == matched.stableSettingsKey })
     }
 }

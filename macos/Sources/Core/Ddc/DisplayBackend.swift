@@ -322,7 +322,7 @@ struct DdcDisplaySettings: Codable, Equatable, Sendable {
 enum DisplayBackendClassifier {
     /// 判定给定系统显示器的 5 级控制层级（Tier 0 ~ Tier 4）：
     /// - Tier 0: 内置屏，或 Apple Studio Display / XDR 且 `DisplayServices` 可用；
-    /// - Tier 1: 白名单智能屏（`isSmartMonitor`）；
+    /// - Tier 1: 白名单智能屏（`isSmartMonitor`，除非 `allowSmartFallback == true` 允许未配对时降级到 Tier 2/3/4）；
     /// - Tier 2: 物理外接屏，用户未强制软件调光/遮罩且 DDC 亮度可用；
     /// - Tier 3: SDR 且软件 Gamma 可用；
     /// - Tier 4: EDR/HDR (`> 1.0`)、Gamma 写入失败、DisplayLink/虚拟屏或用户强制遮罩。
@@ -333,7 +333,8 @@ enum DisplayBackendClassifier {
         userForceAlphaOverlay: Bool = false,
         maximumEdrComponentValue: Double = 1.0,
         gammaWriteFailed: Bool = false,
-        displayServicesAvailable: Bool = false
+        displayServicesAvailable: Bool = false,
+        allowSmartFallback: Bool = false
     ) -> DisplayControlTier {
         if display.isBuiltin {
             return .builtinDisplayServices
@@ -341,7 +342,7 @@ enum DisplayBackendClassifier {
         if BuiltinDisplayServicesDriver.isBuiltinOrAppleNativeBrightnessDisplay(display) && displayServicesAvailable && !userForceSoftwareGamma && !userForceAlphaOverlay {
             return .builtinDisplayServices
         }
-        if display.isSmartMonitor {
+        if display.isSmartMonitor && !allowSmartFallback {
             return .smartMonitor
         }
         if !display.isPhysicalExternal {

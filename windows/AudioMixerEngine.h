@@ -13,6 +13,18 @@
 #include "AudioMixerProtocol.h"
 #include "AudioOutputMonitor.h"
 
+#if defined(__has_include)
+#if __has_include("midisplay_core.h")
+#include "midisplay_core.h"
+#elif __has_include("../core-rs/include/midisplay_core.h")
+#include "../core-rs/include/midisplay_core.h"
+#else
+#include "midisplay_core.h"
+#endif
+#else
+#include "midisplay_core.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,6 +40,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct MdMediaSession;
 
 namespace AudioMixer
 {
@@ -112,6 +126,12 @@ namespace AudioMixer
         {
             return 4;
         }
+        if (lower.find("cable-a input") != std::string::npos
+            || lower.find("cable-b input") != std::string::npos
+            || lower.find("midisplay virtual") != std::string::npos)
+        {
+            return 5;
+        }
         return 0;
     }
 
@@ -132,9 +152,16 @@ namespace AudioMixer
         {
             return 3;
         }
-        if (lower.find("line 1 (virtual audio cable)") != std::string::npos)
+        if (lower.find("line 1 (virtual audio cable)") != std::string::npos
+            || lower.find("virtual audio cable") != std::string::npos)
         {
             return 4;
+        }
+        if (lower.find("cable-a input") != std::string::npos
+            || lower.find("cable-b input") != std::string::npos
+            || lower.find("midisplay virtual") != std::string::npos)
+        {
+            return 5;
         }
         return 0;
     }
@@ -236,12 +263,16 @@ namespace AudioMixer
     public:
         static constexpr uint64_t kDefaultWindowMs = 250u;
         static constexpr int kDefaultTolerancePct = 2;
+        static constexpr uint64_t kBluetoothOrCaptureWindowMs = 800u;
+        static constexpr int kBluetoothOrCaptureTolerancePct = 10;
 
         struct Record
         {
             int targetVolume{ 0 };
             bool targetMuted{ false };
             uint64_t expireAtMs{ 0 };
+            int tolerancePct{ kDefaultTolerancePct };
+            bool transitionFromMuted{ false };
         };
 
         void RecordWrite(
@@ -249,13 +280,29 @@ namespace AudioMixer
             int targetVolume0To100,
             bool targetMuted,
             uint64_t nowMs,
-            uint64_t windowMs = kDefaultWindowMs)
+            uint64_t windowMs = kDefaultWindowMs,
+            int tolerancePct = kDefaultTolerancePct,
+            bool transitionFromMuted = false)
         {
             m_records[endpointUid] = Record{
                 std::clamp(targetVolume0To100, 0, 100),
                 targetMuted,
-                nowMs + windowMs
+                nowMs + windowMs,
+                (std::max)(0, tolerancePct),
+                transitionFromMuted
             };
+        }
+
+        // 单端点便捷重载（默认键 ""），支持传入宽容窗口与从静音恢复防异步回声标记
+        void RecordWrite(
+            uint64_t nowMs,
+            int volume,
+            bool muted,
+            uint64_t windowMs,
+            int tolerancePct,
+            bool transitionFromMuted = false)
+        {
+            RecordWrite(std::string{}, volume, muted, nowMs, windowMs, tolerancePct, transitionFromMuted);
         }
 
         bool ShouldSuppressCallback(
@@ -275,7 +322,17 @@ namespace AudioMixer
                 return false;
             }
             int const diff = std::abs(std::clamp(observedVolume0To100, 0, 100) - it->second.targetVolume);
-            return (diff <= kDefaultTolerancePct) && (observedMuted == it->second.targetMuted);
+            bool const muteMatches = (observedMuted == it->second.targetMuted)
+                || (it->second.transitionFromMuted && !it->second.targetMuted && observedMuted);
+            return (diff <= it->second.tolerancePct) && muteMatches;
+        }
+
+        bool ShouldSuppressCallback(
+            int observedVolume0To100,
+            bool observedMuted,
+            uint64_t nowMs)
+        {
+            return ShouldSuppressCallback(std::string{}, observedVolume0To100, observedMuted, nowMs);
         }
 
         void PruneExpired(uint64_t nowMs)
@@ -311,6 +368,7 @@ namespace AudioMixer
     public:
         static constexpr uint64_t kProbeDurationMs = 60u;
         static constexpr float kActiveEnergyThreshold = 0.0005f;
+        static constexpr float kPreMuteSignalThreshold = 1e-4f;
 
         enum class Verdict : int
         {
@@ -321,9 +379,15 @@ namespace AudioMixer
 
         void Begin(uint64_t nowMs, float preMutePeak) noexcept
         {
+            if (preMutePeak <= kPreMuteSignalThreshold)
+            {
+                // 尚未观测到非零静音前信号（> 1e-4f）之前严禁启动探针，防止 60ms 后误判 Survived
+                Reset();
+                return;
+            }
             m_active = true;
             m_startedAtMs = nowMs;
-            m_hadPreMuteSignal = (preMutePeak >= kActiveEnergyThreshold);
+            m_hadPreMuteSignal = true;
             m_postMutePeak = 0.0f;
             m_verdict = Verdict::Pending;
         }
@@ -338,6 +402,7 @@ namespace AudioMixer
         }
 
         bool IsActive() const noexcept { return m_active; }
+        bool HadPreMuteSignal() const noexcept { return m_hadPreMuteSignal; }
         Verdict CurrentVerdict() const noexcept { return m_verdict; }
 
         Verdict ObserveSample(uint64_t nowMs, float blockPeak) noexcept
@@ -358,8 +423,8 @@ namespace AudioMixer
             }
             if (nowMs >= m_startedAtMs + kProbeDurationMs)
             {
-                // 若静音前本身就在播放静音，不做误判（视为存活）；若静音前有声但静音后 60ms 彻底死寂，判定驱动耦合
-                m_verdict = m_hadPreMuteSignal ? Verdict::KilledByDriver : Verdict::Survived;
+                // 若从未观测到前置信号，绝不得在超时 60ms 后误判为 Survived，保持 Pending（未验证）
+                m_verdict = m_hadPreMuteSignal ? Verdict::KilledByDriver : Verdict::Pending;
                 m_active = false;
             }
             return m_verdict;
@@ -1043,6 +1108,64 @@ namespace AudioMixer
         std::string m_lastValue;
     };
 
+    // WASAPI 100ns 硬件 QPC 捕获时间戳换算、合理性窗口校验与严格单调推进（纯 C++20 可单测）
+    inline int64_t ResolveWasapiCaptureMonoUs(
+        uint64_t qpcPos100ns,
+        int64_t fallbackNowUs,
+        int64_t lastCaptureMonoUs,
+        uint32_t frames,
+        uint32_t sampleRateHz = kDefaultSampleRateHz) noexcept
+    {
+        constexpr int64_t kMaxValidDriftUs = 500000LL; // 500 ms 合理窗口
+        int64_t const frameDurationUs = (frames > 0u && sampleRateHz > 0u)
+            ? static_cast<int64_t>(
+                (static_cast<uint64_t>(frames) * 1000000ULL) / static_cast<uint64_t>(sampleRateHz))
+            : 0LL;
+
+        int64_t candidateUs = fallbackNowUs;
+        if (qpcPos100ns != 0u)
+        {
+            int64_t const qpcMonoUs = static_cast<int64_t>(qpcPos100ns / 10ULL);
+            int64_t const diffUs = (qpcMonoUs >= fallbackNowUs)
+                ? (qpcMonoUs - fallbackNowUs)
+                : (fallbackNowUs - qpcMonoUs);
+            if (diffUs <= kMaxValidDriftUs)
+            {
+                candidateUs = qpcMonoUs;
+            }
+            else if (lastCaptureMonoUs > 0LL && frameDurationUs > 0LL)
+            {
+                int64_t const advancedUs = lastCaptureMonoUs + frameDurationUs;
+                int64_t const advDiffUs = (advancedUs >= fallbackNowUs)
+                    ? (advancedUs - fallbackNowUs)
+                    : (fallbackNowUs - advancedUs);
+                if (advDiffUs <= kMaxValidDriftUs)
+                {
+                    candidateUs = advancedUs;
+                }
+            }
+        }
+        else if (lastCaptureMonoUs > 0LL && frameDurationUs > 0LL)
+        {
+            int64_t const advancedUs = lastCaptureMonoUs + frameDurationUs;
+            int64_t const advDiffUs = (advancedUs >= fallbackNowUs)
+                ? (advancedUs - fallbackNowUs)
+                : (fallbackNowUs - advancedUs);
+            if (advDiffUs <= kMaxValidDriftUs && advancedUs > (fallbackNowUs - 20000LL))
+            {
+                candidateUs = advancedUs;
+            }
+        }
+
+        // 防止同一次循环连续排空双包打完全相同或倒退的时间戳（保持严格单调推进）
+        if (lastCaptureMonoUs > 0LL && candidateUs <= lastCaptureMonoUs)
+        {
+            int64_t const stepUs = (frameDurationUs > 0LL) ? frameDurationUs : 1LL;
+            candidateUs = lastCaptureMonoUs + stepUs;
+        }
+        return candidateUs;
+    }
+
     // 活跃期 30s 运行态遥测快照与格式化器（空闲零噪音，纯 C++20 可单测）
     struct AudioTelemetrySnapshot
     {
@@ -1056,6 +1179,7 @@ namespace AudioMixer
         uint64_t rxAuthDrops{ 0 };
         uint64_t rxUnknownPeerDrops{ 0 };
         uint64_t plcFrames{ 0 };
+        uint64_t lateDrops{ 0 };
         double jitterMs{ 0.0 };
         uint64_t loopbackCallbacks{ 0 };
         uint64_t loopbackNonZeroCallbacks{ 0 };
@@ -1080,6 +1204,7 @@ namespace AudioMixer
             uint64_t const deltaDtx = calcDelta(current.txDtxHeartbeats, m_last.txDtxHeartbeats);
             uint64_t const deltaAuthDrop = calcDelta(current.rxAuthDrops, m_last.rxAuthDrops);
             uint64_t const deltaUnknownDrop = calcDelta(current.rxUnknownPeerDrops, m_last.rxUnknownPeerDrops);
+            uint64_t const deltaLateDrop = calcDelta(current.lateDrops, m_last.lateDrops);
             uint64_t const deltaTxMic = calcDelta(current.txMicPackets, m_last.txMicPackets);
             uint64_t const deltaRxMic = calcDelta(current.rxMicPackets, m_last.rxMicPackets);
             uint64_t const deltaVmicNonZero = calcDelta(current.virtualMicNonZeroFrames, m_last.virtualMicNonZeroFrames);
@@ -1093,6 +1218,7 @@ namespace AudioMixer
                 && deltaDtx == 0u
                 && deltaAuthDrop == 0u
                 && deltaUnknownDrop == 0u
+                && deltaLateDrop == 0u
                 && deltaTxMic == 0u
                 && deltaRxMic == 0u
                 && deltaVmicNonZero == 0u)
@@ -1104,7 +1230,7 @@ namespace AudioMixer
             std::snprintf(jitterBuf, sizeof(jitterBuf), "%.2f", current.jitterMs);
 
             std::string out;
-            out.reserve(320u);
+            out.reserve(352u);
             out.append("[Audio] telemetry 30s: mode=");
             out.append(current.isDirectBypass ? "bypass" : "managed");
             out.append(" silenceLv=");
@@ -1129,6 +1255,8 @@ namespace AudioMixer
             out.append(std::to_string(current.rxUnknownPeerDrops));
             out.append(" plc=");
             out.append(std::to_string(current.plcFrames));
+            out.append(" lateDrop=");
+            out.append(std::to_string(current.lateDrops));
             out.append(" jitterMs=");
             out.append(jitterBuf);
             out.append(" loopbackNonZero=");
@@ -1189,6 +1317,9 @@ namespace AudioMixer
 
         // 收到未登记对端 shortId 的音频 UDP 包时触发（供 AppState 自愈补发 0x40 握手）
         std::function<void(uint32_t /*peerShortId*/)> onUnknownPeerUdpPacket;
+
+        // 本机活跃输出最大量化硬件延迟（5ms 向上量化）变化时触发（供 AppState 重发 0x45 同步给对端）
+        std::function<void(uint32_t /*quantizedMaxActiveHwLatencyUs*/)> onLocalActiveHwLatencyChanged;
     };
 
     struct LocalEndpointOsState
@@ -1229,7 +1360,8 @@ namespace AudioMixer
             std::map<std::string, AudioStreamSubscriptionPacket> const& subscriptions,
             bool autoSpeakerAecEnabled,
             bool isWiredLink,
-            std::vector<AudioEndpointDescriptor> const& localOutputBindings = {});
+            std::vector<AudioEndpointDescriptor> const& localOutputBindings = {},
+            std::vector<std::string> const& blockDisplayHardwareMuteGlobalIds = {});
 
         // 系统睡眠唤醒通知：清空指数退避计数并异步触发目录重枚举与重协调
         void NotifySystemWake();
@@ -1253,6 +1385,23 @@ namespace AudioMixer
 
         void RemovePeerSession(std::string const& peerHostId);
 
+        // 构造并签名 100 字节 MDA2 0xfe kind=1 主动打洞/保活探针帧（跨平台可单测）
+        static bool BuildSignedMediaProbeFrame(
+            MdMediaSession const* session,
+            std::string const& localHostId,
+            uint32_t localHostShortId,
+            uint8_t osTier,
+            std::array<uint8_t, 100>& outFrame);
+
+        // 主动发送 MDA2 0xfe UDP 探针打洞、500ms 零收包自愈与 15s 保活心跳
+        bool SendMediaProbeToPeer(std::string const& peerHostId);
+        size_t SendMediaProbesToAllSecurePeers();
+        void TriggerMediaProbeOnSubscription(std::string const& peerHostId);
+        void ClearMediaProbeSubscriptionExpectation(std::string const& peerHostId = {});
+
+        // 无锁查询本机活跃 WASAPI 输出最大量化硬件延迟（5ms 向上量化，无活跃输出为 0）
+        uint32_t GetMaxActiveOutputHwLatencyUs() const noexcept;
+
         bool HasPeerSession(std::string const& peerHostId) const;
 
         std::optional<PeerSessionTargetInfo> GetPeerSessionTarget(std::string const& peerHostId) const;
@@ -1267,22 +1416,29 @@ namespace AudioMixer
         void EngageAntiEmbarrassmentMuteGuard();
 
         AudioCatalogSyncPacket GetLocalCatalog() const;
+        std::map<std::string, LocalSpeakerHardwareHint> GetLocalOutputHardwareHints() const;
         std::string GetDefaultRenderPlatformUid() const;
         std::optional<LocalEndpointOsState> GetLocalOutputOsState(std::string const& endpointUid) const;
         std::optional<LocalEndpointOsState> GetLocalMicOsState(std::string const& endpointUid) const;
         AudioDiagnosticStatsPacket GetDiagnostics() const;
+        AudioTelemetrySnapshot GetTelemetrySnapshot() const;
         uint16_t GetBoundUdpPort() const noexcept;
         bool IsAecCurrentlyActive() const noexcept;
         bool NeedsVirtualSinkHint() const noexcept;
+        uint16_t GetActiveMicLevelPermille() const noexcept;
+        bool IsLevel3VirtualBusUnavailableHint() const noexcept;
+        bool HasVirtualMicSink() const noexcept;
 
         // 附加诊断与状态查询
         bool IsRunning() const noexcept;
         bool IsDirectHardwareBypass() const noexcept;
+        bool IsDefaultOutputSoftwareLocalGainActive() const noexcept;
         LocalSilenceLevel CurrentSilenceLevel() const noexcept;
 
         // Phase 1 Rust Core (M7 零回声同步音频) 后端切换、声学偏移与 Log-Chirp 标定接口
         void SetAudioEngineBackend(AudioEngineBackend backend);
         AudioEngineBackend GetAudioEngineBackend() const noexcept;
+        bool ReadRustSnapshotPod(MdCoreSnapshotPod& outPod) const noexcept;
         bool SetEndpointUserAcousticOffsetMs(std::string const& endpointId, double offsetMs);
         bool StartAcousticChirpCalibration(std::string const& endpointId);
         int PollAcousticChirpCalibration(double& outDelayMs, float& outSnrDb);

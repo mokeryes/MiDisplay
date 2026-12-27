@@ -402,8 +402,8 @@ enum PeerSocketHelpers {
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(50, timeoutMs)) * 1_000_000
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
-            let frames = try decoder.append(Data())
-            if let first = frames.first {
+            // server_hello 后可能紧跟二进制心跳，留给会话的流解码器。
+            if let first = try decoder.append(Data(), maxFrames: 1).first {
                 return first
             }
             let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -420,8 +420,7 @@ enum PeerSocketHelpers {
             }
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
             if n > 0 {
-                let decoded = try decoder.append(Data(chunk[0..<n]))
-                if let first = decoded.first {
+                if let first = try decoder.append(Data(chunk[0..<n]), maxFrames: 1).first {
                     return first
                 }
             } else if n == 0 {
@@ -836,6 +835,50 @@ final class PeerBulkScheduler {
     }
 }
 
+// MARK: - 1.9 阻塞式 poll 自唤醒管道（消除 250ms 轮询空醒，O_NONBLOCK | FD_CLOEXEC）
+
+private final class PeerWakePipe {
+    let readFd: Int32
+    private var writeFd: Int32
+    private let lock = NSLock()
+
+    init?() {
+        var fds: [Int32] = [-1, -1]
+        guard Darwin.pipe(&fds) == 0 else { return nil }
+        for fd in fds {
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+            let fdFlags = Darwin.fcntl(fd, F_GETFD, 0)
+            if fdFlags >= 0 { _ = Darwin.fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) }
+        }
+        self.readFd = fds[0]
+        self.writeFd = fds[1]
+    }
+
+    func signal() {
+        lock.lock()
+        let wfd = writeFd
+        lock.unlock()
+        guard wfd >= 0 else { return }
+        var byte: UInt8 = 1
+        _ = Darwin.write(wfd, &byte, 1)
+    }
+
+    func drain() {
+        var buf = [UInt8](repeating: 0, count: 16)
+        while Darwin.read(readFd, &buf, buf.count) > 0 {}
+    }
+
+    deinit {
+        lock.lock()
+        let wfd = writeFd
+        writeFd = -1
+        lock.unlock()
+        if wfd >= 0 { Darwin.close(wfd) }
+        if readFd >= 0 { Darwin.close(readFd) }
+    }
+}
+
 // MARK: - 2. 握手后 12B 明文二进制帧信道会话（Control / Bulk 复用，兼容 Wave 3 & Wave 4）
 
 final class PeerChannelSession {
@@ -852,6 +895,7 @@ final class PeerChannelSession {
     let peerRecord: TrustedPeerRecord
 
     private let fd: Int32
+    private let wakePipe = PeerWakePipe()
     private let initialTrailingBytes: Data
     private let sendLock = NSLock()
     private let stateLock = NSLock()
@@ -1078,6 +1122,7 @@ final class PeerChannelSession {
         stateLock.unlock()
 
         bulkScheduler?.close()
+        wakePipe?.signal()
         _ = Darwin.shutdown(fd, SHUT_RDWR)
         Darwin.close(fd)
         if let reason = notifyReason {
@@ -1086,8 +1131,9 @@ final class PeerChannelSession {
     }
 
     private func startReadLoop(initialBytes: Data) {
+        let pipeRef = wakePipe
         let thread = Thread { [weak self] in
-            self?.runReadLoop(initialBytes: initialBytes)
+            self?.runReadLoop(initialBytes: initialBytes, wakePipe: pipeRef)
         }
         thread.name = "com.midisplay.peer.\(channel.rawValue).reader"
         thread.qualityOfService = (channel == .control) ? .userInteractive : .utility
@@ -1122,7 +1168,7 @@ final class PeerChannelSession {
         onFrame?(frame.header, frame.payload)
     }
 
-    private func runReadLoop(initialBytes: Data) {
+    private func runReadLoop(initialBytes: Data, wakePipe: PeerWakePipe?) {
         var streamDecoder = PeerPlaintextFrameStreamDecoder()
         if !initialBytes.isEmpty {
             do {
@@ -1140,8 +1186,24 @@ final class PeerChannelSession {
         var buffer = [UInt8](repeating: 0, count: bufSize)
 
         while !isClosed {
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let prc = Darwin.poll(&pfd, 1, 250)
+            let prc: Int32
+            var sockRevents: Int16 = 0
+            if let wakePipe {
+                var pfds = [
+                    pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                    pollfd(fd: wakePipe.readFd, events: Int16(POLLIN), revents: 0),
+                ]
+                prc = Darwin.poll(&pfds, 2, -1)
+                sockRevents = pfds[0].revents
+                if (pfds[1].revents & Int16(POLLIN)) != 0 {
+                    wakePipe.drain()
+                    if isClosed { return }
+                }
+            } else {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                prc = Darwin.poll(&pfd, 1, 250)
+                sockRevents = pfd.revents
+            }
             if prc == 0 {
                 continue
             }
@@ -1150,9 +1212,12 @@ final class PeerChannelSession {
                 close(notifyReason: "poll_error_\(errno)")
                 return
             }
-            if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+            if (sockRevents & Int16(POLLERR | POLLNVAL)) != 0 {
                 close(notifyReason: "socket_error")
                 return
+            }
+            if (sockRevents & Int16(POLLIN | POLLHUP)) == 0 {
+                continue
             }
             let n = Darwin.recv(fd, &buffer, buffer.count, 0)
             if n > 0 {
@@ -1259,6 +1324,8 @@ final class PeerConnectionEngine {
 
     private var ctrlListenFd: Int32 = -1
     private var bulkListenFd: Int32 = -1
+    private var ctrlAcceptWakePipe: PeerWakePipe?
+    private var bulkAcceptWakePipe: PeerWakePipe?
     private(set) var boundCtrlPort: UInt16 = 0
     private(set) var boundBulkPort: UInt16 = 0
     private var isListening = false
@@ -1499,16 +1566,20 @@ final class PeerConnectionEngine {
             throw error
         }
 
+        let ctrlWake = PeerWakePipe()
+        let bulkWake = PeerWakePipe()
         stateLock.lock()
         ctrlListenFd = ctrl.fd
         boundCtrlPort = ctrl.boundPort
         bulkListenFd = bulk.fd
         boundBulkPort = bulk.boundPort
+        ctrlAcceptWakePipe = ctrlWake
+        bulkAcceptWakePipe = bulkWake
         isListening = true
         stateLock.unlock()
 
-        startAcceptLoop(listenFd: ctrl.fd, channel: .control)
-        startAcceptLoop(listenFd: bulk.fd, channel: .bulk)
+        startAcceptLoop(listenFd: ctrl.fd, channel: .control, wakePipe: ctrlWake)
+        startAcceptLoop(listenFd: bulk.fd, channel: .bulk, wakePipe: bulkWake)
         startHeartbeatTimer()
 
         AppLogger.shared.info(
@@ -1524,6 +1595,10 @@ final class PeerConnectionEngine {
         let bFd = bulkListenFd
         ctrlListenFd = -1
         bulkListenFd = -1
+        let cWake = ctrlAcceptWakePipe
+        let bWake = bulkAcceptWakePipe
+        ctrlAcceptWakePipe = nil
+        bulkAcceptWakePipe = nil
         let ctrl = controlSession
         let bulk = bulkSession
         controlSession = nil
@@ -1532,6 +1607,8 @@ final class PeerConnectionEngine {
         activePendingGate = nil
         stateLock.unlock()
 
+        cWake?.signal()
+        bWake?.signal()
         pending?.resolve(approved: false)
 
         heartbeatQueue.sync {
@@ -2052,31 +2129,50 @@ final class PeerConnectionEngine {
 
     // MARK: - 服务端接入循环与 "MDH2" 探测/无码握手审批
 
-    private func startAcceptLoop(listenFd: Int32, channel: PeerChannelKind) {
+    private func startAcceptLoop(listenFd: Int32, channel: PeerChannelKind, wakePipe: PeerWakePipe?) {
         let thread = Thread { [weak self] in
-            self?.runAcceptLoop(listenFd: listenFd, channel: channel)
+            self?.runAcceptLoop(listenFd: listenFd, channel: channel, wakePipe: wakePipe)
         }
         thread.name = "com.midisplay.peer.\(channel.rawValue).accept"
         thread.qualityOfService = .utility
         thread.start()
     }
 
-    private func runAcceptLoop(listenFd: Int32, channel: PeerChannelKind) {
+    private func runAcceptLoop(listenFd: Int32, channel: PeerChannelKind, wakePipe: PeerWakePipe?) {
         while true {
             stateLock.lock()
             let running = isListening
             stateLock.unlock()
             guard running else { break }
 
-            var pfd = pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)
-            let prc = Darwin.poll(&pfd, 1, 250)
+            let prc: Int32
+            var listenRevents: Int16 = 0
+            if let wakePipe {
+                var pfds = [
+                    pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0),
+                    pollfd(fd: wakePipe.readFd, events: Int16(POLLIN), revents: 0),
+                ]
+                prc = Darwin.poll(&pfds, 2, -1)
+                listenRevents = pfds[0].revents
+                if (pfds[1].revents & Int16(POLLIN)) != 0 {
+                    wakePipe.drain()
+                    continue
+                }
+            } else {
+                var pfd = pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)
+                prc = Darwin.poll(&pfd, 1, 250)
+                listenRevents = pfd.revents
+            }
             if prc == 0 { continue }
             if prc < 0 {
                 if errno == EINTR { continue }
                 break
             }
-            if (pfd.revents & Int16(POLLERR | POLLNVAL | POLLHUP)) != 0 {
+            if (listenRevents & Int16(POLLERR | POLLNVAL | POLLHUP)) != 0 {
                 break
+            }
+            if (listenRevents & Int16(POLLIN)) == 0 {
+                continue
             }
 
             var clientAddr = sockaddr_storage()
@@ -2324,10 +2420,10 @@ final class PeerConnectionEngine {
         var oldSession: PeerChannelSession?
         let nowMs = PeerLayoutEngine.currentEpochMs()
 
-        session.onFrame = { [weak self] header, payload in
+        session.onFrame = { [weak self, weak session] header, payload in
+            guard let session else { return }
             self?.dispatchIncomingFrame(
-                channel: session.channel,
-                peerHostId: session.peerRecord.peerHostId,
+                from: session,
                 header: header,
                 payload: payload
             )
@@ -2337,7 +2433,8 @@ final class PeerConnectionEngine {
                 self?.handleIncomingClockSyncOnReadThread(pkt, recvMonoUs: recvMonoUs)
             }
         }
-        session.onDisconnected = { [weak self] reason in
+        session.onDisconnected = { [weak self, weak session] reason in
+            guard let session else { return }
             self?.handleSessionDisconnected(session: session, reason: reason)
         }
 
@@ -2361,6 +2458,9 @@ final class PeerConnectionEngine {
 
         oldSession?.onDisconnected = nil
         oldSession?.close()
+        // Publish the new session before the reader can deliver a buffered
+        // Hello. Otherwise the first copy can wait on a Hello we already saw.
+        notifyStatusChanged()
         session.startReading()
         if session.channel == .control {
             // 建连后立即发一帧携带 kvmSymVer=2 的心跳以在首个 RTT 内完成 v2 能力协商并启动 8×25ms 突发采样
@@ -2369,7 +2469,6 @@ final class PeerConnectionEngine {
         if session.channel == .bulk {
             resolveBulkWaiters(true)
         }
-        notifyStatusChanged()
     }
 
     private func handleSessionDisconnected(session: PeerChannelSession, reason: String?) {
@@ -2415,14 +2514,15 @@ final class PeerConnectionEngine {
     }
 
     private func dispatchIncomingFrame(
-        channel: PeerChannelKind,
-        peerHostId: String,
+        from session: PeerChannelSession,
         header: PeerFrameHeader,
         payload: Data
     ) {
-        if channel == .control {
+        if session.channel == .control {
+            let peerHostId = session.peerRecord.peerHostId
             let nowMs = PeerLayoutEngine.currentEpochMs()
             stateLock.lock()
+            guard controlSession === session else { stateLock.unlock(); return }
             lastControlActivityMs = nowMs
             let handlers = controlHandlers[header.msgType] ?? []
             stateLock.unlock()
@@ -2497,6 +2597,7 @@ final class PeerConnectionEngine {
             onControlFrame?(header, payload)
         } else {
             stateLock.lock()
+            guard bulkSession === session else { stateLock.unlock(); return }
             let handlers = bulkHandlers[header.msgType] ?? []
             stateLock.unlock()
 

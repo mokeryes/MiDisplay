@@ -6,7 +6,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 ARCHS="$(uname -m)" MIDISPLAY_RUST_HOST_ONLY=1 ./scripts/build-rust-core-macos.sh
 for suite in RustCoreSmokeTests RustClipboardFileBridgeTests RustSynergyBridgeTests \
-             AudioMixerTests ClipboardAndFileSyncTests SoftKvmTests; do
+             AudioMixerTests ClipboardAndFileSyncTests SoftKvmTests InputServiceTests; do
     sources=("windows/tests/$suite.cpp")
     case "$suite" in
         AudioMixerTests) sources+=(windows/AudioMixerEngine.cpp) ;;
@@ -16,4 +16,11 @@ for suite in RustCoreSmokeTests RustClipboardFileBridgeTests RustSynergyBridgeTe
         "${sources[@]}" build/rust-core-tests/libmidisplay_core.a \
         -framework Security -framework CoreFoundation -o "$work/$suite"
     "$work/$suite"
+done
+for test_src in ui-gpui/windows/tests/bridge_protocol_tests.cpp ui-gpui/windows/tests/test_wave*.cpp(N); do
+    [[ -f "$test_src" ]] || continue
+    test_name="${${test_src:t}:r}"
+    clang++ -std=c++20 -Wall -Wextra -Werror -O2 -Iui-gpui/windows -Iwindows \
+        "$test_src" -o "$work/gpui-$test_name"
+    "$work/gpui-$test_name"
 done

@@ -143,6 +143,27 @@ func runPeerTests() {
         }
     }
 
+    test("同一次 recv 收到 server_hello 和首个心跳时，握手只消费 MDH2 帧") {
+        // 用本地数据报固定一次 recv 的边界，避免依赖 TCP 何时合并两次发送。
+        var pair = [Int32](repeating: -1, count: 2)
+        try peerExpect(Darwin.socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0, "socketpair failed")
+        defer {
+            Darwin.close(pair[0])
+            Darwin.close(pair[1])
+        }
+        let hello = PeerServerHello.accepted(hostId: "server", hostName: "Server", clientTsEchoMs: 1)
+        let json = try JSONEncoder().encode(hello)
+        let handshake = try PeerHandshakeFraming.encode(jsonData: json)
+        let heartbeat = try PeerPlaintextFrameCodec.encode(
+            msgType: .heartbeatPing, streamId: 0, seqLow32: 1, payload: Data("{}".utf8)
+        )
+        try peerExpect(PeerSocketHelpers.sendAll(fd: pair[0], data: handshake + heartbeat))
+        var decoder = PeerHandshakeFrameDecoder()
+        let data = try PeerSocketHelpers.readHandshakeFrame(fd: pair[1], decoder: &decoder)
+        try peerExpectEqual(data, json)
+        try peerExpectEqual(decoder.drainRemainingBytes(), heartbeat)
+    }
+
     // 2. Zero-Code Loopback Probe + Trust Approval/Rejection + Dual-Channel Plaintext + 0x03 Unpair
     test("无码回环：MDH2 TCP 探测双向发现、首次审批允许/拒绝、双信道收发与 0x03 干净解绑") {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -2573,15 +2594,18 @@ func runPeerTests() {
             if req != nil { engineB.approvePendingTrustRequest() }
         }
         let connSem = DispatchSemaphore(value: 0)
+        var controlError: Error?
         engineA.connect(
             ip: "127.0.0.1",
             ctrlPort: engineB.boundCtrlPort,
             bulkPort: engineB.boundBulkPort,
             expectedHostId: storeB.hostId
-        ) { _ in
+        ) { result in
+            if case .failure(let error) = result { controlError = error }
             connSem.signal()
         }
         try peerExpect(connSem.wait(timeout: .now() + 3.0) == .success)
+        if let controlError { throw controlError }
 
         // 等待首次 Bulk 通道挂载完成
         let deadline1 = Date().addingTimeInterval(2.0)
@@ -3318,6 +3342,22 @@ func runPeerTests() {
         try peerExpectEqual(outMacToMac.lockedLocalPort, 23, "同构 Mac↔Mac 中对端 Mac B 声明的 29 必须被排除，Mac A 应唯一锁定剩余已插口 23")
         try peerExpectEqual(outMacToMac.portHosts[23], .mac)
         try peerExpectEqual(outMacToMac.portHosts[29], .mac)
+    }
+
+    test("M3-Mac: PeerDiscoveryService setBeaconBroadcastEnabled 线程安全启停控制") {
+        let discovery = PeerDiscoveryService(
+            localHostId: "test-local-host-id",
+            localHostNameProvider: { "TestMac" },
+            ctrlPortProvider: { 49528 },
+            bulkPortProvider: { 49529 },
+            udpPort: 0
+        )
+        try peerExpectEqual(discovery.isBeaconBroadcastEnabled, true, "default beacon broadcast should be enabled")
+        discovery.setBeaconBroadcastEnabled(false)
+        try peerExpectEqual(discovery.isBeaconBroadcastEnabled, false, "setBeaconBroadcastEnabled(false) should pause broadcast flag")
+        discovery.setBeaconBroadcastEnabled(true)
+        try peerExpectEqual(discovery.isBeaconBroadcastEnabled, true, "setBeaconBroadcastEnabled(true) should re-enable broadcast flag")
+        discovery.stop()
     }
 
     if failed > 0 {

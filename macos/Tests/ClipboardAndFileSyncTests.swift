@@ -256,6 +256,175 @@ func runClipboardAndFileSyncTests() {
         try cfExpect(FileChunkCodec.decode(Data([1, 2, 3])) == nil, "short payload must fail")
     }
 
+    test("Clipboard clock restart and reconnect without copying stale content") {
+        let a = LoopbackSynergyTransport()
+        let b = LoopbackSynergyTransport()
+        let restarted = ClipboardSyncEngine(localHostId: "mac", transport: a)
+        let survivor = ClipboardSyncEngine(localHostId: "win", transport: b)
+        a.peerEngine = survivor
+        b.peerEngine = restarted
+        let types = ["public.utf8-plain-text"]
+        survivor.observeClock(1_800_000_000_000)
+        restarted.observeClock(survivor.clockWatermark)
+        try cfExpectEqual(restarted.logicalClock, 0)
+        try cfExpect(a.sentControlFrames.isEmpty)
+        try cfExpect(restarted.handleLocalCopy(changeCount: 1, pasteboardTypes: types, payload: .plainText("first")))
+        try cfExpectEqual(survivor.logicalClock, 1_800_000_000_001)
+        try cfExpect(survivor.handleLocalCopy(changeCount: 2, pasteboardTypes: types, payload: .plainText("reply")))
+        try cfExpectEqual(restarted.logicalClock, 1_800_000_000_002)
+        restarted.handleTransportDisconnected()
+        restarted.observeClock(1_800_000_000_010)
+        restarted.observeClock(1)
+        restarted.observeClock(UInt64.max)
+        try cfExpect(restarted.handleLocalCopy(changeCount: 3, pasteboardTypes: types, payload: .plainText("重连")))
+        try cfExpectEqual(survivor.logicalClock, 1_800_000_000_011)
+        try cfExpect(survivor.handleLocalCopy(changeCount: 4, pasteboardTypes: types, payload: .plainText("return")))
+        try cfExpectEqual(restarted.logicalClock, 1_800_000_000_012)
+    }
+
+    test("Re-enable after missed copies observes only the clock and sends the first new copy") {
+        let a = LoopbackSynergyTransport()
+        let b = LoopbackSynergyTransport()
+        let mac = ClipboardSyncEngine(localHostId: "mac", transport: a)
+        let win = ClipboardSyncEngine(localHostId: "win", transport: b)
+        a.peerEngine = win
+        b.peerEngine = mac
+        var writes: [String] = []
+        mac.onApplyRemoteText = { text, _ in writes.append(text) }
+        mac.isEnabled = false
+        for i in 1...3 {
+            try cfExpect(win.handleLocalCopy(changeCount: i, pasteboardTypes: [], payload: .plainText("off-\(i)")))
+        }
+        mac.isEnabled = true
+        try cfExpectEqual(mac.logicalClock, 0)
+        try cfExpect(writes.isEmpty && a.sentControlFrames.isEmpty)
+        try cfExpect(mac.handleLocalCopy(changeCount: 4, pasteboardTypes: [], payload: .plainText("first")))
+        try cfExpectEqual(win.logicalClock, 4)
+        try cfExpectEqual(win.currentOriginHostId, "mac")
+    }
+
+    test("A deliberate re-copy is distinct from a pasteboard self-write") {
+        let tx = LoopbackSynergyTransport()
+        let engine = ClipboardSyncEngine(localHostId: "mac", transport: tx)
+        engine.markLocalSelfWrite(changeCount: 42)
+        for count in [42, 42, 43, 44] {
+            let sent = engine.handleLocalCopy(changeCount: count, pasteboardTypes: [], payload: .plainText("repeat"))
+            try cfExpectEqual(sent, count != 42)
+        }
+        try cfExpectEqual(tx.sentControlFrames.count, 2)
+    }
+
+    test("Invalid clock jumps cannot poison the next copy or wrap the counter") {
+        let engine = ClipboardSyncEngine(localHostId: "mac", transport: LoopbackSynergyTransport())
+        for clock: UInt64 in [UInt64.max, 1 << 53, (1 << 53) - 1, (1 << 42) + 1] {
+            engine.observeClock(clock)
+            let msg = ClipboardTextPayload(clock: clock, originHostId: "win", text: "invalid")
+            engine.handleIncomingControlFrame(msgType: .clipboardText, streamId: 0, payload: try JSONEncoder().encode(msg))
+        }
+        try cfExpectEqual(engine.clockWatermark, 0)
+        try cfExpect(engine.handleLocalCopy(changeCount: 1, pasteboardTypes: [], payload: .plainText("ok")))
+        try cfExpectEqual(engine.logicalClock, 1)
+    }
+
+    test("A disabled, disconnected or mismatched clipboard blob cannot finish later") {
+        let engine = ClipboardSyncEngine(localHostId: "mac", transport: LoopbackSynergyTransport())
+        let data = Data([1, 2, 3])
+        let start = ClipboardBlobStartPayload(clock: 1, originHostId: "win", mime: "image/png",
+                                             totalBytes: 3, sha256: SHA256.hash(data: data).peerHexLowercased)
+        for i in 0...3 {
+            engine.handleIncomingBulkFrame(msgType: .clipboardBlobStart, streamId: 7, payload: try JSONEncoder().encode(start))
+            engine.handleIncomingBulkFrame(msgType: .clipboardBlobChunk, streamId: 7, payload: data)
+            if i == 0 {
+                engine.isEnabled = false
+                engine.isEnabled = true
+            } else if i == 1 {
+                engine.handleTransportDisconnected()
+            } else if i == 3 {
+                engine.handleIncomingBulkFrame(msgType: .clipboardBlobStart, streamId: 7, payload: Data("{}".utf8))
+            }
+            let end = ClipboardBlobEndPayload(clock: i == 2 ? 2 : 1, ok: true)
+            engine.handleIncomingBulkFrame(msgType: .clipboardBlobEnd, streamId: 7, payload: try JSONEncoder().encode(end))
+            try cfExpectEqual(engine.currentState, .none)
+        }
+    }
+
+    test("Clock gate accepts only the current refresh and supports a legacy timeout") {
+        var gate = ClipboardClockGate()
+        gate.startSession()
+        try cfExpect(gate.isWaiting && gate.receiveHello(reply: nil))
+        try cfExpect(!gate.receiveHello(reply: nil))
+        gate.requestRefresh(41)
+        gate.requestRefresh(42)
+        try cfExpect(!gate.receiveHello(reply: 41))
+        try cfExpect(!gate.receiveHello(reply: nil) && gate.isWaiting)
+        try cfExpect(gate.receiveHello(reply: 42))
+        try cfExpect(!gate.isWaiting && !gate.receiveHello(reply: 42))
+        gate.requestRefresh(43)
+        gate.cancel()
+        try cfExpect(!gate.isWaiting && !gate.receiveHello(reply: 43))
+    }
+
+    test("Topology clock fields are optional, bounded and do not round fractional clocks") {
+        var hello = PeerHostTopology(hostId: "win", hostName: "peer", os: "windows", activeDisplayCount: 0, displays: [])
+        let legacy = try JSONEncoder().encode(hello)
+        try cfExpectEqual(try JSONDecoder().decode(PeerHostTopology.self, from: legacy), hello)
+        hello.clipboardClock = 0
+        hello.clipboardClockRequest = PeerHostTopology.maxClipboardClock
+        try cfExpectEqual(try JSONDecoder().decode(PeerHostTopology.self, from: JSONEncoder().encode(hello)), hello)
+        hello.clipboardClockRequest = nil
+        hello.clipboardClockReply = 42
+        try cfExpectEqual(try JSONDecoder().decode(PeerHostTopology.self, from: JSONEncoder().encode(hello)), hello)
+        for value in ["-1", "1.5", "1.0000000000000001", "4398046511103.9999", "9007199254740992", "true", "\"3\""] {
+            let data = Data((String(decoding: legacy.dropLast(), as: UTF8.self)
+                + ",\"clipboardClock\":\(value),\"clipboardClockReply\":\(value),\"clipboardClockRequest\":0}").utf8)
+            let parsed = try JSONDecoder().decode(PeerHostTopology.self, from: data)
+            try cfExpect(parsed.clipboardClock == nil && parsed.clipboardClockReply == nil && parsed.clipboardClockRequest == nil)
+            try cfExpectEqual(parsed.hostId, "win")
+        }
+    }
+
+    test("A Hello does not suppress in-flight content and queued writes expire on toggle or replacement") {
+        let engine = ClipboardSyncEngine(localHostId: "mac", transport: LoopbackSynergyTransport())
+        var accepted: [UInt64] = []
+        engine.onApplyRemoteText = { _, version in accepted.append(version) }
+        try cfExpect(engine.observeClock(120))
+        try cfExpect(engine.observeClock(80))
+        for clock: UInt64 in [101, 102, 100] {
+            let msg = ClipboardTextPayload(clock: clock, originHostId: "win", text: "in-flight")
+            engine.handleIncomingControlFrame(msgType: .clipboardText, streamId: 0, payload: try JSONEncoder().encode(msg))
+        }
+        try cfExpectEqual(accepted.count, 2)
+        try cfExpect(!engine.isCurrentRevision(accepted[0]) && engine.isCurrentRevision(accepted[1]))
+        engine.isEnabled = false
+        let file = RemoteFileIndexPayload.clearedIndex(clock: 130, originHostId: "win")
+        engine.handleIncomingControlFrame(msgType: .remoteFileIndex, streamId: 0, payload: try JSONEncoder().encode(file))
+        let blob = ClipboardBlobStartPayload(clock: 140, originHostId: "win", mime: "image/png", totalBytes: 4, sha256: "")
+        engine.handleIncomingBulkFrame(msgType: .clipboardBlobStart, streamId: 1, payload: try JSONEncoder().encode(blob))
+        engine.isEnabled = true
+        try cfExpect(!engine.isCurrentRevision(accepted[1]))
+        try cfExpectEqual(engine.logicalClock, 102)
+        try cfExpectEqual(engine.clockWatermark, 140)
+        try cfExpect(engine.handleLocalCopy(changeCount: 1, pasteboardTypes: [], payload: .plainText("fresh")))
+        try cfExpectEqual(engine.logicalClock, 141)
+        let final = ClipboardTextPayload(clock: 142, originHostId: "win", text: "pending")
+        engine.handleIncomingControlFrame(msgType: .clipboardText, streamId: 0, payload: try JSONEncoder().encode(final))
+        try cfExpectEqual(accepted.count, 3)
+        engine.handleControlSessionReplaced()
+        try cfExpect(!engine.isCurrentRevision(accepted[2]))
+    }
+
+    test("Clock saturation never emits duplicate versions") {
+        let tx = LoopbackSynergyTransport()
+        let engine = ClipboardSyncEngine(localHostId: "mac", transport: tx)
+        while engine.clockWatermark < PeerHostTopology.maxClipboardClock {
+            let next = min(engine.clockWatermark + (1 << 42), PeerHostTopology.maxClipboardClock)
+            try cfExpect(engine.observeClock(next))
+            try cfExpectEqual(engine.clockWatermark, next)
+        }
+        try cfExpect(!engine.handleLocalCopy(changeCount: 1, pasteboardTypes: [], payload: .plainText("saturated")))
+        try cfExpect(tx.sentControlFrames.isEmpty)
+    }
+
     // 2. Last-Copy-Wins, self-write suppression, privacy filter, and RemoteFileIndex auto-invalidation
     test("Last-Copy-Wins 时钟仲裁、自写防回环、密码管理器隐私过滤与 RemoteFileIndex 自动失效") {
         // Privacy filter checks
@@ -273,10 +442,10 @@ func runClipboardAndFileSyncTests() {
 
         var receivedTextsOnB: [String] = []
         var armedEventsOnB: [RemoteFileIndexPayload?] = []
-        hostB.onApplyRemoteText = { text in
+        hostB.onApplyRemoteText = { text, _ in
             receivedTextsOnB.append(text)
             // 模拟 B 写入本地剪贴板后记录自写防回环
-            hostB.markLocalSelfWrite(changeCount: 42, contentDigest: ClipboardSyncEngine.digestHex(forText: text))
+            hostB.markLocalSelfWrite(changeCount: 42)
         }
         hostB.onArmedRemoteFileIndexChanged = { idx in
             armedEventsOnB.append(idx)
@@ -358,7 +527,7 @@ func runClipboardAndFileSyncTests() {
         // 2f. 图片 PNG 与大文本 (>768KB) 走 Bulk 0x21..0x23 并校验 SHA-256
         let imgSem = DispatchSemaphore(value: 0)
         var receivedImg: Data?
-        hostB.onApplyRemoteImage = { png in
+        hostB.onApplyRemoteImage = { png, _ in
             receivedImg = png
             imgSem.signal()
         }
@@ -870,6 +1039,32 @@ func runClipboardAndFileSyncTests() {
         try cfExpectEqual(commitDecoded, commit)
     }
 
+    test("旧拖拽的取消和投放不清理新会话，匹配的终止帧只消费一次") {
+        let current = DragSessionSyncPayload.makeControlAction(dragId: "B", kvmSessionId: 42, action: "enter")
+        var pending: DragSessionSyncPayload? = current
+        func finish(_ id: String, _ sid: UInt32, live: UInt32 = 42, cancel: Bool = false) -> DragSessionSyncPayload? {
+            DragSessionSyncPayload.takeMatchingInbound(
+                &pending, dragId: id, kvmSessionId: sid, currentSessionId: live, allowAnonymousCancel: cancel
+            )
+        }
+        for cancel in [true, false] {
+            try cfExpect(finish("A", 42, cancel: cancel) == nil)
+            try cfExpect(finish("B", 41, cancel: cancel) == nil)
+            try cfExpect(finish("B", 42, live: 43, cancel: cancel) == nil)
+            try cfExpect(finish("B", 0, live: 43, cancel: cancel) == nil)
+            try cfExpect(finish("", 41, cancel: cancel) == nil)
+            try cfExpect(finish("", 0, cancel: cancel) == nil)
+            try cfExpectEqual(pending, current)
+            try cfExpectEqual(finish("B", 42, cancel: cancel), current)
+            try cfExpect(pending == nil && finish("B", 42, cancel: !cancel) == nil)
+            pending = current
+        }
+        try cfExpect(finish("", 42) == nil)
+        try cfExpectEqual(finish("", 42, cancel: true), current)
+        pending = current
+        try cfExpectEqual(finish("B", 0), current)
+    }
+
     // 9. FileStreamEngine Drag Token Slot Isolation (authorize / consume / expire / revoke without polluting clipboard)
     test("FileStreamEngine 拖拽令牌槽与常规剪贴板令牌完全隔离（授权/单次消费/过期/吊销零污染）") {
         let fm = FileManager.default
@@ -1098,7 +1293,9 @@ func runClipboardAndFileSyncTests() {
     test("延迟取消三路径（A 拖回续接 / B 提前松快捷键反悔吞 up / C 正式投放取消源端）与菜单栏安全停泊点") {
         let displayRect = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
         let parkPt = DeferredSourceDragStateMachine.safeMenuBarParkingPoint(for: displayRect)
-        try cfExpectEqual(parkPt, CGPoint(x: 1922, y: 0), "safe parking must stay on menu bar top edge")
+        try cfExpectEqual(parkPt, CGPoint(x: 3070, y: 1), "safe parking must stay in menu bar dead zone left of center")
+        try cfExpect(parkPt.x >= displayRect.minX + 96.0 && parkPt.x <= displayRect.maxX - 96.0, "safe parking must avoid corner hot zones and menu items")
+        try cfExpectEqual(parkPt.y, displayRect.minY + 1.0, "safe parking y must sit 1pt below menu bar top edge")
 
         let fileURL = URL(fileURLWithPath: "/tmp/Deck.pptx")
         let entry = RemoteFileTopEntry(name: "Deck.pptx", isDir: false, sizeBytes: 8192)

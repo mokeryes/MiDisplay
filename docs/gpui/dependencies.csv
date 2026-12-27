@@ -1,0 +1,440 @@
+name,version,license,targets
+accesskit,0.24.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+accesskit_consumer,0.38.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+accesskit_macos,0.26.3,MIT OR Apache-2.0,aarch64-apple-darwin
+accesskit_windows,0.34.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+addr2line,0.27.1,Apache-2.0 OR MIT,aarch64-apple-darwin
+adler2,2.0.1,0BSD OR MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+aho-corasick,1.1.5,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+aligned,0.4.3,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+aligned-vec,0.6.4,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+alloca,0.4.0,MIT,aarch64-apple-darwin
+allocator-api2,0.2.22,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+anes,0.1.6,MIT OR Apache-2.0,aarch64-apple-darwin
+anstyle,1.0.15,MIT OR Apache-2.0,aarch64-apple-darwin
+anyhow,1.0.105,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+arg_enum_proc_macro,0.3.4,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+arrayref,0.3.9,BSD-2-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+arrayvec,0.7.9,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+as-slice,0.2.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+async-channel,2.5.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+async-task,4.8.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+atomic,0.5.3,Apache-2.0/MIT,aarch64-apple-darwin
+autocfg,1.5.2,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+av-scenechange,0.14.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+av1-grain,0.2.5,BSD-2-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+avif-serialize,0.8.9,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+backtrace,0.3.77,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+base64,0.23.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+bit-set,0.11.1,Apache-2.0 OR MIT,aarch64-apple-darwin
+bit-vec,0.10.2,Apache-2.0 OR MIT,aarch64-apple-darwin
+bit_field,0.10.4,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+bitflags,2.13.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+bitstream-io,4.10.0,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+block2,0.5.1,MIT,aarch64-apple-darwin
+block2,0.6.2,MIT,aarch64-apple-darwin
+borsh,1.9.0,MIT OR Apache-2.0,aarch64-apple-darwin
+borsh-derive,1.9.0,Apache-2.0,aarch64-apple-darwin
+built,0.8.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+bumpalo,3.20.4,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+bytemuck,1.25.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+bytemuck_derive,1.12.1,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+byteorder,1.5.1,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+byteorder-lite,0.1.0,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+bytes,1.12.2,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+cast,0.3.0,MIT OR Apache-2.0,aarch64-apple-darwin
+cbindgen,0.28.0,MPL-2.0,aarch64-apple-darwin
+cc,1.15.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+cfg-if,1.0.5,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+cfg_aliases,0.2.2,MIT,aarch64-apple-darwin
+chacha20,0.10.2,MIT OR Apache-2.0,aarch64-apple-darwin
+ciborium,0.2.2,Apache-2.0,aarch64-apple-darwin
+ciborium-io,0.2.2,Apache-2.0,aarch64-apple-darwin
+ciborium-ll,0.2.2,Apache-2.0,aarch64-apple-darwin
+clap,4.6.10,MIT OR Apache-2.0,aarch64-apple-darwin
+clap_builder,4.6.10,MIT OR Apache-2.0,aarch64-apple-darwin
+clap_lex,1.1.2,MIT OR Apache-2.0,aarch64-apple-darwin
+color_quant,1.1.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+concurrent-queue,2.5.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+convert_case,0.10.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+convert_case,0.11.0,MIT,aarch64-apple-darwin
+core-foundation,0.10.1,MIT OR Apache-2.0,aarch64-apple-darwin
+core-foundation-sys,0.8.7,MIT OR Apache-2.0,aarch64-apple-darwin
+core-graphics,0.24.0,MIT OR Apache-2.0,aarch64-apple-darwin
+core-graphics-types,0.2.0,MIT OR Apache-2.0,aarch64-apple-darwin
+core-text,21.0.0,MIT OR Apache-2.0,aarch64-apple-darwin
+core_detect,1.0.0,MIT/Apache-2.0,aarch64-apple-darwin
+core_maths,0.1.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+crc32fast,1.5.6,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+criterion,0.8.2,Apache-2.0 OR MIT,aarch64-apple-darwin
+criterion-plot,0.8.2,Apache-2.0 OR MIT,aarch64-apple-darwin
+crossbeam-deque,0.8.8,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+crossbeam-epoch,0.9.21,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+crossbeam-queue,0.3.14,MIT OR Apache-2.0,aarch64-apple-darwin
+crossbeam-utils,0.8.23,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+ctor,1.0.15,Apache-2.0 OR MIT,aarch64-apple-darwin
+data-url,0.3.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+derive_more,2.1.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+derive_more-impl,2.1.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+dirs,6.0.0,MIT OR Apache-2.0,aarch64-apple-darwin
+dirs-sys,0.5.0,MIT OR Apache-2.0,aarch64-apple-darwin
+dispatch2,0.3.1,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+displaydoc,0.2.7,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+dunce,1.0.5,CC0-1.0 OR MIT-0 OR Apache-2.0,x86_64-pc-windows-msvc
+dyn-clone,1.0.20,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+either,1.19.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+embed-resource,3.0.12,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+enumn,0.1.14,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+equator,0.4.2,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+equator-macro,0.4.2,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+equivalent,1.0.3,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+errno,0.3.15,MIT OR Apache-2.0,aarch64-apple-darwin
+etagere,0.2.15,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+euclid,0.22.14,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+event-listener,5.4.2,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+event-listener-strategy,0.5.4,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+exr,1.74.3,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+fastrand,2.5.0,Apache-2.0 OR MIT,aarch64-apple-darwin
+fax,0.2.7,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+fdeflate,0.3.7,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+find-msvc-tools,0.1.18,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+fixedbitset,0.5.9,MIT OR Apache-2.0,aarch64-apple-darwin
+flate2,1.1.11,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+float-cmp,0.9.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+float-ord,0.3.2,MIT / Apache-2.0,aarch64-apple-darwin
+flume,0.12.0,Apache-2.0/MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+fnv,1.0.7,Apache-2.0 / MIT,aarch64-apple-darwin
+foldhash,0.2.0,Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc
+font-types,0.12.7,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+fontdb,0.24.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+foreign-types,0.5.0,MIT/Apache-2.0,aarch64-apple-darwin
+foreign-types-macros,0.2.4,MIT/Apache-2.0,aarch64-apple-darwin
+foreign-types-shared,0.3.1,MIT/Apache-2.0,aarch64-apple-darwin
+form_urlencoded,1.2.3,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-channel,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-concurrency,7.7.1,MIT OR Apache-2.0,aarch64-apple-darwin
+futures-core,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-executor,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-io,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-lite,2.7.0,Apache-2.0 OR MIT,aarch64-apple-darwin
+futures-macro,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-sink,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-task,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+futures-util,0.3.34,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+getrandom,0.3.4,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+getrandom,0.4.4,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gif,0.14.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gimli,0.34.1,MIT OR Apache-2.0,aarch64-apple-darwin
+gpui,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui-macros,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_bench_metrics,0.3.0,Apache-2.0,aarch64-apple-darwin
+gpui_derive_refineable,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_http_client,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_platform,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_platform_apple,0.3.0,Apache-2.0,aarch64-apple-darwin
+gpui_platform_macos,0.3.0,Apache-2.0,aarch64-apple-darwin
+gpui_platform_windows,0.3.0,Apache-2.0,x86_64-pc-windows-msvc
+gpui_refineable,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_renderer_d3d11,0.3.0,Apache-2.0,x86_64-pc-windows-msvc
+gpui_scheduler,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_shared_string,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_sum_tree,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+gpui_util,0.3.0,Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+half,2.7.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+harfrust,0.12.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+hash32,0.3.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+hashbrown,0.16.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+hashbrown,0.17.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+heapless,0.9.4,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+heck,0.4.1,MIT OR Apache-2.0,aarch64-apple-darwin
+heck,0.5.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+http,1.6.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+http-body,1.1.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_collections,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_locale_core,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_locale_fallback,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_locale_fallback_data,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_normalizer,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_normalizer_data,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_properties,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_properties_data,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_provider,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_segmenter,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+icu_segmenter_data,2.4.0,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+idna,1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+idna_adapter,1.2.2,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+image,0.25.10,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+image-webp,0.2.5,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+imagesize,0.15.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+imgref,1.12.3,CC0-1.0 OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+indexmap,2.15.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+inventory,0.3.27,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+itertools,0.13.0,MIT OR Apache-2.0,aarch64-apple-darwin
+itertools,0.14.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+itoa,1.0.19,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+jiff,0.2.46,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+jiff-core,0.1.8,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+jiff-static,0.2.46,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+jiff-tzdb,0.1.10,Unlicense OR MIT,x86_64-pc-windows-msvc
+jiff-tzdb-platform,0.1.3,Unlicense OR MIT,x86_64-pc-windows-msvc
+jobserver,0.1.36,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+kurbo,0.13.2,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+lazy_static,1.5.1,MIT OR Apache-2.0,aarch64-apple-darwin
+lebe,0.5.3,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+libc,0.2.192,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+libm,0.2.16,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+link-section,0.19.5,Apache-2.0 OR MIT,aarch64-apple-darwin
+linktime-proc-macro,0.2.3,Apache-2.0 OR MIT,aarch64-apple-darwin
+litemap,0.8.3,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+lock_api,0.4.14,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+log,0.4.35,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+loop9,0.1.5,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+lyon_geom,1.0.20,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+lyon_path,1.0.19,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+mach2,0.6.0,BSD-2-Clause OR MIT OR Apache-2.0,aarch64-apple-darwin
+maybe-rayon,0.1.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+memchr,2.8.4,Unlicense OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+memmap2,0.9.12,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+miniz_oxide,0.8.9,MIT OR Zlib OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+miniz_oxide,0.9.1,MIT OR Zlib OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+moxcms,0.8.2,BSD-3-Clause OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+multiversion,0.8.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+multiversion-macros,0.8.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+new_debug_unreachable,1.0.6,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+no_std_io2,0.9.4,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+nom,8.0.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+noop_proc_macro,0.3.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+ntapi,0.4.3,Apache-2.0 OR MIT,x86_64-pc-windows-msvc
+num-bigint,0.4.8,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+num-derive,0.4.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+num-integer,0.1.47,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+num-rational,0.4.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+num-traits,0.2.19,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+num_cpus,1.17.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+objc-sys,0.3.5,MIT,aarch64-apple-darwin
+objc2,0.5.3,MIT,aarch64-apple-darwin
+objc2,0.6.5,MIT,aarch64-apple-darwin
+objc2-app-kit,0.2.2,MIT,aarch64-apple-darwin
+objc2-app-kit,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-core-data,0.2.2,MIT,aarch64-apple-darwin
+objc2-core-foundation,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-core-graphics,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-core-image,0.2.2,MIT,aarch64-apple-darwin
+objc2-core-text,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-core-video,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-encode,4.1.0,MIT,aarch64-apple-darwin
+objc2-foundation,0.2.2,MIT,aarch64-apple-darwin
+objc2-foundation,0.3.2,MIT,aarch64-apple-darwin
+objc2-io-surface,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-metal,0.2.2,MIT,aarch64-apple-darwin
+objc2-metal,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-quartz-core,0.2.2,MIT,aarch64-apple-darwin
+objc2-quartz-core,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-security,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-uniform-type-identifiers,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+objc2-user-notifications,0.3.2,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin
+object,0.40.0,Apache-2.0 OR MIT,aarch64-apple-darwin
+once_cell,1.21.4,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+oorandom,11.1.5,MIT,aarch64-apple-darwin
+option-ext,0.2.0,MPL-2.0,aarch64-apple-darwin
+page_size,0.6.0,MIT/Apache-2.0,aarch64-apple-darwin
+parking,2.2.1,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+parking_lot,0.12.5,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+parking_lot_core,0.9.12,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+paste,1.0.15,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+pastey,0.1.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+pathfinder_geometry,0.5.1,MIT/Apache-2.0,aarch64-apple-darwin
+pathfinder_simd,0.5.7,MIT OR Apache-2.0,aarch64-apple-darwin
+percent-encoding,2.3.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+pico-args,0.5.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+pin-project,1.2.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+pin-project-internal,1.2.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+pin-project-lite,0.2.19,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+plotters,0.3.7,MIT,aarch64-apple-darwin
+plotters-backend,0.3.7,MIT,aarch64-apple-darwin
+plotters-svg,0.3.7,MIT,aarch64-apple-darwin
+png,0.18.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+pollster,0.2.5,Apache-2.0/MIT,aarch64-apple-darwin
+pollster,0.4.0,Apache-2.0/MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+polycool,0.4.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+postage,0.5.0,MIT,aarch64-apple-darwin
+potential_utf,0.1.6,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+ppv-lite86,0.2.21,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+proc-macro-crate,3.5.0,MIT OR Apache-2.0,aarch64-apple-darwin
+proc-macro2,1.0.107,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+profiling,1.0.18,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+profiling-procmacros,1.0.18,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+proptest,1.12.0,MIT OR Apache-2.0,aarch64-apple-darwin
+proptest-macro,0.6.0,MIT OR Apache-2.0,aarch64-apple-darwin
+pxfm,0.2.2,BSD-3-Clause OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+qoi,0.4.1,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+quick-error,1.2.3,MIT/Apache-2.0,aarch64-apple-darwin
+quick-error,2.0.1,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+quote,1.0.47,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rand,0.10.5,MIT OR Apache-2.0,aarch64-apple-darwin
+rand,0.9.5,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rand_chacha,0.9.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rand_core,0.10.1,MIT OR Apache-2.0,aarch64-apple-darwin
+rand_core,0.9.5,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rand_xorshift,0.5.0,MIT OR Apache-2.0,aarch64-apple-darwin
+rav1e,0.8.1,BSD-2-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+ravif,0.13.0,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+raw-window-handle,0.6.2,MIT OR Apache-2.0 OR Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc
+rayon,1.12.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rayon-core,1.13.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+read-fonts,0.41.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+ref-cast,1.0.27,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+ref-cast-impl,1.0.27,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+regex,1.13.2,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+regex-automata,0.4.19,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+regex-syntax,0.8.12,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+resvg,0.49.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+rgb,0.8.53,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+roxmltree,0.21.3,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rustc-demangle,0.1.28,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rustc-hash,2.1.5,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+rustc_version,0.4.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rustix,1.1.6,Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT,aarch64-apple-darwin
+rustversion,1.0.23,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+rusty-fork,0.3.1,MIT/Apache-2.0,aarch64-apple-darwin
+ryu,1.0.23,Apache-2.0 OR BSL-1.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+same-file,1.0.6,Unlicense/MIT,aarch64-apple-darwin
+schemars,1.2.3,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+schemars_derive,1.2.3,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+scopeguard,1.2.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+seahash,4.1.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+semver,1.0.28,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde,1.0.230,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde_core,1.0.230,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde_derive,1.0.230,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde_derive_internals,0.30.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde_json,1.0.157,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde_spanned,0.6.9,MIT OR Apache-2.0,aarch64-apple-darwin
+serde_spanned,1.1.3,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+serde_urlencoded,0.7.1,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+sha1_smol,1.0.1,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+shlex,2.0.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+simd-adler32,0.3.10,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+simd_helpers,0.1.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+simplecss,0.2.2,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+siphasher,1.0.5,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+skrifa,0.44.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+slab,0.4.12,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+slotmap,1.1.1,Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc
+smallvec,1.16.7,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+smol_str,0.3.7,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+spin,0.10.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+spin,0.9.9,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+stable_deref_trait,1.2.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+static_assertions,1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+strict-num,0.1.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+strum,0.28.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+strum_macros,0.28.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+svg_fmt,0.4.5,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+svgtypes,0.16.2,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+syn,2.0.119,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+syn,3.0.10,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+synstructure,0.14.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+sysinfo,0.31.4,MIT,x86_64-pc-windows-msvc
+taffy,0.16.1,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+target-features,0.1.6,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+tempfile,3.27.0,MIT OR Apache-2.0,aarch64-apple-darwin
+thiserror,1.0.69,MIT OR Apache-2.0,aarch64-apple-darwin
+thiserror,2.0.21,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+thiserror-impl,1.0.69,MIT OR Apache-2.0,aarch64-apple-darwin
+thiserror-impl,2.0.21,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+tiff,0.11.3,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+tiny-skia,0.12.0,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+tiny-skia-path,0.12.0,BSD-3-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+tinystr,0.8.5,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+tinytemplate,1.2.1,Apache-2.0 OR MIT,aarch64-apple-darwin
+tinyvec,1.13.3,Zlib OR Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+toml,0.8.23,MIT OR Apache-2.0,aarch64-apple-darwin
+toml,1.2.3+spec-1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+toml_datetime,0.6.11,MIT OR Apache-2.0,aarch64-apple-darwin
+toml_datetime,1.1.3+spec-1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+toml_edit,0.22.27,MIT OR Apache-2.0,aarch64-apple-darwin
+toml_edit,0.25.22+spec-1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin
+toml_parser,1.1.7+spec-1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+toml_write,0.1.2,MIT OR Apache-2.0,aarch64-apple-darwin
+toml_writer,1.2.0+spec-1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+ttf-parser,0.25.1,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+unarray,0.1.4,MIT OR Apache-2.0,aarch64-apple-darwin
+unicode-bidi,0.3.18,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+unicode-ident,1.0.27,(MIT OR Apache-2.0) AND Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+unicode-script,0.5.9,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+unicode-segmentation,1.14.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+unicode-vo,0.1.0,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+url,2.5.9,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+usvg,0.49.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+utf8_iter,1.1.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+utf_types,1.0.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+uuid,1.29.3,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+v_frame,0.3.9,BSD-2-Clause,aarch64-apple-darwin x86_64-pc-windows-msvc
+version_check,0.9.5,MIT/Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+vswhom,0.1.0,MIT,x86_64-pc-windows-msvc
+vswhom-sys,0.1.3,MIT,x86_64-pc-windows-msvc
+wait-timeout,0.2.1,MIT/Apache-2.0,aarch64-apple-darwin
+waker-fn,1.2.0,Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+walkdir,2.5.1,Unlicense/MIT,aarch64-apple-darwin
+wasm-bindgen,0.2.130,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+wasm-bindgen-macro,0.2.130,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+wasm-bindgen-macro-support,0.2.130,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+wasm-bindgen-shared,0.2.130,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+web-time,1.1.0,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+weezl,0.1.12,MIT OR Apache-2.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+which,8.0.7,MIT,x86_64-pc-windows-msvc
+winapi,0.3.9,MIT/Apache-2.0,x86_64-pc-windows-msvc
+windows,0.57.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows,0.61.3,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows,0.62.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-capture,1.5.0,MIT,x86_64-pc-windows-msvc
+windows-collections,0.2.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-collections,0.3.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-core,0.57.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-core,0.61.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-core,0.62.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-future,0.2.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-future,0.3.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-implement,0.57.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-implement,0.60.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-interface,0.57.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-interface,0.59.3,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-link,0.1.3,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-link,0.2.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-numerics,0.2.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-numerics,0.3.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-registry,0.6.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-result,0.1.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-result,0.3.4,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-result,0.4.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-strings,0.4.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-strings,0.5.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-sys,0.61.2,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-targets,0.52.6,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-threading,0.1.0,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows-threading,0.2.1,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+windows_x86_64_msvc,0.52.6,MIT OR Apache-2.0,x86_64-pc-windows-msvc
+winnow,0.7.15,MIT,aarch64-apple-darwin
+winnow,1.0.5,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+winreg,0.56.0,MIT,x86_64-pc-windows-msvc
+writeable,0.6.4,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+xmlwriter,0.1.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+y4m,0.8.0,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+yoke,0.8.4,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+yoke-derive,0.8.4,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+zed-font-kit,0.3.0,MIT OR Apache-2.0,aarch64-apple-darwin
+zed-scap,0.3.0,MIT,x86_64-pc-windows-msvc
+zerocopy,0.8.66,BSD-2-Clause OR Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+zerocopy-derive,0.8.66,BSD-2-Clause OR Apache-2.0 OR MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+zerofrom,0.1.8,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+zerofrom-derive,0.1.8,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+zerotrie,0.2.5,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+zerovec,0.11.9,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+zerovec-derive,0.11.7,Unicode-3.0,aarch64-apple-darwin x86_64-pc-windows-msvc
+zlib-rs,0.6.10,Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc
+zmij,1.0.23,MIT,aarch64-apple-darwin x86_64-pc-windows-msvc
+zune-core,0.5.5,MIT OR Apache-2.0 OR Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc
+zune-inflate,0.2.55,MIT OR Apache-2.0 OR Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc
+zune-jpeg,0.5.17,MIT OR Apache-2.0 OR Zlib,aarch64-apple-darwin x86_64-pc-windows-msvc

@@ -734,8 +734,9 @@ fn local_delay_line_and_remote_playout_align_to_same_acoustic_time() {
         "local delay line phase error should be bounded"
     );
 
-    // Zero-Ratchet test: drain buffer into PLC underrun, then push a late packet > 5 ms old -> dropped!
-    for step in 25..45i64 {
+    // Zero-Ratchet test: drain buffer into transient PLC underrun (<= 5 empty blocks),
+    // then push a late packet > 5 ms old -> dropped!
+    for step in 25..31i64 {
         let now_us = t_cap_us + step * 5_000;
         remote_buf.render_block(&mut out_remote, &clock, now_us + 14_200, 8_800);
     }
@@ -961,4 +962,769 @@ fn bundled_aec3_cancels_delayed_loudspeaker_echo() {
         attenuation_db > 10.0,
         "bundled AEC3 should significantly suppress delayed echo (attenuation={attenuation_db:.2} dB, metrics={metrics:?}, early={early_energy:.4}, late={late_energy:.4})"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. M5 Audio Pipeline Fixes Regression Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn solo_playout_512_frame_blocks_with_10ms_burst_input_zero_underrun_over_2s() {
+    let clock = identity_clock();
+    let mut buf = SyncJitterPlayoutBuffer::new(
+        2,
+        SAMPLE_RATE_HZ,
+        128,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+
+    let t0 = 50_000_000i64;
+    let total_cb: usize = 210; // 210 * 512 / 48000 = 2.24 seconds
+    let mut next_burst_idx: i64 = 0;
+    let mut seq: u32 = 0;
+    let mut sample_idx: usize = 0;
+    let mut out = vec![0.0f32; 512 * 2];
+    let mut underruns = 0u64;
+    let mut audible_blocks = 0u64;
+
+    for cb in 0..total_cb {
+        let dac_us = t0 + ((cb as i64) * 512 * 1_000_000) / i64::from(SAMPLE_RATE_HZ);
+        // Deliver 10 ms bursts (2 x 240-frame packets = 480 frames) up to current callback time.
+        while t0 + next_burst_idx * 10_000 <= dac_us {
+            for sub in 0..2i64 {
+                let cap_ts = t0 + next_burst_idx * 10_000 + sub * 5_000;
+                let mut pkt = [0.0f32; 240 * 2];
+                for f in 0..240 {
+                    let s = (0.4 * (2.0 * PI * 440.0 * (sample_idx as f64) / 48_000.0).sin()) as f32;
+                    pkt[f * 2] = s;
+                    pkt[f * 2 + 1] = s;
+                    sample_idx += 1;
+                }
+                assert_eq!(
+                    buf.enqueue_packet(seq, cap_ts, 0, 1, SYNC_FLAG_SYNC_VALID, &pkt, 2),
+                    EnqueueOutcome::Accepted
+                );
+                seq += 1;
+            }
+            next_burst_idx += 1;
+        }
+
+        let under = buf.render_block(&mut out, &clock, dac_us, 0);
+        if under {
+            underruns += 1;
+        }
+        if out.iter().any(|&s| s.abs() > 0.1) {
+            audible_blocks += 1;
+        }
+    }
+
+    assert!(buf.is_primed(), "Solo buffer must prime cleanly");
+    assert!(audible_blocks > 180, "expected continuous audible output, got {audible_blocks}");
+    assert_eq!(underruns, 0, "expected zero underruns over >2 s of 512-frame Solo playout");
+    assert_eq!(
+        buf.stats().plc_frames_generated,
+        0,
+        "expected zero PLC frames over >2 s of 512-frame Solo playout"
+    );
+}
+
+#[test]
+fn plc_entry_cursor_is_phase_continuous_for_high_and_low_freq_sine() {
+    let clock = identity_clock();
+    for &(freq_hz, max_allowed_step) in &[(440.0f64, 0.06f32), (100.0f64, 0.025f32)] {
+        let mut buf = SyncJitterPlayoutBuffer::new(
+            2,
+            SAMPLE_RATE_HZ,
+            64,
+            AsrcInterpolationMode::CubicHermite4,
+        );
+        let t0 = 10_000_000i64;
+        let d_group = 25_000u32;
+        let mut sample_idx: usize = 0;
+
+        // Enqueue 10 x 5 ms packets (50 ms) of clean stereo sine wave.
+        for pkt_idx in 0..10u32 {
+            let cap_ts = t0 + i64::from(pkt_idx) * 5_000;
+            let mut pkt = [0.0f32; 240 * 2];
+            for f in 0..240 {
+                let phase = 2.0 * PI * freq_hz * (sample_idx as f64) / f64::from(SAMPLE_RATE_HZ);
+                pkt[f * 2] = (0.5 * phase.sin()) as f32;
+                pkt[f * 2 + 1] = (0.5 * (phase + 0.4).sin()) as f32;
+                sample_idx += 1;
+            }
+            assert_eq!(
+                buf.enqueue_packet(
+                    pkt_idx,
+                    cap_ts,
+                    d_group,
+                    1,
+                    SYNC_FLAG_MODE_GROUP | SYNC_FLAG_SYNC_VALID,
+                    &pkt,
+                    2
+                ),
+                EnqueueOutcome::Accepted
+            );
+        }
+
+        // Render until the buffer drains and triggers PLC concealment.
+        let mut all_samples_l: Vec<f32> = Vec::new();
+        let mut all_samples_r: Vec<f32> = Vec::new();
+        let mut out = [0.0f32; 240 * 2];
+        let mut plc_trigger_block = None;
+        for step in 0..20i64 {
+            let dac_us = t0 + i64::from(d_group) + step * 5_000;
+            let before_plc = buf.stats().plc_frames_generated;
+            let under = buf.render_block(&mut out, &clock, dac_us, 0);
+            for f in 0..240 {
+                all_samples_l.push(out[f * 2]);
+                all_samples_r.push(out[f * 2 + 1]);
+            }
+            if under && buf.stats().plc_frames_generated > before_plc && plc_trigger_block.is_none()
+            {
+                plc_trigger_block = Some(step as usize);
+            }
+        }
+        let trigger_blk = plc_trigger_block.expect("must trigger PLC on queue underrun");
+        assert!(trigger_blk >= 8, "should play normal audio before underrun");
+
+        // Check max adjacent sample step across the entire normal -> PLC transition window!
+        let win_start = (trigger_blk - 1) * 240;
+        let win_end = ((trigger_blk + 2) * 240).min(all_samples_l.len());
+        let mut max_step_l = 0.0f32;
+        let mut max_step_r = 0.0f32;
+        for i in (win_start + 1)..win_end {
+            max_step_l = max_step_l.max((all_samples_l[i] - all_samples_l[i - 1]).abs());
+            max_step_r = max_step_r.max((all_samples_r[i] - all_samples_r[i - 1]).abs());
+        }
+        assert!(
+            max_step_l < max_allowed_step && max_step_r < max_allowed_step,
+            "freq={freq_hz}Hz PLC entry had hard phase step: max_step_l={max_step_l:.4}, max_step_r={max_step_r:.4} (limit {max_allowed_step})"
+        );
+    }
+}
+
+#[test]
+fn zero_ratchet_disarms_after_sustained_empty_and_survives_mode_and_clock_jumps() {
+    use midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
+
+    let clock = identity_clock();
+    let mut out = [0.0f32; 240 * 2];
+
+    // Part A: Sustained empty (> 5 consecutive empty blocks) disarms primed & clears consumed_pts_us.
+    let mut buf = SyncJitterPlayoutBuffer::new(
+        2,
+        SAMPLE_RATE_HZ,
+        64,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+    let t0 = 20_000_000i64;
+    let d_group = 40_000u32;
+    for p in 0..4u32 {
+        assert_eq!(
+            buf.enqueue_packet(
+                p,
+                t0 + i64::from(p) * 5_000,
+                d_group,
+                1,
+                SYNC_FLAG_MODE_GROUP,
+                &[0.4f32; 480],
+                2
+            ),
+            EnqueueOutcome::Accepted
+        );
+    }
+    // Render 4 active blocks + 6 empty blocks (> 5 threshold).
+    for step in 0..11i64 {
+        let _ = buf.render_block(&mut out, &clock, t0 + i64::from(d_group) + step * 5_000, 0);
+    }
+    assert!(!buf.is_primed(), "primed must auto-disarm after >5 empty blocks");
+    assert_eq!(
+        buf.consumed_pts_us(),
+        None,
+        "consumed_pts_us must clear after >5 empty blocks"
+    );
+    // Resuming with a lower timestamp now succeeds immediately instead of hitting Zero-Ratchet black hole!
+    for p in 0..6u32 {
+        assert_eq!(
+            buf.enqueue_packet(
+                100 + p,
+                t0 - 10_000 + i64::from(p) * 5_000,
+                0,
+                1,
+                SYNC_FLAG_SYNC_VALID,
+                &[0.5f32; 480],
+                2
+            ),
+            EnqueueOutcome::Accepted
+        );
+    }
+    let mut resumed_peak = 0.0f32;
+    for step in 0..4i64 {
+        let _ = buf.render_block(&mut out, &clock, t0 + 100_000 + step * 5_000, 0);
+        for &s in &out {
+            resumed_peak = resumed_peak.max(s.abs());
+        }
+    }
+    assert!(resumed_peak > 0.25, "resumed playback must be audible immediately");
+
+    // Part B: SyncGroup (D_group = 40 ms) -> Solo (D_group = 0) 40 ms back-jump does NOT black-hole!
+    let mut buf2 = SyncJitterPlayoutBuffer::new(
+        2,
+        SAMPLE_RATE_HZ,
+        64,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+    for p in 0..8u32 {
+        assert_eq!(
+            buf2.enqueue_packet(
+                p,
+                t0 + i64::from(p) * 5_000,
+                40_000,
+                1,
+                SYNC_FLAG_MODE_GROUP | SYNC_FLAG_SYNC_VALID,
+                &[0.35f32; 480],
+                2
+            ),
+            EnqueueOutcome::Accepted
+        );
+    }
+    for step in 0..5i64 {
+        let _ = buf2.render_block(&mut out, &clock, t0 + 40_000 + step * 5_000, 0);
+    }
+    assert!(buf2.is_primed());
+    let late_before = buf2.stats().late_drops;
+    // Switch from SyncGroup (D_group=40ms) to Solo (D_group=0): acoustic_pts drops by 40 ms!
+    for p in 8..18u32 {
+        let outcome = buf2.enqueue_packet(
+            p,
+            t0 + i64::from(p) * 5_000,
+            0,
+            1,
+            SYNC_FLAG_SYNC_VALID,
+            &[0.6f32; 480],
+            2
+        );
+        assert_eq!(
+            outcome,
+            EnqueueOutcome::Accepted,
+            "SyncGroup->Solo packet {p} must not be dropped by Zero-Ratchet"
+        );
+    }
+    assert_eq!(buf2.stats().late_drops, late_before);
+    let mut solo_peak = 0.0f32;
+    for step in 5..12i64 {
+        let _ = buf2.render_block(&mut out, &clock, t0 + 40_000 + step * 5_000, 0);
+        for &s in &out {
+            solo_peak = solo_peak.max(s.abs());
+        }
+    }
+    assert!(solo_peak > 0.3, "Solo playback after SyncGroup->Solo switch must be audible");
+
+    // Part C: SYNC_FLAG_CLOCK_JUMP 15 ms back-jump (MediaClock convergence) does NOT black-hole!
+    let mut buf3 = SyncJitterPlayoutBuffer::new(
+        2,
+        SAMPLE_RATE_HZ,
+        64,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+    for p in 0..8u32 {
+        assert_eq!(
+            buf3.enqueue_packet(p, t0 + i64::from(p) * 5_000, 0, 1, 0, &[0.3f32; 480], 2),
+            EnqueueOutcome::Accepted
+        );
+    }
+    for step in 0..3i64 {
+        let _ = buf3.render_block(&mut out, &clock, t0 + 20_000 + step * 5_000, 0);
+    }
+    assert!(buf3.is_primed());
+    // Timestamp jumps back 15 ms with SYNC_FLAG_CLOCK_JUMP set on transition packet.
+    for p in 8..18u32 {
+        let flags = if p == 8 { SYNC_FLAG_CLOCK_JUMP } else { 0 };
+        assert_eq!(
+            buf3.enqueue_packet(
+                p,
+                t0 + i64::from(p) * 5_000 - 15_000,
+                0,
+                1,
+                flags,
+                &[0.55f32; 480],
+                2
+            ),
+            EnqueueOutcome::Accepted
+        );
+    }
+    assert_eq!(buf3.stats().late_drops, 0);
+    let mut jump_peak = 0.0f32;
+    for step in 3..10i64 {
+        let _ = buf3.render_block(&mut out, &clock, t0 + 20_000 + step * 5_000, 0);
+        for &s in &out {
+            jump_peak = jump_peak.max(s.abs());
+        }
+    }
+    assert!(jump_peak > 0.3, "audio after MediaClock convergence jump must be audible");
+}
+
+#[test]
+fn forward_pts_jump_on_solo_to_sync_and_clock_jump_realigns_without_false_underrun_storm() {
+    use midisplay_audio::codec::SYNC_FLAG_CLOCK_JUMP;
+
+    let clock = identity_clock();
+    let mut out = [0.0f32; 240 * 2];
+
+    // Part A: Solo (D_group=0) -> Sync (D_group=+25ms and +60ms) forward PTS jumps.
+    for d_group_us in [25_000u32, 60_000u32] {
+        let mut buf = SyncJitterPlayoutBuffer::new(
+            2,
+            SAMPLE_RATE_HZ,
+            64,
+            AsrcInterpolationMode::CubicHermite4,
+        );
+        let t0 = 30_000_000i64;
+
+        // Prime and play in Solo mode (5 packets initial = 25 ms, then 1 packet per 5 ms step).
+        for p in 0..5u32 {
+            assert_eq!(
+                buf.enqueue_packet(
+                    p,
+                    t0 + i64::from(p) * 5_000,
+                    0,
+                    1,
+                    SYNC_FLAG_SYNC_VALID,
+                    &[0.35f32; 480],
+                    2
+                ),
+                EnqueueOutcome::Accepted
+            );
+        }
+        for step in 0..5i64 {
+            let p = 5 + step as u32;
+            assert_eq!(
+                buf.enqueue_packet(
+                    p,
+                    t0 + i64::from(p) * 5_000,
+                    0,
+                    1,
+                    SYNC_FLAG_SYNC_VALID,
+                    &[0.35f32; 480],
+                    2
+                ),
+                EnqueueOutcome::Accepted
+            );
+            let under = buf.render_block(&mut out, &clock, t0 + 25_000 + step * 5_000, 0);
+            assert!(!under, "Solo steady state must not underrun");
+        }
+        assert!(buf.is_primed());
+
+        // Switch to Sync mode with forward acoustic PTS jump (+25ms or +60ms).
+        let mut transition_underruns = 0u32;
+        let mut post_switch_peak = 0.0f32;
+        let switch_start_step = 5i64;
+        for step in 0..30i64 {
+            let p = 10 + step as u32;
+            let cap_ts = t0 + i64::from(p) * 5_000;
+            let outcome = buf.enqueue_packet(
+                p,
+                cap_ts,
+                d_group_us,
+                2,
+                SYNC_FLAG_MODE_GROUP | SYNC_FLAG_SYNC_VALID,
+                &[0.6f32; 480],
+                2,
+            );
+            assert_eq!(outcome, EnqueueOutcome::Accepted);
+
+            let dac_us = t0 + 25_000 + (switch_start_step + step) * 5_000;
+            if buf.render_block(&mut out, &clock, dac_us, 0) {
+                transition_underruns += 1;
+            }
+            if step >= 18 {
+                for &s in &out {
+                    post_switch_peak = post_switch_peak.max(s.abs());
+                }
+            }
+        }
+        assert_eq!(
+            transition_underruns, 0,
+            "Solo->Sync (+{d_group_us}us) must not trigger false underrun storm"
+        );
+        assert_eq!(
+            buf.stats().plc_frames_generated,
+            0,
+            "Solo->Sync (+{d_group_us}us) must not generate false PLC frames"
+        );
+        assert_eq!(buf.stats().late_drops, 0);
+        assert_eq!(buf.stats().phase_snap_count, 0);
+        assert!(
+            post_switch_peak > 0.3,
+            "Sync audio must resume cleanly after +{d_group_us}us jump (peak={post_switch_peak})"
+        );
+    }
+
+    // Part B: SYNC_FLAG_CLOCK_JUMP carrying +25 ms / +60 ms forward PTS jump in Sync mode.
+    for jump_us in [25_000i64, 60_000i64] {
+        let mut buf = SyncJitterPlayoutBuffer::new(
+            2,
+            SAMPLE_RATE_HZ,
+            64,
+            AsrcInterpolationMode::CubicHermite4,
+        );
+        let t0 = 40_000_000i64;
+        let d_group = 30_000u32;
+
+        for p in 0..8u32 {
+            assert_eq!(
+                buf.enqueue_packet(
+                    p,
+                    t0 + i64::from(p) * 5_000,
+                    d_group,
+                    1,
+                    SYNC_FLAG_MODE_GROUP | SYNC_FLAG_SYNC_VALID,
+                    &[0.3f32; 480],
+                    2
+                ),
+                EnqueueOutcome::Accepted
+            );
+        }
+        for step in 0..4i64 {
+            let under = buf.render_block(&mut out, &clock, t0 + i64::from(d_group) + step * 5_000, 0);
+            assert!(!under);
+        }
+        assert!(buf.is_primed());
+
+        let mut jump_underruns = 0u32;
+        let mut post_jump_peak = 0.0f32;
+        for step in 0..28i64 {
+            let p = 8 + step as u32;
+            let flags = if step == 0 {
+                SYNC_FLAG_MODE_GROUP | SYNC_FLAG_SYNC_VALID | SYNC_FLAG_CLOCK_JUMP
+            } else {
+                SYNC_FLAG_MODE_GROUP | SYNC_FLAG_SYNC_VALID
+            };
+            assert_eq!(
+                buf.enqueue_packet(
+                    p,
+                    t0 + i64::from(p) * 5_000 + jump_us,
+                    d_group,
+                    1,
+                    flags,
+                    &[0.55f32; 480],
+                    2
+                ),
+                EnqueueOutcome::Accepted
+            );
+            let dac_us = t0 + i64::from(d_group) + (4 + step) * 5_000;
+            if buf.render_block(&mut out, &clock, dac_us, 0) {
+                jump_underruns += 1;
+            }
+            if step >= 18 {
+                for &s in &out {
+                    post_jump_peak = post_jump_peak.max(s.abs());
+                }
+            }
+        }
+        assert_eq!(
+            jump_underruns, 0,
+            "SYNC_FLAG_CLOCK_JUMP (+{jump_us}us) must not trigger false underrun storm"
+        );
+        assert_eq!(buf.stats().plc_frames_generated, 0);
+        assert_eq!(buf.stats().late_drops, 0);
+        assert_eq!(buf.stats().phase_snap_count, 0);
+        assert!(
+            post_jump_peak > 0.3,
+            "audio must resume after +{jump_us}us clock jump (peak={post_jump_peak})"
+        );
+    }
+}
+
+#[test]
+fn solo_playout_480_frame_steady_resists_single_960_and_1440_frame_callback_spikes() {
+    let clock = identity_clock();
+    let mut buf = SyncJitterPlayoutBuffer::new(
+        2,
+        SAMPLE_RATE_HZ,
+        128,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+
+    let t0 = 60_000_000i64;
+    let mut next_pkt_idx: i64 = 0;
+    let mut seq: u32 = 0;
+    let mut sample_idx: usize = 0;
+    let mut cur_time_us = t0;
+    let mut underruns = 0u32;
+    let mut audible_blocks = 0u32;
+    let mut baseline_target = 0usize;
+
+    // 100 callbacks: mostly 480 frames (10 ms), with a single 960-frame late wakeup at cb 30
+    // and a single 1440-frame late wakeup at cb 65.
+    for cb in 0..100usize {
+        let cb_frames = match cb {
+            30 => 960usize,
+            65 => 1440usize,
+            _ => 480usize,
+        };
+        let cb_dur_us = (cb_frames as i64) * 1_000_000 / i64::from(SAMPLE_RATE_HZ);
+        cur_time_us += cb_dur_us;
+
+        while t0 + next_pkt_idx * 5_000 <= cur_time_us {
+            let cap_ts = t0 + next_pkt_idx * 5_000;
+            let mut pkt = [0.0f32; 240 * 2];
+            for f in 0..240 {
+                let s = (0.4 * (2.0 * PI * 440.0 * (sample_idx as f64) / 48_000.0).sin()) as f32;
+                pkt[f * 2] = s;
+                pkt[f * 2 + 1] = s;
+                sample_idx += 1;
+            }
+            assert_eq!(
+                buf.enqueue_packet(seq, cap_ts, 0, 1, SYNC_FLAG_SYNC_VALID, &pkt, 2),
+                EnqueueOutcome::Accepted
+            );
+            seq += 1;
+            next_pkt_idx += 1;
+        }
+
+        let mut out = vec![0.0f32; cb_frames * 2];
+        let under = buf.render_block(&mut out, &clock, cur_time_us, 0);
+        if under {
+            underruns += 1;
+        }
+        if out.iter().any(|&s| s.abs() > 0.1) {
+            audible_blocks += 1;
+        }
+
+        if cb == 10 {
+            baseline_target = buf.effective_solo_target_frames();
+            assert_eq!(baseline_target, 480 + 480 + 48);
+        }
+        if cb >= 10 {
+            assert_eq!(
+                buf.effective_solo_target_frames(),
+                baseline_target,
+                "single {cb_frames}-frame spike at cb {cb} must not swing effective_solo_target"
+            );
+            assert!(
+                buf.last_phase_error_us().abs() < 5_000,
+                "phase error swung wildly at cb {cb}: {} us",
+                buf.last_phase_error_us()
+            );
+        }
+    }
+
+    assert!(buf.is_primed());
+    assert!(audible_blocks > 90, "expected continuous audible output, got {audible_blocks}");
+    assert_eq!(underruns, 0, "expected zero underruns across 960/1440-frame callback spikes");
+    assert_eq!(buf.stats().plc_frames_generated, 0);
+    assert_eq!(buf.stats().phase_snap_count, 0);
+}
+
+#[test]
+fn test_local_sync_delay_line_32768_capacity_and_negative_shift_zero_rewind() {
+    use midisplay_audio::playout::DEFAULT_DELAY_LINE_CAPACITY_FRAMES;
+
+    assert_eq!(DEFAULT_DELAY_LINE_CAPACITY_FRAMES, 32_768);
+
+    let clock = identity_clock();
+    let mut line = LocalSyncDelayLine::new(
+        DEFAULT_DELAY_LINE_CAPACITY_FRAMES,
+        2,
+        SAMPLE_RATE_HZ,
+        AsrcInterpolationMode::CubicHermite4,
+    );
+    assert_eq!(line.capacity_frames(), 32_768);
+
+    // 1. Verify > 350 ms capacity (18_000 frames = 375 ms > old 16_384 cap) buffers with 0 overruns.
+    let fill_block = [0.1f32; 240 * 2];
+    for blk in 0..75u32 {
+        line.push_capture_frames(&fill_block, 1_000_000 + i64::from(blk) * 5_000);
+    }
+    assert_eq!(line.available_frames(), 18_000);
+    assert_eq!(line.overrun_drops(), 0);
+
+    // 2. Step D_group from 30 ms to 260 ms (target_shift_frames < 0) on a strictly monotonically
+    //    increasing sequence: verify smooth fade-out -> silence wait -> strictly monotonic resume
+    //    with ZERO cursor rewind and ZERO repeated historical samples.
+    line.reset();
+    line.clear_stats();
+
+    let t0 = 50_000_000i64;
+    let hw_latency_us = 10_000u32;
+    let mut sample_seq: usize = 0;
+    let mut out = [0.0f32; 240 * 2];
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Phase {
+        InitialPriming,
+        PreStepPlaying,
+        WaitingAfterFadeout,
+        PostStepResumed,
+    }
+    let mut phase = Phase::InitialPriming;
+    let mut max_pre_step_sample = 0.0f32;
+    let mut last_pre_step_sample = 0.0f32;
+    let mut saw_fadeout_block = false;
+    let mut silence_wait_blocks = 0usize;
+    let mut post_step_audible_samples = 0usize;
+    let mut prev_post_sample = 0.0f32;
+
+    for step in 0..140i64 {
+        if step < 120 {
+            let cap_ts = t0 + step * 5_000;
+            let delay_us = if step < 20 { 30_000u32 } else { 260_000u32 };
+            let mut blk = [0.0f32; 240 * 2];
+            for f in 0..240 {
+                sample_seq += 1;
+                let v = (sample_seq as f32) * 1.0e-5;
+                blk[f * 2] = v;
+                blk[f * 2 + 1] = v;
+            }
+            line.push_capture_frames(&blk, cap_ts + i64::from(delay_us));
+        }
+
+        let now_us = t0 + step * 5_000;
+        let cursor_before = line.read_cursor();
+        let was_primed = line.is_primed();
+        let underrun = line.render_aligned(&mut out, &clock, now_us, hw_latency_us, 0);
+        let cursor_after = line.read_cursor();
+
+        // Invariant: read_cursor MUST NEVER rewind under any circumstance.
+        assert!(
+            cursor_after >= cursor_before,
+            "step {step}: read_cursor rewound from {cursor_before} to {cursor_after}!"
+        );
+        assert!(
+            !underrun,
+            "step {step}: negative-shift step and wait must not report underrun"
+        );
+
+        match phase {
+            Phase::InitialPriming => {
+                if line.is_primed() {
+                    phase = Phase::PreStepPlaying;
+                    let mut prev = 0.0f32;
+                    for f in 0..240 {
+                        let s = out[f * 2];
+                        assert!(s >= prev - 1e-7, "step {step} f={f}: pre-step regressed");
+                        prev = s;
+                    }
+                    last_pre_step_sample = out[239 * 2];
+                    max_pre_step_sample = max_pre_step_sample.max(last_pre_step_sample);
+                } else {
+                    assert!(out.iter().all(|&s| s == 0.0));
+                }
+            }
+            Phase::PreStepPlaying => {
+                if was_primed && !line.is_primed() {
+                    // Negative-shift fadeout block! Must keep cursor in place and smoothly decay
+                    // from last_pre_step_sample down to 0.0 without replaying old audio.
+                    assert_eq!(
+                        cursor_after, cursor_before,
+                        "step {step}: negative-shift fadeout must hold read_cursor stationary"
+                    );
+                    let mut prev = last_pre_step_sample;
+                    for f in 0..240 {
+                        let l = out[f * 2];
+                        let r = out[f * 2 + 1];
+                        assert!((l - r).abs() < 1e-6);
+                        assert!(
+                            l <= prev + 1e-6 && l >= 0.0,
+                            "step {step} f={f}: fadeout must decay monotonically ({l} after {prev})"
+                        );
+                        prev = l;
+                    }
+                    assert_eq!(out[239 * 2], 0.0, "fadeout must reach exact 0.0 silence");
+                    saw_fadeout_block = true;
+                    phase = Phase::WaitingAfterFadeout;
+                } else {
+                    let mut prev = last_pre_step_sample;
+                    for f in 0..240 {
+                        let s = out[f * 2];
+                        assert!(
+                            s >= prev - 1e-7,
+                            "step {step} f={f}: pre-step audio regressed ({s} < {prev})"
+                        );
+                        prev = s;
+                    }
+                    last_pre_step_sample = out[239 * 2];
+                    max_pre_step_sample = max_pre_step_sample.max(last_pre_step_sample);
+                }
+            }
+            Phase::WaitingAfterFadeout => {
+                if !line.is_primed() {
+                    assert!(
+                        out.iter().all(|&s| s == 0.0),
+                        "step {step}: silence wait block must be exact zero"
+                    );
+                    silence_wait_blocks += 1;
+                } else {
+                    phase = Phase::PostStepResumed;
+                    for f in 0..240 {
+                        let s = out[f * 2];
+                        assert!(
+                            s > max_pre_step_sample,
+                            "step {step} f={f}: historical sample repeated! post={s} <= max_pre={max_pre_step_sample}"
+                        );
+                        if post_step_audible_samples > 0 {
+                            assert!(
+                                s >= prev_post_sample - 1e-7,
+                                "step {step} f={f}: post-step sequence regressed ({s} < {prev_post_sample})"
+                            );
+                        }
+                        prev_post_sample = s;
+                        post_step_audible_samples += 1;
+                    }
+                }
+            }
+            Phase::PostStepResumed => {
+                for f in 0..240 {
+                    let s = out[f * 2];
+                    assert!(
+                        s > max_pre_step_sample,
+                        "step {step} f={f}: historical sample repeated! post={s} <= max_pre={max_pre_step_sample}"
+                    );
+                    assert!(
+                        s >= prev_post_sample - 1e-7,
+                        "step {step} f={f}: post-step audio regressed ({s} < {prev_post_sample})"
+                    );
+                    prev_post_sample = s;
+                    post_step_audible_samples += 1;
+                }
+            }
+        }
+    }
+
+    assert!(saw_fadeout_block, "must trigger negative-shift fadeout when D_group jumps 30ms -> 260ms");
+    assert!(
+        silence_wait_blocks >= 35,
+        "expected ~45 silence wait blocks (~225 ms) before 260 ms PTS arrived, got {silence_wait_blocks}"
+    );
+    assert!(
+        post_step_audible_samples >= 240 * 20,
+        "expected sustained monotonic playback after silence wait, got {post_step_audible_samples} samples"
+    );
+    assert!(
+        prev_post_sample > max_pre_step_sample + 0.04,
+        "resumed playback must advance well past pre-step watermark"
+    );
+    assert_eq!(
+        line.overrun_drops(),
+        0,
+        "32768-frame delay line must absorb 260 ms hold without overrun drops"
+    );
+
+    // 3. Direct negative shift in trigger_step_crossfade_80ms must also NEVER rewind read_cursor.
+    let cursor_before_xf = line.read_cursor();
+    line.trigger_step_crossfade_80ms(-4_800);
+    assert_eq!(
+        line.read_cursor(),
+        cursor_before_xf,
+        "trigger_step_crossfade_80ms(negative) must never rewind read_cursor"
+    );
+    let _ = line.render_aligned(&mut out, &clock, t0 + 140 * 5_000, hw_latency_us, 0);
+    assert_eq!(
+        line.read_cursor(),
+        cursor_before_xf,
+        "fadeout callback after negative trigger_step_crossfade_80ms must not rewind or consume"
+    );
+    assert!(!line.is_primed());
+    assert_eq!(out[239 * 2], 0.0);
 }

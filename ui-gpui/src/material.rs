@@ -1,0 +1,520 @@
+//! MiDisplay's control layer. Geometry and hit testing stay in GPUI.
+//! Only the two pinned GPU backends interpret the reserved HSLA values.
+//! An unmodified renderer still displays an ordinary light or dark surface.
+use crate::{kit::Kit, layout::ui};
+use gpui::{prelude::*, *};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Comfort {
+    pub opaque: bool,
+    pub contrast: bool,
+    pub still: bool,
+}
+
+impl Comfort {
+    pub fn current() -> Self {
+        // Freeze only the synthetic comparison run. Normal windows and the
+        // accessibility checks below always honor the operating system.
+        #[cfg(feature = "snapshots")]
+        if std::env::var_os("MIDISPLAY_TONE_CHECK").is_some() {
+            return Self::default();
+        }
+        // Recheck on interaction, never run a timer while the menu is hidden.
+        thread_local! {static CACHED: std::cell::Cell<Option<(Instant,Comfort)>>=const{std::cell::Cell::new(None)};}
+        CACHED.with(|cell| {
+            if let Some((t, c)) = cell.get()
+                && t.elapsed().as_millis() < 500
+            {
+                return c;
+            }
+            let c = Self::read();
+            cell.set(Some((Instant::now(), c)));
+            c
+        })
+    }
+    #[cfg(target_os = "macos")]
+    fn read() -> Self {
+        let w = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let contrast = w.accessibilityDisplayShouldIncreaseContrast();
+        Self {
+            contrast,
+            opaque: contrast || w.accessibilityDisplayShouldReduceTransparency(),
+            still: w.accessibilityDisplayShouldReduceMotion(),
+        }
+    }
+    #[cfg(windows)]
+    fn read() -> Self {
+        use windows_sys::Win32::{
+            System::Registry::*,
+            UI::{Accessibility::*, WindowsAndMessaging::*},
+        };
+        let mut hc = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        let mut animate = 1i32;
+        let mut transparent = 1u32;
+        let mut len = 4;
+        // The operating system fills fixed-size values synchronously. No key is opened for write.
+        let contrast = unsafe {
+            SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0);
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows_sys::w!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+                ),
+                windows_sys::w!("EnableTransparency"),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut transparent).cast(),
+                &mut len,
+            );
+            hc.dwFlags & HCF_HIGHCONTRASTON != 0
+        };
+        Self {
+            contrast,
+            opaque: contrast || transparent == 0,
+            still: animate == 0,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn read() -> Self {
+        Self {
+            opaque: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Semantic roles shared by the two themes. Only the glass backend interprets
+/// the per-role discriminant as an optics index (third_party/glass/optics.inc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Finish {
+    Control = 0,
+    Track = 1,
+    Selection = 2,
+    Pressed = 3,
+    Sidebar = 4,
+    Toolbar = 5,
+    Popover = 6,
+    Badge = 7,
+    Primary = 8,
+    Highlight = 9,
+    Overlay = 10,
+}
+
+// Keep the persisted bit and the two render paths separate. Only Glass can
+// produce the reserved shader values shared by Metal and Direct3D.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Theme {
+    Glass,
+    Relief,
+}
+
+impl Theme {
+    pub fn for_soft(soft: bool) -> Self {
+        if soft { Self::Relief } else { Self::Glass }
+    }
+
+    // Gallery's studio.css and settings.css in sRGB. Both renderers use
+    // the same ink and jade. Only the surfaces and their optical depth differ.
+    // ink, secondary ink, window, recessed surface, content, separator, accent, fill
+    pub fn colors(self, dark: bool, contrast: bool) -> [u32; 8] {
+        match (self, dark, contrast) {
+            (Self::Relief, false, false) => [
+                0x171b1d, 0x596268, 0xf6f7f8, 0xe9eeee, 0xf4f6f7, 0xe1e4e6, 0x08664b, 0x11865f,
+            ],
+            (Self::Relief, true, false) => [
+                0xf2f6f6, 0xadb9bc, 0x181a1d, 0x2d3436, 0x25292b, 0x3a3f42, 0x69efbf, 0x22ac7c,
+            ],
+            (Self::Glass, false, false) => [
+                0x171b1d, 0x596268, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
+            ],
+            (Self::Glass, true, false) => [
+                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272a2e, 0x3c4145, 0x69efbf, 0x22ac7c,
+            ],
+            (_, false, true) => [
+                0x111114, 0x30383a, 0xeef1f2, 0xdce4e3, 0xffffff, 0x697575, 0x004a31, 0x076648,
+            ],
+            (_, true, true) => [
+                0xffffff, 0xf1f5f4, 0x0c1012, 0x23292b, 0x171b1e, 0xa7b9b3, 0x8fffd7, 0x67edbc,
+            ],
+        }
+    }
+
+    fn resolve(self, kind: Finish, dark: bool, comfort: Comfort) -> Hsla {
+        if self == Self::Glass {
+            return glass_surface(kind, dark, comfort.opaque || comfort.contrast);
+        }
+        // The soft theme never depends on the user's transparency preference.
+        // High contrast uses hard edges rather than relying on a shadow pair.
+        let [_, _, canvas, pad, face, _, _, _] = self.colors(dark, comfort.contrast);
+        let tone = |light, night| if dark { night } else { light };
+        rgb(match kind {
+            Finish::Control => {
+                if comfort.contrast {
+                    face
+                } else {
+                    pad
+                }
+            }
+            Finish::Track => pad,
+            Finish::Selection => face,
+            Finish::Highlight => tone(0xdff4ea, 0x193c35),
+            Finish::Pressed => tone(0xdfe6e5, 0x202426),
+            Finish::Sidebar => {
+                if comfort.contrast {
+                    canvas
+                } else {
+                    tone(0xf6f7f8, 0x1c2222)
+                }
+            }
+            Finish::Toolbar => canvas,
+            Finish::Popover | Finish::Overlay => face,
+            Finish::Badge => 0x10191a,
+            Finish::Primary => tone(0x076648, 0x67edbc),
+        })
+        .into()
+    }
+}
+
+#[cfg(feature = "snapshots")]
+thread_local! { static GLASS_REQUESTS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
+#[cfg(feature = "snapshots")]
+pub(crate) fn take_glass_requests() -> usize {
+    GLASS_REQUESTS.replace(0)
+}
+
+fn glass_surface(kind: Finish, dark: bool, opaque: bool) -> Hsla {
+    // Same kind numbers as third_party/glass. Fractions are exactly representable
+    // and remain stable through GPUI opacity multiplication and clipping.
+    if opaque {
+        let (light, night) = match kind {
+            Finish::Track => (0xe2e9e7, 0x13181a),
+            Finish::Selection | Finish::Pressed => (0xffffff, 0x41534e),
+            Finish::Sidebar | Finish::Toolbar => (0xeaf2f0, 0x20292a),
+            Finish::Badge => (0x11372e, 0x0a2822),
+            Finish::Primary => (0x076648, 0x67edbc),
+            Finish::Highlight => (0xd5f5e9, 0x1b4538),
+            Finish::Control | Finish::Popover | Finish::Overlay => (0xffffff, 0x303638),
+        };
+        return rgb(if dark { night } else { light }).into();
+    }
+    #[cfg(feature = "snapshots")]
+    GLASS_REQUESTS.set(GLASS_REQUESTS.get() + 1);
+    hsla(
+        (432. + kind as u8 as f32) / 1024.,
+        137. / 1024.,
+        if dark { 0.375 } else { 0.875 },
+        0.999,
+    )
+}
+impl Kit {
+    pub fn liquid(&self) -> bool {
+        self.theme == Theme::Glass && !self.comfort.opaque && !self.comfort.contrast
+    }
+
+    // Preserve the same semantic marker on both GPUs. The lightness channel
+    // carries independent lift progress, never a thresholded press flag.
+    pub(crate) fn lens_material(&self, lift: f32, white: bool) -> Hsla {
+        if !self.liquid() {
+            return if white {
+                self.handle_material(false)
+            } else {
+                self.surface(Finish::Selection)
+            };
+        }
+        let dark = self.m.dark && !white;
+        if lift <= 0.0 {
+            return glass_surface(Finish::Selection, dark, false);
+        }
+        let mut lens = glass_surface(Finish::Pressed, dark, false);
+        lens.l = (if dark { 0.125 } else { 0.625 }) + lift.clamp(0., 1.) * 0.25;
+        lens
+    }
+
+    pub(crate) fn native_control(
+        &self,
+        id: &str,
+        toggle: bool,
+        value: f32,
+        pressed: bool,
+    ) -> Option<Div> {
+        self.gallery.control(id, toggle, value, pressed)
+    }
+    // The quick panel has its own opaque sheet and track in Gallery.
+    // Set these once per render so its menus and secondary tabs agree too.
+    pub(crate) fn use_panel_palette(&mut self) {
+        if self.theme != Theme::Relief || self.comfort.contrast {
+            return;
+        }
+        self.quick_panel = true;
+        let [bg, face, pad, sub, line] = if self.m.dark {
+            [0x292c2d, 0x2a2d2f, 0x202325, 0xc4cdcd, 0x3f4243]
+        } else {
+            [0xf3f6f6, 0xffffff, 0xeef0f1, 0x5c6267, 0xedeeee]
+        }
+        .map(rgb);
+        self.bg = bg;
+        self.face = face;
+        self.pad = pad;
+        self.sub = sub;
+        self.line = line;
+    }
+
+    pub fn surface(&self, kind: Finish) -> Hsla {
+        if self.quick_panel {
+            match kind {
+                Finish::Control | Finish::Track => return self.pad.into(),
+                Finish::Toolbar => return self.bg.into(),
+                Finish::Selection => {
+                    return rgb(if self.m.dark { 0x3b4143 } else { 0xffffff }).into();
+                }
+                _ => {}
+            }
+        }
+        self.theme.resolve(kind, self.m.dark, self.comfort)
+    }
+    pub(crate) fn handle_material(&self, raised: bool) -> Hsla {
+        if self.theme == Theme::Relief {
+            // The light face remains legible on both a graphite groove and a green track.
+            return rgb(0xffffff).into();
+        }
+        self.theme.resolve(
+            if raised {
+                Finish::Pressed
+            } else {
+                Finish::Selection
+            },
+            false,
+            self.comfort,
+        )
+    }
+    pub fn primary_ink(&self) -> Rgba {
+        rgb(if self.m.dark { 0x042a1c } else { 0xffffff })
+    }
+    pub fn backdrop(&self, panel: bool) -> Div {
+        let radius = if panel {
+            crate::panel::CORNER_RADIUS
+        } else {
+            0.
+        };
+        let mut d = div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .rounded(ui(radius))
+            .overflow_hidden()
+            .bg(self.bg);
+        if self.theme == Theme::Glass && !self.comfort.opaque && !self.comfort.contrast {
+            d = d.child(
+                img(ambient(self.m.dark, panel))
+                    .size_full()
+                    .object_fit(ObjectFit::Fill)
+                    .rounded(ui(radius)),
+            );
+        }
+        d
+    }
+}
+
+// A small continuous field in normalized view coordinates provides an actual
+// backdrop on Windows and macOS. This never samples other windows or the desktop.
+fn ambient(dark: bool, panel: bool) -> Arc<Image> {
+    static IMAGES: [OnceLock<Arc<Image>>; 4] = [const { OnceLock::new() }; 4];
+    IMAGES[dark as usize + 2 * panel as usize]
+        .get_or_init(|| {
+            // Swift Gallery's four radial layers at its reference sizes.
+            // The upper-right light is 600 × 414 points, so it covers much
+            // more of a tray than a desktop. Keep one bitmap per appearance
+            // and window kind. Scaling and repainting never regenerate it.
+            let (w, h, edge) = if panel {
+                (392., 616., 392.)
+            } else {
+                (1216., 802., 265.)
+            };
+            let jade = if dark {
+                [0.01, 0.50, 0.37]
+            } else {
+                [0.05, 0.80, 0.59]
+            };
+            // Center and radii in points, peak alpha, RGB.
+            let lights = [
+                (0.14 * edge, 0.83 * h, 1.33 * edge, 0.61 * h, 0.44, jade),
+                (
+                    0.425 * edge,
+                    0.145 * h,
+                    1.285 * edge,
+                    0.565 * h,
+                    0.36,
+                    [0.39, 0.55, 0.65],
+                ),
+                (w - 168., -7., 300., 207., 0.31, jade),
+                (0.91 * w, 1.055 * h, 0.73 * w, 0.405 * h, 0.24, jade),
+            ];
+            let mut data = Vec::with_capacity(288 * 208 * 3);
+            for y in 0..208 {
+                for x in 0..288 {
+                    let u = w * x as f32 / 287.;
+                    let v = h * y as f32 / 207.;
+                    let mut pixel = if dark {
+                        [0.079, 0.093, 0.105]
+                    } else {
+                        [0.94, 0.955, 0.96]
+                    };
+                    for (cx, cy, rx, ry, peak, color) in lights {
+                        let d = (((u - cx) / rx).powi(2) + ((v - cy) / ry).powi(2)).sqrt();
+                        // Three opacity stops at 0, 0.5, 1 with strengths 1, 0.64, 0.
+                        let falloff = if d < 0.5 {
+                            1. - 0.72 * d
+                        } else {
+                            1.28 * (1. - d).max(0.)
+                        };
+                        let alpha = peak * falloff * if dark { 1. } else { 0.82 };
+                        for (p, c) in pixel.iter_mut().zip(color) {
+                            *p += alpha * (c - *p);
+                        }
+                    }
+                    data.extend(pixel.map(|n| (n * 255.).round() as u8));
+                }
+            }
+            let mut buf = Vec::new();
+            {
+                let mut writer = png::Encoder::new(&mut buf, 288, 208);
+                writer.set_color(png::ColorType::Rgb);
+                writer.set_depth(png::BitDepth::Eight);
+                writer
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&data)
+                    .unwrap();
+            }
+            Arc::new(Image::from_bytes(ImageFormat::Png, buf))
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Comfort, Finish, Theme, glass_surface};
+    const ROLES: [Finish; 11] = [
+        Finish::Control,
+        Finish::Track,
+        Finish::Selection,
+        Finish::Pressed,
+        Finish::Sidebar,
+        Finish::Toolbar,
+        Finish::Popover,
+        Finish::Badge,
+        Finish::Primary,
+        Finish::Highlight,
+        Finish::Overlay,
+    ];
+    #[test]
+    fn material_keys_survive_nested_opacity_and_fallback_is_opaque() {
+        for (index, k) in ROLES.into_iter().enumerate() {
+            for d in [false, true] {
+                let key = glass_surface(k, d, false).opacity(0.5);
+                assert_eq!(key.h * 1024., 432. + index as f32);
+                assert_eq!(key.s * 1024., 137.);
+                assert!(glass_surface(k, d, true).is_opaque());
+            }
+        }
+    }
+    #[test]
+    fn relief_never_requests_a_backdrop_or_shader() {
+        for dark in [false, true] {
+            for kind in ROLES {
+                let normal = Theme::Relief.resolve(kind, dark, Comfort::default());
+                assert!(normal.is_opaque());
+                assert_ne!(normal.s, 137. / 1024.);
+                for opaque in [false, true] {
+                    for contrast in [false, true] {
+                        let c = Comfort {
+                            opaque,
+                            contrast,
+                            still: false,
+                        };
+                        let soft = Theme::Relief.resolve(kind, dark, c);
+                        assert!(soft.is_opaque());
+                        if !contrast {
+                            assert_eq!(soft, normal);
+                        }
+                        let glass = Theme::Glass.resolve(kind, dark, c);
+                        assert_eq!(glass.is_opaque(), opaque || contrast);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gallery_light_and_dark_have_distinct_papers_but_share_ink_and_jade() {
+        for (dark, window, paper, glass_window, glass_paper, fill) in [
+            (false, 0xf6f7f8, 0xf4f6f7, 0xf0f4f5, 0xffffff, 0x11865f),
+            (true, 0x181a1d, 0x25292b, 0x14181b, 0x272a2e, 0x22ac7c),
+        ] {
+            let relief = Theme::Relief.colors(dark, false);
+            let glass = Theme::Glass.colors(dark, false);
+            assert_eq!([relief[2], relief[4]], [window, paper]);
+            assert_eq!([glass[2], glass[4]], [glass_window, glass_paper]);
+            assert_eq!(relief[7], fill);
+            for role in [0, 1, 6, 7] {
+                assert_eq!(glass[role], relief[role]);
+            }
+        }
+    }
+
+    #[test]
+    fn text_contrast() {
+        let luma = |c: u32| {
+            let f = |shift: u32| {
+                let v = ((c >> shift) & 255) as f32 / 255.;
+                if v < 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            f(16) * 0.2126 + f(8) * 0.7152 + f(0) * 0.0722
+        };
+        let verify = |fg, bg| {
+            let (a, b) = (luma(fg), luma(bg));
+            assert!(
+                (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                "{fg:x} on {bg:x}"
+            );
+        };
+        for theme in [Theme::Relief, Theme::Glass] {
+            for dark in [false, true] {
+                for contrast in [false, true] {
+                    let [ink, sub, window, tile, card, _, accent, _] = theme.colors(dark, contrast);
+                    for bg in [window, tile, card] {
+                        for fg in [ink, sub, accent] {
+                            verify(fg, bg);
+                        }
+                    }
+                }
+            }
+        }
+        for (fg, bg) in [
+            (0xffffff, 0x076648),
+            (0x042a1c, 0x67edbc),
+            (0x08664b, 0xdff4ea),
+            (0x69efbf, 0x193c35),
+            // Resolved Gallery tints behind the selected host and socket.
+            (0xf2f6f6, 0x235a4b),
+            (0xf2f6f6, 0x32695a),
+            (0x5c6267, 0xeef0f1),
+            (0xc4cdcd, 0x3b4143),
+        ] {
+            verify(fg, bg);
+        }
+    }
+}

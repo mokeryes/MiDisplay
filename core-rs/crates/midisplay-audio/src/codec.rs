@@ -69,6 +69,8 @@ pub const SYNC_FLAG_REDUNDANT_PREV: u8 = 0x04;
 pub const SYNC_FLAG_CHIRP_CAL_PROBE: u8 = 0x08;
 pub const SYNC_FLAG_SYNC_VALID: u8 = 0x10;
 pub const SYNC_FLAG_EPOCH_MARKER: u8 = 0x20;
+/// Set by receiver-side `MediaClock` (or clock epoch transitions) when the mapped timeline jumps.
+pub const SYNC_FLAG_CLOCK_JUMP: u8 = 0x40;
 
 /// DTX silence threshold in linear RMS amplitude (`-65 dBFS = 10^(-65/20)`).
 pub const DTX_THRESHOLD_DBFS: f32 = -65.0;
@@ -1622,6 +1624,7 @@ pub struct AdaptiveAudioRx {
     opus_decoder: Option<OpusCeltDecoder>,
     last_codec: Option<ActiveAudioCodec>,
     last_decoded_seq: Option<u32>,
+    last_decoded_ts_us: Option<i64>,
     last_emitted_sample: [f32; 2],
     prev_emitted_sample: [f32; 2],
     has_last_emitted: bool,
@@ -1648,6 +1651,7 @@ impl AdaptiveAudioRx {
             opus_decoder,
             last_codec: None,
             last_decoded_seq: None,
+            last_decoded_ts_us: None,
             last_emitted_sample: [0.0; 2],
             prev_emitted_sample: [0.0; 2],
             has_last_emitted: false,
@@ -1677,6 +1681,7 @@ impl AdaptiveAudioRx {
         }
         self.last_codec = None;
         self.last_decoded_seq = None;
+        self.last_decoded_ts_us = None;
         self.last_emitted_sample = [0.0; 2];
         self.prev_emitted_sample = [0.0; 2];
         self.has_last_emitted = false;
@@ -1720,8 +1725,17 @@ impl AdaptiveAudioRx {
         if let Some(last_seq) = self.last_decoded_seq {
             let diff = peek_hdr.seq_num.wrapping_sub(last_seq) as i32;
             if diff <= 0 {
-                // Late duplicate or reordered old packet: drop without disturbing decoder state.
-                return Ok(());
+                let ts_jumped_forward = self.last_decoded_ts_us.is_some_and(|last_ts| {
+                    peek_hdr.unified_capture_ts_us.saturating_sub(last_ts) > 500_000
+                });
+                let peer_restarted =
+                    diff < -64 || (peek_hdr.seq_num < 32 && last_seq > 64) || ts_jumped_forward;
+                if peer_restarted {
+                    self.reset();
+                } else {
+                    // Late duplicate or reordered old packet: drop without disturbing decoder state.
+                    return Ok(());
+                }
             }
         }
 
@@ -1743,6 +1757,7 @@ impl AdaptiveAudioRx {
             // without blocking a Phase 1 PCM16LE peer that reuses the same seq on wake-up.
             if self.last_codec == Some(ActiveAudioCodec::OpusCelt5ms) {
                 self.last_decoded_seq = Some(hdr.seq_num);
+                self.last_decoded_ts_us = Some(hdr.unified_capture_ts_us);
             }
             self.has_last_emitted = false;
             return Ok(());
@@ -1799,6 +1814,7 @@ impl AdaptiveAudioRx {
         self.record_last_emitted(&out.frames[0].samples[..sample_count]);
         self.last_codec = Some(ActiveAudioCodec::Pcm16Le);
         self.last_decoded_seq = Some(hdr.seq_num);
+        self.last_decoded_ts_us = Some(hdr.unified_capture_ts_us);
         Ok(())
     }
 
@@ -1815,6 +1831,7 @@ impl AdaptiveAudioRx {
                 dec.reset();
             }
             self.last_decoded_seq = Some(hdr.seq_num);
+            self.last_decoded_ts_us = Some(hdr.unified_capture_ts_us);
             self.has_last_emitted = false;
             return Ok(());
         }
@@ -2107,6 +2124,7 @@ impl AdaptiveAudioRx {
         }
         self.last_codec = Some(ActiveAudioCodec::OpusCelt5ms);
         self.last_decoded_seq = Some(hdr.seq_num);
+        self.last_decoded_ts_us = Some(hdr.unified_capture_ts_us);
         Ok(())
     }
 

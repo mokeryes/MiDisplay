@@ -11,8 +11,8 @@ pub const MAX_REMOTE_DWELL_US: i64 = 5_000;
 pub const DEFAULT_MAX_VALID_RTT_US: i64 = 200_000;
 /// Bootstrap maximum valid RTT when the window is empty (500 ms).
 pub const BOOTSTRAP_MAX_VALID_RTT_US: i64 = 500_000;
-/// Additive slack for spike filtering `Q = {k | rtt_k <= max(2*rtt_min, rtt_min + 1000)}`.
-pub const SPIKE_ADDITIVE_SLACK_US: i64 = 1_000;
+/// Additive slack for spike filtering `Q = {k | rtt_k <= max(2*rtt_min, rtt_min + 3500)}`.
+pub const SPIKE_ADDITIVE_SLACK_US: i64 = 3_500;
 /// Maximum physical crystal skew magnitude in ppm (`±250 ppm`).
 pub const MAX_ALPHA_PPM: f64 = 250.0;
 /// Number of most recent samples preserved after a `ClockDiscontinuity` or reseed.
@@ -81,7 +81,7 @@ pub fn validate_sample(
     })
 }
 
-/// Computes the spike-filtering RTT upper bound `max(2 * rtt_min, rtt_min + 1000)`.
+/// Computes the spike-filtering RTT upper bound `max(2 * rtt_min, rtt_min + 3500)`.
 #[inline]
 pub const fn spike_threshold_us(rtt_min_us: u32) -> u32 {
     let doubled = rtt_min_us.saturating_mul(2);
@@ -703,5 +703,56 @@ mod tests {
             panic!("expected recovery after step");
         };
         assert!(b.theta_lo_us <= 15_000.0 && b.theta_hi_us >= 15_000.0);
+    }
+
+    #[test]
+    fn lan_os_scheduling_jitter_is_accepted_while_routing_spikes_are_rejected() {
+        assert_eq!(SPIKE_ADDITIVE_SLACK_US, 3_500);
+        assert_eq!(spike_threshold_us(400), 3_900);
+
+        let mut win = SampleWindow::new();
+        // Baseline low-RTT LAN sample (400 us).
+        assert!(!win.push(ValidatedSample {
+            tau_us: 1_000_000,
+            theta_us: 500_000,
+            rtt_us: 400,
+            dwell_us: 10,
+        }));
+
+        // 1.5..3.2 ms OS scheduling wakeup jitter (RTT 1_900..3_600 us <= 3_900 us) must be accepted.
+        for (idx, rtt) in [1_900u32, 2_500, 3_200, 3_600].into_iter().enumerate() {
+            let is_spike = win.push(ValidatedSample {
+                tau_us: 1_250_000 + (idx as i64) * 250_000,
+                theta_us: 500_000,
+                rtt_us: rtt,
+                dwell_us: 10,
+            });
+            assert!(!is_spike, "normal LAN OS jitter rtt={rtt}us must not be flagged as spike");
+        }
+
+        // Genuine 8 ms / 10 ms routing spikes must still be rejected out of Q.
+        assert!(win.push(ValidatedSample {
+            tau_us: 2_250_000,
+            theta_us: 504_000,
+            rtt_us: 8_000,
+            dwell_us: 10,
+        }));
+        assert!(win.push(ValidatedSample {
+            tau_us: 2_500_000,
+            theta_us: 505_000,
+            rtt_us: 10_000,
+            dwell_us: 10,
+        }));
+
+        let mut q = [ValidatedSample {
+            tau_us: 0,
+            theta_us: 0,
+            rtt_us: 0,
+            dwell_us: 0,
+        }; WINDOW_CAPACITY];
+        let (q_len, rtt_min) = win.filter_q_into(&mut q);
+        assert_eq!(rtt_min, 400);
+        assert_eq!(q_len, 5);
+        assert!(q[..q_len].iter().all(|s| s.rtt_us <= 3_900));
     }
 }

@@ -408,30 +408,55 @@ enum LanScanner {
         }
     }
 
+    private static let physicalEndpointsCacheLock = NSLock()
+    private static var cachedWiredByBSDName: [String: Bool] = [:]
+    private static var cachedWiredByBSDNameUptime: TimeInterval = -1000
+    private static var cachedPhysicalEndpoints: [PhysicalInterfaceEndpoint] = []
+    private static var cachedPhysicalEndpointsUptime: TimeInterval = -1000
+
     /// 枚举本机所有活跃物理网卡（仅物理以太网含拓展坞网卡如 `en8` 与 Wi-Fi，严格排除 `bridge*`/`anpi*`/`utun*`/`awdl*`/`llw*`/`lo*`）
     /// 的有效单播 IPv4（RFC 1918 + 169.254.1.0..169.254.254.255）与 IPv6 Link-Local（`fe80::`）端点清单。
     /// 排序优先级：有线 IPv6 `fe80::` > 有线 IPv4 Link-Local > 有线 IPv4 LAN > Wi-Fi IPv4 > Wi-Fi IPv6 `fe80::`。
     static func activePhysicalInterfaceEndpoints() -> [PhysicalInterfaceEndpoint] {
+        let now = ProcessInfo.processInfo.systemUptime
+        physicalEndpointsCacheLock.lock()
+        if now - cachedPhysicalEndpointsUptime < 3.0 {
+            let hit = cachedPhysicalEndpoints
+            physicalEndpointsCacheLock.unlock()
+            return hit
+        }
+        let wiredByBSDName: [String: Bool]
+        if now - cachedWiredByBSDNameUptime < 15.0 {
+            wiredByBSDName = cachedWiredByBSDName
+            physicalEndpointsCacheLock.unlock()
+        } else {
+            physicalEndpointsCacheLock.unlock()
+            var map: [String: Bool] = [:]
+            if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+                for iface in list {
+                    guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
+                          let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
+                        continue
+                    }
+                    if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                        map[bsdName] = false
+                    } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                        map[bsdName] = true
+                    }
+                }
+            }
+            physicalEndpointsCacheLock.lock()
+            cachedWiredByBSDName = map
+            cachedWiredByBSDNameUptime = now
+            physicalEndpointsCacheLock.unlock()
+            wiredByBSDName = map
+        }
+
         var firstAddr: UnsafeMutablePointer<ifaddrs>?
         guard Darwin.getifaddrs(&firstAddr) == 0, let head = firstAddr else {
             return []
         }
         defer { Darwin.freeifaddrs(head) }
-
-        var wiredByBSDName: [String: Bool] = [:]
-        if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
-            for iface in list {
-                guard let bsdName = SCNetworkInterfaceGetBSDName(iface) as String?,
-                      let type = SCNetworkInterfaceGetInterfaceType(iface) as String? else {
-                    continue
-                }
-                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
-                    wiredByBSDName[bsdName] = false
-                } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
-                    wiredByBSDName[bsdName] = true
-                }
-            }
-        }
 
         var endpoints: [PhysicalInterfaceEndpoint] = []
         var seen = Set<String>()
@@ -512,13 +537,18 @@ enum LanScanner {
             }
         }
 
-        return endpoints.sorted { lhs, rhs in
+        let sorted = endpoints.sorted { lhs, rhs in
             let lRank = physicalEndpointRank(lhs)
             let rRank = physicalEndpointRank(rhs)
             if lRank != rRank { return lRank < rRank }
             if lhs.interfaceName != rhs.interfaceName { return lhs.interfaceName < rhs.interfaceName }
             return lhs.ip < rhs.ip
         }
+        physicalEndpointsCacheLock.lock()
+        cachedPhysicalEndpoints = sorted
+        cachedPhysicalEndpointsUptime = now
+        physicalEndpointsCacheLock.unlock()
+        return sorted
     }
 
     private static func physicalEndpointRank(_ ep: PhysicalInterfaceEndpoint) -> Int {

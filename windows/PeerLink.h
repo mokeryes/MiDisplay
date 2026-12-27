@@ -141,6 +141,7 @@ namespace PeerLink
         bool bulkConnected{ false };
         // 单调递增的 Control TCP 会话代际（静默换链时即使 controlConnected 始终为 true 也会递增，用于触发音频 0x40 重握手）
         uint64_t controlSessionGeneration{ 0 };
+        uint64_t bulkSessionGeneration{ 0 };
         bool activeIsLinkLocal{ false };
         bool activeIsWired{ false };
         bool isScanning{ false };
@@ -175,9 +176,13 @@ namespace PeerLink
 
     struct Callbacks
     {
+        // The generation belongs to the socket that supplied the frame.
+        // Keep it with queued work even if a new channel is already active.
+        using MessageHandler = std::function<void(PeerProtocol::PeerMessageType, uint16_t /*streamId*/,
+                                                   std::vector<uint8_t> const&, uint64_t /*sourceGeneration*/)>;
         std::function<void(StateSnapshot const&)> onStateChanged;
-        std::function<void(PeerProtocol::PeerMessageType, uint16_t /*streamId*/, std::vector<uint8_t> const&)> onControlMessage;
-        std::function<void(PeerProtocol::PeerMessageType, uint16_t /*streamId*/, std::vector<uint8_t> const&)> onBulkMessage;
+        MessageHandler onControlMessage;
+        MessageHandler onBulkMessage;
         std::function<void(PeerProtocol::TrustedPeerRecord const&)> onPairingSucceeded;
         std::function<void(std::string const& /*error*/)> onPairingFailed;
         std::function<void()> onRemoteUnpaired;
@@ -270,6 +275,8 @@ namespace PeerLink
         void SetClockSyncHighRate(bool pooledActive) noexcept;
 
         StateSnapshot GetStateSnapshot() const;
+        // Zero matches only a disconnected channel.
+        bool IsCurrentSession(bool isBulk, uint64_t generation) const;
 
         // Phase 3 Rust core-rs 协同桥接挂载点（非拥有指针；调用方须在销毁 Bridge 前先传入 nullptr 解绑）
         void AttachSynergyBridge(MiDisplay::Synergy::RustSynergyBridge* bridge) noexcept;

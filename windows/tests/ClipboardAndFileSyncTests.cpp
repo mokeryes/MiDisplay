@@ -193,6 +193,224 @@ namespace
     }
 
     // 2. Last-Copy-Wins 时钟仲裁、自写抑制守卫、能力令牌与 RemoteFileIndex 瞬时失效
+    void TestClockRestartAndReconnect()
+    {
+        using ClipboardSync::ClipboardStateMachine;
+        ClipboardStateMachine survivor("mac"), restarted("win");
+        for (int i = 0; i < 7; ++i) survivor.OnLocalCopyText();
+        PeerProtocol::PeerHostTopology hello{};
+        hello.hostId = "mac";
+        auto legacy = PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(hello));
+        EXPECT_TRUE(legacy && legacy->clipboardClock == 0);
+        hello.clipboardClock = survivor.ClockWatermark();
+        auto parsed = PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(hello));
+        EXPECT_TRUE(parsed && parsed->clipboardClock == 7);
+        restarted.ObserveClock(parsed->clipboardClock);
+        EXPECT_EQ(restarted.CurrentClock(), 0u);
+        EXPECT_EQ(restarted.ActiveKind(), ClipboardSync::ClipboardStateKind::None);
+        EXPECT_TRUE(survivor.OnRemoteText({restarted.OnLocalCopyText(), "win", "first"}));
+        EXPECT_TRUE(restarted.OnRemoteText({survivor.OnLocalCopyText(), "mac", "reply"}));
+
+        // A higher hello after reconnect and a delayed old hello must not roll back.
+        survivor.ObserveClock(1800000000000ULL);
+        survivor.OnLocalCopyBlob();
+        restarted.ObserveClock(survivor.ClockWatermark());
+        restarted.ObserveClock(1);
+        restarted.ObserveClock(UINT64_MAX);
+        EXPECT_EQ(restarted.OnLocalCopyText(), 1800000000002ULL);
+        EXPECT_TRUE(survivor.OnRemoteText({restarted.CurrentClock(), "win", "重连"}));
+        EXPECT_TRUE(!survivor.OnRemoteText({8, "win", "stale"}));
+        EXPECT_TRUE(restarted.OnRemoteText({survivor.OnLocalCopyText(), "mac", "return"}));
+
+        ClipboardStateMachine first("new");
+        first.ObserveClock(90);
+        EXPECT_TRUE(first.OnRemoteText({90, "mac", "already in flight"}));
+        EXPECT_TRUE(!first.OnRemoteText({90, "mac", "duplicate"}));
+        EXPECT_EQ(first.OnLocalCopyBlob(), 91u);
+    }
+
+    void TestClipboardClockWireValidation()
+    {
+        using namespace ClipboardSync;
+        // Reject the entire payload on a malformed clock. Never reinterpret it as legacy zero.
+        for (std::string value : { "-1", "1.0", "1e0", "1.5", "true", "null", "\"42\"", "[]", "{}",
+                                   "9007199254740992", "9223372036854775807", "18446744073709551615" })
+        {
+            auto prefix = R"({"clock":)" + value;
+            EXPECT_TRUE(!ParseClipboardClock(prefix + "}"));
+            EXPECT_TRUE(!ParseClipboardText(prefix + R"(,"originHostId":"mac","text":"x"})"));
+            EXPECT_TRUE(!ParseClipboardBlobStart(prefix + R"(,"originHostId":"mac","mime":"image/png","totalBytes":1,"sha256":")"
+                                                 + std::string(64, 'a') + R"("})"));
+            EXPECT_TRUE(!ParseClipboardBlobEnd(prefix + R"(,"ok":true})"));
+            EXPECT_TRUE(!ParseRemoteFileIndex(prefix + R"(,"originHostId":"mac","cleared":true})"));
+            auto hello = PeerProtocol::ParsePeerHostTopology(R"({"hostId":"mac","clipboardClock":)" + value
+                + R"(,"clipboardClockRequest":)" + value + R"(,"clipboardClockReply":)" + value + "}");
+            EXPECT_TRUE(hello && !hello->hasClipboardClock && hello->clipboardClock == 0);
+            EXPECT_TRUE(!hello->clipboardClockRequest && !hello->clipboardClockReply);
+        }
+        EXPECT_TRUE(!ParseClipboardBlobEnd(R"({"ok":true})"));
+        EXPECT_TRUE(!ParseClipboardText(R"({"clock":01,"originHostId":"mac","text":"x"})"));
+        EXPECT_TRUE(!ParseClipboardText(R"({"clock":-01,"originHostId":"mac","text":"x"})"));
+        for (uint64_t clock : { 0ULL, 9007199254740991ULL })
+        {
+            EXPECT_EQ(ParseClipboardClock(SerializeClipboardText({clock, "mac", "x"})), clock);
+            auto text = ParseClipboardText(SerializeClipboardText({clock, "mac", "x"}));
+            auto blob = ParseClipboardBlobStart(SerializeClipboardBlobStart(
+                {clock, "mac", "image/png", 1, std::string(64, 'a')}));
+            auto end = ParseClipboardBlobEnd(SerializeClipboardBlobEnd({clock, true}));
+            RemoteFileIndexPayload index{};
+            index.clock = clock;
+            index.originHostId = "mac";
+            auto files = ParseRemoteFileIndex(SerializeRemoteFileIndex(index));
+            EXPECT_TRUE(text && text->clock == clock && blob && blob->clock == clock);
+            EXPECT_TRUE(end && end->clock == clock && files && files->clock == clock);
+        }
+        auto zero = PeerProtocol::ParsePeerHostTopology(
+            R"({"hostId":"mac","clipboardClock":0,"clipboardClockRequest":0,"clipboardClockReply":0})");
+        EXPECT_TRUE(zero && zero->hasClipboardClock && !zero->clipboardClockRequest && !zero->clipboardClockReply);
+        EXPECT_TRUE(SerializeClipboardText({UINT64_MAX, "win", "x"}).empty());
+        EXPECT_TRUE(SerializeClipboardBlobStart({UINT64_MAX, "win", "image/png", 1, std::string(64, 'a')}).empty());
+        EXPECT_TRUE(SerializeClipboardBlobEnd({UINT64_MAX, true}).empty());
+        RemoteFileIndexPayload badIndex{};
+        badIndex.clock = UINT64_MAX;
+        EXPECT_TRUE(SerializeRemoteFileIndex(badIndex).empty());
+        PeerProtocol::PeerHostTopology badHello{};
+        badHello.hostId = "win";
+        badHello.clipboardClock = badHello.clipboardClockRequest = badHello.clipboardClockReply = UINT64_MAX;
+        EXPECT_EQ(PeerProtocol::SerializePeerHostTopology(badHello).find("clipboardClock"), std::string::npos);
+    }
+
+    void TestClipboardClockStateValidation()
+    {
+        using namespace ClipboardSync;
+        ClipboardStateMachine sm("win");
+        EXPECT_EQ(sm.OnLocalCopyFiles("file", { "sample.txt" }), 1u);
+        for (uint64_t invalid : { (1ULL << 42) + 2, 9007199254740991ULL, 18446744073709551615ULL })
+        {
+            EXPECT_TRUE(!sm.ObserveClock(invalid));
+            EXPECT_TRUE(!sm.ShouldAcceptRemote(invalid, "mac"));
+            EXPECT_TRUE(!sm.OnRemoteText({invalid, "mac", "x"}));
+            EXPECT_TRUE(!sm.OnRemoteBlob({invalid, "mac", "image/png", 1, std::string(64, 'a')}));
+            RemoteFileIndexPayload index{};
+            index.clock = invalid;
+            index.originHostId = "mac";
+            EXPECT_TRUE(!sm.OnRemoteFileIndex(index));
+            EXPECT_EQ(sm.ClockWatermark(), 1u);
+            EXPECT_TRUE(sm.ValidatePullToken("file"));
+        }
+        EXPECT_TRUE(sm.ObserveClock((1ULL << 42) + 1));
+        EXPECT_EQ(sm.OnLocalCopyBlob(), (1ULL << 42) + 2);
+        EXPECT_EQ(sm.OnLocalCopyText(), (1ULL << 42) + 3);
+
+        // Repeated plausible increments must never overflow the JSON-safe range.
+        for (uint64_t step = 2; step < 2048; ++step)
+            EXPECT_TRUE(sm.ObserveClock(step << 42));
+        EXPECT_TRUE(sm.ObserveClock(9007199254740990ULL));
+        EXPECT_EQ(sm.OnLocalCopyText(), 9007199254740991ULL);
+        EXPECT_EQ(sm.OnLocalCopyBlob(), 0u);
+        EXPECT_EQ(sm.OnLocalCopyFiles("fresh", { "test" }), 0u);
+        EXPECT_EQ(sm.OnLocalCopyText(), 0u);
+        EXPECT_EQ(sm.CurrentClock(), 9007199254740991ULL);
+        EXPECT_EQ(sm.ActiveKind(), ClipboardStateKind::LocalText);
+        EXPECT_TRUE(!sm.ValidatePullToken("fresh"));
+    }
+
+    void TestClipboardClockHandshake()
+    {
+        ClipboardSync::ClipboardStateMachine win("win"), mac("mac");
+        ClipboardSync::ClipboardClockHandshake gate;
+        auto receiveHello = [&](PeerProtocol::PeerHostTopology const& hello) {
+            return hello.hasClipboardClock && win.ObserveClock(hello.clipboardClock)
+                && gate.AcceptReply(hello.clipboardClockReply);
+        };
+        auto wire = [](PeerProtocol::PeerHostTopology const& hello) {
+            return PeerProtocol::ParsePeerHostTopology(PeerProtocol::SerializePeerHostTopology(hello));
+        };
+        EXPECT_TRUE(!gate.Ready() && !gate.AcceptReply(0) && !gate.AllowLegacy());
+        gate.Begin(0);
+        PeerProtocol::PeerHostTopology hello{};
+        hello.hostId = "mac";
+        auto legacy = wire(hello);
+        EXPECT_TRUE(legacy && !legacy->hasClipboardClock && !receiveHello(*legacy));
+        EXPECT_TRUE(gate.AllowLegacy() && gate.Ready() && !gate.AllowLegacy());
+
+        // Re-enable after the peer made copies during the disabled interval.
+        gate.Begin(1);
+        EXPECT_TRUE(!gate.Ready() && gate.RequestId() == 1);
+        EXPECT_TRUE(mac.ObserveClock(1700000000123ULL));
+        hello.clipboardClock = mac.OnLocalCopyBlob();
+        auto stale = wire(hello);
+        EXPECT_TRUE(stale && !receiveHello(*stale) && !gate.Ready());
+        gate.Reset();
+        EXPECT_TRUE(!gate.Ready() && !gate.AcceptReply(1));
+        gate.Begin(9007199254740991ULL);
+        PeerProtocol::PeerHostTopology request{};
+        request.hostId = "win";
+        request.clipboardClockRequest = gate.RequestId();
+        auto parsed = wire(request);
+        EXPECT_TRUE(parsed && parsed->clipboardClockRequest == 9007199254740991ULL && !parsed->clipboardClockReply);
+
+        hello.clipboardClockReply = 1; // late reply from the previous generation
+        auto late = wire(hello);
+        EXPECT_TRUE(late && !receiveHello(*late) && !gate.Ready());
+        hello.clipboardClockReply = parsed->clipboardClockRequest;
+        hello.clipboardClock = 0;
+        auto missing = wire(hello);
+        EXPECT_TRUE(missing && !receiveHello(*missing) && !gate.Ready());
+        hello.clipboardClock = 9007199254740991ULL;
+        auto implausible = wire(hello);
+        EXPECT_TRUE(implausible && !receiveHello(*implausible) && !gate.Ready());
+        hello.clipboardClock = mac.OnLocalCopyText();
+        auto reply = wire(hello);
+        EXPECT_TRUE(reply && !reply->clipboardClockRequest && receiveHello(*reply));
+        EXPECT_TRUE(gate.Ready() && !receiveHello(*reply) && !gate.AllowLegacy());
+        EXPECT_EQ(win.CurrentClock(), 0u);
+        EXPECT_TRUE(mac.OnRemoteText({win.OnLocalCopyText(), "win", "pending"}));
+        EXPECT_TRUE(!win.OnRemoteText({hello.clipboardClock, "mac", "late copy"}));
+
+        gate.Begin(0);
+        EXPECT_TRUE(!gate.Ready() && receiveHello(*stale) && gate.Ready());
+        EXPECT_EQ(win.ClockWatermark(), mac.ClockWatermark());
+        // A simultaneous copy is resolved identically on both peers.
+        auto w = win.OnLocalCopyText(), m = mac.OnLocalCopyText();
+        EXPECT_EQ(w, m);
+        EXPECT_TRUE(mac.OnRemoteText({w, "win", "winner"}));
+        EXPECT_TRUE(!win.OnRemoteText({m, "mac", "loser"}));
+        EXPECT_EQ(win.CurrentOriginHostId(), mac.CurrentOriginHostId());
+    }
+
+    void TestClipboardDisabledObservation()
+    {
+        using namespace ClipboardSync;
+        ClipboardStateMachine win("win"), mac("mac");
+        ClipboardClockHandshake gate;
+        auto text = SerializeClipboardText({mac.OnLocalCopyText(), "mac", "disabled"});
+        RemoteFileIndexPayload files{};
+        files.clock = mac.OnLocalCopyFiles("token", { "sample.txt" });
+        files.originHostId = "mac";
+        files.token = "token";
+        files.itemCount = 1;
+        ClipboardBlobStartPayload image{mac.OnLocalCopyBlob(), "mac", "image/png", 1, Sha256Hex("x")};
+        for (auto const& packet : {text, SerializeRemoteFileIndex(files), SerializeClipboardBlobStart(image)})
+        {
+            auto clock = ParseClipboardClock(packet);
+            EXPECT_TRUE(clock && win.ObserveClock(*clock));
+            EXPECT_EQ(win.CurrentClock(), 0u);
+            EXPECT_EQ(win.ActiveKind(), ClipboardStateKind::None);
+            EXPECT_TRUE(!win.IsRemoteFileIndexArmed() && !gate.Ready());
+        }
+        EXPECT_EQ(win.ClockWatermark(), 3u);
+        gate.Begin(4);
+        EXPECT_TRUE(!gate.AcceptReply(3) && !gate.Ready());
+        EXPECT_TRUE(gate.AllowLegacy());
+        auto first = win.OnLocalCopyText();
+        EXPECT_EQ(first, 4u);
+        EXPECT_TRUE(mac.OnRemoteText({first, "win", "new"}));
+        EXPECT_TRUE(!win.OnRemoteBlob(image));
+        EXPECT_TRUE(!win.OnRemoteFileIndex(files) && !win.IsRemoteFileIndexArmed());
+        EXPECT_EQ(win.ActiveKind(), ClipboardStateKind::LocalText);
+    }
+
     void TestLastCopyWinsAndInvalidation()
     {
         ClipboardSync::ClipboardStateMachine sm("host-b");
@@ -254,11 +472,18 @@ namespace
         sm.OnLocalCopyBlob();
         EXPECT_TRUE(!sm.ValidatePullToken(tok).has_value());
 
-        // 自写守卫校验（序列号与内容哈希双重抑制）
-        sm.RecordSelfWrite(42u, "abc123");
-        EXPECT_TRUE(sm.IsSelfWrite(42u, "other"));
-        EXPECT_TRUE(sm.IsSelfWrite(43u, "abc123"));
-        EXPECT_TRUE(!sm.IsSelfWrite(43u, "different"));
+        // 相同内容在新序列中是用户重新复制。
+        sm.RecordSelfWrite(42u);
+        EXPECT_TRUE(sm.IsSelfWrite(42u));
+        EXPECT_TRUE(!sm.IsSelfWrite(43u));
+        sm.RecordSelfWrite(0u);
+        EXPECT_TRUE(!sm.IsSelfWrite(0u));
+        EXPECT_TRUE(sm.OnRemoteText({20, "mac", "same text"}));
+        sm.RecordSelfWrite(123u);
+        ClipboardSync::ClipboardStateMachine peer("mac");
+        peer.ObserveClock(sm.CurrentClock());
+        EXPECT_TRUE(!sm.IsSelfWrite(124u));
+        EXPECT_TRUE(peer.OnRemoteText({sm.OnLocalCopyText(), "host-b", "same text"}));
     }
 
     // 3. 剪贴板二进制 Blob 流重组与 SHA-256 校验
@@ -286,6 +511,28 @@ namespace
         corrupted[100] ^= 0x01;
         EXPECT_TRUE(rx.AppendChunk(10, corrupted.data(), corrupted.size()));
         EXPECT_TRUE(!rx.Finish(10, { 20, true }).has_value());
+
+        EXPECT_TRUE(rx.Start(11, start));
+        EXPECT_TRUE(rx.AppendChunk(11, pngData.data(), pngData.size()));
+        EXPECT_TRUE(!rx.Finish(11, { 21, true }));
+        EXPECT_TRUE(!rx.Active());
+        EXPECT_TRUE(rx.Start(12, start));
+        EXPECT_TRUE(rx.AppendChunk(12, pngData.data(), 512));
+        rx.Reset(11);
+        EXPECT_TRUE(rx.Active());
+        rx.Reset(12); // malformed end for this stream
+        EXPECT_TRUE(!rx.Active() && !rx.Finish(12, { 20, true }));
+        EXPECT_TRUE(rx.Start(13, start));
+        EXPECT_TRUE(rx.AppendChunk(13, pngData.data(), pngData.size()));
+        rx.Reset(); // disable or reconnect before end
+        EXPECT_TRUE(!rx.AppendChunk(13, pngData.data(), 1));
+        EXPECT_TRUE(!rx.Finish(13, { 20, true }));
+        EXPECT_TRUE(rx.Start(14, start));
+        EXPECT_TRUE(rx.AppendChunk(14, pngData.data(), 1));
+        EXPECT_TRUE(!rx.AppendChunk(14, pngData.data(), SIZE_MAX));
+        EXPECT_TRUE(!rx.Active());
+        start.clock = UINT64_MAX;
+        EXPECT_TRUE(!rx.Start(12, start));
     }
 
     // 4. 路径穿越拒绝 + Windows 非法字符/保留设备名清洗 + .DS_Store 过滤
@@ -734,6 +981,29 @@ namespace
         EXPECT_TRUE(commitParsed.has_value());
         EXPECT_TRUE(*commitParsed == commit);
         EXPECT_TRUE(!ClipboardSync::ParseDragDropCommit(R"({"dragId":"","kvmSessionId":42})").has_value());
+    }
+
+    void TestInboundDragTermination()
+    {
+        using ClipboardAndFileSync::TakeMatchingInboundDrag;
+        ClipboardSync::DragSessionSyncPayload current{};
+        current.dragId = "B";
+        current.kvmSessionId = 42;
+        current.action = "enter";
+        current.token = "token-B";
+        std::optional<ClipboardSync::DragSessionSyncPayload> pending = current;
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "A", 42));
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "B", 41));
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "", 42));
+        EXPECT_TRUE(pending && *pending == current);
+        auto matched = TakeMatchingInboundDrag(pending, "B", 42);
+        EXPECT_TRUE(matched && *matched == current && !pending);
+        EXPECT_TRUE(!TakeMatchingInboundDrag(pending, "B", 42));
+        pending = current;
+        EXPECT_TRUE(TakeMatchingInboundDrag(pending, "B", 0));
+        pending = current;
+        pending->kvmSessionId = 0;
+        EXPECT_TRUE(TakeMatchingInboundDrag(pending, "B", 42));
     }
 
     void TestIsolatedDragFileTokenSlotAndZeroClipboardPollution()
@@ -2168,18 +2438,198 @@ namespace
             EXPECT_EQ(readText(freshDir / "new.txt"), "NEW_DIR");
         }
     }
+
+    // 23. Wave 2: ClipboardHistoryStore 最近 10 条环形缓冲、2 MiB 上限、UTF-8 安全截断、owner/开关清空与 FindPayload 往返
+    void TestClipboardHistoryStore()
+    {
+        auto isValidUtf8 = [](std::string_view s) {
+            size_t i = 0u;
+            while (i < s.size())
+            {
+                unsigned char c = static_cast<unsigned char>(s[i]);
+                if (c < 0x80u)
+                {
+                    ++i;
+                }
+                else if ((c & 0xE0u) == 0xC0u)
+                {
+                    if (c < 0xC2u || s.size() - i < 2u) return false;
+                    if ((static_cast<unsigned char>(s[i + 1u]) & 0xC0u) != 0x80u) return false;
+                    i += 2u;
+                }
+                else if ((c & 0xF0u) == 0xE0u)
+                {
+                    if (s.size() - i < 3u) return false;
+                    unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+                    unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+                    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+                    if ((c == 0xE0u && b1 < 0xA0u) || (c == 0xEDu && b1 >= 0xA0u)) return false;
+                    i += 3u;
+                }
+                else if ((c & 0xF8u) == 0xF0u)
+                {
+                    if (c > 0xF4u || s.size() - i < 4u) return false;
+                    unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+                    unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+                    unsigned char b3 = static_cast<unsigned char>(s[i + 3u]);
+                    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+                    if ((c == 0xF0u && b1 < 0x90u) || (c == 0xF4u && b1 >= 0x90u)) return false;
+                    i += 4u;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        ClipboardAndFileSync::ClipboardHistoryStore store;
+
+        // 空载荷与超过 2 MiB 的载荷必须被拒绝且返回 0
+        EXPECT_EQ(store.RecordText("", "peer-a", "MacBook", 100u), 0u);
+        EXPECT_EQ(store.RecordImagePng({}, "peer-a", "MacBook", 100u), 0u);
+        std::string oversizedText(ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes + 1u, 'x');
+        std::vector<uint8_t> oversizedPng(ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes + 1u, 0xABu);
+        EXPECT_EQ(store.RecordText(oversizedText, "peer-a", "MacBook", 100u), 0u);
+        EXPECT_EQ(store.RecordImagePng(oversizedPng, "peer-a", "MacBook", 100u), 0u);
+        EXPECT_TRUE(store.Summaries().empty());
+
+        // 恰好 2 MiB 的载荷允许入队
+        std::string exactText(ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes, 'z');
+        uint32_t exactId = store.RecordText(exactText, "peer-a", "MacBook", 101u);
+        EXPECT_TRUE(exactId != 0u);
+        auto exactPayload = store.FindPayload(exactId);
+        EXPECT_TRUE(exactPayload.has_value());
+        EXPECT_TRUE(!exactPayload->isImage);
+        EXPECT_EQ(exactPayload->utf8Text.size(), ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes);
+
+        // 超限载荷不得破坏已有历史或切换 owner
+        EXPECT_EQ(store.RecordText(oversizedText, "peer-b", "OtherMac", 102u), 0u);
+        EXPECT_EQ(store.Summaries().size(), 1u);
+        EXPECT_EQ(store.Summaries()[0].id, exactId);
+
+        // 换行规范化 + ASCII 与多字节中文/Emoji UTF-8 边界安全截断
+        std::string multiline = "line1\r\nline2\nline3\rline4";
+        uint32_t multiId = store.RecordText(multiline, "peer-a", "MacBook", 103u);
+        EXPECT_TRUE(multiId > exactId);
+        auto multiSummaries = store.Summaries();
+        EXPECT_EQ(multiSummaries[0].textPreview, "line1 line2 line3 line4");
+        EXPECT_EQ(multiSummaries[0].peerName, "MacBook");
+        EXPECT_EQ(multiSummaries[0].receivedEpochSec, 103u);
+        auto multiPayload = store.FindPayload(multiId);
+        EXPECT_TRUE(multiPayload.has_value());
+        EXPECT_EQ(multiPayload->utf8Text, multiline); // 原始载荷保留换行
+
+        std::string longAscii(130u, 'A');
+        uint32_t asciiId = store.RecordText(longAscii, "peer-a", "MacBook", 104u);
+        EXPECT_EQ(store.Summaries()[0].textPreview.size(), 96u);
+        EXPECT_EQ(store.FindPayload(asciiId)->utf8Text.size(), 130u);
+
+        std::string zhChar = "\xE4\xBD\xA0"; // "你" (3 bytes)
+        std::string longZh = "a"; // 1 byte + 32 * 3 bytes = 97 bytes
+        for (int i = 0; i < 40; ++i) longZh += zhChar;
+        uint32_t zhId = store.RecordText(longZh, "peer-a", "MacBook", 105u);
+        auto zhPreview = store.Summaries()[0].textPreview;
+        EXPECT_TRUE(isValidUtf8(zhPreview));
+        EXPECT_EQ(zhPreview.size(), 94u); // 1 + 31 * 3 = 94，绝不腰斩第 32 个汉字
+        EXPECT_EQ(store.FindPayload(zhId)->utf8Text, longZh);
+
+        std::string emoji = "\xF0\x9F\x98\x80"; // 4-byte UTF-8
+        std::string longEmoji(94u, 'x');
+        longEmoji += emoji; // 98 bytes -> 必须停在 94 bytes
+        store.RecordText(longEmoji, "peer-a", "MacBook", 106u);
+        auto emojiPreview = store.Summaries()[0].textPreview;
+        EXPECT_TRUE(isValidUtf8(emojiPreview));
+        EXPECT_EQ(emojiPreview.size(), 94u);
+
+        // 含非法游离字节的输入也不会输出损坏 UTF-8
+        std::string malformed = std::string("ok") + char(0xE4) + char(0xB8) + "end";
+        store.RecordText(malformed, "peer-a", "MacBook", 107u);
+        auto malformedPreview = store.Summaries()[0].textPreview;
+        EXPECT_TRUE(isValidUtf8(malformedPreview));
+        EXPECT_EQ(malformedPreview, "okend");
+
+        // 图片 PNG 写入：摘要 preview 固定为 "图片"，FindPayload 可完整往返
+        std::vector<uint8_t> png = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au, 0x42u };
+        uint32_t imgId = store.RecordImagePng(png, "peer-a", "MacBook", 108u);
+        EXPECT_TRUE(imgId != 0u);
+        auto imgSummary = store.Summaries()[0];
+        EXPECT_TRUE(imgSummary.isImage);
+        EXPECT_EQ(imgSummary.textPreview, "\xE5\x9B\xBE\xE7\x89\x87");
+        auto imgPayload = store.FindPayload(imgId);
+        EXPECT_TRUE(imgPayload.has_value());
+        EXPECT_TRUE(imgPayload->isImage);
+        EXPECT_EQ(imgPayload->pngBytes, png);
+        EXPECT_TRUE(!store.FindPayload(0u).has_value());
+
+        // 10 条 FIFO 上限（最新在前，最老条目被淘汰）
+        store.Clear();
+        EXPECT_TRUE(store.Summaries().empty());
+        std::vector<uint32_t> ids;
+        for (uint32_t i = 0; i < 12u; ++i)
+        {
+            uint32_t id = store.RecordText("item-" + std::to_string(i), "peer-a", "MacBook", 200u + i);
+            EXPECT_TRUE(id != 0u);
+            if (!ids.empty()) EXPECT_TRUE(id > ids.back());
+            ids.push_back(id);
+        }
+        auto capped = store.Summaries();
+        EXPECT_EQ(capped.size(), ClipboardAndFileSync::kMaxClipboardHistoryEntries);
+        EXPECT_EQ(capped.front().textPreview, "item-11");
+        EXPECT_EQ(capped.back().textPreview, "item-2");
+        EXPECT_TRUE(!store.FindPayload(ids[0]).has_value());
+        EXPECT_TRUE(!store.FindPayload(ids[1]).has_value());
+        EXPECT_TRUE(store.FindPayload(ids[2]).has_value());
+
+        // 同 owner 且 syncEnabled=true 时保留历史；owner 变更或 syncEnabled=false 时立即清空
+        store.SyncOwner("peer-a", true);
+        EXPECT_EQ(store.Summaries().size(), 10u);
+
+        store.SyncOwner("peer-b", true);
+        EXPECT_TRUE(store.Summaries().empty());
+
+        uint32_t bId = store.RecordText("from-b", "peer-b", "MacMini", 300u);
+        EXPECT_TRUE(bId != 0u);
+        EXPECT_EQ(store.Summaries().size(), 1u);
+
+        // 直接以不同 peerHostId 写入新条目时自动清掉旧 owner 历史
+        uint32_t cId = store.RecordText("from-c", "peer-c", "MacStudio", 301u);
+        EXPECT_TRUE(cId > bId);
+        EXPECT_EQ(store.Summaries().size(), 1u);
+        EXPECT_EQ(store.Summaries()[0].id, cId);
+        EXPECT_TRUE(!store.FindPayload(bId).has_value());
+
+        // syncEnabled=false 立即清空
+        store.SyncOwner("peer-c", false);
+        EXPECT_TRUE(store.Summaries().empty());
+        EXPECT_TRUE(!store.FindPayload(cId).has_value());
+
+        // Portable Manager stub 也可安全查询/同步/清空历史
+        ClipboardAndFileSync::Manager mgr;
+        EXPECT_TRUE(mgr.GetClipboardHistorySummaries().empty());
+        EXPECT_TRUE(!mgr.CopyClipboardHistoryEntry(1u));
+        mgr.SyncClipboardHistoryOwner("peer-a", true);
+        mgr.ClearClipboardHistory();
+    }
 } // namespace
 
 int main()
 {
     std::cout << "Clipboard & Unlimited File Sync (Windows Portable Suite):\n";
     RunTest("0x20..0x2A Wire Enums & JSON/Binary Codec Round-Trip", TestWireEnumsAndCodecs);
+    RunTest("Clipboard clock restart, topology round-trip and reconnect", TestClockRestartAndReconnect);
+    RunTest("Strict clipboard clock JSON for text, blob start/end, files and hello", TestClipboardClockWireValidation);
+    RunTest("Invalid clocks preserve local state and leave increment headroom", TestClipboardClockStateValidation);
+    RunTest("Clock handshake rejects late replies and preserves legacy and concurrent copies", TestClipboardClockHandshake);
+    RunTest("Disabled text, files and image only advance the next copy floor", TestClipboardDisabledObservation);
     RunTest("Last-Copy-Wins Clock Arbitration, Self-Write Guard & Index Invalidation", TestLastCopyWinsAndInvalidation);
     RunTest("Clipboard Blob Multi-Chunk Reassembly & SHA-256 Verification", TestClipboardBlobReassembly);
     RunTest("Path Traversal Rejection, Windows Sanitizer & .DS_Store Filter", TestPathSanitizationAndTraversal);
     RunTest("End-to-End FS Streaming, Symlink Guard, Rollback, Space Precheck & Name(1)", TestEndToEndFilesystemStreaming);
     RunTest("EWMA Speed/ETA Smoothing & Persistent Transfer Capsule State Machine", TestEwmaAndCapsuleStateMachine);
     RunTest("0x2B/0x2C Cross-Device Drag Payloads & 10-Category DragFileIconKind Coverage", TestDragSessionPayloadsAndIconKinds);
+    RunTest("Stale cancel/drop keeps the current drag intact and matching termination is single-use", TestInboundDragTermination);
     RunTest("Isolated DragFileTokenSlot (30s TTL) & Zero Clipboard Pollution", TestIsolatedDragFileTokenSlotAndZeroClipboardPollution);
     RunTest("Fallback-Default 6.0s Amber Capsule Notice & Path Summary", TestFallbackDefaultCapsuleNoticeAndPathSummary);
     RunTest("0x2A Pause/Resume Codec Round-Trip & TransferPhase::Paused(5) Helpers", TestPauseResumeControlCodecAndPhaseEnum);
@@ -2196,6 +2646,7 @@ int main()
     RunTest("FileTransferReceiver Subdir/Case-Folded/Top-Level Collision Safety (No Overwrite)", TestReceiverSubdirAndTopLevelCollisionSafety);
     RunTest("Desensitized [XFER] Extension Stats, Rate Format & Zero-Filename-Leak Logs", TestXferLogPrivacyAndExtensionStats);
     RunTest("M8: Atomic No-Overwrite Rename Collision Bounded Retry (16x) & Native Guard", TestAtomicRenameNoOverwriteCollisionRetryAndBounds);
+    RunTest("Wave 2: ClipboardHistoryStore 10-Entry Ring, 2 MiB Cap, UTF-8 Truncation & Owner Clear", TestClipboardHistoryStore);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

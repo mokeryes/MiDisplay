@@ -271,6 +271,9 @@ UNIVERSAL_ADB="$(ensure_universal_adb)"
 echo "🧪 正在本机运行 macOS 单元测试 (./test.sh)..."
 ./test.sh
 
+echo "🦀 正在本机运行 Rust GPUI 单元测试 (ui-gpui: cargo test --locked)..."
+(cd "$ROOT_DIR/ui-gpui" && cargo test --locked)
+
 echo "🔨 正在本机编译并签名通用架构 MiDisplay.app (./build.sh)..."
 BUNDLED_ADB_PATH="$UNIVERSAL_ADB" ./build.sh
 
@@ -322,6 +325,11 @@ test -s "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 test -s "$APP_BUNDLE/Contents/Resources/MtkDirectTool.jar"
 test -s "$APP_BUNDLE/Contents/Resources/VolDirectTool.jar"
 test -s "$APP_BUNDLE/Contents/Resources/HpdDirectTool.jar"
+test -s "$APP_BUNDLE/Contents/Resources/LICENSE"
+test -s "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_LICENSES.md"
+test ! -e "$APP_BUNDLE/Contents/Resources/NotoSansSC-400.ttf"
+test ! -e "$APP_BUNDLE/Contents/Resources/NotoSansSC-OFL.txt"
+test ! -e "$APP_BUNDLE/Contents/Resources/AppLogo-Mac.png"
 
 ZIP_OUT="$OUT_DIR/MiDisplay-${VERSION}-macOS.zip"
 PKG_OUT="$OUT_DIR/MiDisplay-${VERSION}-macOS.pkg"

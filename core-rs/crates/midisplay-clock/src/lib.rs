@@ -1065,13 +1065,13 @@ mod tests {
         );
         assert_eq!(reader.snapshot().uncertainty_us(), 960);
 
-        // Tiny RTT -> uncertainty clamped to 250; huge drift -> skew clamped to +-250_000.
+        // Tiny RTT -> uncertainty clamped to 250; high feasible drift -> skew clamped to +-250_000.
         engine.on_probe_reply(
             mac.short_id,
             ProbeSample {
                 t1_us: 11_000_000,
-                t2_us: 16_000_050,
-                t3_us: 16_000_060,
+                t2_us: 14_000_950,
+                t3_us: 14_000_960,
                 t4_us: 11_000_110,
             },
         );

@@ -72,6 +72,107 @@ public enum CoreAudioProcessTapError: AudioOSStatusError, Equatable, CustomStrin
     }
 }
 
+// MARK: - Zero-Lock, Zero-Allocation RT Stereo Linear Resampler
+
+/// 零锁、零堆分配实时立体声交错线性重采样器（纯值类型，可直接嵌入 RT 回调上下文并独立单测）。
+/// - 当 `abs(inputSampleRate - outputSampleRate) <= 1.0` 时 `isPassthrough == true`，调用方可零拷贝直通；
+/// - 跨回调边界保留上一输入帧与分数相位，保证 44.1 kHz / 96 kHz -> 48 kHz 连续无爆音。
+public struct StereoLinearResampler: Sendable {
+    public private(set) var inputSampleRate: Double
+    public let outputSampleRate: Double
+
+    private var hasPrevFrame: Bool = false
+    private var prevL: Float = 0.0
+    private var prevR: Float = 0.0
+    private var phase: Double = 0.0
+
+    public init(inputSampleRate: Double = 48_000.0, outputSampleRate: Double = 48_000.0) {
+        let safeOut = (outputSampleRate.isFinite && outputSampleRate >= 8_000.0) ? outputSampleRate : 48_000.0
+        let safeIn = (inputSampleRate.isFinite && inputSampleRate >= 8_000.0) ? inputSampleRate : safeOut
+        self.outputSampleRate = safeOut
+        self.inputSampleRate = safeIn
+    }
+
+    public var isPassthrough: Bool {
+        abs(inputSampleRate - outputSampleRate) <= 1.0
+    }
+
+    public mutating func updateInputSampleRate(_ newRate: Double) {
+        let safeRate = (newRate.isFinite && newRate >= 8_000.0) ? newRate : outputSampleRate
+        if abs(safeRate - inputSampleRate) > 1e-3 {
+            inputSampleRate = safeRate
+            reset()
+        }
+    }
+
+    public mutating func reset() {
+        hasPrevFrame = false
+        prevL = 0.0
+        prevR = 0.0
+        phase = 0.0
+    }
+
+    /// 零堆分配实时重采样：从 `input` 读取 `inputFrameCount` 帧立体声交错浮点样本，
+    /// 写入最多 `outputCapacityFrames` 帧到 `output`，返回实际输出帧数。
+    @discardableResult
+    public mutating func process(
+        input: UnsafePointer<Float>,
+        inputFrameCount: Int,
+        output: UnsafeMutablePointer<Float>,
+        outputCapacityFrames: Int
+    ) -> Int {
+        guard inputFrameCount > 0, outputCapacityFrames > 0 else { return 0 }
+        if isPassthrough {
+            let count = min(inputFrameCount, outputCapacityFrames)
+            output.update(from: input, count: count * 2)
+            prevL = input[(count - 1) * 2]
+            prevR = input[(count - 1) * 2 + 1]
+            hasPrevFrame = true
+            phase = 0.0
+            return count
+        }
+
+        let step = inputSampleRate / outputSampleRate
+        guard step > 0.0, step.isFinite else { return 0 }
+
+        if !hasPrevFrame {
+            prevL = input[0]
+            prevR = input[1]
+            hasPrevFrame = true
+            phase = 0.0
+        }
+
+        let limit = Double(inputFrameCount - 1)
+        var outFrames = 0
+
+        while phase < limit && outFrames < outputCapacityFrames {
+            let dstBase = outFrames * 2
+            if phase < 0.0 {
+                let frac = max(0.0, min(1.0, Float(phase + 1.0)))
+                output[dstBase] = prevL + (input[0] - prevL) * frac
+                output[dstBase + 1] = prevR + (input[1] - prevR) * frac
+            } else {
+                let idx = Int(phase)
+                let frac = Float(phase - Double(idx))
+                let src0 = idx * 2
+                let src1 = src0 + 2
+                output[dstBase] = input[src0] + (input[src1] - input[src0]) * frac
+                output[dstBase + 1] = input[src0 + 1] + (input[src1 + 1] - input[src0 + 1]) * frac
+            }
+            outFrames += 1
+            phase += step
+        }
+
+        prevL = input[(inputFrameCount - 1) * 2]
+        prevR = input[(inputFrameCount - 1) * 2 + 1]
+        phase -= Double(inputFrameCount)
+        if phase < -1.0 {
+            phase = -1.0
+        }
+        return outFrames
+    }
+}
+
 // MARK: - RT-Safe IOProc Shared Context (Zero Locks, Zero Allocations, Zero ObjC)
 
 public struct ProcessTapTelemetrySnapshot: Equatable, Sendable {
@@ -99,6 +200,10 @@ private struct ProcessTapIoContext {
     var rustCaptureBox: UnsafeMutablePointer<RustRtCaptureBox>
     var scratchInterleaved: UnsafeMutablePointer<Float>
     var scratchCapacityFrames: Int
+    var resampleScratchInterleaved: UnsafeMutablePointer<Float>
+    var resampleScratchCapacityFrames: Int
+    var inputSampleRateBits: UInt64
+    var resampler: StereoLinearResampler
     var capturedFrames: UInt64
     var droppedFrames: UInt64
     var capturedCallbacks: UInt64
@@ -106,17 +211,38 @@ private struct ProcessTapIoContext {
 }
 
 @inline(__always)
-private func writeCapturedStereoToActiveBackend(
+private func advanceHostTimeForFrames(
+    baseHostTime: UInt64,
+    frameOffset: Int,
+    sampleRateHz: Double,
+    numer: UInt32,
+    denom: UInt32
+) -> UInt64 {
+    guard baseHostTime != 0, frameOffset > 0, sampleRateHz >= 8_000.0 else {
+        return baseHostTime
+    }
+    let n = Double(numer == 0 ? 1 : numer)
+    let d = Double(denom == 0 ? 1 : denom)
+    let deltaNanos = (Double(frameOffset) / sampleRateHz) * 1_000_000_000.0
+    let deltaTicks = UInt64(max(0.0, (deltaNanos * d / n).rounded()))
+    return baseHostTime &+ deltaTicks
+}
+
+@inline(__always)
+private func writeRaw48kStereoToActiveBackend(
     _ ctx: UnsafeMutablePointer<ProcessTapIoContext>,
     samples: UnsafePointer<Float>,
-    frameCount: Int
+    frameCount: Int,
+    hostTime: UInt64
 ) {
+    guard frameCount > 0 else { return }
     let rustBox = ctx.pointee.rustCaptureBox
     if rustBox.pointee.enabled != 0 {
         let written = Int(rustRtPushCaptureInterleavedF32(
             rustBox,
             samples: samples,
-            frameCount: UInt32(frameCount)
+            frameCount: UInt32(frameCount),
+            hostTime: hostTime
         ))
         ctx.pointee.capturedFrames &+= UInt64(written)
         if written < frameCount {
@@ -129,6 +255,54 @@ private func writeCapturedStereoToActiveBackend(
         if written < frameCount {
             ctx.pointee.droppedFrames &+= UInt64(frameCount - written)
         }
+    }
+}
+
+@inline(__always)
+private func writeCapturedStereoToActiveBackend(
+    _ ctx: UnsafeMutablePointer<ProcessTapIoContext>,
+    samples: UnsafePointer<Float>,
+    frameCount: Int,
+    hostTime: UInt64
+) {
+    guard frameCount > 0 else { return }
+    OSMemoryBarrier()
+    let currentRate = Double(bitPattern: ctx.pointee.inputSampleRateBits)
+    if abs(currentRate - ctx.pointee.resampler.inputSampleRate) > 1e-3 {
+        ctx.pointee.resampler.updateInputSampleRate(currentRate)
+    }
+
+    if ctx.pointee.resampler.isPassthrough {
+        writeRaw48kStereoToActiveBackend(ctx, samples: samples, frameCount: frameCount, hostTime: hostTime)
+        return
+    }
+
+    let resampleBuf = ctx.pointee.resampleScratchInterleaved
+    let resampleCap = ctx.pointee.resampleScratchCapacityFrames
+    let rustBox = ctx.pointee.rustCaptureBox
+    let numer = rustBox.pointee.timebaseNumer
+    let denom = rustBox.pointee.timebaseDenom
+    let maxInChunk = 512
+    var offset = 0
+    while offset < frameCount {
+        let chunk = min(frameCount - offset, maxInChunk)
+        let outFrames = ctx.pointee.resampler.process(
+            input: samples.advanced(by: offset * 2),
+            inputFrameCount: chunk,
+            output: resampleBuf,
+            outputCapacityFrames: resampleCap
+        )
+        if outFrames > 0 {
+            let chunkHostTime = advanceHostTimeForFrames(
+                baseHostTime: hostTime,
+                frameOffset: offset,
+                sampleRateHz: currentRate,
+                numer: numer,
+                denom: denom
+            )
+            writeRaw48kStereoToActiveBackend(ctx, samples: resampleBuf, frameCount: outFrames, hostTime: chunkHostTime)
+        }
+        offset += chunk
     }
 }
 
@@ -182,6 +356,12 @@ private func processTapAudioDeviceIOProc(
 
     let bytesPerSample = MemoryLayout<Float>.size
     let firstCh = max(1, Int(firstBuf.mNumberChannels))
+    let inputHostTime: UInt64 = (inInputTime.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0
+        ? inInputTime.pointee.mHostTime
+        : 0
+    let currentRate = Double(bitPattern: ctx.pointee.inputSampleRateBits)
+    let numer = ctx.pointee.rustCaptureBox.pointee.timebaseNumer
+    let denom = ctx.pointee.rustCaptureBox.pointee.timebaseDenom
 
     if bufferList.count == 1 && firstCh >= 2 {
         // Interleaved stereo (or multi-channel -> take first 2 channels)
@@ -194,7 +374,7 @@ private func processTapAudioDeviceIOProc(
         }
 
         if firstCh == 2 {
-            writeCapturedStereoToActiveBackend(ctx, samples: src, frameCount: totalFrames)
+            writeCapturedStereoToActiveBackend(ctx, samples: src, frameCount: totalFrames, hostTime: inputHostTime)
         } else {
             var offset = 0
             while offset < totalFrames {
@@ -204,7 +384,14 @@ private func processTapAudioDeviceIOProc(
                     scratch[f * 2] = src[sIdx]
                     scratch[f * 2 + 1] = src[sIdx + 1]
                 }
-                writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk)
+                let chunkHostTime = advanceHostTimeForFrames(
+                    baseHostTime: inputHostTime,
+                    frameOffset: offset,
+                    sampleRateHz: currentRate,
+                    numer: numer,
+                    denom: denom
+                )
+                writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk, hostTime: chunkHostTime)
                 offset += chunk
             }
         }
@@ -235,7 +422,14 @@ private func processTapAudioDeviceIOProc(
                 scratch[f * 2] = srcL[offset + f]
                 scratch[f * 2 + 1] = srcR[offset + f]
             }
-            writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk)
+            let chunkHostTime = advanceHostTimeForFrames(
+                baseHostTime: inputHostTime,
+                frameOffset: offset,
+                sampleRateHz: currentRate,
+                numer: numer,
+                denom: denom
+            )
+            writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk, hostTime: chunkHostTime)
             offset += chunk
         }
         OSMemoryBarrier()
@@ -258,7 +452,14 @@ private func processTapAudioDeviceIOProc(
             scratch[f * 2] = sample
             scratch[f * 2 + 1] = sample
         }
-        writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk)
+        let chunkHostTime = advanceHostTimeForFrames(
+            baseHostTime: inputHostTime,
+            frameOffset: offset,
+            sampleRateHz: currentRate,
+            numer: numer,
+            denom: denom
+        )
+        writeCapturedStereoToActiveBackend(ctx, samples: scratch, frameCount: chunk, hostTime: chunkHostTime)
         offset += chunk
     }
     OSMemoryBarrier()
@@ -285,6 +486,8 @@ public final class CoreAudioProcessTapCapture {
     private let rustCaptureBoxPtr: UnsafeMutablePointer<RustRtCaptureBox>
     private let scratchPtr: UnsafeMutablePointer<Float>
     private let scratchCapacityFrames: Int = 4096
+    private let resampleScratchPtr: UnsafeMutablePointer<Float>
+    private let resampleScratchCapacityFrames: Int = 4096
 
     private var _isRunning: Bool = false
     private var _suppressNativeDirectOutput: Bool = false
@@ -294,6 +497,8 @@ public final class CoreAudioProcessTapCapture {
     private var aggregateDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var fallbackDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
+    private var sampleRateListenerBlock: AudioObjectPropertyListenerBlock?
+    private var sampleRateListenerDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
 
     public var isRunning: Bool {
         stateLock.lock()
@@ -342,6 +547,9 @@ public final class CoreAudioProcessTapCapture {
         self.scratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacityFrames * 2)
         self.scratchPtr.initialize(repeating: 0.0, count: scratchCapacityFrames * 2)
 
+        self.resampleScratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: resampleScratchCapacityFrames * 2)
+        self.resampleScratchPtr.initialize(repeating: 0.0, count: resampleScratchCapacityFrames * 2)
+
         self.rustCaptureBoxPtr = UnsafeMutablePointer<RustRtCaptureBox>.allocate(capacity: 1)
         self.rustCaptureBoxPtr.initialize(to: RustRtCaptureBox(enabled: 0, isMic: 0, captureRing: nil))
 
@@ -352,6 +560,13 @@ public final class CoreAudioProcessTapCapture {
             rustCaptureBox: self.rustCaptureBoxPtr,
             scratchInterleaved: scratchPtr,
             scratchCapacityFrames: scratchCapacityFrames,
+            resampleScratchInterleaved: resampleScratchPtr,
+            resampleScratchCapacityFrames: resampleScratchCapacityFrames,
+            inputSampleRateBits: Self.defaultSampleRate.bitPattern,
+            resampler: StereoLinearResampler(
+                inputSampleRate: Self.defaultSampleRate,
+                outputSampleRate: Self.defaultSampleRate
+            ),
             capturedFrames: 0,
             droppedFrames: 0,
             capturedCallbacks: 0,
@@ -365,6 +580,8 @@ public final class CoreAudioProcessTapCapture {
         ioContextPtr.deallocate()
         rustCaptureBoxPtr.deinitialize(count: 1)
         rustCaptureBoxPtr.deallocate()
+        resampleScratchPtr.deinitialize(count: resampleScratchCapacityFrames * 2)
+        resampleScratchPtr.deallocate()
         scratchPtr.deinitialize(count: scratchCapacityFrames * 2)
         scratchPtr.deallocate()
     }
@@ -490,10 +707,13 @@ public final class CoreAudioProcessTapCapture {
         let startNs = DispatchTime.now().uptimeNanoseconds
         stopLocked()
         ringBuffer.reset()
+        ioContextPtr.pointee.resampler.reset()
+        ioContextPtr.pointee.inputSampleRateBits = Self.defaultSampleRate.bitPattern
         ioContextPtr.pointee.capturedFrames = 0
         ioContextPtr.pointee.droppedFrames = 0
         ioContextPtr.pointee.capturedCallbacks = 0
         ioContextPtr.pointee.capturedNonZeroCallbacks = 0
+        OSMemoryBarrier()
 
         if #available(macOS 14.2, *) {
             do {
@@ -525,6 +745,8 @@ public final class CoreAudioProcessTapCapture {
         }
 
         do {
+            configureNominalSampleRateLocked(deviceId: deviceId)
+            installSampleRateListenerLocked(deviceId: deviceId)
             try attachAndStartIOProcLocked(deviceId: deviceId)
             fallbackDeviceID = deviceId
             stateLock.lock()
@@ -579,6 +801,10 @@ public final class CoreAudioProcessTapCapture {
             throw CoreAudioProcessTapError.failedToCreateAggregateDevice(aggStatus)
         }
         aggregateDeviceID = createdAggregateID
+
+        // Best-effort 48 kHz nominal sample rate negotiation + live rate change observer
+        configureNominalSampleRateLocked(deviceId: createdAggregateID)
+        installSampleRateListenerLocked(deviceId: createdAggregateID)
 
         // Best-effort low-latency 5ms (240 frames @ 48 kHz) buffer size configuration
         configureLowLatencyBufferFrames(deviceId: createdAggregateID, frames: Self.defaultPreferredBufferFrames)
@@ -657,6 +883,97 @@ public final class CoreAudioProcessTapCapture {
         return processObjectID
     }
 
+    private func readNominalSampleRate(deviceId: AudioDeviceID) -> Double? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceId, &address) else { return nil }
+        var rate: Float64 = 0.0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let status = AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &rate)
+        guard status == noErr, rate.isFinite, rate >= 8_000.0 else { return nil }
+        return rate
+    }
+
+    private func configureNominalSampleRateLocked(deviceId: AudioDeviceID) {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let beforeRate = readNominalSampleRate(deviceId: deviceId)
+        if beforeRate == nil || abs((beforeRate ?? Self.defaultSampleRate) - Self.defaultSampleRate) > 1.0 {
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(deviceId, &address),
+               AudioObjectIsPropertySettable(deviceId, &address, &settable) == noErr,
+               settable.boolValue {
+                var targetRate: Float64 = Self.defaultSampleRate
+                _ = AudioObjectSetPropertyData(
+                    deviceId,
+                    &address,
+                    0,
+                    nil,
+                    UInt32(MemoryLayout<Float64>.size),
+                    &targetRate
+                )
+            }
+        }
+        let effectiveRate = readNominalSampleRate(deviceId: deviceId) ?? Self.defaultSampleRate
+        ioContextPtr.pointee.inputSampleRateBits = effectiveRate.bitPattern
+        OSMemoryBarrier()
+        if abs(effectiveRate - Self.defaultSampleRate) > 1.0 {
+            AudioDiagnosticsLog.info(
+                "processTap nominal sampleRate deviceID=\(deviceId) effective=\(Int(effectiveRate.rounded()))Hz (RT linear resampler -> 48000Hz active)"
+            )
+        }
+    }
+
+    private func installSampleRateListenerLocked(deviceId: AudioDeviceID) {
+        removeSampleRateListenerLocked()
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceId, &address) else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            guard self.sampleRateListenerDeviceID == deviceId else { return }
+            let newRate = self.readNominalSampleRate(deviceId: deviceId) ?? Self.defaultSampleRate
+            let prevRate = Double(bitPattern: self.ioContextPtr.pointee.inputSampleRateBits)
+            if abs(newRate - prevRate) > 1e-3 {
+                self.ioContextPtr.pointee.inputSampleRateBits = newRate.bitPattern
+                OSMemoryBarrier()
+                AudioDiagnosticsLog.info(
+                    "processTap nominal sampleRate changed deviceID=\(deviceId) \(Int(prevRate.rounded()))Hz -> \(Int(newRate.rounded()))Hz"
+                )
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceId, &address, controlQueue, block) == noErr {
+            sampleRateListenerBlock = block
+            sampleRateListenerDeviceID = deviceId
+        }
+    }
+
+    private func removeSampleRateListenerLocked() {
+        guard let block = sampleRateListenerBlock,
+              sampleRateListenerDeviceID != AudioDeviceID(kAudioObjectUnknown) else {
+            sampleRateListenerBlock = nil
+            sampleRateListenerDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            return
+        }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(sampleRateListenerDeviceID, &address, controlQueue, block)
+        sampleRateListenerBlock = nil
+        sampleRateListenerDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    }
+
     private func configureLowLatencyBufferFrames(deviceId: AudioDeviceID, frames: UInt32) {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyBufferFrameSize,
@@ -724,6 +1041,8 @@ public final class CoreAudioProcessTapCapture {
     }
 
     private func cleanupResourcesLocked() {
+        removeSampleRateListenerLocked()
+
         let activeDev: AudioDeviceID
         if aggregateDeviceID != AudioDeviceID(kAudioObjectUnknown) {
             activeDev = aggregateDeviceID

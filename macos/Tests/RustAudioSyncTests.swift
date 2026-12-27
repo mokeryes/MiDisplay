@@ -1002,6 +1002,346 @@ func runRustAudioSyncTests() {
                 try rustSyncExpect(peak2 > 0.25, "spk2 silent: peak2=\(peak2)")
             }
         }
+
+        // ------------------------------------------------------------------
+        // Case 8: releaseOutputEndpointSlot 调用 md_audio_release_local_endpoint 清零旧状态，且 readEndpointTelemetry 返回有效聚合遥测
+        // ------------------------------------------------------------------
+        check("M5: releaseOutputEndpointSlot 清零底层 Rust 槽位状态且 readEndpointTelemetry 返回有效结构") {
+            let startUs: Int64 = 30_000_000
+            let clock = DeterministicTestClock(startUs: startUs)
+            try withExtendedLifetime(clock) {
+                let clockPtr = Unmanaged.passUnretained(clock).toOpaque()
+                let rt = try RustAudioSyncRuntime(
+                    hostId: "4f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b59",
+                    hostName: "Mac-ReleaseTelemetry",
+                    osTag: "macos",
+                    nowMonoUsOverride: rustTestClockOverride,
+                    callbackUserData: clockPtr
+                )
+                defer { rt.shutdown() }
+
+                let cap = try rt.registerLocalEndpoint(
+                    slot: RustAudioSyncRuntime.systemCaptureSlot,
+                    isInput: true,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 0,
+                    globalId: "mac::sys-cap"
+                )
+                let gid1 = "mac::hdmi-display-1"
+                let out1 = try rt.ensureOutputEndpointSlot(
+                    globalId: gid1,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 10_000
+                )
+                let slotIdx = out1.endpointSlot
+                try rt.setRouteGain(
+                    sourceHostShortId: rt.localHostShortId,
+                    endpointSlot: slotIdx,
+                    hostVolPct: 100,
+                    hostMuted: false,
+                    outVolPct: 100,
+                    outMuted: false,
+                    hwVolControlled: false
+                )
+
+                let blockFrames = 240
+                var mda2Buf = [UInt8](repeating: 0, count: 4096)
+                var renderBuf = [Float](repeating: 0.0, count: blockFrames * 2)
+                for i in 0..<12 {
+                    let now = startUs + Int64(i) * 5_000
+                    clock.nowUs = now
+                    let sine = makeStereoSine(freqHz: 440.0, amplitude: 0.6, frames: blockFrames, startFrame: i * blockFrames)
+                    sine.withUnsafeBufferPointer { ptr in
+                        _ = md_audio_push_sys_capture_f32(cap.captureRing, ptr.baseAddress, UInt32(blockFrames), now)
+                    }
+                    _ = try rt.pumpLocalCapture(
+                        sourceSlot: RustAudioSyncRuntime.systemCaptureSlot,
+                        localRenderSlot: slotIdx,
+                        outMda2Buffer: &mda2Buf
+                    )
+                    _ = renderBuf.withUnsafeMutableBufferPointer { ptr in
+                        md_audio_render_mix_f32(out1.renderContext, slotIdx, ptr.baseAddress, UInt32(blockFrames), now + 10_000)
+                    }
+                }
+
+                // 聚合与单槽位遥测均应返回有效结构且 renderedFrames > 0
+                guard let aggBefore = rt.readEndpointTelemetry(slot: UInt32.max),
+                      let slotBefore = rt.readEndpointTelemetry(slot: slotIdx) else {
+                    throw RustAudioSyncTestFailure(description: "readEndpointTelemetry returned nil for active slot")
+                }
+                try rustSyncExpect(aggBefore.renderedFrames >= UInt64(12 * blockFrames),
+                                   "aggregate renderedFrames expected >= \(12 * blockFrames), got \(aggBefore.renderedFrames)")
+                try rustSyncExpectEqual(slotBefore.renderedFrames, aggBefore.renderedFrames,
+                                        "single active slot telemetry should match aggregate")
+
+                // 释放槽位应调用 md_audio_release_local_endpoint 清零旧状态
+                rt.releaseOutputEndpointSlot(globalId: gid1)
+                try rustSyncExpect(rt.outputSlot(forGlobalId: gid1) == nil, "released output slot must be removed from map")
+
+                // 复用同一槽位重新注册新设备后，旧遥测计数与缓冲应已清零且无残留旧音频
+                let gid2 = "mac::hdmi-display-2"
+                let out2 = try rt.ensureOutputEndpointSlot(
+                    globalId: gid2,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    initialHwLatencyUs: 10_000
+                )
+                try rustSyncExpectEqual(out2.endpointSlot, slotIdx, "reused slot index should match released slot")
+
+                guard let slotAfterReset = rt.readEndpointTelemetry(slot: out2.endpointSlot) else {
+                    throw RustAudioSyncTestFailure(description: "readEndpointTelemetry returned nil after re-register")
+                }
+                try rustSyncExpectEqual(slotAfterReset.renderedFrames, 0, "re-registered slot must have zeroed renderedFrames")
+                try rustSyncExpectEqual(slotAfterReset.underrunCallbacks, 0, "re-registered slot must have zeroed underrunCallbacks")
+
+                // 未推入新音频时渲染必须产出干净静音（无上次会话残留样本）
+                var cleanBuf = [Float](repeating: 1.0, count: blockFrames * 2)
+                _ = cleanBuf.withUnsafeMutableBufferPointer { ptr in
+                    md_audio_render_mix_f32(out2.renderContext, out2.endpointSlot, ptr.baseAddress, UInt32(blockFrames), startUs + 80_000)
+                }
+                try rustSyncExpect(peakAbs(cleanBuf) <= 1e-6, "re-registered slot must render silence without stale audio, peak=\(peakAbs(cleanBuf))")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Case 9: L4 P0-1 & P1-2 回归 — postHostTimeLatencyUs 不双倍叠加 buffer+safetyOffset，且 hostTime 漂移窗口受保护
+        // ------------------------------------------------------------------
+        check("L4 P0-1/P1-2: postHostTimeLatencyUs 分离与 hostTime ±500ms 窗口校验") {
+            let m = CoreAudioLatencyMeasurement(
+                deviceId: 102,
+                isInput: false,
+                deviceLatencyFrames: 480,  // 10 ms
+                streamLatencyFrames: 144,  // 3 ms
+                safetyOffsetFrames: 96,    // 2 ms
+                bufferFrameSize: 512,      // 10.67 ms
+                sampleRateHz: 48_000.0
+            )
+            // totalLatencyUs = (480 + 144 + 96 + 512) / 48000 * 1e6 = 25667 us
+            try rustSyncExpectEqual(m.totalLatencyUs, 25_667, "totalLatencyUs should include all 4 terms")
+            // postHostTimeLatencyUs = (480 + 144) / 48000 * 1e6 = 13000 us (excludes safetyOffset + bufferFrameSize)
+            try rustSyncExpectEqual(m.postHostTimeLatencyUs, 13_000, "postHostTimeLatencyUs must exclude safetyOffset and bufferFrameSize")
+
+            let tb = rustRtQueryMachTimebase()
+            let nowContUs = rustRtNowMonotonicMicros(numer: tb.numer, denom: tb.denom)
+            let nowHost = mach_absolute_time()
+            let valid = rustRtResolveValidatedHostMonoUs(
+                hostTime: nowHost,
+                nowContUs: nowContUs,
+                numer: tb.numer,
+                denom: tb.denom
+            )
+            try rustSyncExpect(valid != nil, "fresh mach_absolute_time must pass ±500ms window")
+
+            let zero = rustRtResolveValidatedHostMonoUs(
+                hostTime: 0,
+                nowContUs: nowContUs,
+                numer: tb.numer,
+                denom: tb.denom
+            )
+            try rustSyncExpect(zero == nil, "zero hostTime must return nil for fallback")
+
+            // 模拟第三方虚拟声卡返回远超 500ms 的陈旧 hostTime（1 ticks）
+            let stale = rustRtResolveValidatedHostMonoUs(
+                hostTime: 1,
+                nowContUs: nowContUs,
+                numer: tb.numer,
+                denom: tb.denom
+            )
+            try rustSyncExpect(stale == nil, "stale hostTime far outside ±500ms window must be rejected")
+        }
+
+        // ------------------------------------------------------------------
+        // Case 10: M5-AudioMicSync 2.3 — AUHAL 延迟累加、启动后探测防覆写 & Bypass+无激活麦校准计划
+        // ------------------------------------------------------------------
+        check("M5-AudioMicSync 2.3: AUHAL kAudioUnitProperty_Latency 累加、防旧 initialLatency 覆写与 Bypass 无激活麦临时借麦校准") {
+            // 1. CoreAudioLatencyMeasurement 累加 audioUnitLatencyUs 至 totalLatencyUs 与 postHostTimeLatencyUs
+            let mWithAu = CoreAudioLatencyMeasurement(
+                deviceId: 202,
+                isInput: false,
+                deviceLatencyFrames: 480,   // 10_000 us
+                streamLatencyFrames: 144,   // 3_000 us
+                safetyOffsetFrames: 96,     // 2_000 us
+                bufferFrameSize: 512,       // 10_667 us
+                sampleRateHz: 48_000.0,
+                audioUnitLatencyUs: 2_500   // 2.5 ms AUHAL internal latency
+            )
+            try rustSyncExpectEqual(mWithAu.audioUnitLatencyUs, 2_500)
+            try rustSyncExpectEqual(mWithAu.totalLatencyUs, 28_167, "totalLatencyUs must add audioUnitLatencyUs")
+            try rustSyncExpectEqual(mWithAu.postHostTimeLatencyUs, 15_500, "postHostTimeLatencyUs must add audioUnitLatencyUs")
+
+            // 2. commitStartedLocalOutputSink 防覆写：pre-start 旧 initialLatency 绝不覆盖启动后最新探测值
+            try rustSyncExpectEqual(
+                CalibrationMicPlanSelector.resolveEffectivePostStartLatencyUs(
+                    preStartLatencyUs: 12_000,
+                    postStartLatencyUs: 185_000,
+                    latestObservedLatencyUs: nil
+                ),
+                185_000,
+                "post-start latency must override stale pre-start initialLatency"
+            )
+            try rustSyncExpectEqual(
+                CalibrationMicPlanSelector.resolveEffectivePostStartLatencyUs(
+                    preStartLatencyUs: 12_000,
+                    postStartLatencyUs: 185_000,
+                    latestObservedLatencyUs: 210_000
+                ),
+                210_000,
+                "latest listener-observed dynamic latency must win over both pre-start and post-start"
+            )
+            try rustSyncExpectEqual(
+                CalibrationMicPlanSelector.resolveEffectivePostStartLatencyUs(
+                    preStartLatencyUs: 12_000,
+                    postStartLatencyUs: nil,
+                    latestObservedLatencyUs: nil
+                ),
+                12_000,
+                "pre-start latency only used as fallback when post-start unavailable"
+            )
+
+            // 3. Bypass + 无激活麦场景下：校准强制 Managed 模式（bypass == false）
+            let bypassNormally = AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::spk"],
+                systemDefaultOutputGlobalId: "mac::spk",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: "mac",
+                defaultOutputEffectiveRoutedHosts: ["mac"],
+                shouldActivateAec3: false,
+                isCalibrating: false
+            )
+            try rustSyncExpectEqual(bypassNormally, true, "normal single default output should be DirectHardwareBypass")
+
+            let bypassWhileCalibrating = AudioBypassPolicy.shouldUseDirectHardwareBypass(
+                hasIncomingRemoteStreams: false,
+                hasRemoteSubscribersToLocalSystemAudio: false,
+                activeLocalOutputGlobalIds: ["mac::spk"],
+                systemDefaultOutputGlobalId: "mac::spk",
+                localHostSourceVolume: 100,
+                localHostSourceMuted: false,
+                localHostId: "mac",
+                defaultOutputEffectiveRoutedHosts: ["mac"],
+                shouldActivateAec3: false,
+                isCalibrating: true
+            )
+            try rustSyncExpectEqual(bypassWhileCalibrating, false, "calibration must force Managed mode (bypass=false)")
+
+            // 4. 无激活麦时自动临时借用本机内置麦（跳过虚拟环回麦 BlackHole），绝不改 activeMicGlobalId
+            let blackHoleSnap = LocalAudioEndpointSnapshot(
+                deviceId: 50,
+                deviceUid: "BlackHole2ch_UID",
+                name: "BlackHole 2ch",
+                isInput: true,
+                isOutput: true,
+                transport: .virtual,
+                channelCount: 2
+            )
+            let usbMicSnap = LocalAudioEndpointSnapshot(
+                deviceId: 51,
+                deviceUid: "UsbMic_UID",
+                name: "USB Mic",
+                isInput: true,
+                isOutput: false,
+                transport: .usb,
+                channelCount: 1
+            )
+            let builtInMicSnap = LocalAudioEndpointSnapshot(
+                deviceId: 52,
+                deviceUid: "BuiltInMic_UID",
+                name: "MacBook Pro Microphone",
+                isInput: true,
+                isOutput: false,
+                transport: .builtIn,
+                channelCount: 1
+            )
+            let catalog: [AudioEndpointDescriptor] = [
+                AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "UsbMic_UID", displayName: "USB Mic", isInput: true, kind: .externalMic),
+                AudioEndpointDescriptor(hostId: "mac", hostShortName: "Mac", platformUid: "BuiltInMic_UID", displayName: "MacBook Pro Microphone", isInput: true, kind: .builtInMic),
+                AudioEndpointDescriptor(hostId: "win", hostShortName: "Win", platformUid: "WinMic_UID", displayName: "Win Mic", isInput: true, kind: .externalMic),
+            ]
+
+            let borrowedWhenNil = CalibrationMicPlanSelector.selectLocalMicForCalibration(
+                activeMicGlobalId: nil,
+                activeMicAlreadyCapturingNormally: false,
+                catalog: catalog,
+                localEndpoints: [blackHoleSnap, usbMicSnap, builtInMicSnap],
+                localHostId: "mac"
+            )
+            try rustSyncExpectEqual(
+                borrowedWhenNil,
+                CalibrationMicPlanSelection(deviceId: 52, deviceUid: "BuiltInMic_UID", isCalibrationOnlyTemporaryMic: true),
+                "calibration with nil activeMicGlobalId must prefer local built-in physical mic"
+            )
+
+            // 远端麦激活时校准亦自动借用本机内置麦
+            let borrowedWhenRemote = CalibrationMicPlanSelector.selectLocalMicForCalibration(
+                activeMicGlobalId: "win::WinMic_UID",
+                activeMicAlreadyCapturingNormally: false,
+                catalog: catalog,
+                localEndpoints: [blackHoleSnap, usbMicSnap, builtInMicSnap],
+                localHostId: "mac"
+            )
+            try rustSyncExpectEqual(
+                borrowedWhenRemote,
+                CalibrationMicPlanSelection(deviceId: 52, deviceUid: "BuiltInMic_UID", isCalibrationOnlyTemporaryMic: true),
+                "calibration with remote active mic must borrow local physical mic"
+            )
+
+            // 仅存在 BlackHole 虚拟输入且无物理麦时返回 nil（严禁借用虚拟回环麦）
+            let onlyVirtual = CalibrationMicPlanSelector.selectLocalMicForCalibration(
+                activeMicGlobalId: nil,
+                activeMicAlreadyCapturingNormally: false,
+                catalog: [],
+                localEndpoints: [blackHoleSnap],
+                localHostId: "mac"
+            )
+            try rustSyncExpectEqual(onlyVirtual, nil, "calibration must never borrow virtual loopback mic")
+        }
+    }
+
+    check("RC-2C: testRustSourceOnlySyncGroupPublishesActiveFlagInSnapshotPod") {
+        let clock = DeterministicTestClock(startUs: 50_000_000)
+        try withExtendedLifetime(clock) {
+            let clockPtr = Unmanaged.passUnretained(clock).toOpaque()
+            let sourceRuntime = try RustAudioSyncRuntime(
+                hostId: "src-only-mac-host",
+                hostName: "MacBook-SourceOnly",
+                osTag: "macos",
+                nowMonoUsOverride: rustTestClockOverride,
+                callbackUserData: clockPtr
+            )
+
+            // 仅注册本机系统音频立体声采集槽（0 台本地输出槽位）
+            _ = try sourceRuntime.registerLocalEndpoint(
+                slot: 0,
+                isInput: true,
+                sampleRate: 48_000,
+                channels: 2,
+                initialHwLatencyUs: 5_000,
+                globalId: "\(sourceRuntime.hostId)::sys-cap"
+            )
+
+            // 作为跨端双输出源端调用 setSyncGroup(2, 55_000, false) -> snapshot POD 必须发布 audio_sync_group_active == 1
+            try sourceRuntime.setSyncGroup(activeOutputCount: 2, maxRemoteBudgetUs: 55_000, isWifi: false)
+            let activePod = try sourceRuntime.readSnapshotPod()
+            try rustSyncExpectEqual(
+                activePod.header.audio_sync_group_active,
+                1,
+                "Source-only host in 2-output remote SyncGroup must publish audio_sync_group_active == 1"
+            )
+
+            // 退回单输出 Solo -> audio_sync_group_active 必须清回 0
+            try sourceRuntime.setSyncGroup(activeOutputCount: 1, maxRemoteBudgetUs: 0, isWifi: false)
+            let soloPod = try sourceRuntime.readSnapshotPod()
+            try rustSyncExpectEqual(
+                soloPod.header.audio_sync_group_active,
+                0,
+                "Returning to solo must clear audio_sync_group_active to 0"
+            )
+        }
     }
 
     if failed == 0 {

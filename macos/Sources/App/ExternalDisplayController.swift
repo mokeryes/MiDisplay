@@ -280,7 +280,8 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             userForceAlphaOverlay: settings.forceAlphaOverlay,
             maximumEdrComponentValue: edrHeadroom,
             gammaWriteFailed: false,
-            displayServicesAvailable: displayServicesAvailable
+            displayServicesAvailable: displayServicesAvailable,
+            allowSmartFallback: true
         )
         controlTier = resolvedTier
         backendKind = resolvedTier.legacyBackendKind ?? .softwareGamma
@@ -1045,8 +1046,17 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
 
     // MARK: - 信号源切换（VCP 0x60 / 16-bit / LG 0xF4 专有二元组，支持本机直写与对端接力）
 
+    private static func isDdcWriteSucceeded(_ outcome: DdcWriteOutcome) -> Bool {
+        switch outcome {
+        case .succeeded:
+            return true
+        case .superseded, .failed:
+            return false
+        }
+    }
+
     @discardableResult
-    func switchInputSource(to code: UInt16) -> Bool {
+    func switchInputSource(to code: UInt16, completion: ((Bool) -> Void)? = nil) -> Bool {
         let resolvedSpec: DdcInputPortSpec
         if let standardCustom = settings.customInputPorts.first(where: { $0.vcpOpcode == DdcVcpCode.inputSource && $0.code == code }) {
             resolvedSpec = standardCustom.spec
@@ -1055,11 +1065,11 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
         } else {
             resolvedSpec = DdcInputPortSpec(value: code)
         }
-        return switchInputSource(to: resolvedSpec)
+        return switchInputSource(to: resolvedSpec, completion: completion)
     }
 
     @discardableResult
-    func switchInputSource(to spec: DdcInputPortSpec) -> Bool {
+    func switchInputSource(to spec: DdcInputPortSpec, completion: ((Bool) -> Void)? = nil) -> Bool {
         guard backendKind == .ddc, let ddcQueue else { return false }
         lastSwitchedInputCode = spec.value
         lastSwitchedInputSpec = spec
@@ -1069,7 +1079,13 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             "[\(displayName)] DDC/CI 切源 \(spec.displayCodeString) (anchor=\(anchoredLocalInputCode.map { String(format: "0x%02X", $0) } ?? "nil"))",
             category: .ddc
         )
-        ddcQueue.enqueueSetInputPort(spec)
+        ddcQueue.enqueueSetInputPort(spec) { outcome in
+            guard let completion else { return }
+            let ok = Self.isDdcWriteSucceeded(outcome)
+            DispatchQueue.main.async {
+                completion(ok)
+            }
+        }
         onStateChange?()
         return true
     }
@@ -1079,12 +1095,12 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
 
     /// 供 Peer Link `DdcRelayRequest` 调用：只要本机持有活跃 I2C 队列即可执行切源（兼容 0x60 与自定义 16-bit/0xF4 规格）。
     @discardableResult
-    func executeRelayInputSwitch(to code: UInt16) -> Bool {
-        executeRelayInputSwitch(to: DdcInputPortSpec(value: code))
+    func executeRelayInputSwitch(to code: UInt16, completion: ((Bool) -> Void)? = nil) -> Bool {
+        executeRelayInputSwitch(to: DdcInputPortSpec(value: code), completion: completion)
     }
 
     @discardableResult
-    func executeRelayInputSwitch(to spec: DdcInputPortSpec) -> Bool {
+    func executeRelayInputSwitch(to spec: DdcInputPortSpec, completion: ((Bool) -> Void)? = nil) -> Bool {
         guard display.isActive, let ddcQueue else { return false }
         lastSwitchedInputCode = spec.value
         lastSwitchedInputSpec = spec
@@ -1094,7 +1110,13 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             "[\(displayName)] 执行对端 DDC 切源接力 \(spec.displayCodeString)",
             category: .peer
         )
-        ddcQueue.enqueueSetInputPort(spec)
+        ddcQueue.enqueueSetInputPort(spec) { outcome in
+            guard let completion else { return }
+            let ok = Self.isDdcWriteSucceeded(outcome)
+            DispatchQueue.main.async {
+                completion(ok)
+            }
+        }
         onStateChange?()
         return true
     }
@@ -1124,5 +1146,16 @@ final class ExternalDisplayController: ObservableObject, Identifiable {
             bytes[8], bytes[9], bytes[10], bytes[11],
             bytes[12], bytes[13], bytes[14], bytes[15]
         ))
+    }
+}
+
+extension ExternalDisplayController {
+    // Serialized behind existing writes. Never issue a second independent I²C transaction.
+    func gpuiRead(_ opcode: UInt8) async -> (raw: UInt16, percent: Int)? {
+        guard let queue = ddcQueue else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard case .reading(let reading) = queue.readVcpSync(code: opcode) else { return nil }
+            return (reading.currentValue, reading.normalizedPercent)
+        }.value
     }
 }

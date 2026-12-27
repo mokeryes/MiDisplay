@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" width="960" height="720" fill="none">
+  <defs>
+    <clipPath id="mac-inner-clip">
+      <rect x="12.86" y="12.86" width="214.28" height="154.28" rx="15.94" ry="15.94"/>
+    </clipPath>
+  </defs>
+  <!-- Subtle screen fill -->
+  <rect x="0" y="0" width="240.00" height="180.00" rx="28.80" ry="28.80" fill="#111114" fill-opacity="0.04"/>
+  <!-- Inner macOS desktop skeleton: top menu bar + floating bottom dock capsule -->
+  <g clip-path="url(#mac-inner-clip)">
+    <rect x="12.86" y="12.86" width="214.28" height="30.24" fill="#111114" fill-opacity="0.78"/>
+    <rect x="55.72" y="117.43" width="128.57" height="31.97" rx="15.98" ry="15.98" fill="#111114" fill-opacity="0.98"/>
+  </g>
+  <!-- Precision outer frame (strokeBorder equivalent) -->
+  <rect x="7.68" y="7.68" width="224.64" height="164.64" rx="21.12" ry="21.12" stroke="#111114" stroke-opacity="0.92" stroke-width="15.36"/>
+</svg>

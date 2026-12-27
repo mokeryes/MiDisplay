@@ -1455,6 +1455,7 @@ runWave1MediaKeysTests()
 runOffHostDisconnectTests()
 runDdcTests()
 runPeerTests()
+runPhysicalTopologyTests()
 runClipboardAndFileSyncTests()
 runSoftKvmTests()
 

@@ -270,6 +270,24 @@ pub struct MdRenderResult {
     pub _reserved: u16,
 }
 
+/// Real-time + network audio endpoint telemetry snapshot (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MdAudioEndpointTelemetry {
+    pub rendered_frames: u64,
+    pub underrun_callbacks: u64,
+    pub plc_frames: u64,
+    pub late_drops: u64,
+    pub overrun_drops: u64,
+    pub remote_enqueue_rejects: u64,
+    pub jitter_us: u32,
+    pub net_p99_us: u32,
+    pub sync_error_us: i32,
+    pub active_buffered_frames: u32,
+    pub rx_packets: u64,
+    pub lost_packets: u64,
+}
+
 /// Fixed-size Phase 5 AI Agent session summary embedded in `MdCoreSnapshotPod` (152 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,6 +396,8 @@ const _: () = {
     assert!(align_of::<MdInjectEvent>() == 8);
     assert!(size_of::<MdRenderResult>() == 12);
     assert!(align_of::<MdRenderResult>() == 4);
+    assert!(size_of::<MdAudioEndpointTelemetry>() == 80);
+    assert!(align_of::<MdAudioEndpointTelemetry>() == 8);
     assert!(size_of::<MdActiveAgentSessionSummary>() == 152);
     assert!(align_of::<MdActiveAgentSessionSummary>() == 8);
     assert!(size_of::<MdCoreSnapshotHeader>() == 32);

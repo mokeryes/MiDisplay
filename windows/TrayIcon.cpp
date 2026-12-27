@@ -184,6 +184,11 @@ void TrayIcon::SetKvmMenuState(
     SetKvmCrossingActive(crossingActive);
 }
 
+void TrayIcon::SetCalibrationActive(bool active)
+{
+    m_calibrationActive = active;
+}
+
 void TrayIcon::SetContextMenuHandler(std::function<void()> onContextMenu)
 {
     m_onContextMenu = std::move(onContextMenu);
@@ -613,8 +618,14 @@ void TrayIcon::ShowContextMenu()
     {
         return;
     }
-    AppendMenuW(menu, MF_STRING, 1, L"打开面板");
-    AppendMenuW(menu, MF_STRING, 2, L"刷新");
+    AppendMenuW(menu, MF_STRING, 1, L"打开快捷面板");
+    AppendMenuW(menu, MF_STRING, 3, L"打开控制中心…");
+    AppendMenuW(menu, MF_STRING, 2, L"刷新显示器");
+    if (m_calibrationActive)
+    {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 7, L"完成屏幕校准");
+    }
     if (m_kvmCanToggle)
     {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -627,8 +638,6 @@ void TrayIcon::ShowContextMenu()
             AppendMenuW(menu, MF_STRING, 5, L"恢复跨屏");
         }
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3, L"设置…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 4, L"退出");
 

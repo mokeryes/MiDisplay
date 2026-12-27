@@ -757,3 +757,77 @@ fn l4_regression_dtx_advances_seq_and_corrupt_prev_falls_back_to_plc() {
     assert_eq!(dec4.as_slice()[1].seq_num, 4);
     assert_eq!(rx.last_decoded_seq(), Some(4));
 }
+
+#[test]
+fn adaptive_rx_handles_peer_sequence_restart_while_filtering_local_reorders() {
+    use midisplay_audio::encode_mda2_pcm16_packet;
+
+    let mut rx = AdaptiveAudioRx::new(2).unwrap();
+    let pcm = generate_sine_interleaved(440.0, 0.4, 2, 0, OPUS_FRAME_SAMPLES_5MS);
+    let mut pkt = [0u8; 40 + 960];
+
+    // Advance stream up to seq = 500.
+    for seq in [0u32, 1, 250, 500] {
+        let hdr = make_base_mda2_header(
+            2,
+            CODEC_ID_PCM16LE,
+            false,
+            SYNC_FLAG_SYNC_VALID,
+            seq,
+            10_000_000 + i64::from(seq) * 5_000,
+        );
+        let len = encode_mda2_pcm16_packet(&hdr, &pcm, &mut pkt).unwrap();
+        let dec = rx.decode_packet(&pkt[..len]).unwrap();
+        assert_eq!(dec.len(), 1);
+        assert_eq!(dec.as_slice()[0].seq_num, seq);
+    }
+    assert_eq!(rx.last_decoded_seq(), Some(500));
+
+    // Duplicate (seq=500) and small out-of-order (seq=498, diff=-2) must still be filtered.
+    for stale_seq in [500u32, 498, 450] {
+        let hdr = make_base_mda2_header(
+            2,
+            CODEC_ID_PCM16LE,
+            false,
+            SYNC_FLAG_SYNC_VALID,
+            stale_seq,
+            10_000_000 + i64::from(stale_seq) * 5_000,
+        );
+        let len = encode_mda2_pcm16_packet(&hdr, &pcm, &mut pkt).unwrap();
+        let dec = rx.decode_packet(&pkt[..len]).unwrap();
+        assert!(dec.is_empty(), "stale seq={stale_seq} should be filtered");
+    }
+    assert_eq!(rx.last_decoded_seq(), Some(500));
+
+    // Peer restarts from seq = 0 -> must immediately reset and decode cleanly!
+    for restart_seq in 0..4u32 {
+        let hdr = make_base_mda2_header(
+            2,
+            CODEC_ID_PCM16LE,
+            false,
+            SYNC_FLAG_SYNC_VALID,
+            restart_seq,
+            12_600_000 + i64::from(restart_seq) * 5_000,
+        );
+        let len = encode_mda2_pcm16_packet(&hdr, &pcm, &mut pkt).unwrap();
+        let dec = rx.decode_packet(&pkt[..len]).unwrap();
+        assert_eq!(dec.len(), 1, "restarted seq={restart_seq} must decode");
+        assert_eq!(dec.as_slice()[0].seq_num, restart_seq);
+    }
+    assert_eq!(rx.last_decoded_seq(), Some(3));
+
+    // Small-seq peer restart (seq=3 -> seq=0) with >500 ms forward timestamp jump also resets!
+    let restart2_hdr = make_base_mda2_header(
+        2,
+        CODEC_ID_PCM16LE,
+        false,
+        SYNC_FLAG_SYNC_VALID,
+        0,
+        14_000_000,
+    );
+    let len = encode_mda2_pcm16_packet(&restart2_hdr, &pcm, &mut pkt).unwrap();
+    let dec = rx.decode_packet(&pkt[..len]).unwrap();
+    assert_eq!(dec.len(), 1);
+    assert_eq!(dec.as_slice()[0].seq_num, 0);
+    assert_eq!(rx.last_decoded_seq(), Some(0));
+}

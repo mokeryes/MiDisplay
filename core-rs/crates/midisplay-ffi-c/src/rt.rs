@@ -273,6 +273,39 @@ impl RtEndpointSlot {
         let data = unsafe { (*self.data.get()).as_mut() }?;
         Some(f(data))
     }
+
+    /// Attempts to immediately drain both SPSC rings and reset the RT render state if no RT
+    /// callback is currently active on this slot. Returns `true` if the reset executed now;
+    /// if the RT thread is busy, `pending_reset` remains set so the next RT entry resets it.
+    pub fn try_reset_if_idle(&self) -> bool {
+        if !self.ready.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        struct Exit<'a>(&'a AtomicBool);
+        impl Drop for Exit<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _exit = Exit(&self.busy);
+        // SAFETY: `ready == true` means `data` is initialised; winning the `busy` CAS gives
+        // this thread exclusive access until `_exit` drops.
+        if let Some(data) = unsafe { (*self.data.get()).as_mut() } {
+            data.state.discard_ring(&mut data.local);
+            data.state.discard_ring(&mut data.remote);
+            data.state.reset();
+            data.atomics.pending_reset.store(false, Ordering::Release);
+            return true;
+        }
+        false
+    }
 }
 
 /// Fixed-capacity (16) array of render slots, heap-allocated once per runtime.

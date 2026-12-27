@@ -1,0 +1,29 @@
+G1 49us start --smoke
+G1 132656us ready displays=2 main=true
+draw role=2 index=0 scale=2 cpu_us=76431
+G1 221288us window=2 size=(760.0, 512.0) scale=2.0 visible=true key=false passthrough=false
+draw role=1 index=0 scale=2 cpu_us=15006
+G1 240693us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=false passthrough=false
+G1 315328us pass outside dismissal handler
+draw role=1 index=0 scale=2 cpu_us=15211
+G1 342664us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=false passthrough=false
+G1 342675us pass panel dimensions
+draw role=3 index=0 scale=2 cpu_us=9327
+G1 353128us window=3 size=(342.0, 90.0) scale=2.0 visible=true key=false passthrough=true
+G1 353137us pass HUD passthrough
+draw role=4 index=0 scale=2 cpu_us=7172
+G1 363937us pass edge bounds
+G1 364094us window=4 size=(1512.0, 982.0) scale=2.0 visible=true key=false passthrough=true
+draw role=4 index=1 scale=2 cpu_us=28637
+G1 382065us pass edge bounds
+G1 382230us window=4 size=(2560.0, 1440.0) scale=2.0 visible=true key=false passthrough=true
+G1 382238us pass distinct screens 2/2
+G1 382418us pass no foreground change
+G1 2426023us pass HUD timeout preserves center
+G1 2586233us pass windows retired
+draw role=1 index=0 scale=2 cpu_us=15812
+G1 2603088us window=1 size=(388.0, 620.0) scale=2.0 visible=true key=false passthrough=false
+G1 2603107us pass menu action after simulated sleep
+G1 2776207us pass windows retired
+G1 2776226us smoke failures=0
+G1 2778939us quit failures=0

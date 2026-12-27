@@ -21,15 +21,9 @@
     <AppContainerApplication>false</AppContainerApplication>
     <AppxPackage>false</AppxPackage>
     <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-    <!-- Only the UI process activates app-local WinRT classes. -->
-    <WindowsAppSdkUndockedRegFreeWinRTInitialize>false</WindowsAppSdkUndockedRegFreeWinRTInitialize>
     <!-- C++ 工程没有 TargetFrameworkMoniker，显式给出 NuGet 的 native 目标，
          否则 NuGet 的旧式 ResolveNuGetPackageAssets 任务会因找不到目标框架而报错 -->
     <NuGetTargetMoniker>native,Version=v0.0</NuGetTargetMoniker>
-    <!-- WinUI 的 winmd 引用了 WebView2 类型；C++ 工程需要 WebView2 的 WinRT 投影才能过 cppwinrt，
-         否则会出现 "Type 'Microsoft.Web.WebView2.Core.CoreWebView2' could not be found" -->
-    <WebView2UseWinRT>true</WebView2UseWinRT>
     <CppWinRTOptimized>true</CppWinRTOptimized>
     <CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
     <CppWinRTGenerateWindowsMetadata>false</CppWinRTGenerateWindowsMetadata>
@@ -70,21 +64,21 @@
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\third_party\webrtc_aec3\include;$(ProjectDir)..\core-rs\include;$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\ui-gpui\windows;$(ProjectDir)..\third_party\webrtc_aec3\include;$(ProjectDir)..\core-rs\include;$(GeneratedFilesDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /permissive- %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <PreprocessorDefinitions>WIN32;_WINDOWS;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00;WINVER=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;_WINDOWS;_UNICODE;UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00;WINVER=0x0A00;MIDISPLAY_GPUI_G3;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <DelayLoadDLLs>dbghelp.dll;d2d1.dll;dwrite.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(ProjectDir)..\core-rs\target\x86_64-pc-windows-msvc\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;mmdevapi.lib;avrt.lib;midisplay_core.lib;userenv.lib;ntdll.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;d2d1.lib;dwrite.lib;gdi32.lib;gdiplus.lib;dwmapi.lib;shell32.lib;shlwapi.lib;advapi32.lib;user32.lib;comctl32.lib;bcrypt.lib;ws2_32.lib;iphlpapi.lib;ole32.lib;oleaut32.lib;uuid.lib;mmdevapi.lib;avrt.lib;wtsapi32.lib;midisplay_core.lib;userenv.lib;ntdll.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>app.manifest</AdditionalManifestFiles>
@@ -119,12 +113,7 @@
 
   <ItemGroup>
     <ClInclude Include="pch.h" />
-    <ClInclude Include="App.h" />
-    <ClInclude Include="ContextMenuWindow.h" />
-    <ClInclude Include="LiquidGlass.h" />
-    <ClInclude Include="MainWindow.h" />
     <ClInclude Include="PanelPlacement.h" />
-    <ClInclude Include="SettingsWindow.h" />
     <ClInclude Include="Startup.h" />
     <ClInclude Include="VolumeKeyPolicy.h" />
     <ClInclude Include="VolumeKeys.h" />
@@ -135,11 +124,9 @@
     <ClInclude Include="AppLogger.h" />
     <ClInclude Include="AppState.h" />
     <ClInclude Include="AudioDspPipeline.h" />
-    <ClInclude Include="AudioMixerDeckControl.h" />
     <ClInclude Include="AudioMixerEngine.h" />
     <ClInclude Include="AudioMixerProtocol.h" />
     <ClInclude Include="AudioOutputMonitor.h" />
-    <ClInclude Include="AudioRouterThumbnails.h" />
     <ClInclude Include="..\third_party\webrtc_aec3\include\midisplay_aec3.h" />
     <ClInclude Include="BleClient.h" />
     <ClInclude Include="BleProtocol.h" />
@@ -167,6 +154,7 @@
     <ClInclude Include="PeerLayout.h" />
     <ClInclude Include="PeerLink.h" />
     <ClInclude Include="PeerProtocol.h" />
+    <ClInclude Include="PhysicalTopology.h" />
     <ClInclude Include="PortHostSync.h" />
     <ClInclude Include="RustAudioSyncBridge.h" />
     <ClInclude Include="RustClipboardFileBridge.h" />
@@ -194,12 +182,9 @@
     </ClCompile>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="TrayHost.cpp" />
-    <ClCompile Include="App.cpp" />
-    <ClCompile Include="ContextMenuWindow.cpp" />
-    <ClCompile Include="AudioMixerDeckControl.cpp" />
-    <ClCompile Include="MainWindow.cpp" />
-    <ClCompile Include="SettingsWindow.cpp" />
-    <ClCompile Include="VolumeHud.cpp" />
+    <ClCompile Include="VolumeHud.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="VolumeKeys.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="VolumeSyncQueue.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="Startup.cpp">
@@ -271,10 +256,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- 直接引用 WinUI 组件包（自带 Base/Foundation/InteractiveExperiences/WebView2 依赖）。
-         相比 Microsoft.WindowsAppSDK 元包，不需要 AI/ML/Widgets/Runtime 这些无关负载，
-         自包含部署的体积和还原时间都小得多。 -->
-    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
     <PackageReference Include="Microsoft.Windows.CppWinRT" Version="2.0.250303.1" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
   </ItemGroup>

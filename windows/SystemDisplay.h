@@ -257,14 +257,58 @@ namespace SystemDisplay
         }
     };
 
+    inline constexpr uint64_t PackAdapterLuid(uint32_t lowPart, int32_t highPart) noexcept
+    {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(highPart)) << 32)
+            | static_cast<uint64_t>(lowPart);
+    }
+
+    // 从 7 位规范化 PnP 硬件 ID（如 L"XMI27B3"）反解 Windows 原生小端 edidManufactureId (0xA961) 与 edidProductCodeId (0x27B3)
+    inline bool TryEncodeEdidHardwareIdToRawIds(
+        std::wstring_view hwId,
+        uint16_t& outManufId,
+        uint16_t& outProdId) noexcept
+    {
+        outManufId = 0u;
+        outProdId = 0u;
+        if (hwId.size() != 7u) return false;
+        uint16_t c[3]{};
+        for (size_t i = 0u; i < 3u; ++i)
+        {
+            wchar_t const up = Detail::ToAsciiUpper(hwId[i]);
+            if (up < L'A' || up > L'Z') return false;
+            c[i] = static_cast<uint16_t>(up - L'A' + 1);
+        }
+        uint16_t prod = 0u;
+        for (size_t i = 3u; i < 7u; ++i)
+        {
+            wchar_t const ch = hwId[i];
+            uint16_t nibble = 0u;
+            if (ch >= L'0' && ch <= L'9') nibble = static_cast<uint16_t>(ch - L'0');
+            else if (ch >= L'A' && ch <= L'F') nibble = static_cast<uint16_t>(ch - L'A' + 10);
+            else if (ch >= L'a' && ch <= L'f') nibble = static_cast<uint16_t>(ch - L'a' + 10);
+            else return false;
+            prod = static_cast<uint16_t>((prod << 4) | nibble);
+        }
+        uint16_t const manufBe = static_cast<uint16_t>((c[0] << 10) | (c[1] << 5) | c[2]);
+        // EDID bytes[8..9] 为大端存储，Windows DISPLAYCONFIG_TARGET_DEVICE_NAME::edidManufactureId 按小端 WORD 读取
+        outManufId = static_cast<uint16_t>((manufBe >> 8) | (manufBe << 8));
+        outProdId = prod;
+        return true;
+    }
+
     struct EdidPhysicalInfo
     {
         double widthMm{ 0.0 };
         double heightMm{ 0.0 };
         uint32_t serialNumber{ 0 };
+        int manufactureWeek{ 0 };
+        int manufactureYear{ 0 };
+        uint16_t edidManufactureId{ 0 }; // 原生小端 WORD: edid[8] | (edid[9] << 8)
+        uint16_t edidProductCodeId{ 0 }; // 原生小端 WORD: edid[10] | (edid[11] << 8)
     };
 
-    // 解析标准 128B+ EDID 二进制块，提取 32-bit 小端序列号（bytes[12..15]）与物理尺寸（mm）。
+    // 解析标准 128B+ EDID 二进制块，提取 16-bit 厂商/产品 ID（bytes[8..11]）、32-bit 小端序列号（bytes[12..15]）、出厂周/年（bytes[16..17]）与物理尺寸（mm）。
     // 优先读取 DTD1 12-bit 精确毫米尺寸（bytes[66..68]），若无效回退基本参数厘米值（bytes[21..22] * 10）。
     inline EdidPhysicalInfo ParseEdidPhysicalInfo(uint8_t const* edid, size_t len) noexcept
     {
@@ -289,11 +333,26 @@ namespace SystemDisplay
             return out;
         }
 
+        out.edidManufactureId = static_cast<uint16_t>(
+            static_cast<uint16_t>(edid[8]) | static_cast<uint16_t>(static_cast<uint16_t>(edid[9]) << 8));
+        out.edidProductCodeId = static_cast<uint16_t>(
+            static_cast<uint16_t>(edid[10]) | static_cast<uint16_t>(static_cast<uint16_t>(edid[11]) << 8));
+
         out.serialNumber =
             static_cast<uint32_t>(edid[12])
             | (static_cast<uint32_t>(edid[13]) << 8)
             | (static_cast<uint32_t>(edid[14]) << 16)
             | (static_cast<uint32_t>(edid[15]) << 24);
+
+        if (edid[16] >= 1u && edid[16] <= 54u)
+        {
+            out.manufactureWeek = static_cast<int>(edid[16]);
+        }
+        int const year = 1990 + static_cast<int>(edid[17]);
+        if (year >= 1990 && year <= 2245)
+        {
+            out.manufactureYear = year;
+        }
 
         // DTD #1 (bytes 54..71): pixel clock != 0 表示有效详细时序描述符
         uint16_t pixelClock = static_cast<uint16_t>(edid[54]) | (static_cast<uint16_t>(edid[55]) << 8);
@@ -370,6 +429,42 @@ namespace SystemDisplay
         return { std::max(w, h), std::min(w, h) };
     }
 
+    // 规范化旋转后的像素分辨率（width / height）：
+    // - 竖屏（boundsH > boundsW，或 bounds 退化且旋转角为 90°/270°）时确保 pixelWidth <= pixelHeight；
+    // - 横屏（boundsW > boundsH）时确保 pixelWidth >= pixelHeight；
+    // - 非正值原样保留，重复调用幂等（避免二次交换）。
+    inline std::pair<int, int> NormalizeOrientedPixelSize(
+        int pixelWidth,
+        int pixelHeight,
+        int boundsW,
+        int boundsH,
+        int rotationDegrees) noexcept
+    {
+        bool isPortrait = false;
+        if (boundsW > 0 && boundsH > 0 && boundsW != boundsH)
+        {
+            isPortrait = (boundsH > boundsW);
+        }
+        else
+        {
+            int const rot = NormalizeRotation(rotationDegrees);
+            isPortrait = (rot == 90 || rot == 270);
+        }
+
+        if (pixelWidth > 0 && pixelHeight > 0)
+        {
+            if (isPortrait && pixelWidth > pixelHeight)
+            {
+                std::swap(pixelWidth, pixelHeight);
+            }
+            else if (!isPortrait && boundsW > boundsH && pixelHeight > pixelWidth)
+            {
+                std::swap(pixelWidth, pixelHeight);
+            }
+        }
+        return { pixelWidth, pixelHeight };
+    }
+
     // 从 Windows PnP monitorDevicePath 提取注册表 Enum\DISPLAY\<HardwareId>\<InstanceId> 两段键名。
     // 例：L"\\\\?\\DISPLAY#DELA1B2#5&1a2b3c&0&UID4352#{e6f07b5f-...}" -> { L"DELA1B2", L"5&1a2b3c&0&UID4352" }
     inline std::optional<std::pair<std::wstring, std::wstring>> ExtractDisplayRegistryPathParts(
@@ -415,6 +510,48 @@ namespace SystemDisplay
         return std::nullopt;
     }
 
+    // 规范化 Windows PnP / WASAPI ContainerID GUID：去空白与大括号、统一小写，过滤全零 GUID。
+    inline std::wstring NormalizeContainerId(std::wstring_view raw)
+    {
+        auto isTrimChar = [](wchar_t ch) noexcept {
+            return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'\0';
+        };
+        size_t begin = 0;
+        size_t end = raw.size();
+        while (begin < end && isTrimChar(raw[begin])) ++begin;
+        while (end > begin && isTrimChar(raw[end - 1])) --end;
+        if (begin < end && raw[begin] == L'{') ++begin;
+        if (end > begin && raw[end - 1] == L'}') --end;
+        while (begin < end && isTrimChar(raw[begin])) ++begin;
+        while (end > begin && isTrimChar(raw[end - 1])) --end;
+        if (begin >= end)
+        {
+            return {};
+        }
+
+        std::wstring out;
+        out.reserve(end - begin);
+        bool hasNonZeroChar = false;
+        for (size_t i = begin; i < end; ++i)
+        {
+            wchar_t ch = raw[i];
+            if (ch >= L'A' && ch <= L'Z')
+            {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            if (ch != L'0' && ch != L'-')
+            {
+                hasNonZeroChar = true;
+            }
+            out.push_back(ch);
+        }
+        if (!hasNonZeroChar || out == L"00000000-0000-0000-ffff-ffffffffffff")
+        {
+            return {};
+        }
+        return out;
+    }
+
     struct DisplayInfo
     {
         std::wstring stableKey;      // EDID monitorDevicePath 或 GDI deviceName 兜底
@@ -436,6 +573,15 @@ namespace SystemDisplay
         double orientedWidthMm{ 0.0 };
         double orientedHeightMm{ 0.0 };
         uint32_t edidSerialNumber{ 0 };
+        int manufactureWeek{ 0 };
+        int manufactureYear{ 0 };
+        std::wstring containerId;    // 规范化小写 GUID（无大括号，过滤全零与基容器 GUID），供 WASAPI ContainerID 精确绑定
+        uint64_t adapterLuid{ 0 };         // CCD path.targetInfo.adapterId 打包 (HighPart<<32 | LowPart)
+        uint32_t vidpnTargetId{ 0 };       // CCD path.targetInfo.id（如 4354 vs 4352）
+        bool hasVidpnTargetId{ false };    // 区分合法 targetId==0 与无 CCD 元数据兜底
+        uint32_t connectorInstance{ 0 };   // CCD DISPLAYCONFIG_TARGET_DEVICE_NAME::connectorInstance
+        uint16_t edidManufactureId{ 0 };   // EDID ManufacturerId（与 CCD edidManufactureId 端序一致）
+        uint16_t edidProductCodeId{ 0 };   // EDID ProductCodeId（如 0x27B3）
 
         std::pair<double, double> EffectiveOrientedSizeMm() const noexcept
         {
@@ -1399,6 +1545,18 @@ namespace SystemDisplay
         bool isSmartMonitor{ false };
         DisplayTransportFamily transportFamily{ DisplayTransportFamily::Unknown };
         bool activeInDatabase{ false }; // QDC_DATABASE_CURRENT 中是否存在对应活跃路径
+        uint32_t edidSerialNumber{ 0 };
+        int manufactureWeek{ 0 };
+        int manufactureYear{ 0 };
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
+        std::wstring containerId; // 规范化小写 GUID（无大括号，过滤全零与基容器 GUID）
+        uint64_t adapterLuid{ 0 };
+        uint32_t vidpnTargetId{ 0 };
+        bool hasVidpnTargetId{ false };
+        uint32_t connectorInstance{ 0 };
+        uint16_t edidManufactureId{ 0 };
+        uint16_t edidProductCodeId{ 0 };
         bool operator==(InactiveAvailableDisplay const&) const = default;
     };
 

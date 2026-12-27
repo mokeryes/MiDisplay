@@ -112,6 +112,11 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
 
+      - name: Install Rust 1.100.1 toolchain (arm64 + x86_64)
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin --no-self-update
+
       - name: Run macOS Core unit tests
         run: ./test.sh
 
@@ -226,7 +231,12 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/MiDisplay.app/Contents/Info.plist)" = "com.midisplay.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/MiDisplay.app/Contents/Info.plist)" = "$VERSION"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/MiDisplay.app/Contents/Info.plist)" = "$VERSION"
+          APP_ARCHS="$(lipo -archs "build/MiDisplay.app/Contents/MacOS/MiDisplay")"
+          [[ " $APP_ARCHS " == *" arm64 "* ]]
+          [[ " $APP_ARCHS " == *" x86_64 "* ]]
           test -s "build/MiDisplay.app/Contents/Resources/AppIcon.icns"
+          test -s "build/MiDisplay.app/Contents/Resources/LICENSE"
+          test -s "build/MiDisplay.app/Contents/Resources/THIRD_PARTY_LICENSES.md"
           test -s "build/MiDisplay.app/Contents/Resources/MtkDirectTool.jar"
           test -s "build/MiDisplay.app/Contents/Resources/VolDirectTool.jar"
           test -s "build/MiDisplay.app/Contents/Resources/HpdDirectTool.jar"

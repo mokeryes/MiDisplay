@@ -50,6 +50,14 @@ namespace ClipboardAndFileSync
                     std::chrono::steady_clock::now().time_since_epoch()).count());
         }
 
+        uint64_t NowEpochSec() noexcept
+        {
+            auto const now = std::chrono::system_clock::now().time_since_epoch();
+            if (now.count() <= 0) return 0u;
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(now).count());
+        }
+
         struct ScopedComApt
         {
             bool initialized{ false };
@@ -693,6 +701,16 @@ namespace ClipboardAndFileSync
         Callbacks callbacks;
 
         ClipboardSync::ClipboardStateMachine stateMachine;
+        ClipboardSync::ClipboardClockHandshake clockHandshake;
+        uint64_t clockDeadlineMs{ 0 };
+        uint64_t controlSession{ 0 };
+        uint64_t bulkSession{ 0 };
+        uint64_t nextEnabledEpoch{ 0 };
+        std::atomic<uint64_t> enabledEpoch{ 0 };
+        DWORD clipboardSequence{ 0 };
+        bool notifiedWhileWaiting{ false };
+        DWORD waitingBulkSequence{ 0 };
+        uint64_t retryClipboardAtMs{ 0 };
 
         // Phase 2 core-rs M6 薄壳桥接（严格叶子锁 rustBridgeMutex，绝不在其内部获取其他锁）
         mutable std::mutex rustBridgeMutex;
@@ -727,16 +745,107 @@ namespace ClipboardAndFileSync
         std::unordered_map<std::string, std::shared_ptr<ReceiveSession>> receiveSessionsByTransfer;
         std::vector<std::shared_ptr<ReceiveSession>> retiringReceiveSessions;
 
+        // 最近 10 条接收剪贴板历史环形缓冲区（叶子锁在 ClipboardHistoryStore 内部）
+        ClipboardHistoryStore historyStore;
+
         // 剪贴板二进制 Blob 接收（叶子锁 blobMutex，独立于文件接收会话）
         std::mutex blobMutex;
         ClipboardSync::ClipboardBlobReceiver blobReceiver;
+        uint64_t blobControlSession{ 0 }; // 仅在 blobMutex 内访问
+        uint64_t blobBulkSession{ 0 };
+        std::atomic<uint64_t> blobGeneration{ 0 };
 
         // 剪贴板 Blob 异步发送线程
         std::mutex blobSendMutex;
         std::thread blobSendThread;
-        std::atomic<bool> stopping{ false };
+        std::atomic<bool> stopping{ true };
+        std::atomic<uint16_t> queuedBlobStream{ 0 };
         std::atomic<uint16_t> nextStreamId{ 100 };
         std::atomic<uint16_t> nextBlobStreamId{ 1 };
+
+        bool IsCurrentSession(uint64_t session, uint64_t bulk = 0) const
+        {
+            return session && !stopping.load(std::memory_order_acquire)
+                && (!callbacks.isCurrentSession || (callbacks.isCurrentSession(false, session)
+                    && (!bulk || callbacks.isCurrentSession(true, bulk))));
+        }
+
+        uint64_t PublishClipboardPreference(bool value)
+        {
+            enabled = value;
+            if (value)
+                nextEnabledEpoch = nextEnabledEpoch >= PeerProtocol::kMaxClipboardClockId ? 1 : nextEnabledEpoch + 1;
+            uint64_t const epoch = value ? nextEnabledEpoch : 0;
+            enabledEpoch.store(epoch, std::memory_order_release);
+            return epoch;
+        }
+
+        void ResetClipboardGate(uint64_t requestId = 0)
+        {
+            clockHandshake.Reset();
+            clockDeadlineMs = 0;
+            retryClipboardAtMs = 0;
+            waitingBulkSequence = 0;
+            notifiedWhileWaiting = false;
+            stateMachine.RecordSelfWrite(0);
+            // 只记录序号，握手完成时重新检查最新内容及隐私标志，绝不重播开启前的剪贴板。
+            clipboardSequence = GetClipboardSequenceNumber();
+            if (enabled && controlConnected)
+            {
+                clockHandshake.Begin(requestId);
+                clockDeadlineMs = NowSteadyMs() + 1500;
+            }
+        }
+
+        bool IsNewClipboardSequence(DWORD seq) const
+        {
+            return seq && (seq != clipboardSequence || seq == waitingBulkSequence) && !stateMachine.IsSelfWrite(seq);
+        }
+
+        bool CanApplyRemoteClipboard() const
+        {
+            if (!enabled || !controlConnected || !IsCurrentSession(controlSession)) return false;
+            bool const waiting = !clockHandshake.Ready() || waitingBulkSequence || retryClipboardAtMs;
+            return !waiting || !IsNewClipboardSequence(GetClipboardSequenceNumber());
+        }
+
+        void WaitForClipboardBulk(DWORD seq)
+        {
+            // Control 可能先于 Bulk 就绪。短暂保留序号，不保留待分享的数据，也不让旧索引继续拦截 Ctrl+V。
+            waitingBulkSequence = seq;
+            retryClipboardAtMs = NowSteadyMs() + 1500;
+            if (stateMachine.IsRemoteFileIndexArmed())
+            {
+                stateMachine.OnLocalNonSyncCopy();
+                SyncRustClearRemoteFileIndex();
+                SyncPasteHotkey();
+                NotifyUi();
+            }
+            else UpdateTimerNeed();
+        }
+
+        void CancelBlobSend()
+        {
+            // 调度器可能仍有待发帧。清除并唤醒阻塞入队者，流号重用时再解锁。
+            uint16_t const id = queuedBlobStream.exchange(0, std::memory_order_acq_rel);
+            if (id && callbacks.purgeBulkStream) callbacks.purgeBulkStream(id, true);
+        }
+
+        void ResetClipboardBlobs(bool bulkOnly = false)
+        {
+            {
+                std::lock_guard<std::mutex> lock(blobMutex);
+                // 新 Bulk 首包可能抢在托盘线程处理新连接通知前到达。仅清理旧通道。
+                if (!bulkOnly || blobBulkSession != bulkSession)
+                {
+                    if (!bulkOnly) blobGeneration.fetch_add(1, std::memory_order_acq_rel);
+                    blobControlSession = controlSession;
+                    blobBulkSession = 0;
+                    blobReceiver.Reset();
+                }
+            }
+            CancelBlobSend();
+        }
 
         // 文件传输流专用号段：100..65535 循环分配，绝不与剪贴板 Blob 号段 1..99 冲突
         uint16_t AllocateStreamId() noexcept
@@ -970,6 +1079,14 @@ namespace ClipboardAndFileSync
             UpdateTimerNeed();
         }
 
+        void NotifyHistoryChanged()
+        {
+            if (callbacks.onHistoryChanged)
+            {
+                callbacks.onHistoryChanged();
+            }
+        }
+
         void UpdateTimerNeed()
         {
             if (!callbacks.onTransferTimerNeeded) return;
@@ -988,7 +1105,7 @@ namespace ClipboardAndFileSync
                 std::lock_guard<std::mutex> lock(recvMutex);
                 hasRetiring = !retiringReceiveSessions.empty();
             }
-            bool need = hasTrackerItems || hasRetiring || (hotkeySuspendUntilMs > 0);
+            bool need = hasTrackerItems || hasRetiring || hotkeySuspendUntilMs || clockDeadlineMs || retryClipboardAtMs;
             callbacks.onTransferTimerNeeded(need);
         }
 
@@ -1252,10 +1369,24 @@ namespace ClipboardAndFileSync
             }
         }
 
-        bool WriteUnicodeTextToClipboard(std::wstring const& wide, std::string const& utf8HashHex)
+        void CloseAfterSelfWrite()
+        {
+            DWORD seq = GetClipboardSequenceNumber();
+            CloseClipboard();
+            // CloseClipboard 可能补建系统格式。若另一进程已抢先复制，不得把它的序号标记为自写。
+            DWORD const afterClose = GetClipboardSequenceNumber();
+            if (afterClose && listenerHwnd && GetClipboardOwner() == listenerHwnd) seq = afterClose;
+            stateMachine.RecordSelfWrite(seq);
+        }
+
+        bool WriteUnicodeTextToClipboard(std::wstring const& wide, bool fromPeer = true)
         {
             if (!OpenClipboardWithRetry(listenerHwnd)) return false;
-            EmptyClipboard();
+            if (fromPeer && !CanApplyRemoteClipboard())
+            {
+                CloseClipboard();
+                return false;
+            }
             size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
             HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if (!hMem)
@@ -1267,21 +1398,24 @@ namespace ClipboardAndFileSync
             {
                 std::memcpy(dst, wide.c_str(), bytes);
                 GlobalUnlock(hMem);
-                if (!SetClipboardData(CF_UNICODETEXT, hMem))
+                if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, hMem))
                 {
                     GlobalFree(hMem);
+                    CloseClipboard();
+                    return false;
                 }
             }
             else
             {
                 GlobalFree(hMem);
+                CloseClipboard();
+                return false;
             }
-            CloseClipboard();
-            stateMachine.RecordSelfWrite(GetClipboardSequenceNumber(), utf8HashHex);
+            CloseAfterSelfWrite();
             return true;
         }
 
-        bool WritePngToClipboard(std::vector<uint8_t> const& pngBytes, std::string const& sha256Hex)
+        bool WritePngToClipboard(std::vector<uint8_t> const& pngBytes, bool fromPeer = true)
         {
             if (pngBytes.empty()) return false;
             HGLOBAL hDib = BuildDibFromPngBytes(pngBytes);
@@ -1307,11 +1441,19 @@ namespace ClipboardAndFileSync
                 if (hPng) GlobalFree(hPng);
                 return false;
             }
-            EmptyClipboard();
+            if ((fromPeer && !CanApplyRemoteClipboard()) || !EmptyClipboard())
+            {
+                if (hDib) GlobalFree(hDib);
+                if (hPng) GlobalFree(hPng);
+                CloseClipboard();
+                return false;
+            }
+            bool wrote = false;
             auto const& fmts = ClipboardFormats::Get();
             if (hPng && fmts.png != 0)
             {
-                if (!SetClipboardData(fmts.png, hPng)) GlobalFree(hPng);
+                if (SetClipboardData(fmts.png, hPng)) wrote = true;
+                else GlobalFree(hPng);
             }
             else if (hPng)
             {
@@ -1319,26 +1461,24 @@ namespace ClipboardAndFileSync
             }
             if (hDib)
             {
-                if (!SetClipboardData(CF_DIB, hDib)) GlobalFree(hDib);
+                if (SetClipboardData(CF_DIB, hDib)) wrote = true;
+                else GlobalFree(hDib);
             }
-            CloseClipboard();
-            stateMachine.RecordSelfWrite(GetClipboardSequenceNumber(), sha256Hex);
-            return true;
+            if (wrote) CloseAfterSelfWrite();
+            else CloseClipboard();
+            return wrote;
         }
 
         bool WriteFilesHdropToClipboard(std::vector<std::filesystem::path> const& paths)
         {
             if (paths.empty()) return false;
             std::wstring multiSz;
-            std::string hashInput;
             for (auto const& p : paths)
             {
                 std::wstring w = p.wstring();
                 if (w.empty()) continue;
                 multiSz.append(w);
                 multiSz.push_back(L'\0');
-                hashInput.append(Util::WideToUtf8(w));
-                hashInput.push_back('\n');
             }
             if (multiSz.empty()) return false;
             multiSz.push_back(L'\0'); // 双 NUL 终止
@@ -1363,15 +1503,13 @@ namespace ClipboardAndFileSync
                 GlobalFree(hDrop);
                 return false;
             }
-            EmptyClipboard();
-            if (!SetClipboardData(CF_HDROP, hDrop))
+            if (!EmptyClipboard() || !SetClipboardData(CF_HDROP, hDrop))
             {
                 GlobalFree(hDrop);
                 CloseClipboard();
                 return false;
             }
-            CloseClipboard();
-            stateMachine.RecordSelfWrite(GetClipboardSequenceNumber(), ClipboardSync::Sha256Hex(hashInput));
+            CloseAfterSelfWrite();
             return true;
         }
 
@@ -1400,10 +1538,16 @@ namespace ClipboardAndFileSync
 
             uint16_t streamId = AllocateBlobStreamId();
             std::string originHostId = stateMachine.LocalHostId();
+            queuedBlobStream.store(streamId, std::memory_order_release);
+            if (callbacks.unblockBulkStream) callbacks.unblockBulkStream(streamId);
 
             std::lock_guard<std::mutex> lock(blobSendMutex);
-            blobSendThread = std::thread([this, clock, mime = std::move(mime), bytes = std::move(bytes), streamId, originHostId]() {
-                if (stopping.load(std::memory_order_acquire)) return;
+            blobSendThread = std::thread([this, clock, mime = std::move(mime), bytes = std::move(bytes),
+                                          streamId, originHostId, session = controlSession, bulk = bulkSession]() {
+                auto valid = [&] {
+                    return streamId == queuedBlobStream.load(std::memory_order_acquire) && IsCurrentSession(session, bulk);
+                };
+                if (!valid()) return;
 
                 ClipboardSync::ClipboardBlobStartPayload start{};
                 start.clock = clock;
@@ -1413,7 +1557,7 @@ namespace ClipboardAndFileSync
                 start.sha256 = ClipboardSync::Sha256Hex(bytes.data(), bytes.size());
 
                 std::string startJson = ClipboardSync::SerializeClipboardBlobStart(start);
-                if (!EmitBulkRaw(
+                if (!valid() || !EmitBulkRaw(
                         PeerProtocol::PeerMessageType::ClipboardBlobStart,
                         reinterpret_cast<uint8_t const*>(startJson.data()),
                         startJson.size(),
@@ -1427,7 +1571,7 @@ namespace ClipboardAndFileSync
                 size_t offset = 0;
                 while (offset < bytes.size())
                 {
-                    if (stopping.load(std::memory_order_acquire)) { ok = false; break; }
+                    if (!valid()) return;
                     size_t chunk = (std::min)(ClipboardSync::kChunkSizeBytes, bytes.size() - offset);
                     if (!EmitBulkRaw(
                             PeerProtocol::PeerMessageType::ClipboardBlobChunk,
@@ -1444,13 +1588,14 @@ namespace ClipboardAndFileSync
 
                 ClipboardSync::ClipboardBlobEndPayload end{ clock, ok };
                 std::string endJson = ClipboardSync::SerializeClipboardBlobEnd(end);
+                if (!valid()) return;
                 EmitBulkRaw(
                     PeerProtocol::PeerMessageType::ClipboardBlobEnd,
                     reinterpret_cast<uint8_t const*>(endJson.data()),
                     endJson.size(),
                     streamId,
                     ClipboardSync::BulkPriority::P0);
-                if (callbacks.removeBulkStream)
+                if (valid() && callbacks.removeBulkStream)
                 {
                     callbacks.removeBulkStream(streamId);
                 }
@@ -2010,7 +2155,15 @@ namespace ClipboardAndFileSync
                 ? "desktop"
                 : ((dropTarget.kind == DropTargetKind::Explorer) ? "explorer" : "fallback_default");
 
-            if (StartReceiveSession(
+            MiDisplay::AppLogger::Shared().Info(
+                "[DRAG-DROP] pull_start dragId=" + drag.dragId
+                + " target=" + kindTag
+                + " dest=" + Util::WideToUtf8(dropTarget.destDir)
+                + " count=" + std::to_string((std::max)(1, drag.itemCount))
+                + " knownBytes=" + std::to_string(drag.knownBytes),
+                MiDisplay::LogCategory::App);
+
+            if (!StartReceiveSession(
                     drag.token,
                     headlineW,
                     pasteKind,
@@ -2022,12 +2175,10 @@ namespace ClipboardAndFileSync
                     isFallback,
                     "drag:" + drag.dragId))
             {
-                MiDisplay::AppLogger::Shared().Info(
-                    "[DRAG-DROP] pull_start dragId=" + drag.dragId
+                MiDisplay::AppLogger::Shared().Warn(
+                    "[DRAG-DROP] pull_start_failed dragId=" + drag.dragId
                     + " target=" + kindTag
-                    + " dest=" + Util::WideToUtf8(dropTarget.destDir)
-                    + " count=" + std::to_string((std::max)(1, drag.itemCount))
-                    + " knownBytes=" + std::to_string(drag.knownBytes),
+                    + " dest=" + Util::WideToUtf8(dropTarget.destDir),
                     MiDisplay::LogCategory::App);
             }
         }
@@ -2309,9 +2460,8 @@ namespace ClipboardAndFileSync
         std::wstring defaultPasteDir,
         Callbacks callbacks)
     {
-        m_impl->stopping.store(false, std::memory_order_release);
         m_impl->listenerHwnd = listenerHwnd;
-        m_impl->enabled = enabled;
+        m_impl->PublishClipboardPreference(enabled);
         m_impl->defaultPasteDir = defaultPasteDir.empty() ? DefaultPasteDirectoryPath() : std::move(defaultPasteDir);
         m_impl->callbacks = std::move(callbacks);
         {
@@ -2320,7 +2470,12 @@ namespace ClipboardAndFileSync
             m_impl->localHostIdUtf8 = localHostId;
         }
         m_impl->stateMachine.SetLocalHostId(std::move(localHostId));
+        // Bootstrap the next write for older peers that cannot advertise a clock.
+        // Never use wall time to order received content.
+        auto const epoch = std::chrono::system_clock::now().time_since_epoch();
+        m_impl->stateMachine.ObserveClock(std::chrono::duration_cast<std::chrono::milliseconds>(epoch).count());
         m_impl->SyncRustClipboardEnabled(m_impl->enabled);
+        m_impl->stopping.store(false, std::memory_order_release);
 
         if (m_impl->listenerHwnd && !m_impl->listenerRegistered)
         {
@@ -2340,14 +2495,15 @@ namespace ClipboardAndFileSync
 
     void Manager::Stop()
     {
-        if (!m_impl) return;
-        m_impl->stopping.store(true, std::memory_order_release);
+        if (!m_impl || m_impl->stopping.exchange(true, std::memory_order_acq_rel)) return;
+        m_impl->enabledEpoch.store(0, std::memory_order_release);
+        m_impl->controlConnected = m_impl->bulkConnected = false;
+        m_impl->controlSession = m_impl->bulkSession = 0;
+        m_impl->ResetClipboardGate();
+        m_impl->ResetClipboardBlobs();
+        if (m_impl->callbacks.onTransferTimerNeeded) m_impl->callbacks.onTransferTimerNeeded(false);
         m_impl->JoinAllWorkersForShutdown();
         m_impl->JoinBlobSendThread();
-        {
-            std::lock_guard<std::mutex> lock(m_impl->blobMutex);
-            m_impl->blobReceiver.Reset();
-        }
         {
             std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
             m_impl->fileTokenTable.RevokeAll();
@@ -2357,6 +2513,7 @@ namespace ClipboardAndFileSync
             std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
             m_impl->multiTracker.ClearAll();
         }
+        m_impl->historyStore.SyncOwner(std::string{}, false);
         m_impl->ShutdownRustBridge();
         if (m_impl->activeRemoteDrag.has_value())
         {
@@ -2381,13 +2538,21 @@ namespace ClipboardAndFileSync
 
     void Manager::SetEnabled(bool enabled)
     {
-        if (m_impl->enabled == enabled) return;
-        m_impl->enabled = enabled;
+        if (m_impl->enabled == enabled || m_impl->stopping.load(std::memory_order_acquire)) return;
+        uint64_t const epoch = m_impl->PublishClipboardPreference(enabled);
+        m_impl->ResetClipboardGate(epoch);
+        m_impl->ResetClipboardBlobs();
+        if (enabled && m_impl->controlConnected && m_impl->callbacks.requestClipboardClock)
+            m_impl->callbacks.requestClipboardClock(epoch);
         m_impl->SyncRustClipboardEnabled(enabled);
         if (!enabled)
         {
             m_impl->stateMachine.DisarmRemoteIndex();
             m_impl->SyncRustClearRemoteFileIndex();
+            if (m_impl->historyStore.SyncOwnerInternal(std::string{}, false))
+            {
+                m_impl->NotifyHistoryChanged();
+            }
             auto snaps = GetTransferSnapshots();
             for (auto const& s : snaps)
             {
@@ -2406,13 +2571,38 @@ namespace ClipboardAndFileSync
         m_impl->defaultPasteDir = dir.empty() ? DefaultPasteDirectoryPath() : std::move(dir);
     }
 
-    void Manager::SetPeerConnectionState(bool controlConnected, bool bulkConnected, std::string peerOs)
+    void Manager::SetPeerConnectionState(bool controlConnected, bool bulkConnected, std::string peerOs,
+                                         uint64_t controlSessionGeneration, uint64_t bulkSessionGeneration)
     {
+        if (m_impl->stopping.load(std::memory_order_acquire)) return;
         bool const wasControlConnected = m_impl->controlConnected;
         bool const wasBulkConnected = m_impl->bulkConnected;
+        bool const replaced = wasControlConnected && controlConnected
+            && m_impl->controlSession != controlSessionGeneration;
+        bool const bulkChanged = wasBulkConnected && (!bulkConnected || m_impl->bulkSession != bulkSessionGeneration);
+        m_impl->controlSession = controlConnected ? controlSessionGeneration : 0;
+        m_impl->bulkSession = bulkConnected ? bulkSessionGeneration : 0;
         m_impl->controlConnected = controlConnected;
         m_impl->bulkConnected = bulkConnected;
         if (!peerOs.empty()) m_impl->peerOs = std::move(peerOs);
+        if (replaced || wasControlConnected != controlConnected)
+        {
+            m_impl->ResetClipboardGate();
+            if (replaced)
+            {
+                m_impl->stateMachine.DisarmRemoteIndex();
+                m_impl->SyncRustClearRemoteFileIndex();
+            }
+        }
+        if (replaced || wasControlConnected != controlConnected) m_impl->ResetClipboardBlobs();
+        else if (bulkChanged) m_impl->ResetClipboardBlobs(true);
+        if (!wasBulkConnected && bulkConnected && m_impl->waitingBulkSequence)
+        {
+            bool const expired = NowSteadyMs() >= m_impl->retryClipboardAtMs;
+            m_impl->retryClipboardAtMs = 0;
+            if (expired) m_impl->waitingBulkSequence = 0;
+            else HandleClipboardUpdate();
+        }
 
         // W1: 只要 bulkConnected 变为 false（即使 Control 仍在线）或 Control 断连，
         // 立即中止所有活跃与已暂停的收发会话、清理 .midisplay-part 并转入 Failed
@@ -2425,10 +2615,6 @@ namespace ClipboardAndFileSync
             std::string const displayErr = ctrlDropped ? "对端连接已断开" : "传输通道已断开";
 
             m_impl->AbortAllSessionsAsync(reason);
-            {
-                std::lock_guard<std::mutex> lock(m_impl->blobMutex);
-                m_impl->blobReceiver.Reset();
-            }
             size_t ongoingCount = 0;
             std::vector<std::string> failedTransfers;
             {
@@ -2452,6 +2638,10 @@ namespace ClipboardAndFileSync
         {
             m_impl->stateMachine.DisarmRemoteIndex();
             m_impl->SyncRustClearRemoteFileIndex();
+            if (m_impl->historyStore.SyncOwnerInternal(std::string{}, false))
+            {
+                m_impl->NotifyHistoryChanged();
+            }
             {
                 std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
                 m_impl->dragFileToken.Revoke();
@@ -2525,18 +2715,36 @@ namespace ClipboardAndFileSync
         m_impl->TriggerDragDropReceive(drag, dropTarget);
     }
 
+    uint64_t Manager::ClipboardEnabledEpoch() const noexcept
+    {
+        return m_impl->enabledEpoch.load(std::memory_order_acquire);
+    }
+
+    uint64_t Manager::ClockWatermark() const { return m_impl->stateMachine.ClockWatermark(); }
+    void Manager::ObserveClock(uint64_t clock) { m_impl->stateMachine.ObserveClock(clock); }
+
+    void Manager::HandleClipboardClockHello(uint64_t clock, uint64_t reply)
+    {
+        if (!m_impl->controlConnected || !m_impl->IsCurrentSession(m_impl->controlSession)
+            || !m_impl->stateMachine.ObserveClock(clock) || !m_impl->clockHandshake.AcceptReply(reply)) return;
+        m_impl->clockDeadlineMs = 0;
+        // 初始序号为 0 时无法确认内容是否变化，必须收到实际的 WM_CLIPBOARDUPDATE。
+        if (m_impl->clipboardSequence || m_impl->notifiedWhileWaiting) HandleClipboardUpdate();
+        m_impl->UpdateTimerNeed();
+    }
+
     void Manager::HandleClipboardUpdate()
     {
-        DWORD seq = GetClipboardSequenceNumber();
-        if (m_impl->stateMachine.IsSelfWrite(seq))
-        {
-            return;
-        }
+        DWORD const current = GetClipboardSequenceNumber();
+        if (!m_impl->IsNewClipboardSequence(current)
+            || (current == m_impl->waitingBulkSequence && !m_impl->bulkConnected)) return;
 
         // 本机发生真实复制行为：仅清空「待粘贴剪贴板索引提示」，绝不销毁 16 槽多 Token 表中的拖拽或近期文件拉取 Token
         bool hadArmed = m_impl->stateMachine.IsRemoteFileIndexArmed();
-        if (!m_impl->enabled || !m_impl->controlConnected)
+        if (!m_impl->enabled || !m_impl->controlConnected || !m_impl->clockHandshake.Ready()
+            || !m_impl->IsCurrentSession(m_impl->controlSession))
         {
+            m_impl->notifiedWhileWaiting = m_impl->enabled && m_impl->controlConnected;
             if (hadArmed)
             {
                 m_impl->stateMachine.OnLocalNonSyncCopy();
@@ -2549,9 +2757,25 @@ namespace ClipboardAndFileSync
 
         if (!OpenClipboardWithRetry(m_impl->listenerHwnd))
         {
+            // 首次复制时源应用可能尚未释放剪贴板。只补试一次，重读时仍逐项执行隐私检查。
+            if (!m_impl->retryClipboardAtMs)
+            {
+                m_impl->retryClipboardAtMs = NowSteadyMs() + 150;
+                m_impl->UpdateTimerNeed();
+            }
             return;
         }
 
+        // 等待 OpenClipboard 时可能已经发生下一次复制。以加锁后的最新序号为准，并去重迟到的 WM_CLIPBOARDUPDATE。
+        DWORD const seq = GetClipboardSequenceNumber();
+        if (!m_impl->IsNewClipboardSequence(seq))
+        {
+            CloseClipboard();
+            return;
+        }
+        m_impl->clipboardSequence = seq;
+        m_impl->retryClipboardAtMs = 0;
+        m_impl->waitingBulkSequence = 0;
         auto const& fmts = ClipboardFormats::Get();
 
         // 隐私过滤：1Password / Bitwarden / Windows 剪贴板历史排除标记绝不同步
@@ -2567,7 +2791,7 @@ namespace ClipboardAndFileSync
         if (fmts.canIncludeHistory != 0 && IsClipboardFormatAvailable(fmts.canIncludeHistory) != FALSE)
         {
             HANDLE hFlag = GetClipboardData(fmts.canIncludeHistory);
-            bool blocked = false;
+            bool blocked = true;
             if (hFlag && GlobalSize(hFlag) >= sizeof(DWORD))
             {
                 if (auto const* pFlag = static_cast<DWORD const*>(GlobalLock(hFlag)))
@@ -2591,7 +2815,6 @@ namespace ClipboardAndFileSync
         if (IsClipboardFormatAvailable(CF_HDROP) != FALSE)
         {
             std::vector<std::filesystem::path> paths;
-            std::string hashInput;
             if (HDROP hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP)))
             {
                 UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
@@ -2605,8 +2828,6 @@ namespace ClipboardAndFileSync
                     {
                         buf.resize(len);
                         paths.emplace_back(buf);
-                        hashInput.append(Util::WideToUtf8(buf));
-                        hashInput.push_back('\n');
                     }
                 }
             }
@@ -2621,15 +2842,11 @@ namespace ClipboardAndFileSync
                 return;
             }
 
-            std::string contentHash = ClipboardSync::Sha256Hex(hashInput);
-            if (m_impl->stateMachine.IsSelfWrite(seq, contentHash))
-            {
-                return;
-            }
-            m_impl->stateMachine.ClearSelfWriteHashOnly();
-
+            if (!m_impl->IsCurrentSession(m_impl->controlSession)) return;
             std::string token = ClipboardSync::GenerateCapabilityToken();
             uint64_t clock = m_impl->stateMachine.OnLocalCopyFiles(token, paths);
+            if (!clock) return;
+            m_impl->CancelBlobSend();
             if (hadArmed) m_impl->SyncRustClearRemoteFileIndex();
             {
                 std::lock_guard<std::mutex> lock(m_impl->tokenMutex);
@@ -2657,6 +2874,12 @@ namespace ClipboardAndFileSync
         bool hasBitmap = (IsClipboardFormatAvailable(CF_BITMAP) != FALSE);
         if (hasPng || hasDibV5 || hasDib || hasBitmap)
         {
+            if (!m_impl->bulkConnected)
+            {
+                CloseClipboard();
+                m_impl->WaitForClipboardBulk(seq);
+                return;
+            }
             std::optional<std::vector<uint8_t>> pngBytes;
             if (hasPng)
             {
@@ -2701,11 +2924,10 @@ namespace ClipboardAndFileSync
 
             if (pngBytes && !pngBytes->empty())
             {
-                std::string sha = ClipboardSync::Sha256Hex(pngBytes->data(), pngBytes->size());
-                if (m_impl->stateMachine.IsSelfWrite(seq, sha)) return;
-                m_impl->stateMachine.ClearSelfWriteHashOnly();
-
+                if (!m_impl->IsCurrentSession(m_impl->controlSession)) return;
                 uint64_t clock = m_impl->stateMachine.OnLocalCopyBlob();
+                if (!clock) return;
+                m_impl->CancelBlobSend();
                 if (hadArmed) m_impl->SyncRustClearRemoteFileIndex();
                 m_impl->SyncPasteHotkey();
                 m_impl->StartBlobSendAsync(clock, "image/png", std::move(*pngBytes));
@@ -2747,11 +2969,15 @@ namespace ClipboardAndFileSync
                 return;
             }
 
-            std::string sha = ClipboardSync::Sha256Hex(utf8);
-            if (m_impl->stateMachine.IsSelfWrite(seq, sha)) return;
-            m_impl->stateMachine.ClearSelfWriteHashOnly();
-
+            if (!m_impl->IsCurrentSession(m_impl->controlSession)) return;
+            if (utf8.size() > ClipboardSync::kInlineTextLimitBytes && !m_impl->bulkConnected)
+            {
+                m_impl->WaitForClipboardBulk(seq);
+                return;
+            }
             uint64_t clock = m_impl->stateMachine.OnLocalCopyText();
+            if (!clock) return;
+            m_impl->CancelBlobSend();
             if (hadArmed) m_impl->SyncRustClearRemoteFileIndex();
             m_impl->SyncPasteHotkey();
 
@@ -2760,10 +2986,11 @@ namespace ClipboardAndFileSync
                 ClipboardSync::ClipboardTextPayload pkt{ clock, m_impl->stateMachine.LocalHostId(), std::move(utf8) };
                 if (m_impl->callbacks.sendControlJson)
                 {
-                    m_impl->callbacks.sendControlJson(
+                    bool const sent = m_impl->callbacks.sendControlJson(
                         PeerProtocol::PeerMessageType::ClipboardText,
                         ClipboardSync::SerializeClipboardText(pkt),
                         0);
+                    MiDisplay::AppLogger::Shared().Debug(sent ? "[Clipboard] text queued" : "[Clipboard] text send failed");
                 }
             }
             else
@@ -2792,6 +3019,21 @@ namespace ClipboardAndFileSync
     void Manager::Tick()
     {
         uint64_t nowMs = NowSteadyMs();
+        if (m_impl->clockDeadlineMs && nowMs >= m_impl->clockDeadlineMs)
+        {
+            m_impl->clockDeadlineMs = 0;
+            if (m_impl->clockHandshake.AllowLegacy() && (m_impl->clipboardSequence || m_impl->notifiedWhileWaiting))
+                HandleClipboardUpdate();
+        }
+        if (m_impl->retryClipboardAtMs && nowMs >= m_impl->retryClipboardAtMs)
+        {
+            if (!m_impl->waitingBulkSequence || m_impl->bulkConnected) HandleClipboardUpdate();
+            if (m_impl->retryClipboardAtMs <= nowMs)
+            {
+                m_impl->waitingBulkSequence = 0;
+                m_impl->retryClipboardAtMs = 0;
+            }
+        }
         m_impl->ReapFinishedWorkers();
 
         // 聊天应用 <250ms 直贴回放短暂挂起热键结束 -> 恢复动态注册
@@ -2871,28 +3113,53 @@ namespace ClipboardAndFileSync
     {
         std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
 
+        if ((msgType == PeerProtocol::PeerMessageType::ClipboardText
+             || msgType == PeerProtocol::PeerMessageType::RemoteFileIndex)
+            && !m_impl->CanApplyRemoteClipboard())
+        {
+            if (m_impl->controlConnected && m_impl->IsCurrentSession(m_impl->controlSession))
+            {
+                if (auto clock = ClipboardSync::ParseClipboardClock(json)) ObserveClock(*clock);
+            }
+            return;
+        }
+
         switch (msgType)
         {
         case PeerProtocol::PeerMessageType::ClipboardText:
         {
-            if (!m_impl->enabled) return;
             auto pkt = ClipboardSync::ParseClipboardText(json);
             if (!pkt) return;
             if (m_impl->stateMachine.OnRemoteText(*pkt))
             {
+                m_impl->CancelBlobSend();
                 m_impl->SyncPasteHotkey();
-                m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(pkt->text), ClipboardSync::Sha256Hex(pkt->text));
+                if (m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(pkt->text)))
+                {
+                    if (m_impl->historyStore.RecordText(
+                            pkt->text,
+                            pkt->originHostId,
+                            std::string{},
+                            NowEpochSec()) != 0u)
+                    {
+                        m_impl->NotifyHistoryChanged();
+                    }
+                }
                 m_impl->NotifyUi();
+            }
+            else
+            {
+                MiDisplay::AppLogger::Shared().Debug("[Clipboard] stale text ignored");
             }
             break;
         }
         case PeerProtocol::PeerMessageType::RemoteFileIndex:
         {
-            if (!m_impl->enabled) return;
             auto pkt = ClipboardSync::ParseRemoteFileIndex(json);
             if (!pkt) return;
             if (m_impl->stateMachine.OnRemoteFileIndex(*pkt))
             {
+                m_impl->CancelBlobSend();
                 if (pkt->cleared)
                 {
                     m_impl->SyncRustClearRemoteFileIndex();
@@ -3342,11 +3609,8 @@ namespace ClipboardAndFileSync
             }
             else if (pkt.action == "cancel")
             {
-                if (!m_impl->activeRemoteDrag.has_value()
-                    || m_impl->activeRemoteDrag->dragId == pkt.dragId
-                    || pkt.dragId.empty())
+                if (TakeMatchingInboundDrag(m_impl->activeRemoteDrag, pkt.dragId, pkt.kvmSessionId))
                 {
-                    m_impl->activeRemoteDrag.reset();
                     m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
                 }
             }
@@ -3361,17 +3625,15 @@ namespace ClipboardAndFileSync
                 "[DRAG-SYNC] clip_recv_0x2C dragId=" + commit.dragId
                 + " sid=#" + std::to_string(commit.kvmSessionId),
                 MiDisplay::LogCategory::App);
-            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
-            if (!m_impl->activeRemoteDrag.has_value()
-                || m_impl->activeRemoteDrag->dragId != commit.dragId)
+            auto drag = TakeMatchingInboundDrag(m_impl->activeRemoteDrag, commit.dragId, commit.kvmSessionId);
+            if (!drag)
             {
                 MiDisplay::AppLogger::Shared().Warn(
                     "[DRAG-SYNC] clip_recv_0x2C_ignored no_matching_active_drag dragId=" + commit.dragId,
                     MiDisplay::LogCategory::App);
                 return;
             }
-            auto drag = std::move(*m_impl->activeRemoteDrag);
-            m_impl->activeRemoteDrag.reset();
+            m_impl->NotifyRemoteDragVisual(false, ClipboardSync::DragFileIconKind::Generic, 0);
 
             POINT curPt{};
             if (GetCursorPos(&curPt) == FALSE)
@@ -3379,11 +3641,11 @@ namespace ClipboardAndFileSync
                 std::wstring fallback = m_impl->defaultPasteDir.empty()
                     ? DefaultPasteDirectoryPath()
                     : m_impl->defaultPasteDir;
-                m_impl->TriggerDragDropReceive(drag, Impl::DetectedDropTarget{ DropTargetKind::FallbackDefault, fallback });
+                m_impl->TriggerDragDropReceive(*drag, Impl::DetectedDropTarget{ DropTargetKind::FallbackDefault, fallback });
                 break;
             }
             auto dropTarget = m_impl->DetectDropTargetAtPoint(curPt);
-            m_impl->TriggerDragDropReceive(drag, dropTarget);
+            m_impl->TriggerDragDropReceive(*drag, dropTarget);
             break;
         }
         default:
@@ -3394,51 +3656,108 @@ namespace ClipboardAndFileSync
     void Manager::HandleBulkMessage(
         PeerProtocol::PeerMessageType msgType,
         uint16_t streamId,
-        std::vector<uint8_t> const& payload)
+        std::vector<uint8_t> const& payload,
+        uint64_t bulkSessionGeneration)
     {
         if (m_impl->stopping.load(std::memory_order_acquire)) return;
 
-        // 剪贴板二进制 Blob（0x21..0x23）
+        // 仅在同一连接与同一次开启期间重组和交付 Blob。关停后只把 Start 的水位传给托盘。
         if (msgType == PeerProtocol::PeerMessageType::ClipboardBlobStart)
         {
+            uint64_t const generation = m_impl->blobGeneration.load(std::memory_order_acquire);
             std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
             auto meta = ClipboardSync::ParseClipboardBlobStart(json);
-            if (!meta) return;
-            std::lock_guard<std::mutex> lock(m_impl->blobMutex);
-            m_impl->blobReceiver.Start(streamId, *meta);
+            uint64_t session = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_impl->blobMutex);
+                session = m_impl->blobControlSession;
+                if (!bulkSessionGeneration || !m_impl->IsCurrentSession(session, bulkSessionGeneration)
+                    || generation != m_impl->blobGeneration.load(std::memory_order_acquire)) return;
+                if (!meta || (meta->mime != "text/plain" && meta->mime != "image/png")
+                    || meta->totalBytes > ClipboardSync::kMaxClipboardBlobBytes)
+                {
+                    m_impl->blobReceiver.Reset(streamId);
+                    return;
+                }
+                if (ClipboardEnabledEpoch())
+                {
+                    m_impl->blobBulkSession = bulkSessionGeneration;
+                    m_impl->blobReceiver.Start(streamId, *meta);
+                }
+            }
+            m_impl->PostToTray([this, session, bulkSessionGeneration, clock = meta->clock]() {
+                if (session == m_impl->controlSession && m_impl->IsCurrentSession(session, bulkSessionGeneration))
+                    ObserveClock(clock);
+            });
             return;
         }
         if (msgType == PeerProtocol::PeerMessageType::ClipboardBlobChunk)
         {
             std::lock_guard<std::mutex> lock(m_impl->blobMutex);
-            m_impl->blobReceiver.AppendChunk(streamId, payload.data(), payload.size());
+            if (ClipboardEnabledEpoch() && m_impl->blobBulkSession == bulkSessionGeneration
+                && m_impl->IsCurrentSession(m_impl->blobControlSession, bulkSessionGeneration))
+                m_impl->blobReceiver.AppendChunk(streamId, payload.data(), payload.size());
             return;
         }
         if (msgType == PeerProtocol::PeerMessageType::ClipboardBlobEnd)
         {
             std::string_view json(reinterpret_cast<char const*>(payload.data()), payload.size());
             auto end = ClipboardSync::ParseClipboardBlobEnd(json);
-            if (!end) return;
             std::optional<ClipboardSync::ClipboardBlobReceiver::CompletedBlob> completed;
+            uint64_t generation = 0;
             {
                 std::lock_guard<std::mutex> lock(m_impl->blobMutex);
+                if (m_impl->blobBulkSession != bulkSessionGeneration) return;
+                if (!end || !ClipboardEnabledEpoch() || !m_impl->IsCurrentSession(m_impl->blobControlSession, bulkSessionGeneration))
+                {
+                    m_impl->blobReceiver.Reset(streamId);
+                    return;
+                }
+                generation = m_impl->blobGeneration.load(std::memory_order_acquire);
                 completed = m_impl->blobReceiver.Finish(streamId, *end);
             }
             if (completed)
             {
                 auto blob = std::make_shared<ClipboardSync::ClipboardBlobReceiver::CompletedBlob>(std::move(*completed));
-                m_impl->PostToTray([this, blob]() {
-                    if (!m_impl->enabled) return;
+                m_impl->PostToTray([this, generation, bulkSessionGeneration, blob]() {
+                    if (generation != m_impl->blobGeneration.load(std::memory_order_acquire)
+                        || !m_impl->IsCurrentSession(m_impl->controlSession, bulkSessionGeneration)
+                        || !m_impl->CanApplyRemoteClipboard()) return;
                     if (!m_impl->stateMachine.OnRemoteBlob(blob->meta)) return;
+                    m_impl->CancelBlobSend();
                     m_impl->SyncPasteHotkey();
                     if (blob->meta.mime == "text/plain")
                     {
                         std::string_view utf8(reinterpret_cast<char const*>(blob->bytes.data()), blob->bytes.size());
-                        m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(utf8), blob->meta.sha256);
+                        if (m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(utf8))
+                            && !blob->bytes.empty()
+                            && blob->bytes.size() <= kMaxClipboardHistoryPayloadBytes)
+                        {
+                            if (m_impl->historyStore.RecordText(
+                                    std::string(utf8),
+                                    blob->meta.originHostId,
+                                    std::string{},
+                                    NowEpochSec()) != 0u)
+                            {
+                                m_impl->NotifyHistoryChanged();
+                            }
+                        }
                     }
                     else if (blob->meta.mime == "image/png")
                     {
-                        m_impl->WritePngToClipboard(blob->bytes, blob->meta.sha256);
+                        if (m_impl->WritePngToClipboard(blob->bytes)
+                            && !blob->bytes.empty()
+                            && blob->bytes.size() <= kMaxClipboardHistoryPayloadBytes)
+                        {
+                            if (m_impl->historyStore.RecordImagePng(
+                                    std::move(blob->bytes),
+                                    blob->meta.originHostId,
+                                    std::string{},
+                                    NowEpochSec()) != 0u)
+                            {
+                                m_impl->NotifyHistoryChanged();
+                            }
+                        }
                     }
                     m_impl->NotifyUi();
                 });
@@ -3603,6 +3922,44 @@ namespace ClipboardAndFileSync
         }
     }
 
+    std::vector<ClipboardHistorySummary> Manager::GetClipboardHistorySummaries() const
+    {
+        if (!m_impl) return {};
+        return m_impl->historyStore.Summaries();
+    }
+
+    bool Manager::CopyClipboardHistoryEntry(uint32_t id)
+    {
+        if (!m_impl) return false;
+        auto payload = m_impl->historyStore.FindPayload(id);
+        if (!payload) return false;
+        if (payload->isImage)
+        {
+            return m_impl->WritePngToClipboard(payload->pngBytes, /*fromPeer=*/false);
+        }
+        return m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(payload->utf8Text), /*fromPeer=*/false);
+    }
+
+    void Manager::ClearClipboardHistory()
+    {
+        if (!m_impl) return;
+        if (m_impl->historyStore.ClearInternal())
+        {
+            m_impl->NotifyHistoryChanged();
+            m_impl->NotifyUi();
+        }
+    }
+
+    void Manager::SyncClipboardHistoryOwner(std::string const& peerHostId, bool syncEnabled)
+    {
+        if (!m_impl) return;
+        if (m_impl->historyStore.SyncOwnerInternal(peerHostId, syncEnabled))
+        {
+            m_impl->NotifyHistoryChanged();
+            m_impl->NotifyUi();
+        }
+    }
+
     UiSnapshot Manager::GetUiSnapshot() const
     {
         UiSnapshot out{};
@@ -3666,13 +4023,16 @@ namespace ClipboardAndFileSync
 
 namespace ClipboardAndFileSync
 {
-    struct Manager::Impl {};
+    struct Manager::Impl
+    {
+        ClipboardHistoryStore historyStore;
+    };
     Manager::Manager() : m_impl(std::make_unique<Impl>()) {}
     Manager::~Manager() = default;
     void Manager::Stop() {}
     void Manager::SetEnabled(bool) {}
     void Manager::SetDefaultPasteDirectory(std::wstring) {}
-    void Manager::SetPeerConnectionState(bool, bool, std::string) {}
+    void Manager::SetPeerConnectionState(bool, bool, std::string, uint64_t, uint64_t) {}
     TransferEngineBackend Manager::GetTransferEngineBackend() const noexcept
     {
         return ResolveTransferEngineBackendFromEnv();
@@ -3691,11 +4051,15 @@ namespace ClipboardAndFileSync
     void Manager::RevokeDragToken(std::string const&) {}
     void Manager::ClearRemoteDragSession() {}
     void Manager::TriggerReverseDragDropReceive(ClipboardSync::DragSessionSyncPayload const&, int, int) {}
+    uint64_t Manager::ClipboardEnabledEpoch() const noexcept { return 0; }
+    uint64_t Manager::ClockWatermark() const { return 0; }
+    void Manager::ObserveClock(uint64_t) {}
+    void Manager::HandleClipboardClockHello(uint64_t, uint64_t) {}
     void Manager::HandleClipboardUpdate() {}
     bool Manager::HandleHotkey(int) { return false; }
     void Manager::Tick() {}
     void Manager::HandleControlMessage(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&) {}
-    void Manager::HandleBulkMessage(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&) {}
+    void Manager::HandleBulkMessage(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&, uint64_t) {}
     void Manager::TriggerPasteToDefaultFolder() {}
     void Manager::DismissPendingRemoteIndex() {}
     void Manager::CancelActiveTransfer() {}
@@ -3709,6 +4073,20 @@ namespace ClipboardAndFileSync
     bool Manager::ResumeTransferBySlot(uint32_t, std::string const&) { return false; }
     bool Manager::CancelTransferBySlot(uint32_t, std::string const&) { return false; }
     void Manager::DismissTransferBySlot(uint32_t) {}
+    std::vector<ClipboardHistorySummary> Manager::GetClipboardHistorySummaries() const
+    {
+        if (!m_impl) return {};
+        return m_impl->historyStore.Summaries();
+    }
+    bool Manager::CopyClipboardHistoryEntry(uint32_t) { return false; }
+    void Manager::ClearClipboardHistory()
+    {
+        if (m_impl) m_impl->historyStore.Clear();
+    }
+    void Manager::SyncClipboardHistoryOwner(std::string const& peerHostId, bool syncEnabled)
+    {
+        if (m_impl) m_impl->historyStore.SyncOwner(peerHostId, syncEnabled);
+    }
     UiSnapshot Manager::GetUiSnapshot() const { return {}; }
     void OpenFolderAndSelectPath(std::wstring const&, std::wstring const&) {}
     std::optional<std::wstring> PickFolderDialog(void*, std::wstring const&) { return std::nullopt; }
