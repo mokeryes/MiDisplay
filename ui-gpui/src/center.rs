@@ -1925,14 +1925,16 @@ impl Kit {
             .child(content)
     }
     #[cfg(windows)]
-    fn caption_buttons(&self, maximized: bool) -> Div {
+    fn caption_buttons(&self, maximized: bool, show_divider: bool) -> Div {
         use WindowControlArea::{Close, Max, Min};
         let zoom = if maximized { "win-restore" } else { "win-max" };
         let ink = self.ink;
         row()
             .gap_0()
             .flex_none()
-            .child(div().w(ui(1.)).h(ui(22.)).mx(ui(12.)).bg(ink.opacity(0.16)))
+            .when(show_divider, |d| {
+                d.child(div().w(ui(1.)).h(ui(22.)).mx(ui(12.)).bg(ink.opacity(0.16)))
+            })
             .children(
                 [("minus", Min), (zoom, Max), ("win-close", Close)]
                     .into_iter()

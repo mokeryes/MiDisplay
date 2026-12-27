@@ -16,7 +16,7 @@ pub(super) struct IdentifyLabel {
 }
 
 impl State {
-    // Both Identify buttons use the numbers the user sees, before spatial sorting.
+    // Spatial identification uses the overview numbers, before spatial sorting.
     // Only native hosts can translate these session handles to physical endpoints.
     pub(super) fn identify_labels(&self) -> Vec<IdentifyLabel> {
         let (rows, _) = desk_rows(self);
@@ -471,42 +471,17 @@ impl Kit {
             })
     }
 
-    pub(crate) fn desk_header(&self, l: &State, width: f32) -> Div {
-        let has_local = l.topo().map_or_else(
-            || l.snapshot.attached_screens(false).next().is_some(),
-            |t| !overview_local_monitors(t).is_empty(),
-        );
-        let tabs = self.layout_tabs(false);
-        let actions = row()
+    pub(crate) fn desk_header(&self, l: &State) -> Div {
+        row()
+            .h(ui(DeskLayout::HEADER_HEIGHT))
+            .w_full()
             .flex_none()
-            .gap(ui(8.))
+            .justify_between()
+            .child(self.layout_tabs(false))
             .when(
-                l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                !cfg!(windows) && l.snapshot.displays.iter().any(|d| d.off && d.physical()),
                 |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
             )
-            .when(has_local && l.snapshot.layout.is_some(), |d| {
-                d.child(
-                    self.pill(
-                        "识别屏幕",
-                        Device(Op::Setting(0, "layout.identify", 0)),
-                        "expand",
-                    )
-                    .when(self.m.soft && !self.comfort.contrast, |b| {
-                        b.bg(rgba(0)).text_color(self.sub).shadow(vec![])
-                    }),
-                )
-            });
-        if width < 575. {
-            col().gap(ui(6.)).flex_none().child(tabs).child(actions)
-        } else {
-            row()
-                .h(ui(36.))
-                .w_full()
-                .flex_none()
-                .justify_between()
-                .child(tabs)
-                .child(actions)
-        }
     }
 
     fn desk_other_displays(&self, l: &State, rows: &[ScreenRow]) -> Div {
@@ -1300,6 +1275,8 @@ struct DeskLayout {
 }
 
 impl DeskLayout {
+    const HEADER_HEIGHT: f32 = 36.;
+
     fn new(width: f32, height: f32, count: usize) -> Self {
         // Reserve the controls first. A resize only changes the canvas, never
         // all the rows at once. Dense multi-monitor desks keep 60pt rows.
@@ -1314,8 +1291,7 @@ impl DeskLayout {
         } else {
             columns.header + count as f32 * columns.height() + gap
         };
-        let header = if width < 575. { 62. } else { 36. };
-        let reserved = header + gap * 2. + table + deck_h + 2.;
+        let reserved = Self::HEADER_HEIGHT + gap * 2. + table + deck_h + 2.;
         // The 1216 × 802 reference has 730pt below the window chrome. Let
         // the enclosing page scroll when the preview hits its minimum.
         let canvas_h = (height.min(730.) - reserved).clamp(164., 460.);

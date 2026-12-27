@@ -304,6 +304,13 @@ fn regular_and_large_workbenches_preserve_the_reference_layout() {
 }
 
 #[test]
+fn overview_tabs_keep_one_row_across_the_old_action_wrap_threshold() {
+    let narrow = DeskLayout::new(574., 730., 2);
+    let wide = DeskLayout::new(575., 730., 2);
+    assert_eq!(narrow.canvas_h, wide.canvas_h);
+}
+
+#[test]
 fn height_changes_never_shrink_the_canvas_or_resize_controls() {
     // 726 -> 727 used to shrink the three-monitor canvas by 59pt.
     assert_eq!(DeskLayout::new(866., 726. - 72., 3).canvas_h, 254.);

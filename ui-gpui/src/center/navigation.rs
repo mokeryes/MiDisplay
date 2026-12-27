@@ -271,7 +271,7 @@ impl Kit {
             // Keep a single tab strip outside the page scroll view. Its focus
             // path survives switching views and the controls never scroll away.
             if self.m.page <= 1
-                && let Some(header) = live::with(|l| self.desk_header(l, inside))
+                && let Some(header) = live::with(|l| self.desk_header(l))
             {
                 return Some(header);
             }
@@ -340,7 +340,8 @@ impl Kit {
         let m = self.m;
         let (pad, inside) = content_width(width, m.sidebar_hidden);
         let height = f32::from(window.viewport_size().height) / layout::scale(window);
-        let inspector = (m.page == 1 && live::enabled()).then(|| Inspector::fit(inside));
+        let show_inspector_button = m.page <= 1 && live::enabled();
+        let inspector = (m.page == 1 && show_inspector_button).then(|| Inspector::fit(inside));
         let inside = inside - inspector.map_or(0., Inspector::reserved);
         let reveal = self.selection("inspector-reveal", inspector.is_some());
         let button_height = if self.liquid() { 35. } else { 32. };
@@ -361,17 +362,7 @@ impl Kit {
                     .h_full()
                     .child(bold(GROUPS[section(m.page)].1, 18.)),
             ))
-            .child(
-                self.btn("refresh", self.refresh_action(), "reset", "", false)
-                    .tooltip(|_, cx| cx.new(|_| CaptionHint("刷新")).into())
-                    .size(ui(button_height))
-                    .p_0(),
-            )
-            .child(
-                self.btn("panel", Action::Window(PANEL), "center", "快捷面板", false)
-                    .h(ui(button_height)),
-            )
-            .when(m.page <= 1 && live::enabled(), |d| {
+            .when(show_inspector_button, |d| {
                 let label = if inspector.is_some() {
                     "收起屏幕详情"
                 } else {
@@ -390,7 +381,7 @@ impl Kit {
                 )
             });
         #[cfg(windows)]
-        let head = head.child(self.caption_buttons(window.is_maximized()));
+        let head = head.child(self.caption_buttons(window.is_maximized(), show_inspector_button));
         let unavailable = live::with(|s| match m.page {
             2 if !live::has_layout() => Some("暂未收到屏幕排列信息"),
             3..=6 if live::peers(|_| ()).is_none() => Some("暂未收到设备协同信息"),
