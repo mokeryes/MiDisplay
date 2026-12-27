@@ -1141,6 +1141,9 @@ final class AppState: ObservableObject {
         clipboardSync.onInboundDragOverlayChanged = { [weak self] state in
             self?.softKvm.setInboundRemoteDragOverlay(state)
         }
+        clipboardSync.onInboundRemoteDragTerminated = { [weak self] reason in
+            self?.softKvm.finishInboundRemoteFileDragSession(reason: reason)
+        }
         clipboardSync.currentDropCursorProvider = { [weak self] in
             self?.softKvm.currentDropTargetCGPoint ?? CGEvent(source: nil)?.location ?? .zero
         }

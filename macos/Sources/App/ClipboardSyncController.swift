@@ -77,6 +77,7 @@ final class ClipboardSyncController: ObservableObject {
 
     /// 跨设备拖拽回调（由 `AppState` 与 `SoftKvmController` 双向接线，与常规剪贴板状态机 100% 物理隔离）
     var onInboundDragOverlayChanged: (@MainActor (CursorPortalOverlayController.DragOverlayState) -> Void)?
+    var onInboundRemoteDragTerminated: (@MainActor (String) -> Void)?
     var currentDropCursorProvider: (@MainActor () -> CGPoint)?
     var kvmStateProvider: (@MainActor () -> SoftKvmState)?
     var kvmActiveSessionIdProvider: (@MainActor () -> UInt32?)?
@@ -339,14 +340,18 @@ final class ClipboardSyncController: ObservableObject {
             }
 
         case DragSessionSyncPayload.actionCancel:
-            if activeInboundDragSession != nil,
-               payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId {
+            let matchedInbound = activeInboundDragSession != nil
+                && (payload.dragId.isEmpty || activeInboundDragSession?.dragId == payload.dragId)
+            if matchedInbound {
                 activeInboundDragSession = nil
                 onInboundDragOverlayChanged?(.none)
                 AppLogger.shared.info(
                     "跨设备文件拖拽已取消: dragId=\(payload.dragId), session=#\(payload.kvmSessionId)",
                     category: .peer
                 )
+            }
+            if matchedInbound || kvmState.isPooledLocalFocus {
+                onInboundRemoteDragTerminated?("drag_sync_cancel")
             }
             onReverseDragSyncReceived?(payload)
 
@@ -361,6 +366,7 @@ final class ClipboardSyncController: ObservableObject {
 
     private func handleIncomingDragDropCommit(_ payload: DragDropCommitPayload) {
         onInboundDragOverlayChanged?(.none)
+        onInboundRemoteDragTerminated?("drag_drop_commit")
         guard let session = activeInboundDragSession, session.dragId == payload.dragId else {
             return
         }

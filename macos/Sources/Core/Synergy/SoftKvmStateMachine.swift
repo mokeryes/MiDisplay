@@ -5225,7 +5225,8 @@ struct SoftKvmStateMachine: Sendable {
         )
 
         // 若此前本机处于 PooledRemoteFocus（光标隐藏停泊），先释放本地捕获并显形至落点
-        if state.isPooledRemoteFocus {
+        let didReleaseLocalInputWithWarp = state.isPooledRemoteFocus
+        if didReleaseLocalInputWithWarp {
             effects.append(.releaseLocalInput(warpTo: clampedEntryPoint))
         }
         // 清理任何旧会话遗留按键
@@ -5297,7 +5298,10 @@ struct SoftKvmStateMachine: Sendable {
         } else {
             effects.append(.updateOverlay(.hidden))
         }
-        effects.append(.warpLocalCursor(to: clampedEntryPoint))
+        // 仅当未通过 .releaseLocalInput(warpTo:) 执行过恢复落点 Warp 时，才单独发出 .warpLocalCursor
+        if !didReleaseLocalInputWithWarp {
+            effects.append(.warpLocalCursor(to: clampedEntryPoint))
+        }
         return effects
     }
 
@@ -5477,6 +5481,12 @@ struct SoftKvmStateMachine: Sendable {
     mutating func restoreHeldControlledMouseButton(_ buttonCode: UInt16, atMs nowMs: Int64) {
         guard state.isPooledLocalFocus else { return }
         controlledSweepTracker.recordMouseButton(buttonCode, isDown: true, atMs: nowMs)
+    }
+
+    /// 跨设备入站文件拖拽以 0x2C / 0x2B(cancel) 终结时，清除受控鼠标按键记账，避免后续 Sweep 误发幽灵抬起事件。
+    mutating func clearHeldControlledMouseButton(_ buttonCode: UInt16, atMs nowMs: Int64) {
+        guard state.isPooledLocalFocus else { return }
+        controlledSweepTracker.recordMouseButton(buttonCode, isDown: false, atMs: nowMs)
     }
 
     /// 兼容 v1 返回及反向挂起拖拽（`0x31 KvmCrossLeave`）的受控光标越界处理。
@@ -6815,5 +6825,47 @@ struct SoftKvmStateMachine: Sendable {
             flags.insert(.senderClockSynced)
         }
         return KvmInputBatch(sessionId: sessionId, flags: flags, events: events, timingTrailer: timingTrailer)
+    }
+}
+
+/// 滚轮事件在对称 PooledLocalFocus 下的 MotionLease 纵深防御分类策略：
+/// 1. 真实物理 Mac 触控板/妙控鼠/USB·蓝牙鼠进入 `.cghidEventTap` 时内核 IOHID 的 `eventSourceUnixProcessID` 恒为 0，
+///    在进入用户态滚轮工具（如挂在 `.cgAnnotatedSessionEventTap` 的 Mos 4.4.1）之前即完成完整 MotionLease 与惯性仲裁；
+/// 2. 凡 `sourceUnixPid != 0` 均为用户态平滑/增强工具（Mos/LinearMouse/SmoothScroll 等）重投回 `.cghidEventTap` 的帧
+///    （含 `mayBegin(0x80)`/`ended` 零增量帧、`scrollPhase=1/2/4/8`、`momentumPhase=3` 及数秒长滑行帧），
+///    必须无副作用放行、绝不记本地物理输入、绝不抢对端租约、绝不触发自杀环。
+public enum SoftKvmScrollWheelLeasePolicy {
+    /// 保留的历史常量（兼容参考；当前策略对所有 `sourceUnixPid != 0` 用户态重投帧无窗长限制直接无副作用放行）
+    public static let remoteWheelSyntheticEchoWindowUs: Int64 = 450_000
+
+    public enum LocalFocusWheelDisposition: Equatable, Sendable {
+        /// 真实物理滚轮/触控板手势（`sourceUnixPid == 0`）：正常参与 MotionLease 竞争/获锁与本地活跃记账
+        case evaluateAsPhysicalAction
+        /// 真实硬件零增量帧（`sourceUnixPid == 0 && !hasNonZeroDelta`）：非物理动作，对端持锁期吞掉，否则按常规空帧处理
+        case zeroDeltaNonAction
+        /// 真实硬件触控板/Magic Mouse 脱手惯性滑行帧（`sourceUnixPid == 0 && momentumPhase != 0 && scrollPhase == 0`）：
+        /// 对端持锁或对端解耦期直接吞掉；本机直控期直接放行且不调用 tryAcquireOrContinue 续期，不误抢对端锁
+        case inertialMomentumCoasting
+        /// 用户态平滑/增强工具重投滚轮帧（`sourceUnixPid != 0`，不论相位、是否零增量或滑行时长）：
+        /// 直接无副作用放行（不记本地输入、不抢锁、不重绑本地光标）
+        case passthroughSyntheticEchoWithoutLease
+    }
+
+    public static func classifyInPooledLocalFocus(
+        hasNonZeroDelta: Bool,
+        sourceUnixPid: Int64,
+        scrollPhase: Int64,
+        momentumPhase: Int64,
+        nowMonoUs: Int64,
+        lastRemoteWheelInjectMonoUs: Int64
+    ) -> LocalFocusWheelDisposition {
+        if sourceUnixPid != 0 {
+            return .passthroughSyntheticEchoWithoutLease
+        }
+        guard hasNonZeroDelta else { return .zeroDeltaNonAction }
+        if momentumPhase != 0 && scrollPhase == 0 {
+            return .inertialMomentumCoasting
+        }
+        return .evaluateAsPhysicalAction
     }
 }

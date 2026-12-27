@@ -7207,7 +7207,7 @@ namespace
         }
     }
 
-    // 84. M5: ComputeSafeParkPointForMonitorRects 内区中心安全停泊（1080p/4K、侧边/顶部宽任务栏、负坐标副屏、窄屏折半退让）
+    // 84. M5: ComputeSafeParkPointForMonitorRects 右下外围安全内区停泊（1080p/4K、侧边/顶部宽任务栏、负坐标副屏、窄屏折半退让）
     void TestComputeSafeParkPointForMonitorRects()
     {
         // 1) 1080p 标准底部任务栏
@@ -7215,8 +7215,8 @@ namespace
             auto const pt = SoftKvm::ComputeSafeParkPointForMonitorRects(
                 0, 0, 1920, 1040,
                 0, 0, 1920, 1080);
-            EXPECT_EQ(pt.x, 960);
-            EXPECT_EQ(pt.y, 520);
+            EXPECT_EQ(pt.x, 1663);
+            EXPECT_EQ(pt.y, 783);
             EXPECT_TRUE(pt.x >= 256 && pt.x <= 1920 - 1 - 256);
             EXPECT_TRUE(pt.y >= 256 && pt.y <= 1080 - 1 - 256);
         }
@@ -7226,8 +7226,8 @@ namespace
             auto const pt = SoftKvm::ComputeSafeParkPointForMonitorRects(
                 0, 0, 3840, 2100,
                 0, 0, 3840, 2160);
-            EXPECT_EQ(pt.x, 1920);
-            EXPECT_EQ(pt.y, 1050);
+            EXPECT_EQ(pt.x, 3583);
+            EXPECT_EQ(pt.y, 1843);
             EXPECT_TRUE(pt.x >= 256 && pt.x <= 3840 - 1 - 256);
             EXPECT_TRUE(pt.y >= 256 && pt.y <= 2160 - 1 - 256);
         }
@@ -7237,23 +7237,23 @@ namespace
             auto const leftBar = SoftKvm::ComputeSafeParkPointForMonitorRects(
                 400, 0, 1920, 1080,
                 0, 0, 1920, 1080);
-            EXPECT_EQ(leftBar.x, 1160);
-            EXPECT_EQ(leftBar.y, 540);
+            EXPECT_EQ(leftBar.x, 1663);
+            EXPECT_EQ(leftBar.y, 823);
             EXPECT_TRUE(leftBar.x >= 256 && leftBar.x <= 1920 - 1 - 256);
 
             auto const topBar = SoftKvm::ComputeSafeParkPointForMonitorRects(
                 0, 200, 1920, 1080,
                 0, 0, 1920, 1080);
-            EXPECT_EQ(topBar.x, 960);
-            EXPECT_EQ(topBar.y, 640);
+            EXPECT_EQ(topBar.x, 1663);
+            EXPECT_EQ(topBar.y, 823);
             EXPECT_TRUE(topBar.y >= 256 && topBar.y <= 1080 - 1 - 256);
 
-            // 极端宽侧边栏导致 work 中心过近右边时，自动向 monitorRect 内区钳制 256px
+            // 极端宽侧边栏下仍钳制于 monitorRect 内区边距 256px
             auto const extremeBar = SoftKvm::ComputeSafeParkPointForMonitorRects(
                 1700, 0, 1920, 1080,
                 0, 0, 1920, 1080);
-            EXPECT_EQ(extremeBar.x, 1920 - 1 - 256);
-            EXPECT_EQ(extremeBar.y, 540);
+            EXPECT_EQ(extremeBar.x, 1663);
+            EXPECT_EQ(extremeBar.y, 823);
         }
 
         // 4) 负坐标左侧副屏 [-2560, 0) x [0, 1440)
@@ -7261,8 +7261,8 @@ namespace
             auto const neg = SoftKvm::ComputeSafeParkPointForMonitorRects(
                 -2560, 0, 0, 1400,
                 -2560, 0, 0, 1440);
-            EXPECT_EQ(neg.x, -1280);
-            EXPECT_EQ(neg.y, 700);
+            EXPECT_EQ(neg.x, -257);
+            EXPECT_EQ(neg.y, 1143);
             EXPECT_TRUE(neg.x >= -2560 + 256 && neg.x <= 0 - 1 - 256);
             EXPECT_TRUE(neg.y >= 256 && neg.y <= 1440 - 1 - 256);
         }
@@ -8242,6 +8242,343 @@ namespace
         EXPECT_EQ(ops3[0].returnWarpSeq, 12ULL);
         EXPECT_EQ(ops3[0].sessionId, 20u);
     }
+
+    // 96. W2: ParkSnapFilter 幽灵副屏接缝平行轴 OS 跳变免疫（竖直/水平、大跳/高位跳/近缝小跳、parkWarp 仍整帧清零）
+    void TestParkSnapFilterGhostSeamParallelWarpImmunity()
+    {
+        SoftKvm::ParkSnapFilter filter;
+        int32_t const anchorX = 1663;
+        int32_t const anchorY = 783;
+
+        // 1) x=2160 竖直内缝大跳：(2156, 1850) -> (2164, 1079) (-771px Y 跳变)
+        filter.Arm(true, 2156, 1850, /*seamCtx=*/true, /*verticalSeam=*/true, /*internalLocalSeam=*/true, /*seamExitBoundary=*/2160);
+        // MarkParked() 必须保留接缝上下文不变（防止异常退回 !cursorStationary 时丢失上下文）
+        filter.MarkParked();
+        EXPECT_TRUE(filter.hasSeamContext);
+        EXPECT_TRUE(filter.isVerticalSeam);
+        EXPECT_TRUE(filter.isInternalLocalSeam);
+        EXPECT_EQ(filter.exitBoundary, 2160);
+
+        // 重新装填含初值基线
+        filter.Arm(true, 2156, 1850, true, true, true, 2160);
+        auto const dBig = filter.ComputeDelta(2164, 1079, anchorX, anchorY, 256, 800, /*cursorStationary=*/false);
+        EXPECT_EQ(dBig.first, 8);
+        EXPECT_EQ(dBig.second, 0);
+        EXPECT_EQ(filter.lastFilterReason, SoftKvm::ParkSnapFilterReason::AbsSeamParallelWarpSuppressed);
+        EXPECT_EQ(std::string(SoftKvm::ParkSnapFilterReasonLabel(filter.lastFilterReason)), std::string("abs_seam_parallel_warp"));
+        EXPECT_EQ(filter.lastHookX, 2164);
+        EXPECT_EQ(filter.lastHookY, 1079);
+
+        // 2) 近缝小跳：(2164, 1079) -> (2166, 1042) (-37px Y 跳变，|ptPerp - 2160| <= 96 且 absPar=37 >= 32 && 37 > 3*2+12)
+        auto const dSmall = filter.ComputeDelta(2166, 1042, anchorX, anchorY, 256, 800, /*cursorStationary=*/false);
+        EXPECT_EQ(dSmall.first, 2);
+        EXPECT_EQ(dSmall.second, 0);
+        EXPECT_EQ(filter.lastFilterReason, SoftKvm::ParkSnapFilterReason::AbsSeamParallelWarpSuppressed);
+
+        // 3) 随后真实 parkWarp 落锚点 (1663, 783)：maxDist=0 <= 32，仍走 AbsWarpJumpSuppressed 返回 (0, 0)
+        auto const dPark = filter.ComputeDelta(anchorX, anchorY, anchorX, anchorY, 256, 800, /*cursorStationary=*/false);
+        EXPECT_EQ(dPark.first, 0);
+        EXPECT_EQ(dPark.second, 0);
+        EXPECT_EQ(filter.lastFilterReason, SoftKvm::ParkSnapFilterReason::AbsWarpJumpSuppressed);
+
+        // 4) 实测 +222px 高位跳变：(2158, 716) -> (2163, 938)
+        filter.Arm(true, 2158, 716, true, true, true, 2160);
+        auto const dHigh = filter.ComputeDelta(2163, 938, anchorX, anchorY, 256, 800, /*cursorStationary=*/false);
+        EXPECT_EQ(dHigh.first, 5);
+        EXPECT_EQ(dHigh.second, 0);
+        EXPECT_EQ(filter.lastFilterReason, SoftKvm::ParkSnapFilterReason::AbsSeamParallelWarpSuppressed);
+
+        // 5) 水平边缝（isVerticalSeam=false）：清零 X、保留 Y
+        filter.Arm(true, 900, 1076, true, /*verticalSeam=*/false, true, 1080);
+        auto const dHoriz = filter.ComputeDelta(1150, 1084, 500, 500, 256, 800, /*cursorStationary=*/false);
+        EXPECT_EQ(dHoriz.first, 0);
+        EXPECT_EQ(dHoriz.second, 8);
+        EXPECT_EQ(filter.lastFilterReason, SoftKvm::ParkSnapFilterReason::AbsSeamParallelWarpSuppressed);
+
+        // Reset() 完整清零接缝上下文
+        filter.Reset();
+        EXPECT_TRUE(!filter.hasSeamContext);
+        EXPECT_TRUE(filter.isVerticalSeam);
+        EXPECT_TRUE(!filter.isInternalLocalSeam);
+        EXPECT_EQ(filter.exitBoundary, 0);
+    }
+
+    // 97. W2: CheckSeamCrossing 与拖拽滞回 #23645 平行轴防污染
+    void TestCheckSeamCrossingAndDragHysteresisParallelJumpAntiPollution()
+    {
+        auto makeInternalGeom = [](PeerLayout::AdjacencyEdge exitEdge) {
+            SoftKvm::ResolvedCrossingGeometry g{};
+            g.valid = true;
+            g.localIsAnchor = true;
+            g.localExitEdge = exitEdge;
+            g.edgeOnAnchor = exitEdge;
+            g.isInternalLocalSeam = true;
+            g.localDisplay.displayKey = "win-main";
+            g.localDisplay.isActive = true;
+            g.localDisplay.boundsX = 0.0;
+            g.localDisplay.boundsY = 0.0;
+            g.localDisplay.boundsW = 2160.0;
+            g.localDisplay.boundsH = 3840.0;
+            g.localDisplay.orientedWidthMm = 340.0;
+            g.localDisplay.orientedHeightMm = 600.0;
+            g.peerDisplay.displayKey = "mac-1";
+            g.peerDisplay.isActive = true;
+            g.peerDisplay.boundsX = 0.0;
+            g.peerDisplay.boundsY = 0.0;
+            g.peerDisplay.boundsW = 2560.0;
+            g.peerDisplay.boundsH = 1440.0;
+            g.peerDisplay.orientedWidthMm = 597.0;
+            g.peerDisplay.orientedHeightMm = 336.0;
+            if (exitEdge == PeerLayout::AdjacencyEdge::Right || exitEdge == PeerLayout::AdjacencyEdge::Left)
+            {
+                g.seam.hasOverlap = true;
+                g.seam.overlapMm = 336.0;
+                g.seam.anchorStartMm = 0.0;
+                g.seam.anchorEndMm = 336.0;
+                g.seam.peerStartMm = 0.0;
+                g.seam.peerEndMm = 336.0;
+                g.seam.anchorStartLogical = 0.0;
+                g.seam.anchorEndLogical = 3840.0;
+                g.seam.peerStartLogical = 0.0;
+                g.seam.peerEndLogical = 1440.0;
+            }
+            else
+            {
+                g.seam.hasOverlap = true;
+                g.seam.overlapMm = 340.0;
+                g.seam.anchorStartMm = 0.0;
+                g.seam.anchorEndMm = 340.0;
+                g.seam.peerStartMm = 0.0;
+                g.seam.peerEndMm = 340.0;
+                g.seam.anchorStartLogical = 0.0;
+                g.seam.anchorEndLogical = 2160.0;
+                g.seam.peerStartLogical = 0.0;
+                g.seam.peerEndLogical = 2560.0;
+            }
+            return g;
+        };
+
+        // 1) Right 内缝：正常 45° 斜向跨出仍线性插值；异常平行跳变保持 py 不污染
+        {
+            auto const rightGeom = makeInternalGeom(PeerLayout::AdjacencyEdge::Right);
+            auto diagHit = SoftKvm::CheckSeamCrossing(rightGeom, std::make_pair(2154.0, 1000.0), 2164.0, 1010.0, 10, 10, false, false);
+            EXPECT_TRUE(diagHit.has_value());
+            EXPECT_NEAR(diagHit->crossY, 1006.0, 0.01);
+
+            auto bigJump = SoftKvm::CheckSeamCrossing(rightGeom, std::make_pair(2156.0, 1850.0), 2164.0, 1079.0, 8, -771, false, false);
+            EXPECT_TRUE(bigJump.has_value());
+            EXPECT_NEAR(bigJump->crossY, 1850.0, 0.01);
+
+            // 规则 2：parSpan=36 >= 32 && 36 > 4*4+12=28
+            auto smallJump = SoftKvm::CheckSeamCrossing(rightGeom, std::make_pair(2158.0, 1000.0), 2162.0, 1036.0, 4, 36, false, false);
+            EXPECT_TRUE(smallJump.has_value());
+            EXPECT_NEAR(smallJump->crossY, 1000.0, 0.01);
+        }
+
+        // 2) Left / Bottom / Top 内缝异常平行跳变均保持入缝前坐标不被插值污染
+        {
+            auto const leftGeom = makeInternalGeom(PeerLayout::AdjacencyEdge::Left);
+            auto leftJump = SoftKvm::CheckSeamCrossing(leftGeom, std::make_pair(4.0, 1200.0), -4.0, 1300.0, -8, 100, false, false);
+            EXPECT_TRUE(leftJump.has_value());
+            EXPECT_NEAR(leftJump->crossY, 1200.0, 0.01);
+
+            auto const bottomGeom = makeInternalGeom(PeerLayout::AdjacencyEdge::Bottom);
+            auto bottomDiag = SoftKvm::CheckSeamCrossing(bottomGeom, std::make_pair(800.0, 3834.0), 810.0, 3844.0, 10, 10, false, false);
+            EXPECT_TRUE(bottomDiag.has_value());
+            EXPECT_NEAR(bottomDiag->crossX, 806.0, 0.01);
+            auto bottomJump = SoftKvm::CheckSeamCrossing(bottomGeom, std::make_pair(800.0, 3834.0), 920.0, 3842.0, 120, 8, false, false);
+            EXPECT_TRUE(bottomJump.has_value());
+            EXPECT_NEAR(bottomJump->crossX, 800.0, 0.01);
+
+            auto const topGeom = makeInternalGeom(PeerLayout::AdjacencyEdge::Top);
+            auto topJump = SoftKvm::CheckSeamCrossing(topGeom, std::make_pair(800.0, 4.0), 750.0, -4.0, -50, -8, false, false);
+            EXPECT_TRUE(topJump.has_value());
+            EXPECT_NEAR(topJump->crossX, 800.0, 0.01);
+        }
+
+        // 3) 多帧拖拽滞回 #23645 经过 EvaluateCrossingWithDragHysteresis 复调 CheckSeamCrossing 仍保持入缝前 py
+        PeerProtocol::PeerDisplayDescriptor wMain{};
+        wMain.displayKey = "win-main"; wMain.isActive = true; wMain.isPrimary = true;
+        wMain.boundsX = 0.0; wMain.boundsY = 0.0; wMain.boundsW = 2160.0; wMain.boundsH = 3840.0;
+        wMain.orientedWidthMm = 340.0; wMain.orientedHeightMm = 600.0;
+        PeerProtocol::PeerDisplayDescriptor wGhost{};
+        wGhost.displayKey = "win-ghost"; wGhost.isActive = true;
+        wGhost.boundsX = 2160.0; wGhost.boundsY = 0.0; wGhost.boundsW = 1920.0; wGhost.boundsH = 1080.0;
+        wGhost.orientedWidthMm = 597.0; wGhost.orientedHeightMm = 336.0;
+        PeerProtocol::PeerDisplayDescriptor macMid{};
+        macMid.displayKey = "mac-mid"; macMid.isActive = true; macMid.isPrimary = true;
+        macMid.boundsX = 0.0; macMid.boundsY = 0.0; macMid.boundsW = 2560.0; macMid.boundsH = 1440.0;
+        macMid.orientedWidthMm = 597.0; macMid.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.hostName = "Win"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { wMain, wGhost };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.hostName = "Mac"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1; macTopo.displays = { macMid };
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2; unified.updatedAtMs = 1000; unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-main",  "", 0, "Win Main",  false, true,  0, 340.0, 600.0, 2160.0, 3840.0,   0.0, 0.0, "" },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,  0, 597.0, 336.0, 2560.0, 1440.0, 340.0, 0.0, "" },
+            { "win-host", "windows", "Win", "win-ghost", "", 0, "Win Ghost", false, false, 0, 597.0, 336.0, 1920.0, 1080.0, 937.0, 0.0, "" },
+        };
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        EXPECT_TRUE(sm.Geometries()[0].isInternalLocalSeam);
+        sm.ToggleCrossingMode(2000);
+
+        // 基准入缝点 (2158, 1000)
+        auto const expectedEntry = SoftKvm::MapLocalCrossingToPeerEntry(sm.Geometries()[0], 2159.0, 1000.0);
+        auto const pollutedEntry = SoftKvm::MapLocalCrossingToPeerEntry(sm.Geometries()[0], 2159.0, 1016.0);
+        (void)sm.OnLocalCursorAt(2158.0, 1000.0, 2, 0, 2010, 2010, true);
+        // 帧 2：越界仅 2px (<6px) 并带 36px 平行跳变 -> 挂起滞回且锁定入缝前锚点 (2158, 1000)
+        auto holdFx = sm.OnLocalCursorAt(2162.0, 1036.0, 4, 36, 2020, 2020, true);
+        EXPECT_TRUE(!holdFx.sendCrossEnter.has_value());
+        // 帧 3：越界 8px (>=6px) 并继续带 80px 平行跳变 -> 放行跨出且 entryY 保持未污染值（来自 crossY=1000.0）
+        auto crossFx = sm.OnLocalCursorAt(2168.0, 1080.0, 6, 44, 2040, 2040, true);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_NEAR(crossFx.sendCrossEnter->entryY, expectedEntry.second, 0.01);
+        EXPECT_TRUE(std::fabs(crossFx.sendCrossEnter->entryY - pollutedEntry.second) > 5.0);
+        EXPECT_TRUE(crossFx.parkExitEdge.has_value());
+        EXPECT_EQ(*crossFx.parkExitEdge, PeerLayout::AdjacencyEdge::Right);
+        EXPECT_TRUE(crossFx.parkIsInternalLocalSeam);
+    }
+
+    // 98. W2: EntryBounceGuard 幽灵副屏逃逸回收（继续外推补判跨出；向主屏回拉绝不误触发且归位/清零）
+    void TestEntryBounceGuardInternalGhostDisplayEscapeRecovery()
+    {
+        PeerProtocol::PeerDisplayDescriptor wMain{};
+        wMain.displayKey = "win-main"; wMain.isActive = true; wMain.isPrimary = true;
+        wMain.boundsX = 0.0; wMain.boundsY = 0.0; wMain.boundsW = 2160.0; wMain.boundsH = 3840.0;
+        wMain.orientedWidthMm = 340.0; wMain.orientedHeightMm = 600.0;
+        PeerProtocol::PeerDisplayDescriptor wGhost{};
+        wGhost.displayKey = "win-ghost"; wGhost.isActive = true;
+        wGhost.boundsX = 2160.0; wGhost.boundsY = 0.0; wGhost.boundsW = 1920.0; wGhost.boundsH = 1080.0;
+        wGhost.orientedWidthMm = 597.0; wGhost.orientedHeightMm = 336.0;
+        PeerProtocol::PeerDisplayDescriptor macMid{};
+        macMid.displayKey = "mac-mid"; macMid.isActive = true; macMid.isPrimary = true;
+        macMid.boundsX = 0.0; macMid.boundsY = 0.0; macMid.boundsW = 2560.0; macMid.boundsH = 1440.0;
+        macMid.orientedWidthMm = 597.0; macMid.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.hostName = "Win"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { wMain, wGhost };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.hostName = "Mac"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1; macTopo.displays = { macMid };
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2; unified.updatedAtMs = 1000; unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-main",  "", 0, "Win Main",  false, true,  0, 340.0, 600.0, 2160.0, 3840.0,    0.0, 0.0, "" },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,  0, 597.0, 336.0, 2560.0, 1440.0,  340.0, 0.0, "" },
+            // 幽灵副屏在 OS 虚拟坐标中紧贴 win-main 右边 (x=2160)，但在逻辑工作区中未与 mac-mid 接缝，仅构造单一 win-main->mac-mid 内接缝
+            { "win-host", "windows", "Win", "win-ghost", "", 0, "Win Ghost", false, false, 0, 597.0, 336.0, 1920.0, 1080.0, 2000.0, 0.0, "" },
+        };
+
+        auto setupReturnedSm = [&](SoftKvm::SoftKvmStateMachine& sm, uint64_t returnMs) {
+            SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+            EXPECT_EQ(sm.Geometries().size(), 1u);
+            EXPECT_TRUE(sm.Geometries()[0].isInternalLocalSeam);
+            sm.ToggleCrossingMode(returnMs - 200);
+            (void)sm.OnLocalCursorAt(2154.0, 900.0, 10, 0, static_cast<int64_t>(returnMs - 100), returnMs - 100);
+            auto crossOut = sm.OnLocalCursorAt(2164.0, 900.0, 10, 0, static_cast<int64_t>(returnMs - 50), returnMs - 50);
+            EXPECT_TRUE(crossOut.sendCrossEnter.has_value());
+            SoftKvm::KvmCrossLeaveMessage leave{};
+            leave.sessionId = crossOut.sendCrossEnter->sessionId;
+            leave.returnDisplayKey = "win-main";
+            leave.returnX = 2154.0;
+            leave.returnY = 900.0;
+            auto retFx = sm.OnRemoteCrossLeave(leave, returnMs);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(sm.BounceGuard().active);
+            EXPECT_TRUE(retFx.warpLocalCursor.has_value());
+            EXPECT_NEAR(retFx.warpLocalCursor->first, 2153.0, 1.5);
+        };
+
+        // 场景 A：+15ms 滑入幽灵副屏 x=2168，+32ms 继续外推至 x=2180 -> 补判跨出成功！
+        {
+            uint64_t const t0 = 5000ULL;
+            SoftKvm::SoftKvmStateMachine sm;
+            setupReturnedSm(sm, t0);
+            auto escaped = sm.OnLocalCursorAt(2168.0, 900.0, 14, 0, static_cast<int64_t>(t0 + 15), t0 + 15);
+            EXPECT_TRUE(!escaped.sendCrossEnter.has_value());
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            auto recovered = sm.OnLocalCursorAt(2180.0, 900.0, 12, 0, static_cast<int64_t>(t0 + 32), t0 + 32);
+            EXPECT_TRUE(recovered.sendCrossEnter.has_value());
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+            EXPECT_EQ(recovered.sendCrossEnter->targetDisplayKey, std::string("mac-mid"));
+            EXPECT_TRUE(recovered.parkExitEdge.has_value());
+            EXPECT_EQ(*recovered.parkExitEdge, PeerLayout::AdjacencyEdge::Right);
+            EXPECT_TRUE(recovered.parkIsInternalLocalSeam);
+        }
+
+        // 场景 B 对照：+15ms 滑入幽灵副屏 x=2168，+32ms 向主屏回拉至 x=2162 -> 2150 -> 绝不误触发跨出！
+        {
+            uint64_t const t0 = 6000ULL;
+            SoftKvm::SoftKvmStateMachine sm;
+            setupReturnedSm(sm, t0);
+            auto escaped = sm.OnLocalCursorAt(2168.0, 900.0, 14, 0, static_cast<int64_t>(t0 + 15), t0 + 15);
+            EXPECT_TRUE(!escaped.sendCrossEnter.has_value());
+
+            auto pull1 = sm.OnLocalCursorAt(2162.0, 900.0, -6, 0, static_cast<int64_t>(t0 + 32), t0 + 32);
+            EXPECT_TRUE(!pull1.sendCrossEnter.has_value());
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            auto pull2 = sm.OnLocalCursorAt(2150.0, 900.0, -12, 0, static_cast<int64_t>(t0 + 40), t0 + 40);
+            EXPECT_TRUE(!pull2.sendCrossEnter.has_value());
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            // 回到主屏 >= 14px 内区（2159 - 2140 = 19 >= 14）后 spatialCleared 清零锁存点
+            auto cleared = sm.OnLocalCursorAt(2140.0, 900.0, -10, 0, static_cast<int64_t>(t0 + 50), t0 + 50);
+            EXPECT_TRUE(!cleared.sendCrossEnter.has_value());
+            EXPECT_TRUE(sm.BounceGuard().spatialCleared);
+        }
+    }
+
+    // 99. W2: 对称 v2 Path A 返回激活跨屏拖拽 & ShouldRouteIncomingDragToReverseInbound 500ms 宽限期
+    void TestSymmetricV2CrossEnterPathAReturnsActiveCrossedDrag()
+    {
+        SoftKvm::CrossedDragSessionState s{};
+        s.active = true;
+        s.dragId = "drag-sym-v2-path-a";
+        s.token = "tok-sym-v2-path-a";
+        s.kvmSessionId = 42u;
+        s.gestureId = 9u;
+        s.captureHwndValue = 0xCAFEu;
+        s.parkedX = 1663;
+        s.parkedY = 783;
+        s.iconKind = ClipboardSync::DragFileIconKind::Generic;
+        s.itemCount = 1u;
+
+        SoftKvm::DeferredSourceDragCoordinator coord;
+        coord.BeginCrossedDrag(s);
+        EXPECT_TRUE(coord.IsCrossedDragActive());
+
+        auto const d = coord.OnReturnedToSourceViaCrossLeave();
+        EXPECT_EQ(d.kind, SoftKvm::DeferredDragTransitionKind::PathAReturnSource);
+        EXPECT_TRUE(d.sendDragCancel);
+        EXPECT_TRUE(d.revokeDragToken);
+        EXPECT_TRUE(!d.runSafeSourceCancel);
+        EXPECT_TRUE(d.preserveLocalLeftDrag);
+        EXPECT_TRUE(!coord.IsCrossedDragActive());
+
+        // 500ms 宽限期内命中，超期失效，physicalLeftDownInRemote=false 恒不命中
+        EXPECT_TRUE(SoftKvm::ShouldRouteIncomingDragToReverseInbound(
+            SoftKvm::KvmState::PooledLocalFocus, true, 1000, 1000));
+        EXPECT_TRUE(SoftKvm::ShouldRouteIncomingDragToReverseInbound(
+            SoftKvm::KvmState::PooledLocalFocus, true, 1500, 1000));
+        EXPECT_TRUE(!SoftKvm::ShouldRouteIncomingDragToReverseInbound(
+            SoftKvm::KvmState::PooledLocalFocus, true, 1501, 1000));
+        EXPECT_TRUE(!SoftKvm::ShouldRouteIncomingDragToReverseInbound(
+            SoftKvm::KvmState::PooledLocalFocus, false, 1200, 1000));
+    }
 } // namespace
 
 int main()
@@ -8332,7 +8669,7 @@ int main()
     RunTest("M5-W1: auto_pool focus guard exemptions (headless, toggle_on, lock/secure desktop, expired)", TestAutoPoolFocusGuardExemptions);
     RunTest("M5-W2: Remote brightness hotkey matcher (custom, default F14/F15, strict modifiers, disabled)", TestRemoteBrightnessHotkeyMatcher);
     RunTest("M5-W3: RemoteVolumeKeyTracker state machine (0xAD/0xAE/0xAF, mute repeat suppress, mods, orphan key-up)", TestRemoteVolumeKeyTrackerStateMachine);
-    RunTest("M5: ComputeSafeParkPointForMonitorRects interior center parking & narrow-screen clamping", TestComputeSafeParkPointForMonitorRects);
+    RunTest("M5: ComputeSafeParkPointForMonitorRects outer-bottom-right parking & narrow-screen clamping", TestComputeSafeParkPointForMonitorRects);
     RunTest("M5: ParkSnapFilter 4K fast flick zero drops & zero reverse jump", TestParkSnapFilter4KFastFlickNoReverseJump);
     RunTest("M5: ParkSnapFilter stationary pre-park zero velocity-diff reverse & <=256px landing snap", TestParkSnapFilterStationaryPreParkNoVelocityDiffReverse);
     RunTest("M5: ParkSnapFilter near-center initial point tightens effectiveSnapDist to 32px", TestParkSnapFilterNearCenterInitialPointGuard);
@@ -8345,6 +8682,10 @@ int main()
     RunTest("M5-ServiceJump: Relayed return drops in-flight rel & pre-warp abs preserving BounceGuard", TestM5RelayedReturnDropsInFlightRelAndPreWarpAbsPreservingBounceGuard);
     RunTest("M5-ServiceJump: ReturnWarp self-healing retry & OS clamp bounds exemption (incl. L-shape)", TestM5ReturnWarpSelfHealingRetryAndOsClampBoundsExemption);
     RunTest("M5-ServiceJump: CrossOutFrameRecorder, park diag threshold decoupling & parkWarpEpoch coalescing", TestM5CrossOutFrameRecorderAndParkDiagThresholds);
+    RunTest("W2: ParkSnapFilter ghost seam parallel warp immunity (vertical/horizontal/parkWarp)", TestParkSnapFilterGhostSeamParallelWarpImmunity);
+    RunTest("W2: CheckSeamCrossing & drag hysteresis #23645 parallel jump anti-pollution", TestCheckSeamCrossingAndDragHysteresisParallelJumpAntiPollution);
+    RunTest("W2: EntryBounceGuard internal ghost display escape recovery & pullback safety", TestEntryBounceGuardInternalGhostDisplayEscapeRecovery);
+    RunTest("W2: Symmetric v2 cross-enter Path A returns active crossed drag & 500ms grace", TestSymmetricV2CrossEnterPathAReturnsActiveCrossedDrag);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

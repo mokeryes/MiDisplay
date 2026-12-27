@@ -182,7 +182,11 @@ namespace MiDisplay::InputService
         void StartHookThreadLocked(std::string const& expectedDesktopName);
         void StopHookThreadLocked();
         void ApplyLatestPolicyOnHookThread();
+        void ShowHookShieldAtOnHookThread(int32_t cx, int32_t cy) noexcept;
+        void HideHookShieldOnHookThread() noexcept;
+        void DestroyHookShieldOnHookThread() noexcept;
 
+        static LRESULT CALLBACK HookCursorShieldWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept;
         static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam);
         static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam);
         LRESULT HandleKeyboardHook(int code, WPARAM wParam, LPARAM lParam) noexcept;
@@ -227,10 +231,14 @@ namespace MiDisplay::InputService
         std::mutex desktopChangedMutex_;
         std::deque<DesktopChangedPayload> desktopChangedQueue_;
 
-        // 主控策略共享状态（PipeIoThread 写入，HookThread 在消息循环内读取）
+        // 主控策略共享状态（PipeIoThread 写入，HookThread 原子检查 + 按需读取）
         std::mutex policyMutex_;
         UpdateCapturePolicyPayload latestPolicy_{};
-        uint64_t latestPolicyGen_{ 0u };
+        uint16_t latestPolicyFlags_{ 0u };
+        std::atomic<uint64_t> latestPolicyGen_{ 0u };
+
+        // 跨线程 ClipCursor 桌面互斥叶子锁（严禁与 policyMutex_ 嵌套加锁！）
+        std::mutex clipDesktopMutex_;
 
         // HookThread 状态（仅 DesktopWatcher 持有启停权）
         std::thread hookThread_;
@@ -242,6 +250,9 @@ namespace MiDisplay::InputService
         ControllerHookPolicyEngine hookPolicyEngine_{};
         uint64_t hookAppliedPolicyGen_{ 0u };
         bool hookClipActive_{ false };
+        bool applyingPolicyOnHookThread_{ false };
+        HWND hookShieldHwnd_{ nullptr };
+        bool hookShieldVisible_{ false };
 
         // HookThread -> PipeIoThread 无锁 SPSC 队列
         HookEventRingBuffer hookRing_{};

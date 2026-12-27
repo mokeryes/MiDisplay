@@ -782,6 +782,10 @@ final class CursorPortalOverlayController {
         remoteDragOverlay != .none
     }
 
+    var hasVisiblePanels: Bool {
+        haloPanel?.isVisible == true || edgeGlowPanel?.isVisible == true
+    }
+
     var hasActiveDragBadge: Bool {
         if case .fileDrag = remoteDragOverlay {
             return true
@@ -846,15 +850,21 @@ final class CursorPortalOverlayController {
         renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
-    /// 根据状态机输出更新视觉模式（常态不显示光标药丸与全亮边缘条；切入 `.hidden` 时瞬间熄灭近边辉光无拖影）。
+    /// 根据状态机输出更新视觉模式（常态不显示光标药丸与全亮边缘条；切入 `.hidden` 时瞬间熄灭近边辉光无拖影且跳过 NSScreen IPC）。
     func apply(mode: SoftKvmOverlayMode, cursorCGPoint: CGPoint? = nil) {
         currentMode = mode
-        refreshMainDisplayHeight()
         switch mode {
-        case .hidden, .blockedNoPeerDisplay:
+        case .hidden:
+            if !hasVisiblePanels && !hasActiveDragBadge {
+                currentGlowState = .hidden
+                glowFadeGeneration &+= 1
+                return
+            }
+            applyEdgeGlow(.hidden, immediateHide: true)
+        case .blockedNoPeerDisplay:
             applyEdgeGlow(.hidden, immediateHide: true)
         case .armedLocal, .armedRemoteReturn:
-            break
+            refreshMainDisplayHeight()
         }
         renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
