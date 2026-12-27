@@ -167,6 +167,55 @@ fn drag(win: &mut Window, cx: &mut App, start: Point<Pixels>, finish: Point<Pixe
     draw(win, cx);
 }
 
+// The pinned Settings row lives outside the navigation scroll mask. Its icon
+// can be selected even when the plate itself is clipped. Exercise a real click
+// and move away before sampling the empty area to the right of the label.
+fn check_settings_selection(win: &mut Window, cx: &mut App, rx: &async_channel::Receiver<Message>) {
+    let scale = layout::scale(win);
+    let center = point(
+        px(130. * scale),
+        win.viewport_size().height - px(35. * scale),
+    );
+    let sample = |win: &Window| {
+        let frame = win.render_to_image().unwrap();
+        let physical = |v: Pixels| (f32::from(v) * win.scale_factor()).round() as u32;
+        [-10., 0., 10.].map(|dy| {
+            frame
+                .get_pixel(physical(center.x), physical(center.y + px(dy * scale)))
+                .0
+        })
+    };
+    let idle = sample(win);
+    let view = win.root::<Surface>().flatten().unwrap();
+    let mut select = |at, page| {
+        drag(win, cx, at, at);
+        let action = Action::Page(page);
+        assert_eq!(rx.try_recv().unwrap(), Message::Ui(action));
+        win.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(1.), px(1.)),
+                ..Default::default()
+            }),
+            cx,
+        );
+        view.update(cx, |s, _| s.model.apply(action));
+        draw(win, cx);
+    };
+    while rx.try_recv().is_ok() {}
+    // Reverse direction before the prior selection has settled.
+    let audio = point(center.x, px(207. * scale));
+    select(center, 10);
+    select(audio, 7);
+    select(center, 10);
+    std::thread::sleep(Duration::from_millis(400));
+    draw(win, cx);
+    let selected = sample(win);
+    assert!(
+        idle.iter().zip(&selected).all(|(a, b)| a[..3] != b[..3]),
+        "Settings plate clipped after pointer exit: {idle:?} -> {selected:?}"
+    );
+}
+
 fn check_controls(
     gestures: &gesture::Gestures,
     role: u32,
@@ -497,6 +546,9 @@ pub fn run() {
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
                         frame.save(out.join(format!("{name}.png"))).unwrap();
+                        if role == CENTER && page == 7 && tab == 0 {
+                            check_settings_selection(w, cx, &rx);
+                        }
                         if tones {
                             // Check the resolved pixels, not only the submitted colors.
                             // The central margin above the desk is outside the title,

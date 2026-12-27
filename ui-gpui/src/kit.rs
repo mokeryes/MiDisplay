@@ -500,10 +500,11 @@ impl Kit {
         } else {
             color
         };
+        let sidebar = matches!(group, "sidebar" | "sidebar-settings");
         let radius = match group {
             "endpoints" => Some(12.),
             "peers" => Some(13.),
-            "sidebar" if self.m.soft => Some(11.),
+            _ if sidebar && self.m.soft => Some(11.),
             _ => None,
         };
         button.relative().child(
@@ -519,6 +520,14 @@ impl Kit {
                         px((r + 6. * lift.expansion) * scale)
                     });
                     let corners = Corners::all(r);
+                    // The two sidebar plates cross-fade independently. Their
+                    // relief must disappear with the face, not a frame later.
+                    let mut shadows = shadows;
+                    if sidebar && alpha < 1. {
+                        for shadow in &mut shadows {
+                            shadow.color = shadow.color.opacity(alpha);
+                        }
+                    }
                     window.paint_drop_shadows(bounds, corners, &shadows);
                     window.paint_quad(fill(bounds, color.opacity(alpha)).corner_radii(corners));
                     window.paint_inset_shadows(bounds, corners, &shadows);

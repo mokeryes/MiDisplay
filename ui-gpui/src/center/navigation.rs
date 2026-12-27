@@ -15,6 +15,7 @@ fn section(page: usize) -> usize {
 }
 
 const SIDEBAR_WIDTH: f32 = 194.;
+const SETTINGS_SECTION: usize = 5;
 
 // Keep the sidebar fixed. Grow the margins into the standard 22pt gutters
 // without moving the content backwards at a breakpoint.
@@ -87,9 +88,16 @@ impl Kit {
         .rounded_full()
         .flex_none()
         .h(ui(36.));
+        // A rail paints once, inside its first member's clip. The pinned
+        // footer must fade in place instead of sliding through the peer list.
+        let rail = if index == SETTINGS_SECTION {
+            "sidebar-settings"
+        } else {
+            "sidebar"
+        };
         self.thumb(
             b,
-            "sidebar",
+            rail,
             t,
             if flat {
                 self.surface(Finish::Highlight)
@@ -222,7 +230,12 @@ impl Kit {
                     .child(bold("MiDisplay", 16.).font_weight(FontWeight::BOLD)),
             ))
             .child(items)
-            .child(col().px(ui(6.)).pt(ui(6.)).child(self.nav_item(5)))
+            .child(
+                col()
+                    .px(ui(6.))
+                    .pt(ui(6.))
+                    .child(self.nav_item(SETTINGS_SECTION)),
+            )
     }
     fn section_tabs(&self) -> Option<Div> {
         let group = section(self.m.page);
@@ -233,7 +246,7 @@ impl Kit {
         if pages.len() == 1 {
             return None;
         }
-        if group == 5 && live::enabled() {
+        if group == SETTINGS_SECTION && live::enabled() {
             let entries = [
                 ("通用设置", SettingsTab(0)),
                 ("快捷键", SettingsTab(1)),
