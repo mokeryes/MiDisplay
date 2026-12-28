@@ -509,6 +509,198 @@ inline bool TryMovePlacementWithSnap(
     return true;
 }
 
+// Atomically commits a full batch of integer-mm target coordinates with topological 12.0 mm
+// edge/centerline snapping and full overlap validation. Does not mutate list on failure.
+inline bool TryCommitPlacementsWithSnap(
+    std::vector<LayoutPlacementMm>& list,
+    const std::vector<uint32_t>& tileIds,
+    const std::vector<LayoutMoveEntry>& moves,
+    double snapThresholdMm = kArrangementSnapThresholdMm,
+    double overlapEpsilonMm = kArrangementOverlapEpsilonMm)
+{
+    if (list.empty() || list.size() > kMaxArrangementTiles ||
+        tileIds.size() != list.size() || moves.size() != list.size() ||
+        !std::isfinite(snapThresholdMm) || !std::isfinite(overlapEpsilonMm) ||
+        snapThresholdMm < 0.0 || overlapEpsilonMm < 0.0 ||
+        !ValidatePlacements(list))
+    {
+        return false;
+    }
+
+    std::vector<LayoutPlacementMm> next = list;
+    std::vector<bool> covered(list.size(), false);
+
+    for (const auto& move : moves)
+    {
+        if (move.id == 0u ||
+            std::abs(static_cast<double>(move.x)) > kMaxArrangementCoordMm ||
+            std::abs(static_cast<double>(move.y)) > kMaxArrangementCoordMm)
+        {
+            return false;
+        }
+        size_t matchIndex = list.size();
+        for (size_t i = 0u; i < tileIds.size(); ++i)
+        {
+            if (tileIds[i] == move.id)
+            {
+                if (matchIndex != list.size())
+                {
+                    return false; // Duplicate tile ID in tileIds.
+                }
+                matchIndex = i;
+            }
+        }
+        if (matchIndex == list.size() || covered[matchIndex])
+        {
+            return false;
+        }
+        covered[matchIndex] = true;
+
+        if (static_cast<int64_t>(std::llround(next[matchIndex].xMm)) == static_cast<int64_t>(move.x) &&
+            static_cast<int64_t>(std::llround(next[matchIndex].yMm)) == static_cast<int64_t>(move.y))
+        {
+            // Preserve exact original fractional (xMm, yMm).
+        }
+        else
+        {
+            next[matchIndex].xMm = static_cast<double>(move.x);
+            next[matchIndex].yMm = static_cast<double>(move.y);
+        }
+    }
+
+    for (bool ok : covered)
+    {
+        if (!ok)
+        {
+            return false;
+        }
+    }
+
+    std::vector<size_t> order(next.size());
+    for (size_t i = 0u; i < next.size(); ++i)
+    {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (next[a].xMm != next[b].xMm) return next[a].xMm < next[b].xMm;
+        if (next[a].yMm != next[b].yMm) return next[a].yMm < next[b].yMm;
+        return a < b;
+    });
+
+    std::vector<size_t> fixed;
+    fixed.reserve(order.size());
+    for (size_t idx : order)
+    {
+        if (!fixed.empty())
+        {
+            const auto& d = next[idx];
+            const double origX = d.xMm;
+            const double origY = d.yMm;
+            double bestDx = snapThresholdMm;
+            double bestDy = snapThresholdMm;
+            double snappedX = origX;
+            double snappedY = origY;
+
+            for (size_t f : fixed)
+            {
+                const auto& n = next[f];
+                const double xCandidates[5] = {
+                    n.MaxX(),
+                    n.xMm - d.widthMm,
+                    n.xMm,
+                    n.MaxX() - d.widthMm,
+                    n.MidX() - d.widthMm * 0.5,
+                };
+                for (double target : xCandidates)
+                {
+                    const double dist = std::abs(target - origX);
+                    if (dist < bestDx)
+                    {
+                        bestDx = dist;
+                        snappedX = target;
+                    }
+                }
+
+                const double yCandidates[5] = {
+                    n.MaxY(),
+                    n.yMm - d.heightMm,
+                    n.yMm,
+                    n.MaxY() - d.heightMm,
+                    n.MidY() - d.heightMm * 0.5,
+                };
+                for (double target : yCandidates)
+                {
+                    const double dist = std::abs(target - origY);
+                    if (dist < bestDy)
+                    {
+                        bestDy = dist;
+                        snappedY = target;
+                    }
+                }
+            }
+
+            auto overlapsFixed = [&](double x, double y) -> bool {
+                const double maxX = x + d.widthMm;
+                const double maxY = y + d.heightMm;
+                for (size_t f : fixed)
+                {
+                    const auto& n = next[f];
+                    const double overlapX = (std::min)(maxX, n.MaxX()) - (std::max)(x, n.xMm);
+                    const double overlapY = (std::min)(maxY, n.MaxY()) - (std::max)(y, n.yMm);
+                    if (overlapX > overlapEpsilonMm && overlapY > overlapEpsilonMm)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            double chosenX = snappedX;
+            double chosenY = snappedY;
+            if (overlapsFixed(snappedX, snappedY))
+            {
+                if (!overlapsFixed(snappedX, origY))
+                {
+                    chosenX = snappedX;
+                    chosenY = origY;
+                }
+                else if (!overlapsFixed(origX, snappedY))
+                {
+                    chosenX = origX;
+                    chosenY = snappedY;
+                }
+            }
+
+            next[idx].xMm = chosenX;
+            next[idx].yMm = chosenY;
+        }
+        fixed.push_back(idx);
+    }
+
+    if (!ValidatePlacements(next))
+    {
+        return false;
+    }
+
+    for (size_t i = 0u; i < next.size(); ++i)
+    {
+        for (size_t j = i + 1u; j < next.size(); ++j)
+        {
+            const auto& a = next[i];
+            const auto& b = next[j];
+            const double overlapX = (std::min)(a.MaxX(), b.MaxX()) - (std::max)(a.xMm, b.xMm);
+            const double overlapY = (std::min)(a.MaxY(), b.MaxY()) - (std::max)(a.yMm, b.yMm);
+            if (overlapX > overlapEpsilonMm && overlapY > overlapEpsilonMm)
+            {
+                return false;
+            }
+        }
+    }
+
+    list = std::move(next);
+    return true;
+}
+
 inline std::pair<int16_t, int16_t> UnpackLayoutMoveDelta(uint32_t packed) noexcept
 {
     int16_t const dx = static_cast<int16_t>((packed >> 16) & 0xFFFFu);
@@ -819,6 +1011,24 @@ public:
                     index,
                     static_cast<double>(dx),
                     static_cast<double>(dy),
+                    kArrangementSnapThresholdMm,
+                    kArrangementOverlapEpsilonMm))
+            {
+                return "layoutDenied";
+            }
+            return CommitLayoutChange(std::move(next), /*isUndo=*/false, host);
+        }
+        if (cmd.op == "layout.commit")
+        {
+            if (host.IsCalibrationActive())
+            {
+                return "layoutDenied";
+            }
+            std::vector<LayoutPlacementMm> next = placements_;
+            if (!TryCommitPlacementsWithSnap(
+                    next,
+                    tileIds_,
+                    cmd.moves,
                     kArrangementSnapThresholdMm,
                     kArrangementOverlapEpsilonMm))
             {
