@@ -28,7 +28,10 @@ struct PersistedDisplayWorkspace: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
-        self.rememberedDisplayOrigins = (try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)) ?? [:]
+        self.rememberedDisplayOrigins = PeerRememberedOrigin.decodeLossyDictionary(
+            from: c,
+            forKey: .rememberedDisplayOrigins
+        )
         self.manualDiagonalInches = (try? c.decodeIfPresent([String: Double].self, forKey: .manualDiagonalInches)) ?? [:]
         let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
         self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
@@ -469,12 +472,14 @@ final class DisplayWorkspaceStore {
         var changed = false
         for (key, rawInc) in incoming {
             guard !key.isEmpty, rawInc.xMm.isFinite, rawInc.yMm.isFinite else { continue }
+            let incHasValidSize = (rawInc.widthMm.map { $0.isFinite && $0 > 0 } == true)
+                && (rawInc.heightMm.map { $0.isFinite && $0 > 0 } == true)
             let inc = PeerRememberedOrigin(
                 xMm: rawInc.xMm,
                 yMm: rawInc.yMm,
                 updatedAtMs: rawInc.updatedAtMs,
-                widthMm: (rawInc.widthMm.map { $0.isFinite && $0 > 0 } == true) ? rawInc.widthMm : nil,
-                heightMm: (rawInc.heightMm.map { $0.isFinite && $0 > 0 } == true) ? rawInc.heightMm : nil,
+                widthMm: incHasValidSize ? rawInc.widthMm : nil,
+                heightMm: incHasValidSize ? rawInc.heightMm : nil,
                 rotationDegrees: rawInc.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
             )
             guard let local = storage[key] else {
@@ -484,9 +489,19 @@ final class DisplayWorkspaceStore {
             }
             let incTs = inc.updatedAtMs ?? 0
             let locTs = local.updatedAtMs ?? 0
+            let localHasValidSize = (local.widthMm.map { $0.isFinite && $0 > 0 } == true)
+                && (local.heightMm.map { $0.isFinite && $0 > 0 } == true)
             if incTs > locTs {
-                if local != inc {
-                    storage[key] = inc
+                var next = inc
+                if next.rotationDegrees == nil, let localRot = local.rotationDegrees {
+                    next.rotationDegrees = PeerRememberedOrigin.normalizeRotationDegrees(localRot)
+                }
+                if !incHasValidSize && localHasValidSize {
+                    next.widthMm = local.widthMm
+                    next.heightMm = local.heightMm
+                }
+                if local != next {
+                    storage[key] = next
                     changed = true
                 }
             } else if incTs == locTs {
@@ -496,14 +511,9 @@ final class DisplayWorkspaceStore {
                     merged.rotationDegrees = rot
                     backfilled = true
                 }
-                let localHasW = merged.widthMm.map { $0.isFinite && $0 > 0 } == true
-                let localHasH = merged.heightMm.map { $0.isFinite && $0 > 0 } == true
-                if !localHasW, let w = inc.widthMm {
-                    merged.widthMm = w
-                    backfilled = true
-                }
-                if !localHasH, let h = inc.heightMm {
-                    merged.heightMm = h
+                if !localHasValidSize && incHasValidSize {
+                    merged.widthMm = inc.widthMm
+                    merged.heightMm = inc.heightMm
                     backfilled = true
                 }
                 if backfilled && merged != local {

@@ -53,7 +53,7 @@ struct DisplayWriteGateState: Equatable, Sendable {
         }
 
         if isSuppressed {
-            lastStableRotations = normalizedRotations
+            // 抑制窗口内的变化属于程序自身操作的余波，基线保持不动（与 C++ EvaluateOsDisplayChange 保持一致）。
             return .suppressedWindow
         }
 
@@ -94,7 +94,8 @@ enum OsProjectionReadiness: Equatable, Sendable {
 
 enum DisplayConvergenceEvaluator {
     static let defaultMaxMissingWaitMs: Int64 = 1800
-    static let sandwichOverlapMinMm: Double = 15.0
+    static let kSandwichTouchGapMm: Double = 15.0
+    static let kSandwichMinBandOverlapMm: Double = 20.0
 
     private struct CanonicalRect {
         let key: String
@@ -109,8 +110,11 @@ enum DisplayConvergenceEvaluator {
         var midY: Double { minY + height * 0.5 }
     }
 
-    /// 跨机夹心检测：判断是否存在任意非本机/对端拥有的物理显示器 `M`，
-    /// 在权威物理毫米坐标系中水平或垂直夹在两块当前活跃的本机显示器 `(A, B)` 之间（且另一轴重叠 > 15mm）。
+    /// 跨机夹心检测（与 Windows C++ `DisplayConvergence.h` 严格 1:1 对齐）：
+    /// - 常量：`kSandwichTouchGapMm = 15.0`，`kSandwichMinBandOverlapMm = 20.0`；
+    /// - 对称覆盖两种视角：
+    ///   1) 两块活跃本机屏 `(A, B)` 之间夹有一块异机物理屏 `M`（垂直/水平带双向重叠均 `>= 20mm`，且 `M` 严格位于 `(A, B)` 之间）；
+    ///   2) 单块活跃本机屏 `L` 两侧各有一块异机物理屏在 `<= 15mm` 贴合容差内夹击（与 C++ `DetectCrossHostSandwichPerDisplay` 完全一致）。
     static func detectCrossHostSandwich(
         activeLocalKeys: Set<String>,
         localHostId: String,
@@ -118,7 +122,7 @@ enum DisplayConvergenceEvaluator {
         currentLayout: UnifiedWorkspaceLayout?,
         physicalTopology: PhysicalTopologyConfig?
     ) -> CrossHostSandwichAxes {
-        guard activeLocalKeys.count >= 2, !localHostId.isEmpty else {
+        guard !activeLocalKeys.isEmpty, !localHostId.isEmpty else {
             return .none
         }
 
@@ -175,7 +179,7 @@ enum DisplayConvergenceEvaluator {
                 }
             }
         }
-        guard localRects.count >= 2 else { return .none }
+        guard !localRects.isEmpty else { return .none }
 
         var offHostRects: [CanonicalRect] = []
         var seenOffHostKeys = Set<String>()
@@ -228,55 +232,124 @@ enum DisplayConvergenceEvaluator {
             }
         }
 
+        // 3) 若未传入 currentLayout（例如仅提供 canonicalOrigins 的纯常量评估场景），兜底收集异机权威槽位
+        if currentLayout == nil {
+            for fullId in canonicalOrigins.keys {
+                guard let hashIdx = fullId.firstIndex(of: "#") else { continue }
+                let hostId = String(fullId[..<hashIdx])
+                let displayKey = String(fullId[fullId.index(after: hashIdx)...])
+                guard !hostId.isEmpty, !displayKey.isEmpty, hostId != localHostId else { continue }
+                let ep = PhysicalTopologyConfig.endpointKey(hostId: hostId, displayKey: displayKey)
+                if let grp = effectiveTopology?.mergedGroup(containingEndpoint: ep) {
+                    if activeLocalGroupIds.contains(grp.groupId) { continue }
+                    let activePort = grp.activePortId.flatMap { pid in
+                        grp.ports.first(where: { $0.portId == pid })
+                    }
+                    if activePort?.hostId == localHostId { continue }
+                    if !seenOffHostKeys.insert("grp:\(grp.groupId)").inserted { continue }
+                } else {
+                    if !seenOffHostKeys.insert(fullId).inserted { continue }
+                }
+                if let rect = makeRect(forId: fullId) {
+                    offHostRects.append(rect)
+                }
+            }
+        }
+
         guard !offHostRects.isEmpty else { return .none }
 
         var xSandwiched = false
         var ySandwiched = false
-        let tol = sandwichOverlapMinMm
+        let touchGap = kSandwichTouchGapMm
+        let minBandOverlap = kSandwichMinBandOverlapMm
 
-        for i in 0..<(localRects.count - 1) {
-            for j in (i + 1)..<localRects.count {
-                let a = localRects[i]
-                let b = localRects[j]
+        // A) 两块本机活跃屏 (A, B) 之间夹有异机物理屏 M
+        if localRects.count >= 2 {
+            for i in 0..<(localRects.count - 1) {
+                for j in (i + 1)..<localRects.count {
+                    let a = localRects[i]
+                    let b = localRects[j]
 
-                let left = a.midX <= b.midX ? a : b
-                let right = a.midX <= b.midX ? b : a
-                let top = a.midY <= b.midY ? a : b
-                let bottom = a.midY <= b.midY ? b : a
+                    let aLeft = a.minX < b.minX || (a.minX == b.minX && a.maxX <= b.maxX)
+                    let left = aLeft ? a : b
+                    let right = aLeft ? b : a
 
-                let spanMinY = min(a.minY, b.minY)
-                let spanMaxY = max(a.maxY, b.maxY)
-                let spanMinX = min(a.minX, b.minX)
-                let spanMaxX = max(a.maxX, b.maxX)
+                    let aTop = a.minY < b.minY || (a.minY == b.minY && a.maxY <= b.maxY)
+                    let top = aTop ? a : b
+                    let bottom = aTop ? b : a
 
+                    for m in offHostRects {
+                        if !xSandwiched {
+                            let xSeparated = left.maxX <= right.minX + touchGap
+                                && (right.minX - left.maxX > touchGap)
+                            let mBetweenX = m.midX > left.minX
+                                && m.midX < right.maxX
+                                && m.maxX > left.minX + touchGap
+                                && m.minX < right.maxX - touchGap
+                                && m.midX > left.maxX - touchGap
+                                && m.midX < right.minX + touchGap
+                                && m.maxX > left.maxX
+                                && m.minX < right.minX
+                            let vOverlapLeft = min(left.maxY, m.maxY) - max(left.minY, m.minY)
+                            let vOverlapRight = min(right.maxY, m.maxY) - max(right.minY, m.minY)
+                            if xSeparated && mBetweenX
+                                && vOverlapLeft >= minBandOverlap
+                                && vOverlapRight >= minBandOverlap {
+                                xSandwiched = true
+                            }
+                        }
+
+                        if !ySandwiched {
+                            let ySeparated = top.maxY <= bottom.minY + touchGap
+                                && (bottom.minY - top.maxY > touchGap)
+                            let mBetweenY = m.midY > top.minY
+                                && m.midY < bottom.maxY
+                                && m.maxY > top.minY + touchGap
+                                && m.minY < bottom.maxY - touchGap
+                                && m.midY > top.maxY - touchGap
+                                && m.midY < bottom.minY + touchGap
+                                && m.maxY > top.maxY
+                                && m.minY < bottom.minY
+                            let hOverlapTop = min(top.maxX, m.maxX) - max(top.minX, m.minX)
+                            let hOverlapBottom = min(bottom.maxX, m.maxX) - max(bottom.minX, m.minX)
+                            if ySeparated && mBetweenY
+                                && hOverlapTop >= minBandOverlap
+                                && hOverlapBottom >= minBandOverlap {
+                                ySandwiched = true
+                            }
+                        }
+
+                        if xSandwiched && ySandwiched {
+                            return CrossHostSandwichAxes(xSandwiched: true, ySandwiched: true)
+                        }
+                    }
+                }
+            }
+        }
+
+        // B) 单块本机活跃屏 L 两侧被两块异机物理屏夹击（对称镜像 C++ DetectCrossHostSandwichPerDisplay）
+        if offHostRects.count >= 2 && !(xSandwiched && ySandwiched) {
+            for lr in localRects {
+                var offLeft = false
+                var offRight = false
+                var offAbove = false
+                var offBelow = false
                 for m in offHostRects {
-                    if !xSandwiched {
-                        let vOverlap = min(m.maxY, spanMaxY) - max(m.minY, spanMinY)
-                        let sitsHorizontallyBetween = (right.minX - left.maxX > tol)
-                            && m.minX < right.minX
-                            && m.maxX > left.maxX
-                            && m.midX > left.maxX - tol
-                            && m.midX < right.minX + tol
-                        if sitsHorizontallyBetween && vOverlap > tol {
-                            xSandwiched = true
-                        }
+                    let vOverlap = min(lr.maxY, m.maxY) - max(lr.minY, m.minY)
+                    if vOverlap >= minBandOverlap {
+                        if abs(lr.minX - m.maxX) <= touchGap { offLeft = true }
+                        if abs(m.minX - lr.maxX) <= touchGap { offRight = true }
                     }
-
-                    if !ySandwiched {
-                        let hOverlap = min(m.maxX, spanMaxX) - max(m.minX, spanMinX)
-                        let sitsVerticallyBetween = (bottom.minY - top.maxY > tol)
-                            && m.minY < bottom.minY
-                            && m.maxY > top.maxY
-                            && m.midY > top.maxY - tol
-                            && m.midY < bottom.minY + tol
-                        if sitsVerticallyBetween && hOverlap > tol {
-                            ySandwiched = true
-                        }
+                    let hOverlap = min(lr.maxX, m.maxX) - max(lr.minX, m.minX)
+                    if hOverlap >= minBandOverlap {
+                        if abs(lr.minY - m.maxY) <= touchGap { offAbove = true }
+                        if abs(m.minY - lr.maxY) <= touchGap { offBelow = true }
                     }
-
-                    if xSandwiched && ySandwiched {
-                        return CrossHostSandwichAxes(xSandwiched: true, ySandwiched: true)
-                    }
+                }
+                if offLeft && offRight { xSandwiched = true }
+                if offAbove && offBelow { ySandwiched = true }
+                if xSandwiched && ySandwiched {
+                    return CrossHostSandwichAxes(xSandwiched: true, ySandwiched: true)
                 }
             }
         }

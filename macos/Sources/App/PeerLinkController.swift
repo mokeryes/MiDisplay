@@ -743,13 +743,38 @@ final class PeerLinkController: ObservableObject {
 
     private func scheduleConvergedOsProjectionIfNeeded(nowMs: Int64 = PeerLayoutEngine.currentEpochMs()) {
         guard pendingOsProjectionAfterConvergence else { return }
-        guard handoff.transaction?.kind != .begin,
-              !wakeFreezeGate.shouldSuppressDestructiveOsResynthesis(nowMs: nowMs),
-              !isCalibrationActiveProvider() else {
+        let blockedByHandoff = (handoff.transaction?.kind == .begin)
+        let blockedByWakeFreeze = wakeFreezeGate.shouldSuppressDestructiveOsResynthesis(nowMs: nowMs)
+        let blockedByCalibration = isCalibrationActiveProvider()
+        if blockedByHandoff || blockedByWakeFreeze || blockedByCalibration {
+            // 保持 pendingOsProjectionAfterConvergence = true，但重置等待起点避免阻塞期间 1800ms 超时静默过期
+            convergencePendingSinceMs = nil
+            convergedProjectionWorkItem?.cancel()
+            convergedProjectionWorkItem = nil
+            if blockedByWakeFreeze {
+                let remainingMs = wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
+                if remainingMs > 0 && wakeFreezeReconcileWorkItem == nil {
+                    schedulePostWakeFreezeReconcile(afterMs: remainingMs + 150)
+                }
+            }
+            if blockedByCalibration {
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.convergedProjectionWorkItem = nil
+                        self.scheduleConvergedOsProjectionIfNeeded(nowMs: PeerLayoutEngine.currentEpochMs())
+                    }
+                }
+                convergedProjectionWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+            }
             return
         }
         guard let localTopo = localTopology else { return }
 
+        if convergencePendingSinceMs == nil {
+            convergencePendingSinceMs = nowMs
+        }
         let activeLocalDisplayKeys = Set(localTopo.displays.filter(\.isActive).map(\.displayKey))
         let canonicalOrigins = identityStore.rememberedDisplayOriginRecords
         let pendingSince = convergencePendingSinceMs ?? nowMs
@@ -811,14 +836,15 @@ final class PeerLinkController: ObservableObject {
                 identityStore.saveRuntimeProjectedLayout(deterministicLayout)
                 syncTopologyToRustBridge()
             }
+            // 自动终态收敛投影一律使用 .forSession（对齐 Windows saveToDatabase=false），避免超时部分投影永久改写 macOS 显示偏好
             _ = applyUnifiedLayoutToLocalSystem(
                 deterministicLayout,
-                configureOption: isSandwiched ? .forSession : .permanently,
+                configureOption: .forSession,
                 suppressWindowMs: 2500,
                 forceApplyEvenIfUnchanged: false
             )
             AppLogger.shared.info(
-                "PeerLink 终态收敛完成，已按权威常量确定性投影 OS 排列 (active=\(activeLocalDisplayKeys.count), sandwiched=\(isSandwiched))",
+                "PeerLink 终态收敛完成，已按权威常量确定性投影 OS 排列 (active=\(activeLocalDisplayKeys.count), sandwiched=\(isSandwiched), option=forSession)",
                 category: .peer
             )
         }
@@ -984,6 +1010,7 @@ final class PeerLinkController: ObservableObject {
             || isCalibrationActiveProvider()
             || isOffHostLayoutPushSuppressed
             || isWakeFrozen
+            || pendingOsProjectionAfterConvergence
         let boundsActuallyChanged = hasInitializedLocalOsBoundsSignature && boundsSignature != lastLocalOsBoundsSignature
         hasInitializedLocalOsBoundsSignature = true
         lastLocalOsBoundsSignature = boundsSignature
@@ -1032,8 +1059,8 @@ final class PeerLinkController: ObservableObject {
 
         if case .activeSetChanged(let added, let removed) = gateDecision {
             // 结构性活跃集变化（无论 6s 定时器是否过期或物理 OSD 切源）：
-            // 100% 阻断权威常量写入，短暂延长防回环抑制避免同批重配置回调误判为稳态编辑，并触发终态收敛确定性投影。
-            let settleUntil = nowMs + 1500
+            // 100% 阻断权威常量写入，延长防回环抑制至 >1800ms 收敛等待上限避免同批重配置回调误判为稳态编辑，并触发终态收敛确定性投影。
+            let settleUntil = nowMs + 2300
             if settleUntil > suppressOsLayoutCallbackUntilMs {
                 suppressOsLayoutCallbackUntilMs = settleUntil
             }
@@ -1632,8 +1659,14 @@ final class PeerLinkController: ObservableObject {
     }
 
     func sendCalibrationStateSync(_ payload: CalibrationStateSyncPayload) {
-        guard isConnected else { return }
-        _ = connection.sendControlJSON(msgType: .calibrationStateSync, value: payload)
+        if isConnected {
+            _ = connection.sendControlJSON(msgType: .calibrationStateSync, value: payload)
+        }
+        if !payload.active && pendingOsProjectionAfterConvergence {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleConvergedOsProjectionIfNeeded()
+            }
+        }
     }
 
     func sendCalibrationCursorSync(_ payload: CalibrationCursorSyncPayload) {
@@ -2035,6 +2068,8 @@ final class PeerLinkController: ObservableObject {
                 // Reuse the wake gate to replay the latest snapshot without
                 // treating mode changes as a user editing the spatial layout.
                 suppressOsLayoutPush(for: 1.5, deferPartialTopologyBroadcast: true)
+            } else if pendingOsProjectionAfterConvergence {
+                scheduleConvergedOsProjectionIfNeeded()
             }
             _ = sendHandoff(HandoffFrame(kind: .list))
             return
@@ -2239,7 +2274,11 @@ final class PeerLinkController: ObservableObject {
         connection.registerControlHandler(for: .calibrationStateSync) { [weak self] _, payload in
             guard let decoded = try? JSONDecoder().decode(CalibrationStateSyncPayload.self, from: payload) else { return }
             Task { @MainActor [weak self] in
-                self?.onIncomingCalibrationStateSync?(decoded)
+                guard let self else { return }
+                self.onIncomingCalibrationStateSync?(decoded)
+                if !decoded.active && self.pendingOsProjectionAfterConvergence {
+                    self.scheduleConvergedOsProjectionIfNeeded()
+                }
             }
         }
 
@@ -3289,12 +3328,13 @@ final class PeerLinkController: ObservableObject {
 
         if let localTopo = localTopology {
             let hadPeerDisplays = unifiedLayout?.displays.contains(where: { $0.hostId == topo.hostId }) ?? false
+            let preservedStampMs = unifiedLayout?.updatedAtMs ?? 0
             let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
                 existingLayout: unifiedLayout,
                 localTopology: localTopo,
                 peerTopology: topo,
                 updatedByHostId: unifiedLayout?.updatedByHostId ?? identityStore.hostId,
-                updatedAtMs: hadPeerDisplays ? (unifiedLayout?.updatedAtMs ?? canonicalNowMs()) : canonicalNowMs(),
+                updatedAtMs: preservedStampMs,
                 rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
                 physicalTopology: physicalTopology
             )
@@ -3303,7 +3343,9 @@ final class PeerLinkController: ObservableObject {
                 identityStore.saveRuntimeProjectedLayout(reconciled)
                 syncTopologyToRustBridge()
                 if !hadPeerDisplays {
-                    sendSharedLayoutSync(reconciled)
+                    var runtimeSync = reconciled
+                    runtimeSync.applyToSystem = false
+                    sendSharedLayoutSync(runtimeSync)
                 }
             }
         }
@@ -3359,9 +3401,15 @@ final class PeerLinkController: ObservableObject {
 
         // 2. 执行 UnifiedWorkspaceLayout 坐标 LWW 仲裁与去重
         let localBefore = unifiedLayout
-        let prevLayoutStamp = localBefore?.updatedAtMs ?? 0
+        let isAuthoritativeRemote = remote.applyToSystem
         let resolved = PeerLayoutEngine.resolveConflict(local: localBefore, remote: remote)
         if resolved == remote {
+            if isAuthoritativeRemote {
+                // 仅将对端显式 applyToSystem=true 的布局写入权威常量（避免本机运行时视图污染无关常量）
+                var authoritativeRemote = remote
+                authoritativeRemote.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
+                identityStore.saveAuthoritativeUserLayout(authoritativeRemote, canonicalStampMs: remote.updatedAtMs)
+            }
             var stored: UnifiedWorkspaceLayout
             if let localTopo = localTopology {
                 // 保留远端对仍活跃屏幕的坐标，同时按双方当前活跃拓扑彻底剔除已下线的幽灵屏
@@ -3388,11 +3436,8 @@ final class PeerLinkController: ObservableObject {
             }
             stored.canonicalOrigins = nil
             unifiedLayout = stored
-            if remote.applyToSystem || remote.updatedAtMs > prevLayoutStamp {
-                identityStore.saveAuthoritativeUserLayout(stored, canonicalStampMs: remote.updatedAtMs)
-            } else {
-                identityStore.saveRuntimeProjectedLayout(stored)
-            }
+            // 非 applyToSystem 的 0x11 仅靠步骤 1b 的 canonicalOrigins 每键 LWW 合并传递权威常量，运行时视图绝不调用 saveAuthoritativeUserLayout
+            identityStore.saveRuntimeProjectedLayout(stored)
             if isCalibrationActiveProvider() {
                 onIncomingCalibrationLayoutApplied?(stored, remote.applyToSystem)
             } else if remote.applyToSystem {

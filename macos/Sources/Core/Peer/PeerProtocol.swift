@@ -1489,8 +1489,11 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
         self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
         self.sharedNamesOnly = try c.decodeIfPresent(Bool.self, forKey: .sharedNamesOnly)
-        let decodedOrigins = try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .canonicalOrigins)
-        self.canonicalOrigins = (decodedOrigins?.isEmpty ?? true) ? nil : decodedOrigins
+        let decodedOrigins = PeerRememberedOrigin.decodeLossyDictionary(
+            from: c,
+            forKey: .canonicalOrigins
+        )
+        self.canonicalOrigins = decodedOrigins.isEmpty ? nil : decodedOrigins
     }
 
     func encode(to encoder: Encoder) throws {

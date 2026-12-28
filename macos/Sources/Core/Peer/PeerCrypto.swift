@@ -112,6 +112,39 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         self.rotationDegrees = rotationDegrees.map(Self.normalizeRotationDegrees)
     }
 
+    private struct DynamicStringCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+        }
+
+        init?(intValue: Int) {
+            return nil
+        }
+    }
+
+    /// 逐键容错解码 `[String: PeerRememberedOrigin]`：单条损坏时仅跳过该条，避免整张权威表被 `try?` 静默丢弃。
+    static func decodeLossyDictionary<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [String: PeerRememberedOrigin] {
+        guard let nested = try? container.nestedContainer(keyedBy: DynamicStringCodingKey.self, forKey: key) else {
+            return [:]
+        }
+        var out: [String: PeerRememberedOrigin] = [:]
+        out.reserveCapacity(nested.allKeys.count)
+        for entryKey in nested.allKeys {
+            guard !entryKey.stringValue.isEmpty else { continue }
+            if let value = try? nested.decode(PeerRememberedOrigin.self, forKey: entryKey),
+               value.xMm.isFinite, value.yMm.isFinite {
+                out[entryKey.stringValue] = value
+            }
+        }
+        return out
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.xMm = try c.decode(Double.self, forKey: .xMm)
@@ -121,8 +154,11 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         let h = try c.decodeIfPresent(Double.self, forKey: .heightMm)
         self.widthMm = (w.map { $0.isFinite && $0 > 0 } == true) ? w : nil
         self.heightMm = (h.map { $0.isFinite && $0 > 0 } == true) ? h : nil
-        self.rotationDegrees = (try c.decodeIfPresent(Int.self, forKey: .rotationDegrees))
-            .map(Self.normalizeRotationDegrees)
+        if let rawRot = try c.decodeIfPresent(Int.self, forKey: .rotationDegrees), rawRot >= 0 {
+            self.rotationDegrees = Self.normalizeRotationDegrees(rawRot)
+        } else {
+            self.rotationDegrees = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -178,7 +214,11 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
         self.sharedLayout = try? c.decodeIfPresent(SharedPeerLayout.self, forKey: .sharedLayout)
         self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
         self.lastClockBiasMs = try c.decodeIfPresent(Int64.self, forKey: .lastClockBiasMs) ?? 0
-        self.rememberedDisplayOrigins = try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)
+        let decodedOrigins = PeerRememberedOrigin.decodeLossyDictionary(
+            from: c,
+            forKey: .rememberedDisplayOrigins
+        )
+        self.rememberedDisplayOrigins = decodedOrigins.isEmpty ? nil : decodedOrigins
     }
 }
 
