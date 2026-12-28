@@ -145,11 +145,20 @@ final class GPUIHost: NSObject {
   // Mirror Model::prefs bits 7 and 8, including changes while a popup is visible.
   private var softControls = false
   private var darkOverlays = false
+  private var kvmBlinkTimer: Timer?
+  private var kvmArrowBlinkOn = true
+  private var cachedKvmBlinkImages: (on: NSImage, off: NSImage)?
+  private static let kvmBlinkInterval: TimeInterval = 0.7
   var openWindowRoles: UInt32 = 0
   var activeCenterPage: Int = 0
   var lastRustStatus: UInt32 = 0
   var panelOutsideMonitor: Any?
   var windowCloseObservers = [ObjectIdentifier: NSObjectProtocol]()
+
+  deinit {
+    stopKvmBlinkTimer()
+    cachedKvmBlinkImages = nil
+  }
 
   func updateOpenWindowRoles(_ newRoles: UInt32) {
     guard openWindowRoles != newRoles else { return }
@@ -240,10 +249,49 @@ final class GPUIHost: NSObject {
   }
   let prefs = UserDefaults.standard
 
+  private func ensureCachedKvmBlinkImages() -> (on: NSImage, off: NSImage) {
+    if let cachedKvmBlinkImages {
+      return cachedKvmBlinkImages
+    }
+    let pair = (
+      on: MenuBarIcon.image(for: .online, transferProgress: nil, kvmCrossingActive: true, kvmArrowVisible: true),
+      off: MenuBarIcon.image(for: .online, transferProgress: nil, kvmCrossingActive: true, kvmArrowVisible: false)
+    )
+    cachedKvmBlinkImages = pair
+    return pair
+  }
+
+  private func startKvmBlinkTimer() {
+    stopKvmBlinkTimer()
+    let timer = Timer(timeInterval: Self.kvmBlinkInterval, repeats: true) { [weak self] firedTimer in
+      MainActor.assumeIsolated {
+        guard let self, self.kvmBlinkTimer === firedTimer, !isShuttingDown else { return }
+        guard let button = self.status?.button else {
+          self.stopKvmBlinkTimer()
+          return
+        }
+        let frames = self.ensureCachedKvmBlinkImages()
+        self.kvmArrowBlinkOn.toggle()
+        button.image = self.kvmArrowBlinkOn ? frames.on : frames.off
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    kvmBlinkTimer = timer
+  }
+
+  private func stopKvmBlinkTimer() {
+    kvmBlinkTimer?.invalidate()
+    kvmBlinkTimer = nil
+    kvmArrowBlinkOn = true
+  }
+
   @MainActor
   func refreshStatusBarIcon(rustStatus: UInt32? = nil) {
     if let rustStatus { lastRustStatus = rustStatus }
-    guard let b = status?.button else { return }
+    guard let b = status?.button else {
+      stopKvmBlinkTimer()
+      return
+    }
     let visualState: MenuBarVisualState
     let transferProgress: Double?
     let kvmCrossingActive: Bool
@@ -281,11 +329,22 @@ final class GPUIHost: NSObject {
 
     b.title = ""
     b.imagePosition = .imageOnly
-    b.image = MenuBarIcon.image(
-      for: visualState,
-      transferProgress: transferProgress,
-      kvmCrossingActive: kvmCrossingActive
-    )
+    let shouldBlink = kvmCrossingActive && transferProgress == nil && !isShuttingDown
+    if shouldBlink {
+      let frames = ensureCachedKvmBlinkImages()
+      if kvmBlinkTimer == nil {
+        kvmArrowBlinkOn = true
+        startKvmBlinkTimer()
+      }
+      b.image = kvmArrowBlinkOn ? frames.on : frames.off
+    } else {
+      stopKvmBlinkTimer()
+      b.image = MenuBarIcon.image(
+        for: visualState,
+        transferProgress: transferProgress,
+        kvmCrossingActive: false
+      )
+    }
     b.toolTip = "MiDisplay"
   }
 
@@ -814,6 +873,25 @@ final class GPUIHost: NSObject {
           check(center?.isVisible == true, "center visible")
           check(NSApp.mainMenu?.items.count ?? 0 >= 3, "application menu")
           check(status?.button?.toolTip == "MiDisplay", "status label")
+          updateIcon(3)
+          check(
+            kvmBlinkTimer != nil && kvmArrowBlinkOn
+              && cachedKvmBlinkImages != nil
+              && status?.button?.image === cachedKvmBlinkImages?.on,
+            "kvm blink starts on crossing"
+          )
+          updateIcon(1)
+          check(kvmBlinkTimer == nil, "kvm blink pauses on transfer")
+          updateIcon(3)
+          check(
+            kvmBlinkTimer != nil && kvmArrowBlinkOn,
+            "kvm blink resumes after transfer"
+          )
+          updateIcon(0)
+          check(
+            kvmBlinkTimer == nil && kvmArrowBlinkOn,
+            "kvm blink stops when idle"
+          )
           status?.button?.performClick(nil)
         } else {
           check(panel?.isVisible == true, "status opens panel")
@@ -915,6 +993,8 @@ final class GPUIHost: NSObject {
     case 100: startHost(Int(value))
     case 101:
       isShuttingDown = true
+      stopKvmBlinkTimer()
+      cachedKvmBlinkImages = nil
       releaseInstanceLock()
       removePanelOutsideMonitor()
       windowCloseObservers.values.forEach { NotificationCenter.default.removeObserver($0) }
@@ -927,7 +1007,10 @@ final class GPUIHost: NSObject {
       lifecycle.removeObserver(self)
       monitors.forEach(NSEvent.removeMonitor)
       monitors.removeAll()
-      if let status { NSStatusBar.system.removeStatusItem(status) }
+      if let status {
+        NSStatusBar.system.removeStatusItem(status)
+        self.status = nil
+      }
       log("quit failures=\(failures)")
     case 102:
       switch value {
