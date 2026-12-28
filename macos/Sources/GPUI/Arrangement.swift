@@ -368,7 +368,7 @@ extension DisplaySession {
       } else {
         cal.commitAndFinishCalibration()
       }
-    case "layout.move", "layout.undo":
+    case "layout.move", "layout.commit", "layout.undo":
       guard !cal.isActive, var layout = p.unifiedLayout, layout.displays == placements else {
         return "layoutDenied"
       }
@@ -376,6 +376,113 @@ extension DisplaySession {
       if c.op == "layout.undo" {
         guard let old = undoBefore, undoAfter == placements else { return "layoutDenied" }
         list = old
+      } else if c.op == "layout.commit" {
+        guard let moves = c.moves, !moves.isEmpty, moves.count == list.count, list.count <= 32,
+          tileIDs.count == list.count
+        else { return "layoutDenied" }
+        var indexById = [UInt32: Int](minimumCapacity: tileIDs.count)
+        for (index, tileId) in tileIDs.enumerated() {
+          indexById[tileId] = index
+        }
+        var seen = Set<Int>(minimumCapacity: moves.count)
+        var targetMoves = [Command.LayoutMove?](repeating: nil, count: list.count)
+        for move in moves {
+          guard (-1_000_000...1_000_000).contains(move.x),
+            (-1_000_000...1_000_000).contains(move.y),
+            let index = indexById[move.id], seen.insert(index).inserted
+          else { return "layoutDenied" }
+          targetMoves[index] = move
+        }
+        guard seen.count == list.count else { return "layoutDenied" }
+        for i in list.indices {
+          guard let move = targetMoves[i],
+            list[i].xMm.isFinite, list[i].yMm.isFinite,
+            abs(list[i].xMm) <= 1_000_000, abs(list[i].yMm) <= 1_000_000
+          else { return "layoutDenied" }
+          if Int(list[i].xMm.rounded()) == move.x && Int(list[i].yMm.rounded()) == move.y {
+            continue
+          }
+          list[i].xMm = Double(move.x)
+          list[i].yMm = Double(move.y)
+        }
+        func overlapsFixed(
+          _ candX: Double, _ candY: Double, _ idx: Int, _ fixed: [Int],
+          _ list: [UnifiedDisplayPlacement]
+        ) -> Bool {
+          let d = list[idx]
+          return fixed.contains { f in
+            let n = list[f]
+            return min(candX + d.widthMm, n.maxXMm) - max(candX, n.xMm) > 0.01
+              && min(candY + d.heightMm, n.maxYMm) - max(candY, n.yMm) > 0.01
+          }
+        }
+        let order = list.indices.sorted { a, b in
+          if list[a].xMm != list[b].xMm { return list[a].xMm < list[b].xMm }
+          if list[a].yMm != list[b].yMm { return list[a].yMm < list[b].yMm }
+          return a < b
+        }
+        var fixed = [Int]()
+        fixed.reserveCapacity(list.count)
+        for idx in order {
+          if !fixed.isEmpty {
+            let d = list[idx]
+            let origX = d.xMm
+            let origY = d.yMm
+            var bestDx = 12.0
+            var bestDy = 12.0
+            var snappedX = origX
+            var snappedY = origY
+            for f in fixed {
+              let n = list[f]
+              for t in [
+                n.maxXMm, n.xMm - d.widthMm, n.xMm, n.maxXMm - d.widthMm,
+                n.midXMm - d.widthMm / 2.0,
+              ] where abs(t - origX) < bestDx {
+                bestDx = abs(t - origX)
+                snappedX = t
+              }
+              for t in [
+                n.maxYMm, n.yMm - d.heightMm, n.yMm, n.maxYMm - d.heightMm,
+                n.midYMm - d.heightMm / 2.0,
+              ] where abs(t - origY) < bestDy {
+                bestDy = abs(t - origY)
+                snappedY = t
+              }
+            }
+            if !overlapsFixed(snappedX, snappedY, idx, fixed, list) {
+              list[idx].xMm = snappedX
+              list[idx].yMm = snappedY
+            } else if !overlapsFixed(snappedX, origY, idx, fixed, list) {
+              list[idx].xMm = snappedX
+              list[idx].yMm = origY
+            } else if !overlapsFixed(origX, snappedY, idx, fixed, list) {
+              list[idx].xMm = origX
+              list[idx].yMm = snappedY
+            } else if !overlapsFixed(origX, origY, idx, fixed, list) {
+              list[idx].xMm = origX
+              list[idx].yMm = origY
+            } else {
+              list[idx].xMm = snappedX
+              list[idx].yMm = snappedY
+            }
+          }
+          fixed.append(idx)
+        }
+        for d in list {
+          guard d.xMm.isFinite, d.yMm.isFinite,
+            abs(d.xMm) <= 1_000_000, abs(d.yMm) <= 1_000_000
+          else { return "layoutDenied" }
+        }
+        for i in 0..<list.count {
+          let a = list[i]
+          for j in (i + 1)..<list.count {
+            let b = list[j]
+            guard
+              !(min(a.maxXMm, b.maxXMm) - max(a.xMm, b.xMm) > 0.01
+                && min(a.maxYMm, b.maxYMm) - max(a.yMm, b.yMm) > 0.01)
+            else { return "layoutDenied" }
+          }
+        }
       } else {
         guard let index = tileIDs.firstIndex(of: c.key) else { return "layoutDenied" }
         let dx = Double(Int16(truncatingIfNeeded: c.value >> 16))
