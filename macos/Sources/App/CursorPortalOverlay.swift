@@ -771,7 +771,11 @@ final class CursorPortalOverlayController {
     private var glowFadeGeneration: UInt64 = 0
 
     private var cachedMainDisplayHeight: CGFloat?
+    private var cachedScreenFrames: [NSRect] = []
+    private var hasLoadedScreenMetrics = false
+    private var cachedReduceMotion: Bool?
     private var screenParametersObserver: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
     private var lastHaloOrigin: NSPoint?
 
     private(set) var currentMode: SoftKvmOverlayMode = .hidden
@@ -799,7 +803,8 @@ final class CursorPortalOverlayController {
     }
 
     init() {
-        refreshMainDisplayHeight()
+        refreshScreenMetricsCache()
+        refreshAccessibilityCache()
         screenParametersObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -809,16 +814,28 @@ final class CursorPortalOverlayController {
                 self?.handleScreenParametersChanged()
             }
         }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshAccessibilityCache()
+            }
+        }
     }
 
     deinit {
         if let obs = screenParametersObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        if let obs = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
     }
 
     private func handleScreenParametersChanged() {
-        refreshMainDisplayHeight()
+        refreshScreenMetricsCache()
         if currentGlowState.isVisible {
             applyEdgeGlow(currentGlowState, immediateHide: false)
         }
@@ -839,7 +856,6 @@ final class CursorPortalOverlayController {
     /// 目标端收到 `0x2B DragSessionSync(enter)` 时点亮跨设备拖拽浮标（在 `ControlledByPeer` 全程跟随远端注入光标）。
     func showRemoteDragOverlay(iconKind: DragFileIconKind, itemCount: Int, cursorCGPoint: CGPoint) {
         remoteDragOverlay = .fileDrag(iconKind: iconKind, itemCount: itemCount)
-        refreshMainDisplayHeight()
         renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
@@ -864,7 +880,7 @@ final class CursorPortalOverlayController {
         case .blockedNoPeerDisplay:
             applyEdgeGlow(.hidden, immediateHide: true)
         case .armedLocal, .armedRemoteReturn:
-            refreshMainDisplayHeight()
+            break
         }
         renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
@@ -877,7 +893,6 @@ final class CursorPortalOverlayController {
         if glow.isVisible, let seam = glow.seam, glow.alpha > 0.001 {
             glowFadeGeneration &+= 1
             currentGlowState = glow
-            refreshMainDisplayHeight()
             ensureEdgeGlowPanel()
             guard let panel = edgeGlowPanel, let view = edgeGlowView else { return }
 
@@ -890,7 +905,7 @@ final class CursorPortalOverlayController {
             let frameChanged = !framesNearlyEqual(panel.frame, cocoaRect)
             let stateChanged = view.renderState != nextRenderState
             if frameChanged {
-                panel.setFrame(cocoaRect, display: true)
+                panel.setFrame(cocoaRect, display: false)
                 view.frame = NSRect(origin: .zero, size: cocoaRect.size)
             }
             if stateChanged {
@@ -898,7 +913,6 @@ final class CursorPortalOverlayController {
             }
             if frameChanged || stateChanged || !panel.isVisible {
                 view.needsDisplay = true
-                panel.displayIfNeeded()
             }
 
             let targetAlpha = CGFloat(min(max(glow.alpha, 0.0), 1.0))
@@ -923,7 +937,7 @@ final class CursorPortalOverlayController {
             return
         }
 
-        if immediateHide || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if immediateHide || reduceMotionEnabled() {
             NSAnimationContext.beginGrouping()
             NSAnimationContext.current.duration = 0
             panel.animator().alphaValue = 0.0
@@ -981,7 +995,6 @@ final class CursorPortalOverlayController {
             positionHalo(atCursorCGPoint: pt)
         }
         haloView?.needsDisplay = true
-        haloPanel?.displayIfNeeded()
         haloPanel?.orderFrontRegardless()
     }
 
@@ -1027,7 +1040,7 @@ final class CursorPortalOverlayController {
         guard let panel = haloPanel, let view = haloView else { return }
         let size = view.preferredSize()
         if panel.frame.size != size {
-            panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: false)
             view.frame = NSRect(origin: .zero, size: size)
         }
         view.needsDisplay = true
@@ -1037,7 +1050,7 @@ final class CursorPortalOverlayController {
         guard let panel = haloPanel, let view = haloView else { return }
         let cocoaCursor = cgPointToCocoa(cgPoint)
         let size = panel.frame.size
-        let screenFrame = screenContaining(cocoaPoint: cocoaCursor)?.frame
+        let screenFrame = screenFrameContaining(cocoaPoint: cocoaCursor)
 
         let computed = DragHaloPlacementPolicy.computeOrigin(
             cocoaCursor: cocoaCursor,
@@ -1107,8 +1120,11 @@ final class CursorPortalOverlayController {
             && abs(a.size.height - b.size.height) < 0.5
     }
 
-    private func refreshMainDisplayHeight() {
-        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }), primary.frame.height > 0 {
+    private func refreshScreenMetricsCache() {
+        let screens = NSScreen.screens
+        cachedScreenFrames = screens.map(\.frame)
+        hasLoadedScreenMetrics = true
+        if let primary = screens.first(where: { $0.frame.origin == .zero }), primary.frame.height > 0 {
             cachedMainDisplayHeight = primary.frame.height
             return
         }
@@ -1116,16 +1132,31 @@ final class CursorPortalOverlayController {
         if bounds.height > 0 {
             cachedMainDisplayHeight = bounds.height
         } else {
-            cachedMainDisplayHeight = NSScreen.main?.frame.height ?? 1080
+            cachedMainDisplayHeight = screens.first?.frame.height ?? 1080
         }
     }
 
+    private func refreshAccessibilityCache() {
+        cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func reduceMotionEnabled() -> Bool {
+        if let cachedReduceMotion {
+            return cachedReduceMotion
+        }
+        let value = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        cachedReduceMotion = value
+        return value
+    }
+
     private func mainDisplayHeightCG() -> CGFloat {
+        if !hasLoadedScreenMetrics {
+            refreshScreenMetricsCache()
+        }
         if let cached = cachedMainDisplayHeight, cached > 0 {
             return cached
         }
-        refreshMainDisplayHeight()
-        return cachedMainDisplayHeight ?? 1080
+        return 1080
     }
 
     private func cgPointToCocoa(_ pt: CGPoint) -> NSPoint {
@@ -1143,8 +1174,13 @@ final class CursorPortalOverlayController {
         )
     }
 
-    private func screenContaining(cocoaPoint: NSPoint) -> NSScreen? {
-        NSScreen.screens.first(where: { NSMouseInRect(cocoaPoint, $0.frame, false) }) ?? NSScreen.main
+    private func screenFrameContaining(cocoaPoint: NSPoint) -> NSRect? {
+        if !hasLoadedScreenMetrics {
+            refreshScreenMetricsCache()
+        }
+        return cachedScreenFrames.first(where: { NSMouseInRect(cocoaPoint, $0, false) })
+            ?? cachedScreenFrames.first(where: { $0.origin == .zero })
+            ?? cachedScreenFrames.first
     }
 
     private func currentCursorCGPoint() -> CGPoint? {

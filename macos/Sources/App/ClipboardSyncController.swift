@@ -3,6 +3,8 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Combine
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - 双机剪贴板 & 无限文件流应用层控制器（Pasteboard 轮询 + 动态 Cmd+V 热键 + 250ms 聊天直贴回放 + 两级进度协调）
 
@@ -98,6 +100,10 @@ final class ClipboardSyncController: ObservableObject {
     private var clockTimeout: Timer?
     private var pollingSession: UInt64 = 0
     private var waitingBulkChangeCount: Int?
+    private var pendingEncodeChangeCount: Int?
+    private var encodeGeneration: UInt64 = 0
+    private var remoteImageApplyGeneration: UInt64 = 0
+    private nonisolated let codecQueue = DispatchQueue(label: "com.midisplay.clipboard.codec", qos: .userInitiated)
     private var lastObservedChangeCount: Int
     private var isResolvingPasteTarget = false
     private var activePasteDirectoryPanel: NSOpenPanel?
@@ -211,6 +217,7 @@ final class ClipboardSyncController: ObservableObject {
         peerLink.onPeerClipboardClock = nil
         peerLink.clipboardClockProvider = nil
         stopPasteboardPolling()
+        remoteImageApplyGeneration &+= 1
         engine.isEnabled = false
         replayRearmWorkItem?.cancel()
         replayRearmWorkItem = nil
@@ -696,11 +703,16 @@ final class ClipboardSyncController: ObservableObject {
             }
         }
 
+        let codecQueue = self.codecQueue
         engine.onApplyRemoteImage = { [weak self] pngData, revision in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.canApplyRemoteContent, self.engine.isCurrentRevision(revision) else { return }
-                self.applyRemoteImageToPasteboard(pngData)
-                self.receivedContent?(nil, pngData)
+            codecQueue.async { [weak self] in
+                guard self != nil else { return }
+                let tiffData = Self.transcodePNGToTIFF(pngData)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.canApplyRemoteContent, self.engine.isCurrentRevision(revision) else { return }
+                    self.applyRemoteImageToPasteboard(pngData, preencodedTiffData: tiffData)
+                    self.receivedContent?(nil, pngData)
+                }
             }
         }
 
@@ -785,6 +797,8 @@ final class ClipboardSyncController: ObservableObject {
     private func stopPasteboardPolling() {
         pollingSession = 0
         waitingBulkChangeCount = nil
+        pendingEncodeChangeCount = nil
+        encodeGeneration &+= 1
         pasteboardTimer?.invalidate()
         pasteboardTimer = nil
         clockTimeout?.invalidate()
@@ -835,8 +849,39 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private var canApplyRemoteContent: Bool {
-        isPollingSessionCurrent && ((!clockGate.isWaiting && waitingBulkChangeCount == nil)
+        isPollingSessionCurrent && ((!clockGate.isWaiting && waitingBulkChangeCount == nil && pendingEncodeChangeCount == nil)
             || NSPasteboard.general.changeCount == lastObservedChangeCount)
+    }
+
+    private func scheduleBulkWait(for changeCount: Int) {
+        waitingBulkChangeCount = changeCount
+        // Never reserve the clipboard indefinitely on a Control-only
+        // link, or publish an old image after a late Bulk reconnect.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.waitingBulkChangeCount == changeCount else { return }
+            self.waitingBulkChangeCount = nil
+            if !self.peerLink.connection.isBulkConnected {
+                self.lastObservedChangeCount = changeCount
+            }
+            self.pollPasteboardIfNeeded()
+        }
+    }
+
+    private func publishLocalClipboardPayload(
+        _ payload: LocalClipboardPayload,
+        changeCount: Int,
+        pasteboardTypes: [String],
+        needsBulk: Bool = false
+    ) {
+        guard NSPasteboard.general.changeCount == changeCount, isPollingSessionCurrent else { return }
+        if needsBulk && !peerLink.connection.isBulkConnected {
+            scheduleBulkWait(for: changeCount)
+            return
+        }
+        lastObservedChangeCount = changeCount
+        if engine.handleLocalCopy(changeCount: changeCount, pasteboardTypes: pasteboardTypes, payload: payload) {
+            sharedCopyForHistory?(payload)
+        }
     }
 
     private func pollPasteboardIfNeeded() {
@@ -844,6 +889,11 @@ final class ClipboardSyncController: ObservableObject {
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastObservedChangeCount else { return }
+        if pendingEncodeChangeCount == currentCount { return }
+        if pendingEncodeChangeCount != nil {
+            pendingEncodeChangeCount = nil
+            encodeGeneration &+= 1
+        }
         if waitingBulkChangeCount == currentCount, !peerLink.connection.isBulkConnected { return }
         waitingBulkChangeCount = nil
         engine.clearArmedRemoteFileIndex()
@@ -853,47 +903,124 @@ final class ClipboardSyncController: ObservableObject {
             return
         }
 
+        let typeSet = Set(typeNames)
+        let hasFileURLType = typeSet.contains(NSPasteboard.PasteboardType.fileURL.rawValue)
+            || typeSet.contains("public.file-url")
+            || typeSet.contains("NSFilenamesPboardType")
+        let hasPNGType = typeSet.contains(NSPasteboard.PasteboardType.png.rawValue)
+            || typeSet.contains("public.png")
+        let hasTIFFType = typeSet.contains(NSPasteboard.PasteboardType.tiff.rawValue)
+            || typeSet.contains("public.tiff")
+        let hasTextType = typeSet.contains(NSPasteboard.PasteboardType.string.rawValue)
+            || typeSet.contains("public.utf8-plain-text")
+            || typeSet.contains("NSStringPboardType")
+            || typeSet.contains("public.plain-text")
+
         // Hello can arrive before the Bulk socket. Leave the change count
         // pending instead of consuming a first image / large text too soon.
-        func publish(_ payload: LocalClipboardPayload, needsBulk: Bool = false) {
-            guard pb.changeCount == currentCount, isPollingSessionCurrent else { return }
-            if needsBulk && !peerLink.connection.isBulkConnected {
-                waitingBulkChangeCount = currentCount
-                // Never reserve the clipboard indefinitely on a Control-only
-                // link, or publish an old image after a late Bulk reconnect.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self, self.waitingBulkChangeCount == currentCount else { return }
-                    self.waitingBulkChangeCount = nil
-                    if !self.peerLink.connection.isBulkConnected {
-                        self.lastObservedChangeCount = currentCount
+        if hasFileURLType {
+            let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+            if let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL] {
+                let files = urls.filter(\.isFileURL)
+                if !files.isEmpty {
+                    publishLocalClipboardPayload(.fileURLs(files), changeCount: currentCount, pasteboardTypes: typeNames)
+                    return
+                }
+            }
+        }
+        if hasPNGType, let png = pb.data(forType: .png), !png.isEmpty {
+            publishLocalClipboardPayload(.pngImage(png), changeCount: currentCount, pasteboardTypes: typeNames, needsBulk: true)
+            return
+        }
+        if hasTIFFType {
+            if !peerLink.connection.isBulkConnected {
+                scheduleBulkWait(for: currentCount)
+                return
+            }
+            if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
+                encodeGeneration &+= 1
+                let gen = encodeGeneration
+                pendingEncodeChangeCount = currentCount
+                let codecQueue = self.codecQueue
+                codecQueue.async { [weak self] in
+                    let png = Self.transcodeTIFFToPNG(tiff)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              gen == self.encodeGeneration,
+                              self.pendingEncodeChangeCount == currentCount else { return }
+                        self.pendingEncodeChangeCount = nil
+                        guard self.isEnabled,
+                              self.peerLink.isConnected,
+                              self.isPollingSessionCurrent,
+                              NSPasteboard.general.changeCount == currentCount else { return }
+                        if let png, !png.isEmpty {
+                            if self.peerLink.connection.isBulkConnected {
+                                self.lastObservedChangeCount = currentCount
+                            }
+                            self.publishLocalClipboardPayload(
+                                .pngImage(png),
+                                changeCount: currentCount,
+                                pasteboardTypes: typeNames,
+                                needsBulk: true
+                            )
+                        } else {
+                            self.lastObservedChangeCount = currentCount
+                        }
                     }
-                    self.pollPasteboardIfNeeded()
                 }
                 return
             }
-            lastObservedChangeCount = currentCount
-            if engine.handleLocalCopy(changeCount: currentCount, pasteboardTypes: typeNames, payload: payload) {
-                sharedCopyForHistory?(payload)
-            }
         }
-
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL] {
-            let files = urls.filter(\.isFileURL)
-            if !files.isEmpty { return publish(.fileURLs(files)) }
-        }
-        if let png = pb.data(forType: .png), !png.isEmpty {
-            return publish(.pngImage(png), needsBulk: true)
-        }
-        if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]), !png.isEmpty {
-            return publish(.pngImage(png), needsBulk: true)
-        }
-        if let text = pb.string(forType: .string), !text.isEmpty {
-            return publish(.plainText(text), needsBulk: text.utf8.count > SynergyWireConstants.inlineTextMaxBytes)
+        if hasTextType, let text = pb.string(forType: .string), !text.isEmpty {
+            publishLocalClipboardPayload(
+                .plainText(text),
+                changeCount: currentCount,
+                pasteboardTypes: typeNames,
+                needsBulk: text.utf8.count > SynergyWireConstants.inlineTextMaxBytes
+            )
+            return
         }
         lastObservedChangeCount = currentCount
+    }
+
+    // MARK: - 后台线程 ImageIO 编解码（避免主线程 TIFF↔PNG 同步阻塞）
+
+    nonisolated private static func transcodeImageData(_ data: Data, to targetType: UTType) -> Data? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            targetType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination), output.length > 0 else {
+            return nil
+        }
+        return output as Data
+    }
+
+    nonisolated private static func transcodeTIFFToPNG(_ tiffData: Data) -> Data? {
+        if let png = transcodeImageData(tiffData, to: .png) {
+            return png
+        }
+        guard let rep = NSBitmapImageRep(data: tiffData),
+              let png = rep.representation(using: .png, properties: [:]),
+              !png.isEmpty else {
+            return nil
+        }
+        return png
+    }
+
+    nonisolated private static func transcodePNGToTIFF(_ pngData: Data) -> Data? {
+        transcodeImageData(pngData, to: .tiff)
     }
 
     // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
@@ -905,11 +1032,28 @@ final class ClipboardSyncController: ObservableObject {
     var receivedIndexForHistory: ((RemoteFileIndexPayload) -> Void)?
     var filePasteForHistory: ((_ transferID: String, _ clock: UInt64) -> Void)?
     func copyReceived(_ text: String?, _ png: Data?) {
-        if let text { applyRemoteTextToPasteboard(text) }
-        else if let png { applyRemoteImageToPasteboard(png) }
+        if let text {
+            applyRemoteTextToPasteboard(text)
+        } else if let png {
+            let expectedChangeCount = NSPasteboard.general.changeCount
+            remoteImageApplyGeneration &+= 1
+            let gen = remoteImageApplyGeneration
+            let codecQueue = self.codecQueue
+            codecQueue.async { [weak self] in
+                let tiffData = Self.transcodePNGToTIFF(png)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.isEnabled,
+                          self.remoteImageApplyGeneration == gen,
+                          NSPasteboard.general.changeCount == expectedChangeCount else { return }
+                    self.applyRemoteImageToPasteboard(png, preencodedTiffData: tiffData)
+                }
+            }
+        }
     }
 
     private func applyRemoteTextToPasteboard(_ text: String) {
+        remoteImageApplyGeneration &+= 1
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
@@ -918,11 +1062,12 @@ final class ClipboardSyncController: ObservableObject {
         engine.markLocalSelfWrite(changeCount: cc)
     }
 
-    private func applyRemoteImageToPasteboard(_ pngData: Data) {
+    private func applyRemoteImageToPasteboard(_ pngData: Data, preencodedTiffData: Data?) {
+        remoteImageApplyGeneration &+= 1
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setData(pngData, forType: .png)
-        if let img = NSImage(data: pngData), let tiff = img.tiffRepresentation {
+        if let tiff = preencodedTiffData, !tiff.isEmpty {
             pb.setData(tiff, forType: .tiff)
         }
         let cc = pb.changeCount
@@ -938,6 +1083,7 @@ final class ClipboardSyncController: ObservableObject {
         guard let index, !index.cleared, !index.items.isEmpty, !index.token.isEmpty else {
             return
         }
+        remoteImageApplyGeneration &+= 1
         let pb = NSPasteboard.general
         pb.clearContents()
         let cc = pb.changeCount
@@ -1361,6 +1507,7 @@ final class ClipboardSyncController: ObservableObject {
     /// `< 250ms` 在微信 / 飞书 / Slack / 浏览器等非访达应用中完成粘贴时：
     /// 将落盘后的本地文件 URL 写入剪贴板（标记自写防回环），临时卸载 `Cmd+V` 拦截并合成一次原生 `Cmd+V` 实现一步直贴。
     private func performSmallFileDirectAppPasteReplay(urls: [URL]) {
+        remoteImageApplyGeneration &+= 1
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects(urls as [NSURL])
