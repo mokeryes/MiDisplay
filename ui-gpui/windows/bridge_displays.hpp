@@ -24,6 +24,34 @@ struct BoundDisplay
     DisplayDto dto;
 };
 
+// Keep the recovery path available even when Windows has removed the last
+// monitor from the desktop. Do not publish ADB addresses or pairing data.
+template<typename Snapshot>
+inline void WriteHardwareInputs(JsonWriter& w, const Snapshot& hw)
+{
+    w.BeginObject();
+    w.KeyBool("busy", hw.busy);
+    w.KeyUint("cancelId", hw.cancelId);
+    w.KeyString("status", hw.status);
+    w.Key("panels");
+    w.BeginArray();
+    for (const auto& panel : hw.panels)
+    {
+        w.BeginObject();
+        w.KeyUint("id", panel.key);
+        w.KeyString("name", panel.name);
+        w.KeyBool("online", panel.online);
+        w.KeyUint("input", panel.source);
+        w.Key("ports");
+        w.BeginArray();
+        for (auto source : panel.inputs) w.Uint(source);
+        w.EndArray();
+        w.EndObject();
+    }
+    w.EndArray();
+    w.EndObject();
+}
+
 namespace detail
 {
 
@@ -730,6 +758,11 @@ private:
             w.Key("preferences");
             trimmed = sections.preferences(w, trimLevel) || trimmed;
         }
+        if (sections.hardware)
+        {
+            w.Key("hardware");
+            sections.hardware(w);
+        }
 
         (void)trimmed;
         w.EndObject();
@@ -910,6 +943,17 @@ private:
     CommandResult DispatchValidCommand(const CommandJson& cmd, IHostBackend& backend)
     {
         const uint64_t reqId = cmd.request;
+        if (cmd.op == "hw.input" || cmd.op == "hw.cancel")
+        {
+            if (!cmd.key || !cmd.text.empty() || !cmd.text2.empty()) return { "denied", reqId };
+            // Session and replay checks ran above. The controller revalidates
+            // the profile/transaction and input against its live catalogue.
+            bool const accepted = cmd.op == "hw.cancel"
+                ? (cmd.value == 0 && backend.CancelHardwareInput(cmd.key))
+                : ((cmd.value == 23 || cmd.value == 24 || cmd.value == 29 || cmd.value == 30)
+                    && backend.SwitchHardwareInput(cmd.key, cmd.value));
+            return { accepted ? "ok" : "denied", reqId };
+        }
         if (cmd.op == "refresh")
         {
             if (cmd.key != 0u) return { "denied", reqId };

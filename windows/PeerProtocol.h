@@ -100,6 +100,7 @@ namespace PeerProtocol
         DisplayBrightnessStep = 0x16,
         DisplayBrightnessHud = 0x17,
         DisplayIdentify = 0x18,
+        DisplayHandoff = 0x19,
 
         // Phase 3: 剪贴板、无限大小索引式文件/文件夹流式传输与跨设备拖拽（Control / Bulk）
         ClipboardText = 0x20,
@@ -1816,6 +1817,7 @@ namespace PeerProtocol
         uint64_t clipboardClockRequest{ 0 }; // 0 = absent, echo only as clipboardClockReply
         uint64_t clipboardClockReply{ 0 };
         bool supportsDisplayIdentify{ false };
+        bool supportsDisplayHandoff{ false };
         bool operator==(PeerHostTopology const&) const = default;
     };
 
@@ -2095,6 +2097,7 @@ namespace PeerProtocol
     inline std::string SerializePeerHostTopology(PeerHostTopology const& topo)
     {
         Json::Object obj;
+        if (topo.supportsDisplayHandoff) obj["supportsDisplayHandoff"] = true;
         if (topo.supportsDisplayIdentify) obj["supportsDisplayIdentify"] = true;
         if ((topo.hasClipboardClock || topo.clipboardClock) && topo.clipboardClock <= kMaxClipboardClock)
             obj["clipboardClock"] = topo.clipboardClock;
@@ -2150,6 +2153,8 @@ namespace PeerProtocol
         auto root = Json::Parse(json);
         if (!root || !root->IsObject()) return std::nullopt;
         PeerHostTopology topo{};
+        if (auto const* flag = root->Get("supportsDisplayHandoff"))
+            topo.supportsDisplayHandoff = flag->IsBool() && flag->AsBool(false);
         if (auto const* flag = root->Get("supportsDisplayIdentify"))
             topo.supportsDisplayIdentify = flag->AsBool(false);
         if (auto clock = ParseClipboardClockValue(root->Get("clipboardClock")))

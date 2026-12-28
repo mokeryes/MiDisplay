@@ -1,6 +1,7 @@
 //! Off-screen integration runner. Built only by the snapshots feature.
 //! No native host is started and the command sink is deliberately disconnected.
 mod audio;
+pub(crate) mod handoff;
 mod lift;
 mod mixer;
 mod resize;
@@ -443,6 +444,18 @@ pub fn run() {
             }
             let bench = std::env::var("MIDISPLAY_RESIZE_CHECK").ok();
             let check_audio = std::env::var("MIDISPLAY_AUDIO_CHECK").as_deref() == Ok("1");
+            let check_handoff = std::env::var("MIDISPLAY_HANDOFF_CHECK").as_deref() == Ok("1");
+            if check_handoff {
+                assert!(
+                    !tones && !check_audio && bench.is_none(),
+                    "run each snapshot suite separately"
+                );
+                jobs = handoff::SCENES
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, scene)| [false, true].map(|dark| (scene.role(), 0, i, dark)))
+                    .collect();
+            }
             if check_audio {
                 assert!(
                     !tones && bench.is_none(),
@@ -475,19 +488,20 @@ pub fn run() {
                     continue;
                 }
                 let audio_scene = check_audio.then(|| audio::SCENES[tab].0);
-                if audio_scene.is_none() && tab >= 5 {
+                let handoff_scene = check_handoff.then(|| handoff::SCENES[tab]);
+                if !check_handoff && audio_scene.is_none() && tab >= 5 {
                     change_fixture(tab, &rx);
                 }
                 let mut model = Model {
                     page,
-                    tab: if role == PANEL && tab < 5 {
+                    tab: if !check_handoff && role == PANEL && tab < 5 {
                         tab.min(2)
                     } else {
                         0
                     },
                     layout_tab: usize::from(page == 2 && tab != 0),
                     settings_tab: if page == 10 { tab } else { 0 },
-                    sidebar_hidden: role == CENTER && page == 0 && tab == 3,
+                    sidebar_hidden: !check_handoff && role == CENTER && page == 0 && tab == 3,
                     soft,
                     depth: if page == 8 && tab == 1 {
                         if dark { 100 } else { 0 }
@@ -503,8 +517,14 @@ pub fn run() {
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
                 // Resize checks exercise production density even in the CI harness.
-                let static_reference = (tones || check_audio) && bench.is_none();
-                if let Some(scene) = audio_scene {
+                let static_reference = (tones || check_audio || check_handoff) && bench.is_none();
+                if let Some(scene) = handoff_scene {
+                    scene.configure(tab, &mut model, &rx, cx);
+                    opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: scene.size(),
+                    }));
+                } else if let Some(scene) = audio_scene {
                     scene.configure(tab, &mut model, &rx);
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(0.), px(0.)),
@@ -582,7 +602,10 @@ pub fn run() {
                         if role == CENTER && !static_reference {
                             assert_eq!(w.rem_size(), rem, "unexpected center density");
                         }
-                        if !check_audio && matches!(tab, sources::MENU | sources::LONG_MENU) {
+                        if !check_handoff
+                            && !check_audio
+                            && matches!(tab, sources::MENU | sources::LONG_MENU)
+                        {
                             sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
                         }
                     })
@@ -597,7 +620,8 @@ pub fn run() {
                     return;
                 }
                 #[cfg(target_os = "macos")]
-                if role == CENTER
+                if !check_handoff
+                    && role == CENTER
                     && page == 0
                     && tab == 0
                     && !material::Comfort::current().still
@@ -619,7 +643,10 @@ pub fn run() {
                             if soft { "soft-" } else { "" },
                             if dark { "dark" } else { "light" },
                             audio_scene.map_or_else(
-                                || format!("{role}-{page}-{tab}"),
+                                || handoff_scene.map_or_else(
+                                    || format!("{role}-{page}-{tab}"),
+                                    |s| format!("handoff-{s:?}")
+                                ),
                                 |s| format!("audio-{s:?}")
                             )
                         );
@@ -627,7 +654,10 @@ pub fn run() {
                         let requests = material::take_glass_requests();
                         if soft || material::Comfort::current().opaque {
                             assert_eq!(requests, 0, "unexpected glass in {name}");
-                        } else if check_audio || (role == CENTER && page == 0 && tab == 0) {
+                        } else if check_audio
+                            || check_handoff
+                            || (role == CENTER && page == 0 && tab == 0)
+                        {
                             assert!(requests > 0, "missing glass in {name}");
                         }
                         assert!(
@@ -636,6 +666,12 @@ pub fn run() {
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
                         frame.save(out.join(format!("{name}.png"))).unwrap();
+                        if let Some(scene) = handoff_scene {
+                            scene.verify(w, cx, &rx);
+                            println!("ok {name} glass requests={requests}");
+                            w.remove_window();
+                            return;
+                        }
                         if let Some(scene) = audio_scene {
                             if scene == audio::Scene::Matrix {
                                 // A clickable icon can still be invisible when the SVG is

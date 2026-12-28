@@ -2325,6 +2325,16 @@ namespace
                     return true;
                 }
 
+                bool SwitchHardwareInput(uint32_t key, uint32_t source) override
+                {
+                    return app.SwitchHardwareInput(key, source);
+                }
+
+                bool CancelHardwareInput(uint32_t transaction) override
+                {
+                    return app.CancelHardwareInput(transaction);
+                }
+
                 bool SwitchInput(int monitorSlot, bool isSmart, uint32_t portCode) override
                 {
                     if (monitorSlot < 0 || monitorSlot >= MaxMonitors) return false;
@@ -4617,6 +4627,11 @@ namespace
                 return SerializeArrangementSection(w, arrDto, &gpuiBridge_.IdTable());
             };
             sections.preferences = prefsCtrl_.BindLastState();
+            auto const hardware = state->GetHardwareInputs();
+            if (!hardware.panels.empty() || hardware.busy || !hardware.status.empty())
+            {
+                sections.hardware = [&](JsonWriter& w) { WriteHardwareInputs(w, hardware); };
+            }
 
             auto json = gpuiBridge_.BuildSnapshotJson(sections);
             if (!json)

@@ -237,6 +237,9 @@ struct RecordedDispatch
 struct Wave1MockBackend final : IHostBackend
 {
     int selectCalls{ 0 };
+    int legacyInputCalls{ 0 };
+    int hardwareCalls{ 0 };
+    int cancelCalls{ 0 };
     int powerCalls{ 0 };
     int lastSelectSlot{ -99 };
     int lastPowerSlot{ -99 };
@@ -255,7 +258,17 @@ struct Wave1MockBackend final : IHostBackend
     }
     bool SetBrightness(int, int) override { return true; }
     bool SetBuiltinBrightness(int) override { return true; }
-    bool SwitchInput(int, bool, uint32_t) override { return true; }
+    bool SwitchInput(int, bool, uint32_t) override { ++legacyInputCalls; return true; }
+    bool SwitchHardwareInput(uint32_t id, uint32_t input) override
+    {
+        ++hardwareCalls;
+        return id == 81 && input == 29;
+    }
+    bool CancelHardwareInput(uint32_t id) override
+    {
+        ++cancelCalls;
+        return id == 302;
+    }
     bool SetDisplayPower(int slot, bool) override
     {
         ++powerCalls;
@@ -607,6 +620,43 @@ void TestToolsSerializationAll20FieldsAndCaps()
     size_t first = json.find(R"("tools":)");
     assert(first != std::string::npos);
     assert(json.find(R"("tools":)", first + 1u) == std::string::npos);
+}
+
+void TestHardwareInputWithoutDesktop()
+{
+    DisplayBridge bridge;
+    Wave1MockBackend backend;
+    SnapshotBuildInput empty{};
+    empty.session = 112;
+    bridge.UpdateState(empty);
+    assert(bridge.Displays().empty());
+    const auto gen = bridge.Generation();
+    struct Panel {
+        uint32_t key; std::string name; uint32_t source; std::vector<uint32_t> inputs; bool online;
+    };
+    struct Hardware {
+        std::vector<Panel> panels; bool busy; std::string status; uint32_t cancelId;
+    };
+    Hardware hw{ { Panel{81, "portrait", 23, { 23, 29 }, true} }, true, "Waiting", 302 };
+    SnapshotSections sections{};
+    sections.hardware = [&](JsonWriter& w) { WriteHardwareInputs(w, hw); };
+    auto json = bridge.BuildSnapshotJson(sections);
+    assert(json && StrictJsonValidator(*json).Validate());
+    assert(json->find(R"("hardware":{"busy":true,"cancelId":302,"status":"Waiting","panels":[{"id":81,"name":"portrait","online":true,"input":23,"ports":[23,29]}]})") != std::string::npos);
+    auto dispatch = [&](uint32_t id, const char* op, uint32_t value, uint64_t seq) {
+        return bridge.HandleCommandJson(MakeCmd(1, empty.session, gen, id, seq, op, value), backend, empty.session);
+    };
+    assert(!dispatch(81, "input", 29, 1).Accepted());
+    assert(!dispatch(0, "hw.input", 29, 2).Accepted());
+    assert(!dispatch(81, "hw.input", 0xffff, 3).Accepted());
+    assert(dispatch(81, "hw.input", 29, 4).Accepted());
+    assert(!dispatch(81, "hw.input", 29, 4).Accepted());
+    assert(!dispatch(302, "hw.cancel", 23, 5).Accepted());
+    assert(dispatch(302, "hw.cancel", 0, 6).Accepted());
+    bridge.UpdateState(MakeWave1Fixture(empty.session));
+    assert(dispatch(81, "hw.input", 29, 7).status == "stale");
+    assert(backend.selectCalls == 0 && backend.legacyInputCalls == 0);
+    assert(backend.hardwareCalls == 1 && backend.cancelCalls == 1);
 }
 
 void TestCatalogueAndAllG4Ops()
@@ -1404,6 +1454,7 @@ int main()
     TestPhysicalDisplaySlotRefreshRatePropagation();
     TestOffHostSmartMonitorBrightnessAllowed();
     TestUnpairedSmartMonitorSoftwareFallback();
-    std::printf("test_wave1_displays: all 8 suites passed\n");
+    TestHardwareInputWithoutDesktop();
+    std::printf("test_wave1_displays: all 9 suites passed\n");
     return 0;
 }

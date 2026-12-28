@@ -1,3 +1,4 @@
+import ColorSync
 import CoreGraphics
 import Darwin
 import Foundation
@@ -65,6 +66,27 @@ enum DisplayTransportInspector {
             activeHdmiCount: adjusted.hdmi,
             activeDpCount: adjusted.dp
         )
+    }
+
+    /// Cross-device handoff requires a fresh, active scanout and a stable identity.
+    /// Never count cached descriptors, soft-off slots or unrelated displays as proof.
+    static func observeHandoff(id: String) -> HandoffFrame {
+        let outputs = captureOnlineExternalDisplayIdsPartitioned().smart
+        let io = captureIOKitFramebuffers()
+        let active = outputs.compactMap { display -> HandoffFrame.Output? in
+            guard CGDisplayIsActive(display) != 0, CGDisplayIsOnline(display) != 0,
+                  CGDisplayIsAsleep(display) == 0, CGDisplayIsInMirrorSet(display) == 0,
+                  let mode = CGDisplayCopyDisplayMode(display), mode.pixelWidth > 1, mode.pixelHeight > 1,
+                  let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
+                  let key = CFUUIDCreateString(nil, uuid) as String? else { return nil }
+            return HandoffFrame.Output(key: key.uppercased(),
+                transport: resolveTransportFamily(for: display, framebuffers: io.framebuffers))
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        let builtin = CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success
+            && ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) != 0 && CGDisplayIsAsleep($0) == 0 }
+        return HandoffFrame.observation(id: id, active: active, builtin: builtin)
     }
 
     /// 从已解析的 `[SystemDisplayInfo]` 构建仅含白名单智能外接屏的拓扑快照（纯函数，便于单测与上层复用）

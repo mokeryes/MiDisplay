@@ -1220,6 +1220,11 @@ final class AppState: ObservableObject {
             }
             self.evaluateOffHostDisconnect()
         }
+        peerLink.localRebuildBusy = { [weak self] in
+            guard let self else { return true }
+            return self.screenCalibration.isActive || self.isPreparingTopologyRebuild
+                || self.topologyRebuildPhase.isRunning || self.topologyRebuildTask != nil
+        }
         peerLink.onPhysicalTopologyActivePortChanged = { [weak self] config, prevConfig, changedGroups, targetStandaloneEndpointKey, isLocalInitiated, manualMarkOnly in
             guard let self else { return .denied }
             return self.reconcilePhysicalTopologyActivePorts(
@@ -3584,7 +3589,7 @@ final class AppState: ObservableObject {
     }
 
     var isTopologyRebuildBusy: Bool {
-        isPreparingTopologyRebuild || topologyRebuildPhase.isRunning || topologyRebuildTask != nil
+        peerLink.handoff.transaction != nil || isPreparingTopologyRebuild || topologyRebuildPhase.isRunning || topologyRebuildTask != nil
     }
 
     var onlineExternalDisplayCount: Int {
@@ -3623,7 +3628,7 @@ final class AppState: ObservableObject {
     }
 
     func rebuildDisplayTopology() {
-        guard !topologyRebuildPhase.isRunning,
+        guard peerLink.handoff.transaction == nil, !topologyRebuildPhase.isRunning,
               !isPreparingTopologyRebuild,
               topologyRebuildTask == nil else {
             return

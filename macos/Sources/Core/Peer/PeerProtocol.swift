@@ -55,6 +55,7 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case displayBrightnessStep = 0x16
     case displayBrightnessHud = 0x17
     case displayIdentify = 0x18
+    case displayHandoff = 0x19
 
     // Phase 3: Unified Clipboard, Index-Based File/Folder Streaming & Cross-Device Drag (0x20..0x2C)
     case clipboardText = 0x20
@@ -1135,6 +1136,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     var clipboardClockRequest: UInt64? = nil
     var clipboardClockReply: UInt64? = nil
     var supportsDisplayIdentify: Bool? = nil
+    var supportsDisplayHandoff: Bool? = nil
 
     /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
     static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
@@ -1180,6 +1182,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         case smartPortClaims
         case clipboardClock, clipboardClockRequest, clipboardClockReply
         case supportsDisplayIdentify
+        case supportsDisplayHandoff
     }
 
     init(
@@ -1222,6 +1225,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         clipboardClockRequest = clockField(.clipboardClockRequest, min: 1)
         clipboardClockReply = clockField(.clipboardClockReply, min: 1)
         supportsDisplayIdentify = try? c.decode(Bool.self, forKey: .supportsDisplayIdentify)
+        supportsDisplayHandoff = try? c.decode(Bool.self, forKey: .supportsDisplayHandoff)
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
@@ -1237,6 +1241,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encodeIfPresent(localTransport, forKey: .localTransport)
         try c.encodeIfPresent(localLinkLocal, forKey: .localLinkLocal)
         try c.encodeIfPresent(supportsDisplayIdentify, forKey: .supportsDisplayIdentify)
+        try c.encodeIfPresent(supportsDisplayHandoff, forKey: .supportsDisplayHandoff)
         if let clipboardClock, clipboardClock <= Self.maxClipboardClock {
             try c.encode(clipboardClock, forKey: .clipboardClock)
         }

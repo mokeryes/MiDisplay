@@ -6,6 +6,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 ARCHS="$(uname -m)" MIDISPLAY_RUST_HOST_ONLY=1 ./scripts/build-rust-core-macos.sh
 for suite in RustCoreSmokeTests RustClipboardFileBridgeTests RustSynergyBridgeTests \
+             DisplayHandoffWireTests MacHandoffTests MacHandoffHardwareTests \
              AudioMixerTests ClipboardAndFileSyncTests SoftKvmTests InputServiceTests; do
     sources=("windows/tests/$suite.cpp")
     case "$suite" in

@@ -59,6 +59,10 @@ final class PeerLinkController: ObservableObject {
     /// 仅向本机浮层交付当前已配对会话明确命中的本机共享外接屏。
     var onIncomingDisplayIdentify: (([PeerDisplayIdentifyTarget]) -> Void)?
     private var displayIdentifyGeneration: UInt64 = 0
+    @Published private(set) var handoff = HandoffSession()
+    var localRebuildBusy: () -> Bool = { false }
+    private var handoffPoll: Task<Void, Never>?
+    private var handoffTimeout: Task<Void, Never>?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器 ID 集合（用于准确判定 `hardwareSwitchKind`）
     var pairedSmartMonitorIdsProvider: (() -> Set<String>)?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器绑定本地 displayKey 集合（覆盖仅 ADB 配对场景）
@@ -632,6 +636,7 @@ final class PeerLinkController: ObservableObject {
         identityStore.clearPairedPeer(nowMs: nowMs)
         clockCalibrator = PeerClockCalibrator(initialBiasMs: 0)
         pairedPeer = nil
+        resetHandoff()
         peerTopology = nil
         matchedDdcMonitors = []
         lastMergedPhysicalGroupId = nil
@@ -710,6 +715,14 @@ final class PeerLinkController: ObservableObject {
         lastExternalControllersSnapshot = externalControllers
         lastSmartMonitorBindingsSnapshot = smartMonitorBindings
         lastSmartPortClaimsSnapshot = smartPortClaims
+
+        // A leased HPD intentionally removes the other display. Keep that
+        // transient subset out of the saved layout and the peer's workspace.
+        // The handoff observer reads live CG/IOKit state independently.
+        if handoff.transaction?.kind == .begin {
+            hasDeferredPartialTopologyBroadcast = true
+            return
+        }
 
         let extByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
         let bindingByDisplayId = Dictionary(
@@ -1278,6 +1291,18 @@ final class PeerLinkController: ObservableObject {
     ) -> PhysicalTopologyActivateOutcome {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
         let prevConfig = physicalTopology
+        guard handoff.transaction == nil else { return .denied }
+        // Do not broadcast an optimistic active port. Only the controller with
+        // the original source can commit the confirmed change after takeover.
+        if !manualMarkOnly, let monitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
+           let panel = remoteController(for: monitor) {
+            guard let port = monitor.ports.first(where: { $0.portId == portId }),
+                  port.canActivate, port.detected, let owner = port.hostId,
+                  owner == localHostId || owner == connectedPeerHostId,
+                  let source = panel.target(kind: port.kind, label: port.label, toWindows: owner != localHostId)
+            else { return .denied }
+            return requestHardwareInput(key: panel.key, source: source) ? .applied : .denied
+        }
         if !manualMarkOnly,
            let targetMonitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
            targetMonitor.hardwareSwitchKind == .none {
@@ -1493,6 +1518,111 @@ final class PeerLinkController: ObservableObject {
         return connection.sendControlJSON(msgType: .displayBrightnessHud, value: hud)
     }
 
+    // Independent of GPUI visibility. The Windows controller holds the recovery
+    // lease, including during blackouts, app shutdown and connection changes.
+    private func bindHandoff(_ peer: PeerHostTopology, generation: UInt64) {
+        guard isConnected, peer.os == "windows", peer.supportsDisplayHandoff == true,
+              pairedPeer?.peerHostId == peer.hostId,
+              connection.isActiveControlSession(generation: generation, peerHostId: peer.hostId)
+        else { resetHandoff(); return }
+        guard handoff.generation != generation else { return }
+        resetHandoff()
+        handoff.reset(to: generation)
+        _ = sendHandoff(HandoffFrame(kind: .list))
+    }
+
+    private func resetHandoff() {
+        if handoff.transaction?.kind == .begin {
+            // The Windows watchdog still owns release if the link was lost.
+            suppressOsLayoutPush(for: 3.5, deferPartialTopologyBroadcast: true)
+        }
+        handoffPoll?.cancel()
+        handoffPoll = nil
+        handoffTimeout?.cancel()
+        handoffTimeout = nil
+        if handoff.generation != 0 { handoff.reset(to: 0) }
+    }
+
+    private func sendHandoff(_ frame: HandoffFrame) -> Bool {
+        guard isConnected, let peer = pairedPeer?.peerHostId,
+              connection.isActiveControlSession(generation: handoff.generation, peerHostId: peer) else { return false }
+        return connection.sendControlJSON(msgType: .displayHandoff, value: frame,
+                                          requiringGeneration: handoff.generation)
+    }
+
+    func remoteController(for monitor: ResolvedPhysicalMonitor) -> HandoffPanel? {
+        guard !monitor.builtin, let peer = connectedPeerHostId, peer == pairedPeer?.peerHostId,
+              connection.isActiveControlSession(generation: handoff.generation, peerHostId: peer) else { return nil }
+        return HandoffPanel.matching(monitor.endpointKeys, hostId: peer, panels: handoff.panels)
+    }
+
+    func requestHardwareInput(key: UInt32, source: UInt32) -> Bool {
+        guard handoff.transaction == nil, !localRebuildBusy(),
+              handoff.panels.contains(where: { $0.key == key && $0.online && $0.inputs.contains(source) })
+        else { return false }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let frame = HandoffFrame(kind: .request, id: id, key: key, source: source)
+        guard sendHandoff(frame), handoff.accept(frame, generation: handoff.generation) else { return false }
+        startHandoffTimeout(id: id, generation: handoff.generation)
+        return true
+    }
+
+    func cancelHardwareInput(_ token: UInt32) -> Bool {
+        guard token != 0, token == handoff.cancelId, let active = handoff.transaction else { return false }
+        let cancel = HandoffFrame(kind: .cancel, id: active.id)
+        guard sendHandoff(cancel) else { return false }
+        return handoff.accept(cancel, generation: handoff.generation)
+    }
+
+    private func startHandoffTimeout(id: String, generation: UInt64) {
+        handoffTimeout?.cancel()
+        handoffTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 45_000_000_000) } catch { return }
+            guard let self, self.handoff.generation == generation, self.handoff.transaction?.id == id else { return }
+            _ = self.sendHandoff(HandoffFrame(kind: .cancel, id: id))
+            self.receiveHandoff(HandoffFrame(kind: .uncertain, id: id), generation: generation)
+        }
+    }
+
+    private func receiveHandoff(_ frame: HandoffFrame, generation: UInt64) {
+        guard isConnected, generation == handoff.generation, let peer = pairedPeer?.peerHostId,
+              connection.isActiveControlSession(generation: generation, peerHostId: peer) else { return }
+        if frame.kind == .begin && localRebuildBusy() {
+            _ = sendHandoff(HandoffFrame(kind: .cancel, id: frame.id))
+            return
+        }
+        let wasObserving = handoff.transaction?.kind == .begin
+        guard handoff.accept(frame, generation: generation) else {
+            if frame.kind == .begin && frame.id != handoff.transaction?.id {
+                _ = sendHandoff(HandoffFrame(kind: .cancel, id: frame.id))
+            }
+            return
+        }
+        guard let id = frame.id else { return }
+        handoffPoll?.cancel()
+        handoffTimeout?.cancel()
+        guard frame.kind == .begin else {
+            if wasObserving {
+                // Reuse the wake gate to replay the latest snapshot without
+                // treating mode changes as a user editing the spatial layout.
+                suppressOsLayoutPush(for: 1.5, deferPartialTopologyBroadcast: true)
+            }
+            _ = sendHandoff(HandoffFrame(kind: .list))
+            return
+        }
+        startHandoffTimeout(id: id, generation: generation)
+        handoffPoll = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                let state = await Task.detached(priority: .userInitiated) {
+                    DisplayTransportInspector.observeHandoff(id: id)
+                }.value
+                guard let self, !Task.isCancelled, self.handoff.generation == generation,
+                      self.handoff.transaction?.id == id, self.sendHandoff(state) else { return }
+                do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
+            }
+        }
+    }
+
     func participatesInDisplayIdentify(_ monitor: ResolvedPhysicalMonitor) -> Bool {
         DisplayIdentifyRouting.participates(monitor, hostId: identityStore.hostId)
     }
@@ -1640,9 +1770,14 @@ final class PeerLinkController: ObservableObject {
                 guard let self, generation == self.connection.activeControlSessionGeneration else { return }
                 self.displayIdentifyGeneration = topo.supportsDisplayIdentify == true ? generation : 0
                 self.handleIncomingTopology(topo)
+                self.bindHandoff(topo, generation: generation)
             }
         }
 
+        connection.registerSessionControlHandler(for: .displayHandoff) { [weak self] header, payload, generation in
+            guard header.flags == 0, header.streamId == 0, let frame = HandoffFrame.decodeIncoming(payload) else { return }
+            DispatchQueue.main.async { [weak self] in self?.receiveHandoff(frame, generation: generation) }
+        }
         connection.registerSessionControlHandler(for: .displayIdentify) { [weak self] header, payload, generation in
             guard header.flags == 0, header.streamId == 0, let request = PeerDisplayIdentifyRequest.decode(payload) else { return }
             DispatchQueue.main.async { [weak self] in
@@ -1814,6 +1949,7 @@ final class PeerLinkController: ObservableObject {
             linkDiagTimer = nil
             recomputeLinkDiagnostics()
         }
+        if !isConnected || handoff.generation != currentControlGen { resetHandoff() }
         if isConnected != wasConnected || controlSessionReplaced {
             reconcileAutoReconnectTimer(resetBackoff: true)
             syncPeerAndTelemetryToRustBridge()
@@ -2092,6 +2228,7 @@ final class PeerLinkController: ObservableObject {
         if isConnected {
             var hello = updated
             hello.supportsDisplayIdentify = true
+            hello.supportsDisplayHandoff = true
             hello.clipboardClock = clipboardClockProvider?()
             hello.clipboardClockRequest = clipboardClockRequest
             hello.clipboardClockReply = clipboardClockReply

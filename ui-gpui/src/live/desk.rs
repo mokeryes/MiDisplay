@@ -478,9 +478,26 @@ impl Kit {
             .flex_none()
             .justify_between()
             .child(self.layout_tabs())
-            .when(
-                !cfg!(windows) && l.snapshot.displays.iter().any(|d| d.off && d.physical()),
-                |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
+            .child(
+                row()
+                    .gap(ui(8.))
+                    .when(
+                        self.m.page <= 1
+                            && !cfg!(windows)
+                            && l.snapshot.displays.iter().any(|d| d.off && d.physical()),
+                        |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
+                    )
+                    .when(l.hardware_available(), |d| {
+                        d.child(self.pill(
+                            if l.hardware_busy() {
+                                "切源进度"
+                            } else {
+                                "硬件切源"
+                            },
+                            Device(Op::Hardware),
+                            "swap",
+                        ))
+                    }),
             )
     }
 
@@ -1332,7 +1349,9 @@ impl Kit {
                 self.desk_canvas(&rows, &scene, l.desk_hover, width, canvas_h, drawer)
                     .when(!status.is_empty(), |d| {
                         d.child(
-                            txt(status, 12.)
+                            txt(status.to_owned(), 12.)
+                                .max_w_full()
+                                .truncate()
                                 .absolute()
                                 .top_0()
                                 .rounded_full()

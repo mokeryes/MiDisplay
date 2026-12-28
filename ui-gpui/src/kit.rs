@@ -467,6 +467,8 @@ impl Kit {
         if !label.is_empty() {
             b = b.child(bold(label.to_owned(), 13.))
         }
+        #[cfg(feature = "snapshots")]
+        let b = crate::glass_check::handoff::observe(id, b);
         b
     }
     // Paint once behind the labels. Each group is scoped to this render and window.

@@ -657,6 +657,25 @@ impl Kit {
         col()
             .gap(ui(if self.liquid() { 9. } else { 10. }))
             .child(displays)
+            .when_some(
+                live::with(|s| s.hardware_available().then(|| s.hardware_busy())).flatten(),
+                |d, busy| {
+                    d.child(
+                        self.btn(
+                            "quick-hardware",
+                            Device(live::Op::Hardware),
+                            "swap",
+                            if busy {
+                                "查看切源进度"
+                            } else {
+                                "硬件切源"
+                            },
+                            false,
+                        )
+                        .on_click(|_, _, _| dispatch(Action::Window(CENTER))),
+                    )
+                },
+            )
             .child(
                 self.card()
                     .px(ui(12.))
@@ -793,9 +812,9 @@ impl Kit {
             }
         };
         let message = if m.toast.is_empty() {
-            live::with(live::State::status_label).unwrap_or_default()
+            live::with(|s| s.status_label().to_owned()).unwrap_or_default()
         } else {
-            m.toast
+            m.toast.to_owned()
         };
         col()
             .size_full()

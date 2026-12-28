@@ -140,6 +140,7 @@ struct SnapshotSections
     std::function<bool(JsonWriter&, SnapshotTrimLevel)> audio;
     std::function<bool(JsonWriter&, SnapshotTrimLevel)> layout;
     std::function<bool(JsonWriter&, SnapshotTrimLevel)> preferences;
+    std::function<void(JsonWriter&)> hardware;
 };
 
 struct CommandResult
@@ -163,6 +164,9 @@ public:
     virtual bool SetBrightness(int monitorSlot, int value) = 0;
     virtual bool SetBuiltinBrightness(int value) = 0;
     virtual bool SwitchInput(int monitorSlot, bool isSmart, uint32_t portCode) = 0;
+    // Profile handles are independent of OS monitor slots and the selected display.
+    virtual bool SwitchHardwareInput(uint32_t, uint32_t) { return false; }
+    virtual bool CancelHardwareInput(uint32_t) { return false; }
     virtual bool SetDisplayPower(int monitorSlot, bool powerOn) = 0;
     virtual bool RefreshDisplays() = 0;
     virtual bool WakeAllDisplays() = 0;

@@ -28,6 +28,14 @@
 - 共享名称使用 `0x11` 物理拓扑中合并组的可选字段 `sharedName` 和 `sharedNameUpdatedAtMs`。主动改名时 `sharedNamesOnly=true`，接收端只合并名称。重连时即使接线版本相同或过旧也按组比较名称时间，同毫秒取 UTF-8 字节序较大的名称。Windows 升级时仅对两端接线明确且未命名的持久组导入本机别名，优先级低于手动改名。旧版可忽略这些字段，`0x18` 识别卡上出现新名称也不能证明对端已保存。
 - 拆分已确认的同屏组合后，`0x11` 可选字段 `pendingSplitGroups` 最多保留 16 对曾实测的端点，只用于重新确认。两台同型号屏各只剩 HDMI 上报时，重启后应分别显示两条询问，标明另一侧 DP 当前未上报。确认一组必须保留另一组的询问。重新合并只恢复对应组的接线与共享名称，不重放原信号源。选择「两块屏幕」应终止该组询问。旧版已丢失的映射不得仅凭型号自动补写。
 
+### Windows 控制显示器，Mac 接管画面
+
+- 两端配对后通过 `TopologyHello.supportsDisplayHandoff` 协商。控制通道 `0x19` 仅接受本次会话的硬件编号、输入口、操作编号和屏幕状态。ADB 地址和控制命令留在 Windows。旧端无法提供接管证明时，受保护的切换应在写入前停止。
+- 「工作台 → 硬件切源」和快捷面板使用 Windows 已配置的显示器档案。即使竖屏未被系统枚举，也能选择它的输入口或重试当前 DP。可选接口只表示设备能力，不能据此创建或合并接线。只操作所选显示器的输入口，不联动多屏同步切源。
+- Windows 先读回原输入。Mac 已有另一块 HDMI 屏时，须通过已确认的物理端点和 Windows 档案唯一定位该屏。Windows 临时保持该屏的 HPD 租约，切换目标，必要时对目标发一次 HPD 脉冲，随后释放租约。Mac 应连续报告目标屏与原有屏幕同时活跃。全程保留已确认接线，避免把临时离线当成重新排列。
+- 超时、取消或断线时由 Windows 释放租约并尝试回切，按读回结果区分已恢复和无法确认。若一开始已在黑屏的 DP 上，只有已知返回口时才自动重试。无法确认时可在「硬件切源」中明确选择原 HDMI 端口。两屏均需 Windows 能通过无线 ADB 访问，重建链路还需已部署的 `HpdDirectTool.jar`。
+- 离线回归运行 `./test.sh`、`./scripts/test-windows-portable-macos.sh`。给 `glass_check` 单独设置 `MIDISPLAY_HANDOFF_CHECK=1` 和新的 `MIDISPLAY_G2_SNAPSHOTS` 目录。硬件模拟覆盖 HDMI 1、HDMI 2、无返回口、回切失败、短暂亮屏、取消与旧会话。真实切源需另行验收，记录两端同一版本、三屏实际画面、原输入读回、接线和校准坐标是否保持。
+
 ### 音频路由
 
 - 单独设置 `MIDISPLAY_AUDIO_CHECK=1` 运行 `glass_check`。检查两种材质、明暗主题、单机与双机、翻页、空状态、设备菜单、旋钮、检查器及异常提示。再单独用 `MIDISPLAY_RESIZE_CHECK` 的 `glass-audio`、`glass-dark-audio`、`soft-audio`、`soft-dark-audio` 复核调窗。每次使用独立的 `MIDISPLAY_G2_SNAPSHOTS` 输出目录。

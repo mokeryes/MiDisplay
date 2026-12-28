@@ -10,6 +10,7 @@ mod arrangement;
 pub(crate) mod audio;
 mod desk;
 mod grid;
+mod hardware;
 pub(crate) use desk::SourcePicker;
 mod management;
 mod tools;
@@ -69,6 +70,8 @@ pub struct Snapshot {
     #[serde(default)]
     layout: Option<arrangement::Layout>,
     #[serde(default)]
+    hardware: Option<hardware::Hardware>,
+    #[serde(default)]
     preferences: Option<center::preferences::Preferences>,
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -76,6 +79,8 @@ pub enum Op {
     Arrange(arrangement::Drag),
     DeskHover(u32, bool),
     DeskOutputs(bool),
+    Hardware,
+    HardwareCommit(u32, u32),
     Select(u32),
     SelectTopo(u32),
     Options(u32, Option<u32>),
@@ -103,7 +108,11 @@ pub enum PendingKey {
 }
 impl PendingKey {
     fn new(key: u32, op: &'static str) -> Self {
-        if key != 0 && !op.starts_with("layout.") && !op.starts_with("audio.") {
+        if key != 0
+            && !op.starts_with("layout.")
+            && !op.starts_with("audio.")
+            && !op.starts_with("hw.")
+        {
             Self::Screen(key)
         } else {
             Self::Command(key, op)
@@ -136,6 +145,8 @@ pub struct State {
     selected_topo: u32,
     desk_hover: Option<u32>,
     desk_outputs: bool,
+    hardware_open: bool,
+    hardware_feedback: bool,
     remote: bool,
     hud: u32,
     seq: u64,
@@ -168,8 +179,14 @@ pub fn has_layout() -> bool {
     with(|s| s.snapshot.layout.is_some()).unwrap_or(false)
 }
 pub(crate) fn has_overlay() -> bool {
-    with(|s| s.options.is_some() || s.tools.is_some() || s.confirm.is_some() || s.desk_outputs)
-        .unwrap_or(false)
+    with(|s| {
+        s.options.is_some()
+            || s.tools.is_some()
+            || s.confirm.is_some()
+            || s.desk_outputs
+            || s.hardware_open
+    })
+    .unwrap_or(false)
 }
 pub fn can_calibrate() -> bool {
     with(|s| {
@@ -347,7 +364,7 @@ impl State {
             None
         }
     }
-    fn apply(&mut self, s: Snapshot) {
+    fn apply(&mut self, mut s: Snapshot) {
         if self.snapshot.session != 0
             && (s.session != self.snapshot.session || s.generation < self.snapshot.generation)
         {
@@ -387,6 +404,8 @@ impl State {
         if self.snapshot.layout != s.layout {
             self.motion = None;
         }
+        s.hardware = s.hardware.filter(hardware::Hardware::valid);
+        self.refresh_hardware(s.hardware.as_ref());
         self.snapshot = s;
         if let Some(k) = self.tools {
             self.tools = self.editor_target(k);
@@ -522,8 +541,22 @@ impl State {
         Some(*req)
     }
     fn command(&mut self, op: Op, callback: Event, cx: &mut AsyncApp, model: &mut model::Model) {
-        let confirmed = op == Op::Confirm;
-        let op = if confirmed {
+        if !matches!(
+            op,
+            Op::Sync | Op::DeskHover(..) | Op::Timeout(..) | Op::Flush(..)
+        ) {
+            self.hardware_feedback = false;
+        }
+        let confirmed = matches!(op, Op::Confirm | Op::HardwareCommit(..));
+        let op = if let Op::HardwareCommit(id, port) = op {
+            let Some(next) = self.take_hardware_confirmation(id, port) else {
+                return;
+            };
+            next
+        } else if confirmed {
+            if matches!(self.confirm, Some(Op::Setting(_, "hw.input", _))) {
+                return;
+            }
             let Some(next) = self.confirm.take() else {
                 return;
             };
@@ -542,11 +575,20 @@ impl State {
                 self.desk_outputs = show;
                 return;
             }
+            Op::Hardware => {
+                self.hardware_open = self.hardware_available();
+                self.confirm = None;
+                self.desk_outputs = false;
+                self.options = None;
+                self.error = "";
+                return;
+            }
             Op::Arrange(d) => {
                 let Some(v) = self.motion(d) else { return };
                 v
             }
             Op::Setting(k, "tools", _) => {
+                self.hardware_open = false;
                 self.options = None;
                 self.confirm = None;
                 self.tools = Some(self.editor_target(k).unwrap_or(0));
@@ -554,6 +596,8 @@ impl State {
                 return;
             }
             Op::Options(k, port) => {
+                self.hardware_open = false;
+                self.confirm = None;
                 self.tools = None;
                 let id = if k == 0 { self.selected } else { k };
                 if self.screen(id).is_some() {
@@ -611,6 +655,7 @@ impl State {
                 return;
             }
             Op::Cancel => {
+                self.hardware_open = false;
                 self.desk_outputs = false;
                 self.options = None;
                 self.confirm = None;
@@ -626,7 +671,7 @@ impl State {
                     return;
                 }
             }
-            Op::Sync | Op::Confirm => return,
+            Op::Sync | Op::Confirm | Op::HardwareCommit(..) => return,
             Op::Timeout(k, id) => {
                 self.timeout(k, id);
                 return;
@@ -676,6 +721,15 @@ impl State {
         confirmed: bool,
     ) -> Option<Request> {
         let slot = PendingKey::new(key, kind);
+        if kind.starts_with("hw.") && !self.authorize_hardware(key, kind, value, confirmed) {
+            return None;
+        }
+        if matches!(kind, "input" | "layout.topo.activate" | "rebuild" | "swap")
+            && self.hardware_busy()
+        {
+            self.error = "请等待切源完成，或在硬件切源中回切";
+            return None;
+        }
         if let PendingKey::Screen(_) = slot {
             let s = self.screen(key)?;
             if self
@@ -725,12 +779,16 @@ pub fn command(op: Op, callback: Event, cx: &mut AsyncApp, m: &mut model::Model)
     })
 }
 impl State {
-    pub(crate) fn status_label(&self) -> &'static str {
-        if self
-            .pending
-            .values()
-            .any(|r| matches!(r.op, "input" | "layout.topo.activate"))
-        {
+    pub(crate) fn status_label(&self) -> &str {
+        if let Some(status) = self.hardware_status() {
+            return status;
+        }
+        if self.pending.values().any(|r| {
+            matches!(
+                r.op,
+                "input" | "layout.topo.activate" | "hw.input" | "hw.cancel"
+            )
+        }) {
             "正在切换信号源…"
         } else if self.snapshot.overflow {
             "仅显示前 16 块屏幕"
@@ -1290,7 +1348,11 @@ impl Kit {
     fn live_status(&self, l: &State) -> Div {
         let label = l.status_label();
         col().when(!label.is_empty(), |d| {
-            d.child(txt(label, 12.).text_center().text_color(self.sub))
+            d.child(
+                txt(label.to_owned(), 12.)
+                    .text_center()
+                    .text_color(self.sub),
+            )
         })
     }
 }

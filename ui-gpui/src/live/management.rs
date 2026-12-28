@@ -438,6 +438,9 @@ impl Kit {
 
 pub(crate) fn options(k: &Kit) -> Option<Div> {
     with(|l| {
+        if l.hardware_open {
+            return Some(k.hardware_options_dialog(l));
+        }
         if let Some(key) = l.tools {
             return Some(tools::editor(k, l, key));
         }

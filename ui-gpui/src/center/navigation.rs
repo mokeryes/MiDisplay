@@ -278,9 +278,7 @@ impl Kit {
         if group == 0 {
             // Keep a single tab strip outside the page scroll view. Its focus
             // path survives switching views and the controls never scroll away.
-            if self.m.page <= 1
-                && let Some(header) = live::with(|l| self.desk_header(l))
-            {
+            if let Some(header) = live::with(|l| self.desk_header(l)) {
                 return Some(header);
             }
             return Some(self.layout_tabs());

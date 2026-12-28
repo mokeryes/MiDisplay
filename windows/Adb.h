@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,6 +41,23 @@ namespace Adb
     bool Connect(std::wstring const& address);
     ProbeResult Probe(std::wstring const& address);
     std::optional<std::wstring> Shell(std::wstring const& address, std::wstring const& command, int timeoutMs = 3000);
+
+    // A single bounded per-device turn for commands that must be read back before
+    // releasing the address lock. The callback is synchronous; never retain shell.
+    using ShellCall = std::function<std::optional<std::wstring>(std::wstring const&, int)>;
+    bool WithDeviceShell(std::wstring const& address, std::chrono::steady_clock::time_point deadline,
+                         std::function<bool(ShellCall const&)> const& operation);
+
+    inline std::wstring TvServiceCommand(std::vector<std::wstring> const& parts)
+    {
+        std::wstring command = L"service call TvService 3 s16 \"sh -c eval";
+        for (auto const& part : parts)
+        {
+            command += L"\\${IFS}";
+            command += part;
+        }
+        return command + L"\"";
+    }
     bool Push(std::wstring const& address, std::wstring const& localPath, std::wstring const& remotePath);
     std::optional<std::wstring> TvServiceRun(std::wstring const& address, std::vector<std::wstring> const& parts);
 

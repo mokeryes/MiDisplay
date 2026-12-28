@@ -179,6 +179,7 @@ extension DisplaySession {
       if overrideName != nil {
         for endpoint in mon.endpointKeys { endpointNames[endpoint] = resolvedName }
       }
+      let remoteSmart = state.peerLink.remoteController(for: mon)?.online == true
       return TopoMonitor(
         id: monId,
         name: resolvedName,
@@ -199,8 +200,8 @@ extension DisplaySession {
         offline: mon.offline,
         activeOnLocal: mon.activeOnLocal,
         connectedLocally: state.peerLink.participatesInDisplayIdentify(mon),
-        hardwareSwitchKind: mon.hardwareSwitchKind.rawValue,
-        needsSmartPairing: mon.needsSmartPairing,
+        hardwareSwitchKind: remoteSmart ? HardwareSwitchKind.smart.rawValue : mon.hardwareSwitchKind.rawValue,
+        needsSmartPairing: !remoteSmart && mon.needsSmartPairing,
         remoteLight: mon.remoteLight,
         desktopUm: geometry(mon),
         suspectGroup: mon.suspectGroup,

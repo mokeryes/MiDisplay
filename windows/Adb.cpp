@@ -10,7 +10,7 @@ namespace
     // 按显示器地址分桶的独立串行锁池：同一显示器的 I/O 串行（长指令不与轮询交错），
     // 不同显示器互不阻塞（离线显示器的超时不再卡住在线显示器）。
     std::mutex g_addrMapMutex;
-    std::unordered_map<std::wstring, std::shared_ptr<std::mutex>> g_addrMutexes;
+    std::unordered_map<std::wstring, std::shared_ptr<std::timed_mutex>> g_addrMutexes;
 
     std::wstring AddressKey(std::wstring const& address)
     {
@@ -24,14 +24,14 @@ namespace
         return key;
     }
 
-    std::shared_ptr<std::mutex> LockForAddress(std::wstring const& address)
+    std::shared_ptr<std::timed_mutex> LockForAddress(std::wstring const& address)
     {
         auto key = AddressKey(address);
         std::lock_guard<std::mutex> guard(g_addrMapMutex);
         auto& slot = g_addrMutexes[key];
         if (!slot)
         {
-            slot = std::make_shared<std::mutex>();
+            slot = std::make_shared<std::timed_mutex>();
         }
         return slot;
     }
@@ -361,7 +361,7 @@ std::optional<ProcResult> Adb::Exec(std::wstring const& address, std::vector<std
     full.insert(full.end(), arguments.begin(), arguments.end());
 
     auto addressMutex = LockForAddress(address);
-    std::lock_guard<std::mutex> lock(*addressMutex);
+    std::lock_guard<std::timed_mutex> lock(*addressMutex);
     return Run(*binary, full, timeoutMs);
 }
 
@@ -438,7 +438,7 @@ Adb::ProbeResult Adb::Probe(std::wstring const& address)
     }
 
     auto addressMutex = LockForAddress(address);
-    std::lock_guard<std::mutex> lock(*addressMutex);
+    std::lock_guard<std::timed_mutex> lock(*addressMutex);
 
     // 若已处于 device 状态，直接采样真实单次命令往返延迟
     auto started = std::chrono::steady_clock::now();
@@ -491,6 +491,28 @@ std::optional<std::wstring> Adb::Shell(std::wstring const& address, std::wstring
     return result->output;
 }
 
+bool Adb::WithDeviceShell(std::wstring const& address, std::chrono::steady_clock::time_point deadline,
+                          std::function<bool(ShellCall const&)> const& operation)
+{
+    using namespace std::chrono;
+    auto const serial = BleProtocol::NormalizeAdbAddress(Util::WideToUtf8(address));
+    if (!serial) return false;
+    auto binary = Binary();
+    if (!binary) return false;
+    auto const device = Util::Utf8ToWide(*serial);
+    auto addressMutex = LockForAddress(device);
+    std::unique_lock<std::timed_mutex> lock(*addressMutex, deadline);
+    if (!lock.owns_lock() || steady_clock::now() >= deadline) return false;
+    return operation([&](std::wstring const& command, int timeoutMs) -> std::optional<std::wstring> {
+        auto const remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+        if (remaining <= 0 || timeoutMs <= 0) return std::nullopt;
+        auto result = Run(*binary, { L"-s", device, L"shell", command },
+                          remaining < timeoutMs ? static_cast<int>(remaining) : timeoutMs);
+        if (result.exitCode != 0 || steady_clock::now() >= deadline) return std::nullopt;
+        return result.output;
+    });
+}
+
 bool Adb::Push(std::wstring const& address, std::wstring const& localPath, std::wstring const& remotePath)
 {
     auto result = Exec(address, { L"push", localPath, remotePath }, 10000);
@@ -499,17 +521,7 @@ bool Adb::Push(std::wstring const& address, std::wstring const& localPath, std::
 
 std::optional<std::wstring> Adb::TvServiceRun(std::wstring const& address, std::vector<std::wstring> const& parts)
 {
-    std::wstring encoded;
-    for (auto const& part : parts)
-    {
-        encoded += L"\\${IFS}";
-        encoded += part;
-    }
-
-    std::wstring command = L"service call TvService 3 s16 \"sh -c eval";
-    command += encoded;
-    command += L"\"";
-    return Shell(address, command);
+    return Shell(address, TvServiceCommand(parts));
 }
 
 std::optional<ProcResult> Adb::Exec(std::vector<std::wstring> const& arguments, int timeoutMs)

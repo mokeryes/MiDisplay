@@ -14,8 +14,22 @@ import Combine
     let ports: [Port], input: UInt32, writable: Bool
     let detail: Detail
   }
+  struct Hardware: Encodable, Equatable {
+    struct Panel: Encodable, Equatable {
+      let id: UInt32, name: String, input: UInt32, online: Bool, ports: [UInt32]
+    }
+    let panels: [Panel], busy: Bool, cancelId: UInt32, status: String
+
+    init(_ state: HandoffSession) {
+      panels = state.panels.map { Panel(id: $0.key, name: $0.name, input: $0.source, online: $0.online, ports: $0.inputs) }
+      busy = state.transaction != nil
+      cancelId = state.cancelId
+      status = state.status
+    }
+  }
   struct Snapshot: Encodable {
     let version = 1
+    let hardware: Hardware
     let session: UInt32, generation: UInt32, displays: [Screen], overflow: Bool
     let ack: UInt64, result: String, collaboration: Collaboration, audio: Audio,
       layout: Arrangement, preferences: Preferences
@@ -142,6 +156,8 @@ import Combine
   var recording: NSObjectProtocol?
   var recordingHint = ""
   var lastOverflow = false
+  var lastHardware: Hardware?
+  var hardwareSession: UInt64 = 0
   private(set) var openWindowRoles: UInt32 = 0
   private var needsPublishOnPresent = false
   private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool)?
@@ -408,12 +424,14 @@ import Combine
       }
     }
     let pref = preferences()
+    let hardware = Hardware(state.peerLink.handoff)
+    let sessionChanged = hardwareSession != state.peerLink.handoff.generation
     guard
       pref != lastPreferences || layout != lastLayout || audio != lastAudio
         || peers != lastCollaboration || force || topology || last != rows || ack != 0
-        || lastOverflow != overflow
+        || lastOverflow != overflow || lastHardware != hardware || sessionChanged
     else { return }
-    if topology || generation == 0 {
+    if topology || generation == 0 || sessionChanged {
       jobs.values.forEach { $0.cancel() }
       if ids != map || bindings != newBindings {
         readback.removeAll()
@@ -426,8 +444,10 @@ import Combine
     ids = map
     last = rows
     lastOverflow = overflow
+    hardwareSession = state.peerLink.handoff.generation
+    lastHardware = hardware
     let snapshot = Snapshot(
-      session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
+      hardware: hardware, session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
       result: result, collaboration: peers, audio: audio, layout: layout, preferences: pref)
     detectEvents(peers)
     lastPreferences = pref
@@ -474,6 +494,22 @@ import Combine
     }
     guard c.generation == generation else {
       publish(c.request, "stale")
+      return
+    }
+    if c.op == "hw.input" || c.op == "hw.cancel" {
+      let allowed = !locked && hardwareSession == state.peerLink.handoff.generation
+      let accepted = allowed && (c.op == "hw.input"
+        ? switching.isEmpty && state.peerLink.requestHardwareInput(key: c.key, source: c.value)
+        : c.value == 0 && state.peerLink.cancelHardwareInput(c.key))
+      publish(c.request, accepted ? "ok" : "denied")
+      return
+    }
+    // Reject callbacks queued before the busy snapshot reached GPUI. They
+    // must not race the temporary HPD lease or invalidate its return port.
+    if state.peerLink.handoff.transaction != nil,
+       c.op == "input" || c.op == "power" || c.op == "all" || c.op == "layout.start"
+       || c.op == "layout.move" || c.op == "layout.undo" || c.op.hasPrefix("layout.topo.") {
+      publish(c.request, "denied")
       return
     }
     if c.op == "swap" || c.op == "rebuild" {

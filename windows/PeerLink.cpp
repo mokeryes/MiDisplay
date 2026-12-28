@@ -1217,6 +1217,9 @@ namespace PeerLink
                 {
                     auto const& hdr = frame.header;
                     auto const& payload = frame.payload;
+                    if (hdr.msgType == PeerProtocol::PeerMessageType::DisplayHandoff
+                        && (isBulk || hdr.flags || hdr.streamId || payload.empty()
+                            || payload.size() > DisplayHandoff::kMaxPayload)) continue;
                     if (hdr.msgType == PeerProtocol::PeerMessageType::DisplayIdentify
                         && (isBulk || hdr.flags || hdr.streamId || payload.empty()
                             || payload.size() > DisplayIdentify::kMaxPayload)) continue;
@@ -3316,8 +3319,20 @@ namespace PeerLink
 
     bool Manager::SendDisplayIdentify(std::string_view jsonPayload, uint64_t generation, std::string_view peerId)
     {
+        return SendSessionJson(PeerProtocol::PeerMessageType::DisplayIdentify, jsonPayload, generation, peerId);
+    }
+
+    bool Manager::SendDisplayHandoff(std::string_view jsonPayload, uint64_t generation, std::string_view peerId)
+    {
+        return !jsonPayload.empty() && jsonPayload.size() <= DisplayHandoff::kMaxPayload
+            && SendSessionJson(PeerProtocol::PeerMessageType::DisplayHandoff, jsonPayload, generation, peerId);
+    }
+
+    bool Manager::SendSessionJson(PeerProtocol::PeerMessageType type, std::string_view jsonPayload,
+        uint64_t generation, std::string_view peerId)
+    {
         // Pin the negotiated control channel so a simultaneous reconnect cannot
-        // deliver a label intended for the previous peer or an older client.
+        // deliver a command intended for the previous peer or an older client.
         std::shared_ptr<Impl::ActiveChannel> ch;
         {
             std::lock_guard<std::mutex> lock(m_impl->mutex);
@@ -3325,7 +3340,7 @@ namespace PeerLink
             if (!ch || !generation || ch->generation != generation || !m_impl->config.IsPaired()
                 || m_impl->config.trustedPeer->peerHostId != peerId) return false;
         }
-        return m_impl->SendFrameOnChannel(ch, PeerProtocol::PeerMessageType::DisplayIdentify,
+        return m_impl->SendFrameOnChannel(ch, type,
             reinterpret_cast<uint8_t const*>(jsonPayload.data()), jsonPayload.size(), 0);
     }
 
@@ -3578,6 +3593,7 @@ namespace PeerLink
     bool Manager::SendControlMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::SendControlJson(PeerProtocol::PeerMessageType, std::string_view, uint16_t) { return false; }
     bool Manager::SendDisplayIdentify(std::string_view, uint64_t, std::string_view) { return false; }
+    bool Manager::SendDisplayHandoff(std::string_view, uint64_t, std::string_view) { return false; }
     bool Manager::SendBulkMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::EnqueueBulkFrame(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t, ClipboardSync::BulkPriority) { return false; }
     std::vector<ClipboardSync::BulkFrame> Manager::PurgeBulkStream(uint16_t, bool) { return {}; }

@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "DdcMonitor.h"
 #include "DdcProtocol.h"
 #include "DisplayIdentifyRouting.h"
+#include "DisplayHandoff.h"
 #include "DiagnosticReportBuilder.h"
 #include "HotkeyConfig.h"
 #include "LocalSeamWarp.h"
@@ -216,6 +218,16 @@ public:
     EngineDiagnostics GetEngineDiagnostics() const;
 
     void SwitchSource(int sourceId);
+    struct HardwareInputSnapshot
+    {
+        std::vector<DisplayHandoff::Panel> panels;
+        bool busy{};
+        std::string status;
+        uint32_t cancelId{};
+    };
+    HardwareInputSnapshot GetHardwareInputs() const;
+    bool SwitchHardwareInput(uint32_t key, uint32_t source);
+    bool CancelHardwareInput(uint32_t cancelId);
     void SwitchDdcInput(DdcProtocol::DdcInputPortSpec spec);
     void SwitchDdcInput(uint16_t inputCode) { SwitchDdcInput(DdcProtocol::DdcInputPortSpec::Standard(inputCode)); }
     void SwitchAllDisplaysInput(int encodedParam);
@@ -394,6 +406,8 @@ private:
     struct MonitorEntry : public std::enable_shared_from_this<MonitorEntry>
     {
         Config::MonitorProfile profile;
+        uint32_t handoffKey{};
+        int lastVerifiedReturnInput{};
         uint64_t connectionGeneration{ 0 };
         // 切源请求代次：仅最新一次切源的异步回调可更新 currentSource / 安排端口重对账
         uint64_t sourceSwitchGeneration{ 0 };
@@ -594,6 +608,19 @@ private:
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
     void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
+    struct HandoffJob;
+    bool CanHandoff() const;
+    bool SendHandoff(DisplayHandoff::Frame const& frame);
+    void PublishHardwareInputs(bool force = false);
+    void ReceiveHandoff(DisplayHandoff::Frame const& frame);
+    bool StartHardwareInput(uint32_t key, uint32_t source, std::string const& requestId,
+                            bool confirmedMac = false);
+    void FinishHardwareInput(std::shared_ptr<HandoffJob> const& job);
+    bool RoutesToMac(MonitorEntry const& entry, int source) const;
+    bool InterceptMacInput(int source);
+    bool BlockUnsafeGroupSwitch(int source);
+    bool IsLegacyMacActivation(PeerProtocol::PhysicalTopologyConfig const& next) const;
+    std::string HardwareDisplayKey(MonitorEntry const& entry) const;
     void SwitchDdcInputForEntry(
         std::shared_ptr<MonitorEntry> const& entry,
         DdcProtocol::DdcInputPortSpec spec,
@@ -1000,6 +1027,13 @@ private:
     bool m_wasPeerControlConnected{ false };
     uint64_t m_lastPeerControlSessionGen{ 0 };
     uint64_t m_displayIdentifySession{ 0 };
+    uint64_t m_handoffSession{};
+    uint32_t m_nextHandoffKey{};
+    std::string m_handoffStatus;
+    std::vector<DisplayHandoff::Panel> m_lastHardwarePanels;
+    std::unordered_set<std::string> m_handoffRequests;
+    std::shared_ptr<HandoffJob> m_handoff;
+    std::thread m_handoffThread;
     uint64_t m_lastClipboardClockRequest{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
