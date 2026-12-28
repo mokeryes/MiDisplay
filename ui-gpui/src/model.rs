@@ -61,11 +61,12 @@ pub const NAV: [(&str, &str); 12] = [
     ("settings", "通用设置"),
     ("info", "关于"),
 ];
-pub const TABS: [(&str, &str); 3] = [("monitor", "屏幕"), ("link", "协同"), ("wave", "音频")];
+pub const TABS: [(&str, &str); 2] = [("monitor", "屏幕"), ("copy", "剪贴板")];
+// Host command 14 still opens the compact mixer directly with value 2.
+pub const MIXER_PANEL: usize = 2;
 pub const HOSTS: [&str; 2] = ["Windows", "Mac"];
 pub const DEV: [&str; 2] = ["设计主机", "办公笔记本"];
 pub const MODULES: [&str; 4] = ["画面与控光", "音频路由", "屏幕开关", "显示拓扑"];
-pub const STATUS: [&str; 5] = ["在线", "传输中", "已暂停", "跨屏控制", "已锁定"];
 pub const GAIN_DRAG_DEADZONE_PX: i32 = 5;
 
 fn write_utf8_buf<const N: usize>(buf: &mut [u8; N], text: &str) {
@@ -82,6 +83,13 @@ fn read_utf8_buf<const N: usize>(buf: &[u8; N]) -> String {
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HistoryFilter {
+    All,
+    Text,
+    Media,
+    Files,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopoMenu {
     Monitor(u32, i32, i32),
     Port(u32, i32, i32),
@@ -116,8 +124,7 @@ pub struct Model {
     pub dark: bool,
     pub depth: u32,
     pub modules: u32,
-    pub status: usize,
-    pub peer: Option<usize>,
+    pub history_filter: HistoryFilter,
     pub audio_settings: bool,
     pub audio_diagnostics: bool,
     pub audio_menu: Option<u32>,
@@ -258,8 +265,7 @@ impl Default for Model {
             dark: false,
             depth: 60,
             modules: 15,
-            status: 1,
-            peer: None,
+            history_filter: HistoryFilter::All,
             audio_settings: false,
             audio_diagnostics: false,
             audio_menu: None,
@@ -334,8 +340,6 @@ pub enum Action {
     Dark(bool),
     Depth(u32),
     Module(usize),
-    Status(usize),
-    Peer(usize),
     AudioSettings,
     AudioDiagnostics,
     AudioMenu(Option<u32>),
@@ -362,14 +366,13 @@ pub enum Action {
     QuickCancelOff,
     Map(usize),
     BeginInput(usize, usize, bool),
-    Copy(usize),
     Toast(&'static str),
     Start(usize, i32, i32),
     End,
     Move(usize, i32, i32),
     Undo,
     Zoom(i32),
-    Filter(usize),
+    Filter(HistoryFilter),
 }
 impl Model {
     pub fn on(&self, i: usize) -> bool {
@@ -490,6 +493,9 @@ impl Model {
                 self.topo_menu = None;
             }
             Page(n) if n < NAV.len() => {
+                if matches!(n, 5 | 6) {
+                    self.history_filter = HistoryFilter::All;
+                }
                 if n == 2 {
                     // Direct page requests from the host mean spatial arrangement.
                     self.layout_tab = 0;
@@ -688,8 +694,8 @@ impl Model {
             }
             Zoom(v) => self.zoom = v.clamp(65, 160),
 
-            Filter(i) => self.peer = if i < 2 { Some(i) } else { None },
-            Tab(n) if n < TABS.len() && (n != 2 || self.modules & 2 != 0) => {
+            Filter(kind) => self.history_filter = kind,
+            Tab(n) if n < TABS.len() || (n == MIXER_PANEL && self.modules & 2 != 0) => {
                 self.tab = n;
                 self.quick_confirm = None;
             }
@@ -781,8 +787,6 @@ impl Model {
                 self.modules = (v >> 9) & 15;
                 self.flags = self.flags & !(1 << 12) | ((v >> 1) & (1 << 12))
             }
-            Status(i) if i < STATUS.len() => self.status = i,
-            Peer(i) if i < 2 => self.peer = if self.peer == Some(i) { None } else { Some(i) },
             Mic(i) if i < 2 => {
                 self.mic = i;
                 self.first = 0;
@@ -826,7 +830,7 @@ impl Model {
         ) {
             self.audio_menu = None;
         }
-        if !self.enabled(1) && self.tab == 2 {
+        if !self.enabled(1) && self.tab == MIXER_PANEL {
             self.tab = 0
         }
         self.generation += 1;

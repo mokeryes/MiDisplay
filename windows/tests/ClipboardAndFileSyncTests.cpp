@@ -2439,6 +2439,157 @@ namespace
         }
     }
 
+    void TestLargeClipboardPreview()
+    {
+        ClipboardAndFileSync::ClipboardHistoryStore store;
+        store.SyncOwner("peer", true);
+        auto const generation = store.Generation();
+        auto const limit = ClipboardAndFileSync::kMaxClipboardHistoryPayloadBytes;
+        std::string bytes(95, 'a');
+        bytes += "中";
+        bytes.resize(limit + 1, 'x');
+        EXPECT_EQ(store.RecordLargePreview("text/plain", std::string_view(bytes).substr(0, limit), "peer", 1), 0u);
+        EXPECT_EQ(store.RecordLargePreview("unknown", bytes, "peer", 1), 0u);
+        auto const text = store.RecordLargePreview("text/plain", bytes, "", 1, true, generation);
+        auto const image = store.RecordLargePreview("image/png", bytes, "peer", 2);
+        EXPECT_TRUE(text && image && !store.FindPayload(text) && !store.FindPayload(image));
+        EXPECT_TRUE(store.SetThumbnail(image, "AQID") && !store.SetThumbnail(text, "AQID"));
+        auto const rows = store.Summaries();
+        EXPECT_EQ(rows.size(), 2u);
+        EXPECT_TRUE(rows[0].previewOnly && rows[0].isImage && !rows[0].local);
+        EXPECT_EQ(rows[0].kind, "image");
+        EXPECT_EQ(rows[0].thumbnail, "AQID");
+        EXPECT_TRUE(rows[1].previewOnly && !rows[1].isImage && rows[1].local);
+        EXPECT_EQ(rows[1].kind, "text");
+        EXPECT_EQ(rows[1].textPreview, std::string(95, 'a'));
+        store.Clear();
+        EXPECT_TRUE(!store.SetThumbnail(image, "AQID"));
+        EXPECT_EQ(store.RecordLargePreview("image/png", bytes, "", 3, true, generation), 0u);
+        store.SyncOwner("peer", false);
+        EXPECT_EQ(store.RecordLargePreview("text/plain", bytes, "peer", 4), 0u);
+        EXPECT_TRUE(store.Summaries().empty());
+        store.SyncOwner("peer", true);
+        auto const small = store.RecordText("copyable", "peer", "", 5);
+        EXPECT_TRUE(small && !store.Summaries().front().previewOnly && store.FindPayload(small));
+    }
+
+    void TestReceivedFilePreviewBinding()
+    {
+        ClipboardAndFileSync::ClipboardHistoryStore store;
+        store.SyncOwner("peer", true);
+        ClipboardSync::RemoteFileIndexPayload file{};
+        file.originHostId = "peer";
+        file.clock = 20;
+        file.token = "first";
+        file.itemCount = 1;
+        file.items = {{"photo.png", false, 10}};
+        auto const first = store.RecordFiles(file, false, 100);
+        auto const preview = store.BindFilePreview(file, 7, 8);
+        EXPECT_EQ(preview.id, first);
+        EXPECT_TRUE(preview.Matches(7, 8));
+        EXPECT_TRUE(!preview.Matches(9, 8) && !preview.Matches(7, 9));
+        EXPECT_TRUE(!store.BindFilePreview(file, 7, 0).Matches(7, 0));
+        auto const original = file;
+        file.originHostId = "different";
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, 0u);
+        file.originHostId = "peer";
+        file.clock++;
+        file.token = "second";
+        auto const second = store.RecordFiles(file, false, 100);
+        EXPECT_EQ(store.BindFilePreview(original, 7, 8).id, 0u);
+        EXPECT_TRUE(store.SetThumbnail(preview.id, "AQID"));
+        auto const entries = store.Summaries();
+        EXPECT_EQ(entries[0].id, second);
+        EXPECT_TRUE(entries[0].thumbnail.empty() && entries[0].armed);
+        EXPECT_EQ(entries[1].thumbnail, "AQID");
+        EXPECT_TRUE(!store.FindPayload(first).has_value());
+        store.Disarm();
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, 0u);
+
+        file.clock++;
+        file.items[0].name = "movie.MOV";
+        auto const video = store.RecordFiles(file, false, 101);
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, video);
+        store.Clear();
+        EXPECT_TRUE(!store.SetThumbnail(video, "AQID"));
+        file.itemCount = 2;
+        store.RecordFiles(file, false, 102);
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, 0u);
+        file.itemCount = 1;
+        file.hasDirectories = true;
+        store.RecordFiles(file, false, 103);
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, 0u);
+        file.hasDirectories = false;
+        store.RecordFiles(file, true, 104);
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, 0u);
+        file.items[0].name = "notes.txt";
+        store.RecordFiles(file, false, 105);
+        EXPECT_EQ(store.BindFilePreview(file, 7, 8).id, 0u);
+    }
+
+    void TestSharedClipboardHistory()
+    {
+        ClipboardAndFileSync::ClipboardHistoryStore store;
+        store.SyncOwner("peer", true);
+        auto const generation = store.Generation();
+        auto const localText = store.RecordText("local", "windows", "mpc", 100u, true);
+        auto const remoteImage = store.RecordImagePng({1, 2}, "peer", "Mac", 101u);
+        EXPECT_TRUE(localText && remoteImage);
+        EXPECT_TRUE(store.SetThumbnail(remoteImage, "AQID"));
+        EXPECT_TRUE(!store.SetThumbnail(remoteImage, std::string(4097, 'a')));
+        EXPECT_TRUE(!store.SetThumbnail(localText, "AQID"));
+        ClipboardSync::RemoteFileIndexPayload index{};
+        index.itemCount = 1;
+        index.originHostId = "peer";
+        index.token = "capability";
+        index.items = {{R"(C:\private\demo.MOV)", false, 1}};
+        auto const movie = store.RecordFiles(index, false, 102u);
+        EXPECT_TRUE(movie != 0 && !store.FindPayload(movie).has_value());
+        auto entries = store.Summaries();
+        EXPECT_EQ(entries.size(), 3u);
+        EXPECT_TRUE(entries[0].armed && !entries[0].local && !entries[0].isImage);
+        auto const pendingSend = store.Generation();
+        store.CancelPendingSend();
+        EXPECT_EQ(store.RecordText("superseded", "", "", 99u, true, pendingSend), 0u);
+        EXPECT_TRUE(store.Summaries()[0].armed);
+        EXPECT_EQ(entries[0].kind, "video");
+        EXPECT_EQ(entries[0].textPreview, "demo.MOV");
+        EXPECT_EQ(entries[1].thumbnail, "AQID");
+        EXPECT_TRUE(entries[1].isImage && !entries[1].local);
+        EXPECT_TRUE(entries[2].local);
+        EXPECT_EQ(entries[2].peerName, "mpc");
+        EXPECT_EQ(pendingSend, generation);
+        store.Disarm();
+        EXPECT_TRUE(!store.Summaries()[0].armed);
+        index.originHostId = "windows";
+        index.items[0] = {"demo.png", false, 1};
+        auto const file = store.RecordFiles(index, true, 103u);
+        EXPECT_TRUE(!store.FindPayload(file).has_value());
+        EXPECT_TRUE(store.SetThumbnail(file, "AQID"));
+        entries = store.Summaries();
+        EXPECT_EQ(entries[0].kind, "image");
+        EXPECT_TRUE(!entries[0].isImage && entries[0].local && !entries[0].armed);
+        index.items[0].isDir = true;
+        store.RecordFiles(index, true, 104u);
+        EXPECT_EQ(store.Summaries()[0].kind, "folder");
+        index.itemCount = 3;
+        store.RecordFiles(index, true, 105u);
+        EXPECT_EQ(store.Summaries()[0].kind, "bundle");
+        EXPECT_EQ(store.Summaries().size(), 6u);
+        auto const beforeClear = store.Generation();
+        store.Clear();
+        EXPECT_TRUE(!store.SetThumbnail(file, "AQID"));
+        EXPECT_EQ(store.RecordText("late", "", "", 106u, true, beforeClear), 0u);
+        auto const current = store.Generation();
+        store.SyncOwner("new", true);
+        EXPECT_EQ(store.RecordImagePng({1}, "", "", 107u, true, current), 0u);
+        store.SyncOwner("new", false);
+        EXPECT_EQ(store.RecordFiles(index, true, 108u), 0u);
+        EXPECT_TRUE(store.Summaries().empty());
+        store.SyncOwner("new", true);
+        EXPECT_TRUE(store.RecordText("first", "", "", 109u, true) != 0u);
+    }
+
     // 23. Wave 2: ClipboardHistoryStore 最近 10 条环形缓冲、2 MiB 上限、UTF-8 安全截断、owner/开关清空与 FindPayload 往返
     void TestClipboardHistoryStore()
     {
@@ -2646,6 +2797,9 @@ int main()
     RunTest("FileTransferReceiver Subdir/Case-Folded/Top-Level Collision Safety (No Overwrite)", TestReceiverSubdirAndTopLevelCollisionSafety);
     RunTest("Desensitized [XFER] Extension Stats, Rate Format & Zero-Filename-Leak Logs", TestXferLogPrivacyAndExtensionStats);
     RunTest("M8: Atomic No-Overwrite Rename Collision Bounded Retry (16x) & Native Guard", TestAtomicRenameNoOverwriteCollisionRetryAndBounds);
+    RunTest("Large clipboard preview: no retained payload, UTF-8 summary and stale work", TestLargeClipboardPreview);
+    RunTest("Received media preview: unique copy, session, same name and stale completion", TestReceivedFilePreviewBinding);
+    RunTest("Shared history: origin, display-only files, previews and stale work", TestSharedClipboardHistory);
     RunTest("Wave 2: ClipboardHistoryStore 10-Entry Ring, 2 MiB Cap, UTF-8 Truncation & Owner Clear", TestClipboardHistoryStore);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";

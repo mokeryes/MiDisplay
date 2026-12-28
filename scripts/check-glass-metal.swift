@@ -69,6 +69,11 @@ for dark in [false, true] {
             add("\(dark)-\(role)-\(x)", role, dark: dark, x: Float(x))
         }
     }
+    // Transparent part of the texture represents a standalone notification
+    // window. Check the tinted face and top edge independently of system blur.
+    let opacity: Float = dark ? 0.84 : 0.80
+    add("\(dark)-notice", 10, dark: dark, x: 350, r: 21, alpha: opacity)
+    add("\(dark)-notice-rim", 10, dark: dark, x: 350, dy: -27.5, r: 21, alpha: opacity)
     for step in 0...8 {
         add("\(dark)-lift-\(step)", 3, dark: dark, lift: Float(step) / 8)
     }
@@ -111,6 +116,10 @@ for name in indices.keys {
     }
 }
 for dark in [false, true] {
+    let face = result("\(dark)-notice")
+    let rim = result("\(dark)-notice-rim")
+    check(abs(face.w - (dark ? 0.84 : 0.80)) < 0.001, "notification backdrop obscured")
+    check(rim.x > face.x, "notification highlight missing")
     var previous = result("\(dark)-2-128")
     check(previous == result("\(dark)-lift-0"), "jump at zero lift")
     for step in 1...8 {

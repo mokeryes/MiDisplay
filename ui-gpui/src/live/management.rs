@@ -84,118 +84,19 @@ impl Kit {
             })
     }
 
-    pub(super) fn mapping(&self, s: &Screen) -> Div {
-        let key = s.key;
-        if s.builtin {
-            return self.inspector_section("内置屏幕").child(
-                self.item(42., true)
-                    .gap(ui(7.))
-                    .child(txt("所属设备", 13.).flex_none().text_color(self.sub))
-                    .child(div().flex_1())
-                    .child(self.logo(LOCAL, 20.))
-                    .child(model::HOSTS[LOCAL]),
-            );
-        }
-        let mut map = self.inspector_section("信号源映射");
-        let mut count = 0;
-        for p in s.ports.iter().filter(|p| p.host >= 0 || p.code == s.input) {
-            count += 1;
-            let name = model::HOSTS
-                .get(p.host as usize)
-                .copied()
-                .unwrap_or("未分配");
-            map = map.child(
-                self.item(42., true)
-                    .gap(ui(7.))
-                    .child(self.port_badge(p.label.clone(), !s.off && p.code == s.input))
-                    .child(div().flex_1())
-                    .child(
-                        self.btn(
-                            &format!("map-{key}-{}", p.code),
-                            Device(Op::Options(key, Some(p.code))),
-                            "",
-                            "",
-                            false,
-                        )
-                        .h(ui(32.))
-                        .px(ui(8.))
-                        .flex_none()
-                        .child(txt(name, 12.))
-                        .child(self.icon("swap", 13.)),
-                    ),
-            );
-        }
-        map.when(count == 0, |d| {
-            d.child(txt("未读取到接口", 13.).text_color(self.sub))
-        })
-    }
-
-    pub(super) fn topo_mapping_card(
-        &self,
-        mon: &topology::TopoMonitor,
-        topo: &topology::Topology,
-        remote_only: bool,
-    ) -> Div {
-        let mut card = self.inspector_section(if mon.builtin {
-            "内置屏幕"
-        } else {
-            "信号源映射"
-        });
-        if mon.builtin {
-            if mon.ports.iter().any(|p| p.host >= 0 && p.detected) || mon.active_on_local {
-                let (id, host) = topo_owner_host(mon, topo);
-                return card.child(
-                    self.item(42., true)
-                        .gap(ui(7.))
-                        .child(txt("所属设备", 13.).flex_none().text_color(self.sub))
-                        .child(div().flex_1())
-                        .child(self.logo(id, 18.))
-                        .child(txt(host, 13.).min_w_0().truncate()),
-                );
-            }
+    pub(super) fn builtin_owner(&self, owner: Option<(usize, String)>) -> Div {
+        let card = self.inspector_section("内置屏幕");
+        let Some((id, host)) = owner else {
             return card.child(txt("未读取到所属设备", 13.).text_color(self.sub));
-        }
-        let mut count = 0;
-        for p in mon.ports.iter().filter(|p| p.detected) {
-            count += 1;
-            let reported = topology::host_name_for(&topo.hosts, p.host);
-            let host = reported
-                .or_else(|| model::HOSTS.get(p.host as usize).copied())
-                .unwrap_or("未分配");
-            let active = p.active && !mon.off && !mon.offline && !mon.needs_active_choice;
-            card = card.child(
-                self.item(42., true)
-                    .gap(ui(7.))
-                    .justify_between()
-                    .child(
-                        self.port_badge(p.label.clone(), active)
-                            .max_w(relative(0.58)),
-                    )
-                    .when(self.liquid() && reported.is_some(), |r| {
-                        r.gap(ui(7.)).child(self.connection_wire(active))
-                    })
-                    .child(
-                        txt(host.to_owned(), 13.)
-                            .min_w_0()
-                            .max_w(relative(0.46))
-                            .truncate(),
-                    ),
-            );
-        }
-        card.when(count == 0, |d| {
-            d.child(
-                txt(
-                    if remote_only {
-                        "由对端管理"
-                    } else {
-                        "未读取到接口"
-                    },
-                    13.,
-                )
-                .py(ui(6.))
-                .text_color(self.sub),
-            )
-        })
+        };
+        card.child(
+            self.item(42., true)
+                .gap(ui(7.))
+                .child(txt("所属设备", 13.).flex_none().text_color(self.sub))
+                .child(div().flex_1())
+                .child(self.logo(id, 18.))
+                .child(txt(host, 13.).min_w_0().truncate()),
+        )
     }
 
     // Hardware presets and custom ports remain configurable here. They are

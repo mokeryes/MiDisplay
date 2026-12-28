@@ -1,13 +1,14 @@
 //! MIDISPLAY_HANDOFF_CHECK=1 uses a disconnected host and synthetic snapshots.
 //! A controller remains available even while the OS reports no desktop at all.
+use super::buttons::target;
 use super::*;
-use crate::{kit::Button, live::Op};
-use std::{cell::RefCell, collections::HashMap};
+use crate::live::Op;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scene {
     Quick,
     Empty,
+    Progress,
     Confirm,
     Recover,
     Retry,
@@ -18,9 +19,10 @@ pub(super) enum Scene {
     RebuildUnavailable,
 }
 
-pub(super) const SCENES: [Scene; 10] = [
+pub(super) const SCENES: [Scene; 11] = [
     Scene::Quick,
     Scene::Empty,
+    Scene::Progress,
     Scene::Confirm,
     Scene::Recover,
     Scene::Retry,
@@ -30,39 +32,6 @@ pub(super) const SCENES: [Scene; 10] = [
     Scene::RebuildBusy,
     Scene::RebuildUnavailable,
 ];
-
-// These are ordinary GPUI buttons, not captured slider or drag targets.
-thread_local! {
-    static BUTTONS: RefCell<Option<HashMap<String, Bounds<Pixels>>>> = const { RefCell::new(None) };
-}
-
-pub(crate) fn observe(id: &str, b: Button) -> Button {
-    if !(id.starts_with("hw-")
-        || matches!(
-            id,
-            "quick-hardware" | "硬件切源" | "切源进度" | "重建显示拓扑"
-        ))
-        || BUTTONS.with_borrow(Option::is_none)
-    {
-        return b;
-    }
-    let id = id.to_owned();
-    b.relative().child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, w, _| {
-                BUTTONS.with_borrow_mut(|m| {
-                    m.as_mut()
-                        .unwrap()
-                        .insert(id.clone(), bounds.intersect(&w.content_mask().bounds));
-                });
-            },
-        )
-        .absolute()
-        .inset_0()
-        .size_full(),
-    )
-}
 
 impl Scene {
     pub(super) fn role(self) -> u32 {
@@ -87,9 +56,8 @@ impl Scene {
         cx: &mut AsyncApp,
     ) {
         extern "C" fn disconnected(_: u32, _: usize, _: u32) {}
-        BUTTONS.replace(Some(HashMap::new()));
         live::command(Op::Cancel, disconnected, cx, model);
-        let busy = matches!(self, Self::Recover | Self::RebuildBusy);
+        let busy = matches!(self, Self::Progress | Self::Recover | Self::RebuildBusy);
         let rebuild = matches!(
             self,
             Self::RebuildEntry
@@ -153,7 +121,7 @@ impl Scene {
             if self == Self::RebuildConfirm {
                 live::command(Op::Setting(18, "hw.rebuild", 29), disconnected, cx, model);
             }
-        } else if !matches!(self, Self::Quick | Self::Empty) {
+        } else if !matches!(self, Self::Quick | Self::Empty | Self::Progress) {
             live::command(Op::Hardware, disconnected, cx, model);
         }
         if self == Self::Confirm {
@@ -167,7 +135,6 @@ impl Scene {
         cx: &mut App,
         rx: &async_channel::Receiver<Message>,
     ) {
-        let target = |id: &str| BUTTONS.with_borrow(|m| m.as_ref().unwrap().get(id).copied());
         let click = |w: &mut Window, cx: &mut App, id: &str, op| {
             let b = target(id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(
@@ -187,11 +154,12 @@ impl Scene {
             "offline controller must not be active"
         );
         match self {
-            Self::Quick => {
-                click(w, cx, "quick-hardware", Op::Hardware);
-                assert_eq!(rx.try_recv().unwrap(), Message::Host(CENTER, 0));
+            Self::Quick | Self::Empty => {
+                for id in ["quick-hardware", "硬件切源", "切源进度"] {
+                    assert!(target(id).is_none(), "unexpected idle shortcut {id}");
+                }
             }
-            Self::Empty => click(w, cx, "硬件切源", Op::Hardware),
+            Self::Progress => click(w, cx, "切源进度", Op::Hardware),
             Self::Confirm => {
                 click(
                     w,

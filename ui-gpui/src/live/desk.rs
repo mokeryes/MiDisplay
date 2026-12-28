@@ -487,16 +487,8 @@ impl Kit {
                             && l.snapshot.displays.iter().any(|d| d.off && d.physical()),
                         |d| d.child(self.pill("全部开启", Device(Op::All), "power")),
                     )
-                    .when(l.hardware_available(), |d| {
-                        d.child(self.pill(
-                            if l.hardware_busy() {
-                                "切源进度"
-                            } else {
-                                "硬件切源"
-                            },
-                            Device(Op::Hardware),
-                            "swap",
-                        ))
+                    .when(l.hardware_busy() && l.hardware_available(), |d| {
+                        d.child(self.pill("切源进度", Device(Op::Hardware), "swap"))
                     }),
             )
     }

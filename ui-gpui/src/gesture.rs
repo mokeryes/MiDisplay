@@ -57,7 +57,6 @@ struct Session {
     // a quick click still raises the lens without delaying its action.
     pulses: std::collections::HashMap<SharedString, Pulse>,
     button: Option<(SharedString, u64)>,
-    footer_hover: Option<(usize, u64)>,
 }
 fn dial_offset(b: Bounds<Pixels>, p: Point<Pixels>) -> Point<Pixels> {
     (p - b.center()) / (f32::from(b.size.width).max(1.) / 174.)
@@ -283,19 +282,6 @@ impl Gestures {
             && press.hot.is_some())
         .then_some(press.tracking)
         .flatten()
-    }
-    pub(crate) fn footer_hover(&self) -> Option<usize> {
-        let (index, generation) = self.session.borrow().footer_hover?;
-        (generation == epoch()).then_some(index)
-    }
-    // A late leave from the previous button must not clear its neighbour.
-    pub(crate) fn set_footer_hover(&self, index: usize, over: bool) {
-        let mut s = self.session.borrow_mut();
-        if over {
-            s.footer_hover = Some((index, epoch()));
-        } else if s.footer_hover.is_some_and(|(i, _)| i == index) {
-            s.footer_hover = None;
-        }
     }
     pub fn button_down(&self, id: &str) -> bool {
         self.session

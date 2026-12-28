@@ -320,23 +320,8 @@ impl ScreenRow {
 
 impl Kit {
     pub(super) fn source_trigger(&self, r: &ScreenRow, items: Rc<[V27Route]>) -> Button {
-        self.picker_trigger(
-            format!("desk-trigger-{}", r.card.id),
-            "选择当前输入",
-            r.pending,
-            items,
-        )
-    }
-
-    // Both pickers track the actual anchor and cancel on host changes. Their IDs
-    // and actions are distinct so switching the inspector never switches inputs.
-    pub(super) fn picker_trigger(
-        &self,
-        id: String,
-        placeholder: &'static str,
-        pending: bool,
-        items: Rc<[V27Route]>,
-    ) -> Button {
+        let id = format!("desk-trigger-{}", r.card.id);
+        let pending = r.pending;
         let picker = &self.gestures.sources;
         let expanded = !pending && picker.reconcile(&id, &items);
         let active = items.iter().find(|item| item.active);
@@ -345,7 +330,7 @@ impl Kit {
         } else if let Some(item) = active {
             (item.host.as_str(), item.label.as_str())
         } else {
-            (placeholder, "")
+            ("选择当前输入", "")
         };
         let accent = self.accent;
         let hover = self.surface(Finish::Pressed);

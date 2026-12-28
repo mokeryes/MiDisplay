@@ -52,20 +52,6 @@ pub(super) fn managed_rows(l: &State) -> Vec<ScreenRow> {
     }
 }
 
-fn display_choice(r: &ScreenRow) -> panel::V27Route {
-    panel::V27Route {
-        id: format!("inspect-{}", r.card.id),
-        host: if r.number == 0 {
-            r.card.name.clone()
-        } else {
-            format!("{}　{}", r.number, r.card.name)
-        },
-        label: String::new(),
-        active: r.selected,
-        action: (!r.selected).then_some(r.select),
-    }
-}
-
 fn inspector_measurements(r: &ScreenRow) -> (String, String) {
     let mm = |n: f64| format!("{n:.1}").trim_end_matches(".0").to_owned();
     let size = r
@@ -450,19 +436,6 @@ impl Kit {
             ManageSelection::None => (None, None),
         };
         let mut body = col().w_full().gap(ui(10.)).flex_none();
-        if !rows.is_empty() {
-            body = body.child(
-                row()
-                    .flex_none()
-                    .child(txt("切换屏幕", 13.).text_color(self.sub).flex_none())
-                    .child(col().flex_1().min_w_0().child(self.picker_trigger(
-                        "inspector-display".into(),
-                        "选择显示器",
-                        false,
-                        rows.iter().map(display_choice).collect(),
-                    ))),
-            );
-        }
         let Some(r) = rows.iter().find(|r| r.selected) else {
             return body
                 .child(row().justify_end().child(self.inspector_close()))
@@ -521,25 +494,16 @@ impl Kit {
         if !listed {
             body = body.child(self.inspector_extra_controls(r, mon, local, width));
         }
-        let mapping = if let (Some(mon), Some(topo)) = (mon, l.topo()) {
-            self.topo_mapping_card(mon, topo, local.is_none())
-        } else if let Some(s) = local {
-            self.mapping(s)
-        } else {
-            return body;
-        };
-        body = body.child(mapping.when(
-            l.snapshot.layout.is_some() && r.card.builtin_host.is_none(),
-            |d| {
-                d.child(self.inspector_link(
-                    "inspector-topology",
-                    "连接拓扑",
-                    "topology",
-                    Action::LayoutTab(1),
-                    true,
-                ))
-            },
-        ));
+        if let (Some(mon), Some(topo)) = (mon, l.topo()) {
+            if mon.builtin {
+                let owner = (mon.active_on_local
+                    || mon.ports.iter().any(|p| p.host >= 0 && p.detected))
+                .then(|| topo_owner_host(mon, topo));
+                body = body.child(self.builtin_owner(owner));
+            }
+        } else if local.is_some_and(|s| s.builtin) {
+            body = body.child(self.builtin_owner(Some((LOCAL, model::HOSTS[LOCAL].to_owned()))));
+        }
         body.children(local.and_then(|s| self.inspector_ddc_tools(s)))
     }
 }
@@ -547,8 +511,8 @@ impl Kit {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, Device, Op, Screen, Snapshot, State, display_choice, inspector_measurements,
-        managed_rows, rename_action,
+        Action, Device, Op, Screen, Snapshot, State, inspector_measurements, managed_rows,
+        rename_action,
     };
     use serde_json::json;
 
@@ -615,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn picker_selects_topology_ids_and_catalogue_keys_without_switching_inputs() {
+    fn inspector_tracks_desk_selection_without_switching_inputs() {
         let mut l = State::default();
         let mut snapshot: Snapshot=serde_json::from_value(json!({
             "version":1,"session":1,"generation":1,"ack":0,"result":"","overflow":false,"displays":[],
@@ -646,18 +610,17 @@ mod tests {
             ]
         );
         let rows = managed_rows(&l);
-        let choices: Vec<_> = rows.iter().map(display_choice).collect();
-        assert_eq!(choices.len(), 5);
+        assert_eq!(rows.len(), 5);
         assert_eq!(
             rows.iter().map(|r| r.number).collect::<Vec<_>>(),
             [2, 1, 0, 0, 0]
         );
-        assert_eq!(choices[0].action, Some(Device(Op::SelectTopo(2))));
-        assert_eq!(choices[1].action, None);
-        assert!(choices[1].active);
-        assert_ne!(choices[0].id, choices[2].id);
+        assert_eq!(rows[0].select, Device(Op::SelectTopo(2)));
+        assert_eq!(rows[1].select, Device(Op::SelectTopo(1)));
+        assert!(rows[1].selected);
+        assert_ne!(rows[0].card.id, rows[2].card.id);
         for (i, key) in [(2, 2), (3, 3), (4, 4)] {
-            assert_eq!(choices[i].action, Some(Device(Op::Select(key))));
+            assert_eq!(rows[i].select, Device(Op::Select(key)));
         }
         assert_eq!(
             inspector_measurements(&rows[0]),

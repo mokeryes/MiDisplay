@@ -14,6 +14,7 @@
 #include <exdisp.h>
 #include <servprov.h>
 #include <gdiplus.h>
+#include <wincrypt.h>
 #include <wrl/client.h>
 
 #include "AppLogger.h"
@@ -29,12 +30,14 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "shell32.lib")
 
 using Microsoft::WRL::ComPtr;
@@ -86,7 +89,7 @@ namespace ClipboardAndFileSync
             return Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) == Gdiplus::Ok;
         }
 
-        bool FindPngEncoderClsid(CLSID& outClsid)
+        bool FindEncoderClsid(CLSID& outClsid, wchar_t const* mime)
         {
             UINT num = 0;
             UINT size = 0;
@@ -102,7 +105,7 @@ namespace ClipboardAndFileSync
             }
             for (UINT i = 0; i < num; ++i)
             {
-                if (codecs[i].MimeType && std::wcscmp(codecs[i].MimeType, L"image/png") == 0)
+                if (codecs[i].MimeType && std::wcscmp(codecs[i].MimeType, mime) == 0)
                 {
                     outClsid = codecs[i].Clsid;
                     return true;
@@ -111,11 +114,154 @@ namespace ClipboardAndFileSync
             return false;
         }
 
+        // Keep decoding and Shell thumbnail providers off both the tray and
+        // transfer threads. Pending work is bounded and contains no file tokens.
+        class ThumbnailWorker
+        {
+        public:
+            template<typename Work>
+            static void Submit(Work work, bool onlyIfIdle = false) noexcept try
+            {
+                auto& worker = Shared();
+                {
+                    std::lock_guard lock(worker.mutex);
+                    // Never build a backlog of large screenshots. If the worker
+                    // is occupied, retain the type icon without keeping bytes.
+                    if (onlyIfIdle && (worker.busy || !worker.pending.empty())) return;
+                    if (worker.pending.size() >= 32) worker.pending.pop_front();
+                    worker.pending.emplace_back(std::move(work));
+                }
+                worker.ready.notify_one();
+            }
+            catch (...) { /* A preview must not interrupt clipboard sync. */ }
+
+            ~ThumbnailWorker()
+            {
+                {
+                    std::lock_guard lock(mutex);
+                    stopping = true;
+                    pending.clear();
+                }
+                ready.notify_one();
+                thread.join();
+            }
+
+        private:
+            static ThumbnailWorker& Shared()
+            {
+                static ThumbnailWorker worker;
+                return worker;
+            }
+
+            ThumbnailWorker() : thread([this] {
+                ScopedComApt com;
+                for (;;)
+                {
+                    std::function<void()> next;
+                    {
+                        std::unique_lock lock(mutex);
+                        ready.wait(lock, [&] { return stopping || !pending.empty(); });
+                        if (stopping) return;
+                        next = std::move(pending.front());
+                        pending.pop_front();
+                        busy = true;
+                    }
+                    try { next(); } catch (...) { /* Keep the type icon. */ }
+                    std::lock_guard lock(mutex);
+                    busy = false;
+                }
+            }) {}
+
+            std::mutex mutex;
+            std::condition_variable ready;
+            std::deque<std::function<void()>> pending;
+            bool stopping{ false };
+            bool busy{ false };
+            std::thread thread;
+        };
+
+        std::string ThumbnailJpeg(Gdiplus::Bitmap& source)
+        {
+            if (source.GetLastStatus() != Gdiplus::Ok) return {};
+            auto w = source.GetWidth(), h = source.GetHeight();
+            if (!w || !h || w > 32768 || h > 32768 || uint64_t(w) * h > 32ull * 1024 * 1024) return {};
+            auto const edge = (std::max)({ 48u, w, h });
+            INT const width = static_cast<INT>((std::max)(1u, 48u * w / edge));
+            INT const height = static_cast<INT>((std::max)(1u, 48u * h / edge));
+            Gdiplus::Bitmap preview(width, height, PixelFormat24bppRGB);
+            {
+                Gdiplus::Graphics graphics(&preview);
+                graphics.Clear(Gdiplus::Color(255, 236, 240, 240));
+                graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+                if (graphics.DrawImage(&source, 0, 0, width, height) != Gdiplus::Ok) return {};
+            }
+            CLSID jpeg{};
+            ComPtr<IStream> stream;
+            if (!FindEncoderClsid(jpeg, L"image/jpeg")
+                || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))
+                || preview.Save(stream.Get(), &jpeg, nullptr) != Gdiplus::Ok) return {};
+            STATSTG stat{};
+            if (FAILED(stream->Stat(&stat, STATFLAG_NONAME))
+                || !stat.cbSize.QuadPart || stat.cbSize.QuadPart > 3072
+                || FAILED(stream->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr))) return {};
+            BYTE data[3072];
+            ULONG count = 0;
+            if (FAILED(stream->Read(data, stat.cbSize.LowPart, &count)) || count != stat.cbSize.LowPart) return {};
+            char encoded[4097];
+            DWORD size = sizeof(encoded);
+            if (!CryptBinaryToStringA(data, count, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded, &size)) return {};
+            return std::string(encoded);
+        }
+
+        constexpr size_t kMaxPngPreviewBytes = 16u * 1024u * 1024u;
+
+        std::string ThumbnailFromPng(std::vector<uint8_t> const& bytes)
+        {
+            if (bytes.size() < 24 || bytes.size() > kMaxPngPreviewBytes
+                || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16) != 0) return {};
+            auto read32 = [&](size_t i) {
+                return (uint32_t(bytes[i]) << 24) | (uint32_t(bytes[i+1]) << 16)
+                    | (uint32_t(bytes[i+2]) << 8) | bytes[i+3];
+            };
+            auto const w = read32(16), h = read32(20);
+            if (!w || !h || w > 32768 || h > 32768 || uint64_t(w) * h > 32ull * 1024 * 1024
+                || !EnsureGdiplusStarted()) return {};
+            ComPtr<IStream> stream;
+            ULONG count = 0;
+            if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))
+                || FAILED(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), &count))
+                || count != bytes.size()
+                || FAILED(stream->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr))) return {};
+            Gdiplus::Bitmap bitmap(stream.Get());
+            return ThumbnailJpeg(bitmap);
+        }
+
+        std::string ThumbnailFromFile(std::wstring const& path)
+        {
+            // Do not ask Shell to fetch network shares, shortcuts or cloud placeholders.
+            if (path.size() < 4 || path[1] != L':' || path[2] != L'\\'
+                || path.find(L':', 2) != std::wstring::npos
+                || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED) return {};
+            auto const kind = HistoryFileKind({ { Util::WideToUtf8(path), false, 0 } }, 1);
+            if (kind != "image" && kind != "video") return {};
+            DWORD const attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES
+                || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))
+                || !EnsureGdiplusStarted()) return {};
+            ComPtr<IShellItemImageFactory> item;
+            if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item)))) return {};
+            HBITMAP bitmap = nullptr;
+            if (FAILED(item->GetImage(SIZE{ 64, 64 }, SIIGBF_THUMBNAILONLY, &bitmap)) || !bitmap) return {};
+            std::unique_ptr<std::remove_pointer_t<HBITMAP>, decltype(&DeleteObject)> cleanup(bitmap, DeleteObject);
+            Gdiplus::Bitmap image(bitmap, nullptr);
+            return ThumbnailJpeg(image);
+        }
+
         std::optional<std::vector<uint8_t>> EncodeGdiplusBitmapToPng(Gdiplus::Bitmap* bmp)
         {
             if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return std::nullopt;
             CLSID pngClsid{};
-            if (!FindPngEncoderClsid(pngClsid)) return std::nullopt;
+            if (!FindEncoderClsid(pngClsid, L"image/png")) return std::nullopt;
 
             ComPtr<IStream> stream;
             if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream)
@@ -536,6 +682,14 @@ namespace ClipboardAndFileSync
         }
     } // namespace
 
+    void RequestFileThumbnail(std::wstring path, std::function<void(std::string)> completion)
+    {
+        ThumbnailWorker::Submit([path = std::move(path), completion = std::move(completion)] {
+            auto preview = ThumbnailFromFile(path);
+            if (!preview.empty()) completion(std::move(preview));
+        });
+    }
+
     std::wstring DefaultPasteDirectoryPath()
     {
         std::wstring downloads = QueryKnownFolderPath(FOLDERID_Downloads);
@@ -668,6 +822,7 @@ namespace ClipboardAndFileSync
             ClipboardSync::PasteTargetKind targetKind{ ClipboardSync::PasteTargetKind::OtherApp };
             bool isDragDrop{ false };
             bool isDropFallbackToDefault{ false };
+            ClipboardHistoryStore::FilePreview preview;
             std::wstring destDir;
             uint64_t startedAtTick{ 0 };
 
@@ -745,8 +900,9 @@ namespace ClipboardAndFileSync
         std::unordered_map<std::string, std::shared_ptr<ReceiveSession>> receiveSessionsByTransfer;
         std::vector<std::shared_ptr<ReceiveSession>> retiringReceiveSessions;
 
-        // 最近 10 条接收剪贴板历史环形缓冲区（叶子锁在 ClipboardHistoryStore 内部）
-        ClipboardHistoryStore historyStore;
+        // Preview work only retains a weak reference. The owner and entry ID
+        // are revalidated before publishing, even after a clear or disconnect.
+        std::shared_ptr<ClipboardHistoryStore> historyStore = std::make_shared<ClipboardHistoryStore>();
 
         // 剪贴板二进制 Blob 接收（叶子锁 blobMutex，独立于文件接收会话）
         std::mutex blobMutex;
@@ -828,7 +984,9 @@ namespace ClipboardAndFileSync
         {
             // 调度器可能仍有待发帧。清除并唤醒阻塞入队者，流号重用时再解锁。
             uint16_t const id = queuedBlobStream.exchange(0, std::memory_order_acq_rel);
-            if (id && callbacks.purgeBulkStream) callbacks.purgeBulkStream(id, true);
+            if (!id) return;
+            historyStore->CancelPendingSend();
+            if (callbacks.purgeBulkStream) callbacks.purgeBulkStream(id, true);
         }
 
         void ResetClipboardBlobs(bool bulkOnly = false)
@@ -1079,6 +1237,73 @@ namespace ClipboardAndFileSync
             UpdateTimerNeed();
         }
 
+        void PreviewHistory(uint32_t id, std::wstring path = {}, std::vector<uint8_t> largePng = {})
+        {
+            std::weak_ptr<ClipboardHistoryStore> weak = historyStore;
+            auto finish = [weak, id, dispatch = callbacks.dispatchToTray,
+                           changed = callbacks.onHistoryChanged](std::string preview) {
+                if (auto store = weak.lock(); store && store->SetThumbnail(id, std::move(preview))
+                    && dispatch && changed) dispatch(changed);
+            };
+            if (!largePng.empty())
+            {
+                if (largePng.capacity() > kMaxPngPreviewBytes) return;
+                ThumbnailWorker::Submit([weak, finish = std::move(finish), bytes = std::move(largePng)] {
+                    if (!weak.expired()) finish(ThumbnailFromPng(bytes));
+                }, /*onlyIfIdle=*/true);
+                return;
+            }
+            if (!path.empty())
+            {
+                RequestFileThumbnail(std::move(path), std::move(finish));
+                return;
+            }
+            ThumbnailWorker::Submit([weak, id, finish = std::move(finish)] {
+                auto store = weak.lock();
+                if (!store) return;
+                if (auto data = store->FindPayload(id); data && data->isImage)
+                    finish(ThumbnailFromPng(data->pngBytes));
+            });
+        }
+
+        bool RecordSharedBlob(std::string_view mime, std::vector<uint8_t>& bytes,
+                              std::string const& peerHostId, uint64_t stamp,
+                              bool local = false, std::optional<uint64_t> generation = {})
+        {
+            if (bytes.empty()) return false;
+            bool const png = mime == "image/png";
+            bool const large = bytes.size() > kMaxClipboardHistoryPayloadBytes;
+            uint32_t id = 0;
+            if (large)
+            {
+                std::string_view data(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+                id = historyStore->RecordLargePreview(mime, data, peerHostId, stamp, local, generation);
+            }
+            else if (png)
+                id = historyStore->RecordImagePng(std::move(bytes), peerHostId, {}, stamp, local, generation);
+            else if (mime == "text/plain")
+                id = historyStore->RecordText(std::string(bytes.begin(), bytes.end()), peerHostId, {}, stamp, local, generation);
+            if (id && png)
+            {
+                if (large) PreviewHistory(id, {}, std::move(bytes));
+                else PreviewHistory(id);
+            }
+            return id != 0;
+        }
+
+        void RecordFiles(ClipboardSync::RemoteFileIndexPayload const& index,
+                         std::vector<std::filesystem::path> const* paths = nullptr)
+        {
+            auto const id = historyStore->RecordFiles(index, paths != nullptr, NowEpochSec());
+            if (!id) return;
+            if (paths && paths->size() == 1)
+            {
+                auto const kind = HistoryFileKind(index.items, index.itemCount);
+                if (kind == "image" || kind == "video") PreviewHistory(id, paths->front().wstring());
+            }
+            NotifyHistoryChanged();
+        }
+
         void NotifyHistoryChanged()
         {
             if (callbacks.onHistoryChanged)
@@ -1111,6 +1336,7 @@ namespace ClipboardAndFileSync
 
         void SyncPasteHotkey()
         {
+            if (!stateMachine.IsRemoteFileIndexArmed()) historyStore->Disarm();
             if (!listenerHwnd) return;
             uint64_t nowMs = NowSteadyMs();
             bool temporarilySuspended = (hotkeySuspendUntilMs > 0 && nowMs < hotkeySuspendUntilMs);
@@ -1543,7 +1769,8 @@ namespace ClipboardAndFileSync
 
             std::lock_guard<std::mutex> lock(blobSendMutex);
             blobSendThread = std::thread([this, clock, mime = std::move(mime), bytes = std::move(bytes),
-                                          streamId, originHostId, session = controlSession, bulk = bulkSession]() {
+                                          generation = historyStore->Generation(), stamp = NowEpochSec(),
+                                          streamId, originHostId, session = controlSession, bulk = bulkSession]() mutable {
                 auto valid = [&] {
                     return streamId == queuedBlobStream.load(std::memory_order_acquire) && IsCurrentSession(session, bulk);
                 };
@@ -1589,7 +1816,7 @@ namespace ClipboardAndFileSync
                 ClipboardSync::ClipboardBlobEndPayload end{ clock, ok };
                 std::string endJson = ClipboardSync::SerializeClipboardBlobEnd(end);
                 if (!valid()) return;
-                EmitBulkRaw(
+                bool const sent = EmitBulkRaw(
                     PeerProtocol::PeerMessageType::ClipboardBlobEnd,
                     reinterpret_cast<uint8_t const*>(endJson.data()),
                     endJson.size(),
@@ -1599,6 +1826,8 @@ namespace ClipboardAndFileSync
                 {
                     callbacks.removeBulkStream(streamId);
                 }
+                if (ok && sent && valid() && RecordSharedBlob(mime, bytes, {}, stamp, true, generation)
+                    && callbacks.onHistoryChanged) PostToTray(callbacks.onHistoryChanged);
             });
         }
 
@@ -1954,7 +2183,8 @@ namespace ClipboardAndFileSync
                         SendTransferControl(tid, "complete_ack", "", done, tot);
 
                         std::string firstPathUtf8 = finalized.empty() ? std::string{} : ClipboardSync::FsPathToUtf8(finalized.front());
-                        PostToTray([this, tid, done, tot, filesDone, targetKind, isDragDrop, isFallbackDefault, finalized = std::move(finalized), firstPathUtf8 = std::move(firstPathUtf8)]() {
+                        PostToTray([this, tid, done, tot, filesDone, dirsDone, targetKind, isDragDrop, isFallbackDefault,
+                                    preview = session->preview, finalized = std::move(finalized), firstPathUtf8 = std::move(firstPathUtf8)]() {
                             uint64_t now = NowSteadyMs();
                             bool under250 = false;
                             bool marked = false;
@@ -1980,6 +2210,10 @@ namespace ClipboardAndFileSync
                                         InjectSyntheticCtrlV();
                                     }
                                 }
+                                if (!isDragDrop && filesDone == 1 && dirsDone == 0 && finalized.size() == 1
+                                    && preview.Matches(controlSession, bulkSession)
+                                    && IsCurrentSession(preview.control, preview.bulk))
+                                    PreviewHistory(preview.id, finalized.front().wstring());
                                 NotifyUi();
                             }
                         });
@@ -2013,7 +2247,8 @@ namespace ClipboardAndFileSync
             bool hasDirectories,
             bool isDragDrop,
             bool isFallbackDefault,
-            std::string const& logContext)
+            std::string const& logContext,
+            ClipboardHistoryStore::FilePreview preview = {})
         {
             if (!controlConnected || !bulkConnected || token.empty())
             {
@@ -2071,6 +2306,7 @@ namespace ClipboardAndFileSync
             session->targetKind = pasteKind;
             session->isDragDrop = isDragDrop;
             session->isDropFallbackToDefault = isFallbackDefault;
+            session->preview = preview;
             session->destDir = destDir;
             session->startedAtTick = nowMs;
             session->lastProgressFeedbackMs = nowMs;
@@ -2201,7 +2437,8 @@ namespace ClipboardAndFileSync
                 armedOpt->hasDirectories,
                 /*isDragDrop=*/false,
                 /*isFallbackDefault=*/false,
-                "paste");
+                "paste",
+                historyStore->BindFilePreview(*armedOpt, controlSession, bulkSession));
         }
 
         bool ApplyPause(std::string const& transferId, std::string const& reason, bool notifyPeer)
@@ -2513,7 +2750,7 @@ namespace ClipboardAndFileSync
             std::lock_guard<std::mutex> lock(m_impl->trackerMutex);
             m_impl->multiTracker.ClearAll();
         }
-        m_impl->historyStore.SyncOwner(std::string{}, false);
+        m_impl->historyStore->SyncOwner(std::string{}, false);
         m_impl->ShutdownRustBridge();
         if (m_impl->activeRemoteDrag.has_value())
         {
@@ -2549,7 +2786,7 @@ namespace ClipboardAndFileSync
         {
             m_impl->stateMachine.DisarmRemoteIndex();
             m_impl->SyncRustClearRemoteFileIndex();
-            if (m_impl->historyStore.SyncOwnerInternal(std::string{}, false))
+            if (m_impl->historyStore->SyncOwnerInternal(std::string{}, false))
             {
                 m_impl->NotifyHistoryChanged();
             }
@@ -2638,7 +2875,7 @@ namespace ClipboardAndFileSync
         {
             m_impl->stateMachine.DisarmRemoteIndex();
             m_impl->SyncRustClearRemoteFileIndex();
-            if (m_impl->historyStore.SyncOwnerInternal(std::string{}, false))
+            if (m_impl->historyStore->SyncOwnerInternal(std::string{}, false))
             {
                 m_impl->NotifyHistoryChanged();
             }
@@ -2858,10 +3095,11 @@ namespace ClipboardAndFileSync
             auto idx = ClipboardSync::BuildRemoteFileIndex(paths, clock, m_impl->stateMachine.LocalHostId(), token);
             if (m_impl->callbacks.sendControlJson)
             {
-                m_impl->callbacks.sendControlJson(
+                bool const sent = m_impl->callbacks.sendControlJson(
                     PeerProtocol::PeerMessageType::RemoteFileIndex,
                     ClipboardSync::SerializeRemoteFileIndex(idx),
                     0);
+                if (sent) m_impl->RecordFiles(idx, &paths);
             }
             if (hadArmed) m_impl->NotifyUi();
             return;
@@ -2990,6 +3228,8 @@ namespace ClipboardAndFileSync
                         PeerProtocol::PeerMessageType::ClipboardText,
                         ClipboardSync::SerializeClipboardText(pkt),
                         0);
+                    if (sent && m_impl->historyStore->RecordText(pkt.text, {}, {}, NowEpochSec(), true))
+                        m_impl->NotifyHistoryChanged();
                     MiDisplay::AppLogger::Shared().Debug(sent ? "[Clipboard] text queued" : "[Clipboard] text send failed");
                 }
             }
@@ -3136,14 +3376,10 @@ namespace ClipboardAndFileSync
                 m_impl->SyncPasteHotkey();
                 if (m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(pkt->text)))
                 {
-                    if (m_impl->historyStore.RecordText(
-                            pkt->text,
-                            pkt->originHostId,
-                            std::string{},
-                            NowEpochSec()) != 0u)
-                    {
-                        m_impl->NotifyHistoryChanged();
-                    }
+                    auto const id = pkt->text.size() > kMaxClipboardHistoryPayloadBytes
+                        ? m_impl->historyStore->RecordLargePreview("text/plain", pkt->text, pkt->originHostId, NowEpochSec())
+                        : m_impl->historyStore->RecordText(pkt->text, pkt->originHostId, {}, NowEpochSec());
+                    if (id) m_impl->NotifyHistoryChanged();
                 }
                 m_impl->NotifyUi();
             }
@@ -3167,6 +3403,7 @@ namespace ClipboardAndFileSync
                 else
                 {
                     m_impl->SyncRustArmRemoteFileIndex(*pkt);
+                    m_impl->RecordFiles(*pkt);
                 }
                 m_impl->SyncPasteHotkey();
                 m_impl->NotifyUi();
@@ -3726,39 +3963,19 @@ namespace ClipboardAndFileSync
                     if (!m_impl->stateMachine.OnRemoteBlob(blob->meta)) return;
                     m_impl->CancelBlobSend();
                     m_impl->SyncPasteHotkey();
+                    bool applied = false;
                     if (blob->meta.mime == "text/plain")
                     {
                         std::string_view utf8(reinterpret_cast<char const*>(blob->bytes.data()), blob->bytes.size());
-                        if (m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(utf8))
-                            && !blob->bytes.empty()
-                            && blob->bytes.size() <= kMaxClipboardHistoryPayloadBytes)
-                        {
-                            if (m_impl->historyStore.RecordText(
-                                    std::string(utf8),
-                                    blob->meta.originHostId,
-                                    std::string{},
-                                    NowEpochSec()) != 0u)
-                            {
-                                m_impl->NotifyHistoryChanged();
-                            }
-                        }
+                        applied = m_impl->WriteUnicodeTextToClipboard(Util::Utf8ToWide(utf8));
                     }
                     else if (blob->meta.mime == "image/png")
                     {
-                        if (m_impl->WritePngToClipboard(blob->bytes)
-                            && !blob->bytes.empty()
-                            && blob->bytes.size() <= kMaxClipboardHistoryPayloadBytes)
-                        {
-                            if (m_impl->historyStore.RecordImagePng(
-                                    std::move(blob->bytes),
-                                    blob->meta.originHostId,
-                                    std::string{},
-                                    NowEpochSec()) != 0u)
-                            {
-                                m_impl->NotifyHistoryChanged();
-                            }
-                        }
+                        applied = m_impl->WritePngToClipboard(blob->bytes);
                     }
+                    if (applied && m_impl->RecordSharedBlob(blob->meta.mime, blob->bytes,
+                                                          blob->meta.originHostId, NowEpochSec()))
+                        m_impl->NotifyHistoryChanged();
                     m_impl->NotifyUi();
                 });
             }
@@ -3925,13 +4142,13 @@ namespace ClipboardAndFileSync
     std::vector<ClipboardHistorySummary> Manager::GetClipboardHistorySummaries() const
     {
         if (!m_impl) return {};
-        return m_impl->historyStore.Summaries();
+        return m_impl->historyStore->Summaries();
     }
 
     bool Manager::CopyClipboardHistoryEntry(uint32_t id)
     {
         if (!m_impl) return false;
-        auto payload = m_impl->historyStore.FindPayload(id);
+        auto payload = m_impl->historyStore->FindPayload(id);
         if (!payload) return false;
         if (payload->isImage)
         {
@@ -3943,7 +4160,7 @@ namespace ClipboardAndFileSync
     void Manager::ClearClipboardHistory()
     {
         if (!m_impl) return;
-        if (m_impl->historyStore.ClearInternal())
+        if (m_impl->historyStore->ClearInternal())
         {
             m_impl->NotifyHistoryChanged();
             m_impl->NotifyUi();
@@ -3953,7 +4170,7 @@ namespace ClipboardAndFileSync
     void Manager::SyncClipboardHistoryOwner(std::string const& peerHostId, bool syncEnabled)
     {
         if (!m_impl) return;
-        if (m_impl->historyStore.SyncOwnerInternal(peerHostId, syncEnabled))
+        if (m_impl->historyStore->SyncOwnerInternal(peerHostId, syncEnabled))
         {
             m_impl->NotifyHistoryChanged();
             m_impl->NotifyUi();

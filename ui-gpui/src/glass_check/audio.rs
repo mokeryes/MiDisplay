@@ -6,7 +6,7 @@ use serde_json::Value;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scene {
     Matrix,
-    Dock,
+    WideDrawer,
     Drawer,
     Diagnostics,
     Microphones,
@@ -21,7 +21,7 @@ pub(super) enum Scene {
 pub(super) const SCENES: &[(Scene, bool)] = &[
     (Scene::Matrix, false),
     (Scene::Matrix, true),
-    (Scene::Dock, false),
+    (Scene::WideDrawer, false),
     (Scene::Drawer, true),
     (Scene::Diagnostics, true),
     (Scene::Microphones, false),
@@ -42,7 +42,7 @@ fn track(id: u32, name: &str, icon: &str, volume: u32, hint: &str, bits: u32) ->
 impl Scene {
     pub(super) fn size(self) -> Size<Pixels> {
         let (w, h) = match self {
-            Self::Dock => (1410., 880.),
+            Self::WideDrawer => (1410., 880.),
             Self::Drawer | Self::Local => (962., 570.),
             Self::Diagnostics => (1410., 960.),
             _ => (1216., 802.),
@@ -151,7 +151,7 @@ impl Scene {
         load_fixture(sample, rx);
         let old = *model;
         live::audio::update(Action::Device(live::Op::Sync), &old, model);
-        model.audio_settings = matches!(self, Self::Dock | Self::Drawer | Self::Diagnostics);
+        model.audio_settings = matches!(self, Self::WideDrawer | Self::Drawer | Self::Diagnostics);
         model.audio_diagnostics = self == Self::Diagnostics;
         if self == Self::More {
             model.audio_menu = Some(22);
@@ -230,23 +230,42 @@ impl Scene {
                 click(w, cx, "audio-route-31-11", Route(0, 0));
                 assert!(gestures.test_target("audio-more-0").is_none());
             }
-            Self::Dock | Self::Drawer | Self::Diagnostics => {
-                if self == Self::Drawer {
+            Self::WideDrawer | Self::Drawer | Self::Diagnostics => {
+                if matches!(self, Self::Drawer | Self::WideDrawer) {
                     sources::key(w, cx, "shift-tab");
                     sources::key(w, cx, "enter");
                     assert_eq!(actions(), [AudioDiagnostics]);
                     sources::key(w, cx, "tab");
                     sources::key(w, cx, "enter");
                     assert_eq!(actions(), [AudioSettings]);
-                    // The attenuated mixer remains visible behind the panel.
-                    // Pressing through it must only dismiss the drawer.
-                    click(w, cx, "audio-volume-31", AudioSettings);
-                } else if self == Self::Dock {
-                    // The dock leaves the mixer interactive. Read the actions
-                    // without applying any of them to a native host.
-                    click(w, cx, "audio-route-21-11", Route(0, 0));
-                    for op in ["audio.aec", "audio.keys", "audio.show"] {
-                        click(w, cx, op, Device(live::Op::Setting(0, op, 0)));
+                    // Both narrow and wide windows must intercept clicks on
+                    // the exposed mixer without changing a device setting.
+                    let id = if self == Self::Drawer {
+                        "audio-volume-31"
+                    } else {
+                        "audio-volume-21"
+                    };
+                    click(w, cx, id, AudioSettings);
+                    if self == Self::WideDrawer {
+                        for op in ["audio.aec", "audio.keys", "audio.show"] {
+                            click(w, cx, op, Device(live::Op::Setting(0, op, 0)));
+                        }
+                    }
+                    // Drawer includes an advice row between the toolbar and
+                    // the mixer. The overlay must leave both edges in place.
+                    let toolbar = target("audio-mic");
+                    let before = target(id);
+                    let view = w.root::<Surface>().flatten().unwrap();
+                    for open in [false, true] {
+                        view.update(cx, |s, _| s.model.apply(AudioSettings));
+                        draw(w, cx);
+                        assert_eq!(gestures.test_target("audio.aec").is_some(), open);
+                        assert_eq!(target("audio-mic"), toolbar, "settings moved the toolbar");
+                        assert_eq!(
+                            target(id),
+                            before,
+                            "{self:?} open={open}: settings must not reflow the mixer"
+                        );
                     }
                 }
                 sources::key(w, cx, "escape");

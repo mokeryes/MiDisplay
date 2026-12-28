@@ -86,6 +86,21 @@ impl Render for Surface {
             eprintln!("profile render role={}", self.role);
         }
         let mut k = Kit::new(self.model);
+        // On Windows these two popup windows are clipped to the card by
+        // the host. Switch native blur only on a material change. AppKit
+        // instead supplies a rounded NSVisualEffectView below each card.
+        #[cfg(windows)]
+        if matches!(self.role, HUD | NOTICE) {
+            let blur = w.use_keyed_state("overlay-blur", cx, |_, _| std::cell::Cell::new(false));
+            let liquid = k.liquid();
+            if blur.read(cx).replace(liquid) != liquid {
+                w.set_background_appearance(if liquid {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Transparent
+                });
+            }
+        }
         if self.role == PANEL {
             w.set_rem_size(px(16. * layout::panel_scale(w.viewport_size().width)));
             k.use_panel_palette();

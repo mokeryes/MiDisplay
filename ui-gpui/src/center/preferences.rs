@@ -93,14 +93,13 @@ impl Preferences {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 fn windows_brightness_key_labels<'a>(
     brightness_enabled: bool,
     up_key: &'a str,
     down_key: &'a str,
-) -> (&'a str, &'a str, Option<&'static str>) {
+) -> (&'a str, &'a str) {
     let both_empty = up_key.is_empty() && down_key.is_empty();
-    let default_hint = (brightness_enabled && both_empty).then_some("默认 F14 / F15");
     let up_desc = if !up_key.is_empty() {
         up_key
     } else if brightness_enabled && both_empty {
@@ -115,7 +114,7 @@ fn windows_brightness_key_labels<'a>(
     } else {
         "未设置"
     };
-    (up_desc, down_desc, default_hint)
+    (up_desc, down_desc)
 }
 
 pub(super) fn pref(op: &'static str, v: u32) -> Action {
@@ -174,86 +173,37 @@ impl Kit {
                 );
             return col().gap(ui(14.)).child(general).child(notifications);
         }
-        let keys =
-            self.group(if cfg!(windows) {
-                "快捷键 / 亮度与媒体键"
-            } else {
-                "快捷键"
-            })
-            .child(self.pref_row(
-                "接管亮度键",
-                if p.brightness && !p.tap {
-                    if cfg!(windows) {
-                        "全局亮度快捷键未就绪，请检查按键冲突"
-                    } else {
-                        "需要设备控制和数据访问权限"
-                    }
-                } else {
-                    "亮度为 1 时再次长按减亮键熄屏"
-                },
-                "pref.brightness",
-                p.brightness,
-            ))
-            .child(self.detail_row(60., true).child(self.detail_line(
-                "亮度键控制目标",
-                if p.targets.is_empty() {
-                    "未读取到可调节亮度的显示器"
-                } else {
-                    ""
-                },
-            )))
-            .child(row().flex_wrap().gap(ui(8.)).children(
-                p.targets.iter().enumerate().map(|(i, t)| {
-                    self.btn(
-                        &format!("target-{i}"),
-                        pref("pref.target", t.id),
-                        "",
-                        &t.label,
-                        t.id == p.selected,
-                    )
-                }),
-            ));
-        #[cfg(windows)]
-        let keys = {
-            let (up_desc, down_desc, default_hint) = windows_brightness_key_labels(
-                p.brightness,
-                p.brightness_up_key.as_str(),
-                p.brightness_down_key.as_str(),
-            );
-            keys.when_some(default_hint, |r, hint| {
-                r.child(row().pt(ui(6.)).child(txt(hint, 12.).text_color(self.sub)))
-            })
-            .child(
-                self.detail_row(66., true)
-                    .child(self.detail_line("增加亮度快捷键", up_desc))
-                    .child(self.pill("录制", pref("pref.recordBrightnessUp", 0), ""))
-                    .when(!p.brightness_up_key.is_empty(), |r| {
-                        r.child(self.pill("清除", pref("pref.clearBrightnessUp", 0), ""))
-                    }),
-            )
-            .child(
-                self.detail_row(66., true)
-                    .child(self.detail_line("降低亮度快捷键", down_desc))
-                    .child(self.pill("录制", pref("pref.recordBrightnessDown", 0), ""))
-                    .when(!p.brightness_down_key.is_empty(), |r| {
-                        r.child(self.pill("清除", pref("pref.clearBrightnessDown", 0), ""))
-                    }),
-            )
-        };
-        let keys = keys.child(
-            self.detail_row(73., false)
-                .child(self.detail_line(
-                    "打开快捷面板",
-                    if cfg!(windows) {
-                        "Ctrl + 1 · MiDisplay 窗口内"
-                    } else {
-                        "⌘ 1 · MiDisplay 窗口内"
-                    },
-                ))
-                .child(self.jump(4, "跨屏快捷键")),
-        );
         if self.m.settings_tab == 1 {
-            return col().child(keys);
+            let keys = self.group("快捷键");
+            #[cfg(windows)]
+            let keys = {
+                let (up_desc, down_desc) = windows_brightness_key_labels(
+                    p.brightness,
+                    p.brightness_up_key.as_str(),
+                    p.brightness_down_key.as_str(),
+                );
+                keys.child(
+                    self.detail_row(66., true)
+                        .child(self.detail_line("增加亮度快捷键", up_desc))
+                        .child(self.pill("录制", pref("pref.recordBrightnessUp", 0), ""))
+                        .when(!p.brightness_up_key.is_empty(), |r| {
+                            r.child(self.pill("清除", pref("pref.clearBrightnessUp", 0), ""))
+                        }),
+                )
+                .child(
+                    self.detail_row(66., true)
+                        .child(self.detail_line("降低亮度快捷键", down_desc))
+                        .child(self.pill("录制", pref("pref.recordBrightnessDown", 0), ""))
+                        .when(!p.brightness_down_key.is_empty(), |r| {
+                            r.child(self.pill("清除", pref("pref.clearBrightnessDown", 0), ""))
+                        }),
+                )
+            };
+            return keys.child(
+                self.detail_row(66., true)
+                    .child(self.detail_line("跨屏快捷键", ""))
+                    .child(self.jump(4, "键鼠共享")),
+            );
         }
         let mut permissions = self.group("系统权限");
         let perm_items = if cfg!(windows) {
@@ -548,22 +498,22 @@ mod tests {
     }
 
     #[test]
-    fn windows_brightness_hotkey_default_f14_f15_hint_activates_only_when_enabled_and_empty() {
+    fn windows_brightness_hotkey_defaults_only_when_enabled_and_empty() {
         assert_eq!(
             super::windows_brightness_key_labels(true, "", ""),
-            ("默认 F15", "默认 F14", Some("默认 F14 / F15"))
+            ("默认 F15", "默认 F14")
         );
         assert_eq!(
             super::windows_brightness_key_labels(false, "", ""),
-            ("未设置", "未设置", None)
+            ("未设置", "未设置")
         );
         assert_eq!(
             super::windows_brightness_key_labels(true, "Ctrl+Alt+Up", ""),
-            ("Ctrl+Alt+Up", "未设置", None)
+            ("Ctrl+Alt+Up", "未设置")
         );
         assert_eq!(
             super::windows_brightness_key_labels(true, "Ctrl+Alt+Up", "Ctrl+Alt+Down"),
-            ("Ctrl+Alt+Up", "Ctrl+Alt+Down", None)
+            ("Ctrl+Alt+Up", "Ctrl+Alt+Down")
         );
     }
 }

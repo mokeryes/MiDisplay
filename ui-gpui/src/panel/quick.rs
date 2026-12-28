@@ -12,35 +12,20 @@ fn miniature_size(size: Option<(f32, f32)>, book: bool) -> Option<(f32, f32)> {
     Some((w * scale, h * scale))
 }
 
-fn columns(count: usize) -> usize {
-    if count <= 4 {
-        count.max(1)
-    } else {
-        count.div_ceil(count.div_ceil(3))
-    }
-}
-
-fn status(screen: &QuickPanel) -> &str {
-    let card = &screen.card;
+// Keep transient actions visible. Device specifications and reasons for
+// unavailable controls live in the existing tooltips.
+fn status(screen: &QuickPanel) -> Option<&'static str> {
     if screen.pending {
-        "正在切换…"
-    } else if card.asleep {
-        ""
-    } else if let Some(host) = card.builtin_host.as_deref() {
-        host
-    } else if let V27Routes::Switch(routes) = &card.routes
+        Some("正在切换…")
+    } else if !screen.card.asleep
+        && let V27Routes::Switch(routes) = &screen.card.routes
+        && routes.len() > 1
         && routes.iter().all(|r| !r.active)
         && routes.iter().any(|r| r.action.is_some())
     {
-        "选择当前输入"
-    } else if matches!(card.power, Some(V27Power::RemoteOnly)) {
-        "对端控制"
-    } else if card.routes == V27Routes::Unavailable {
-        "无可切换信号源"
-    } else if card.brightness == V27Brightness::Unavailable {
-        "亮度不可用"
+        Some("选择当前输入")
     } else {
-        ""
+        None
     }
 }
 
@@ -85,49 +70,36 @@ impl Kit {
         }
     }
 
-    fn quick_header(&self, count: usize) -> Div {
-        let layout = self.m.enabled(3) && (!live::enabled() || live::has_layout());
-        row()
-            .h(ui(if self.liquid() { 31. } else { 34. }))
-            .flex_none()
+    fn quick_header(&self) -> Div {
+        let home = act("quick-center", Page(0))
+            .tab_index(-1)
+            .h(ui(39.))
+            .rounded(ui(14.))
             .gap(ui(6.))
-            .when(self.liquid(), |d| d.pl(ui(2.)))
-            .child(art(5).size(ui(30.)).flex_none())
-            .child(bold("MiDisplay", 16.))
-            .child(
-                txt(format!("{count} 块屏幕"), 12.)
-                    .text_color(self.sub)
-                    .when(self.liquid(), |d| {
-                        d.text_color(self.ink).min_w_0().truncate()
-                    }),
-            )
-            .child(div().flex_1())
-            .when(layout, |d| {
-                d.child(
-                    self.btn("open-topology", LayoutTab(1), "topology", "连接拓扑", false)
-                        .px(ui(10.))
-                        .h(ui(32.))
-                        .on_click(|_, _, _| dispatch(Action::Window(CENTER))),
-                )
-            })
-            .when_some(
-                live::with(|s| s.rebuild_action(false))
-                    .flatten()
-                    .filter(|_| self.m.enabled(3)),
-                |d, op| {
-                    d.child(
-                        self.panel_tip(
-                            self.btn("rebuild-topology", Device(op), "reset", "", false)
-                                .size(ui(32.))
-                                .p_0()
-                                .when(op == live::Op::ProxyRebuild, |b| {
-                                    b.on_click(|_, _, _| dispatch(Action::Window(CENTER)))
-                                }),
-                            "重建显示拓扑",
-                        ),
-                    )
-                },
-            )
+            .px(ui(4.))
+            .child(art(5).size(ui(27.)).flex_none())
+            .child(bold("MiDisplay", 14.5))
+            .child(icon("right", 12.).text_color(self.sub))
+            .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
+        let tabs = self
+            .track()
+            .h(ui(39.))
+            .flex_1()
+            .children(TABS.iter().enumerate().map(|(i, (symbol, label))| {
+                // The compact mixer is a drill-down from Screens, not a third tab.
+                let selected = self.m.tab == i || (self.m.tab == MIXER_PANEL && i == 0);
+                self.btn(label, Tab(i), symbol, label, selected)
+                    .tab_index(if i == 0 { -3 } else { -2 })
+                    .px(ui(6.))
+                    .flex_1()
+                    .h_full()
+            }));
+        row()
+            .h(ui(43.))
+            .flex_none()
+            .gap(ui(10.))
+            .child(self.panel_tip(home, "打开控制中心"))
+            .child(tabs)
     }
 
     fn quick_monitor(&self, panel: &QuickPanel) -> Div {
@@ -248,62 +220,52 @@ impl Kit {
     }
 
     fn quick_routes(&self, screen: &QuickPanel, routes: &[V27Route]) -> Div {
-        let many = routes.len() > 2;
-        let cols = columns(routes.len());
-        col()
-            .gap(ui(4.))
-            .children(routes.chunks(cols).enumerate().map(|(i, chunk)| {
-                // Each row gets its own draggable lens. Crossing a row boundary
-                // cancels the gesture, so scrolling cannot trigger a source change.
-                let group = format!("quick-route-{}-{i}", screen.card.id);
-                self.track()
-                    .h(ui(if many { 45. } else { 35. }))
-                    .children(chunk.iter().map(|r| {
-                        let action = r.action.filter(|_| !screen.pending);
-                        let mut b = self
-                            .choice(&group, &r.id, action, r.active)
-                            .min_w_0()
-                            .gap(ui(4.))
-                            .px(ui(5.))
-                            .when(self.liquid(), |b| b.text_color(self.ink))
-                            .when(r.active, |b| {
-                                b.child(icon("check", 13.).text_color(self.accent))
-                            });
-                        let source = if r.host.is_empty() { &r.label } else { &r.host };
-                        let name = bold(source.clone(), if many { 11.5 } else { 12.5 })
-                            .when(self.liquid() && !r.active, |d| {
-                                d.font_weight(FontWeight::MEDIUM)
-                            })
-                            .truncate();
-                        let label = txt(r.label.clone(), if many { 10.5 } else { 11. })
-                            .text_color(self.sub)
-                            .truncate();
-                        if r.host.is_empty() || r.label.is_empty() {
-                            b = b.child(name);
-                        } else if many {
-                            b = b.child(
-                                col()
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(name.max_w_full())
-                                    .child(label.max_w_full()),
-                            );
-                        } else {
-                            b = b
-                                .child(name.min_w_0())
-                                .child(label.flex_none().max_w(ui(64.)));
-                        }
-                        let what = if screen.pending {
-                            "正在切换"
-                        } else if r.active {
-                            "当前输入"
-                        } else if action.is_none() {
-                            "暂不可切换"
-                        } else {
-                            "切换至"
-                        };
-                        self.panel_tip(b, format!("{what} · {} {}", r.host, r.label))
+        // The scroll direction is also the route order. Keep each row in its
+        // own gesture group so dragging between rows never switches an input.
+        self.track()
+            .flex_col()
+            .rounded(ui(17.))
+            .gap(ui(2.))
+            .children(routes.iter().map(|r| {
+                let action = r.action.filter(|_| !screen.pending);
+                let source = if r.host.is_empty() { &r.label } else { &r.host };
+                let button = self
+                    .choice(&format!("quick-route-{}", r.id), &r.id, action, r.active)
+                    .flex_none()
+                    .w_full()
+                    .h(ui(30.))
+                    .gap(ui(7.))
+                    .px(ui(11.))
+                    .when(self.liquid(), |b| b.text_color(self.ink))
+                    .child(row().w(ui(15.)).flex_none().when(r.active, |b| {
+                        b.child(icon("check", 15.).text_color(self.accent))
                     }))
+                    .child(
+                        bold(source.clone(), 13.)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .when(!r.active, |d| d.font_weight(FontWeight::MEDIUM)),
+                    )
+                    .when(!r.host.is_empty() && !r.label.is_empty(), |b| {
+                        b.child(
+                            txt(r.label.clone(), 13.)
+                                .text_color(if r.active { self.accent } else { self.sub })
+                                .flex_none()
+                                .max_w(ui(100.))
+                                .truncate(),
+                        )
+                    });
+                let what = if screen.pending {
+                    "正在切换"
+                } else if r.active {
+                    "当前输入"
+                } else if action.is_none() {
+                    "暂不可切换"
+                } else {
+                    "切换至"
+                };
+                self.panel_tip(button, format!("{what} · {} {}", r.host, r.label))
             }))
     }
 
@@ -325,7 +287,6 @@ impl Kit {
 
     fn quick_screen(&self, panel: &QuickPanel, divider: bool) -> Div {
         let card = &panel.card;
-        let note = status(panel);
         let select = panel.select;
         let details = self
             .quick_plate(
@@ -340,7 +301,7 @@ impl Kit {
             })
             .flex_1()
             .min_w_0()
-            .h(ui(52.))
+            .h(ui(44.))
             .rounded(ui(14.))
             .px(ui(if self.liquid() { 7. } else { 5. }))
             .gap(ui(if self.liquid() { 6. } else { 7. }))
@@ -350,32 +311,12 @@ impl Kit {
                     .border_color(if self.quick_panel { rgba(0) } else { self.line })
             })
             .child(self.quick_monitor(panel))
-            .child(
-                col()
-                    .gap(ui(2.))
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        row()
-                            .gap(ui(4.))
-                            .child(bold(card.name.clone(), 14.).min_w_0().truncate())
-                            .child(icon("right", 12.).text_color(self.sub))
-                            .when(!note.is_empty(), |d| {
-                                d.child(div().flex_1()).child(
-                                    txt(note.to_owned(), 11.5)
-                                        .text_color(self.sub)
-                                        .flex_none()
-                                        .max_w(ui(88.))
-                                        .truncate(),
-                                )
-                            }),
-                    )
-                    .child(
-                        txt(card.subtitle.clone(), 11.5)
-                            .text_color(self.sub)
-                            .truncate(),
-                    ),
-            );
+            .child(bold(card.name.clone(), 14.).min_w_0().truncate())
+            .child(icon("right", 12.).text_color(self.sub))
+            .when_some(status(panel), |d, note| {
+                d.child(div().flex_1())
+                    .child(txt(note, 13.).text_color(self.sub).flex_none())
+            });
         let hint = if card.asleep {
             None
         } else {
@@ -383,8 +324,8 @@ impl Kit {
         };
         let mut d = col()
             .flex_none()
-            .py(ui(11.))
-            .gap(ui(if self.liquid() { 8. } else { 7. }))
+            .py(ui(7.))
+            .gap(ui(5.))
             .when(divider, |d| d.border_t_1().border_color(self.line))
             .child(
                 row()
@@ -415,9 +356,9 @@ impl Kit {
                         .gap(ui(6.))
                         .child(icon("link", 14.).text_color(self.sub))
                         .when(!r.host.is_empty(), |b| {
-                            b.child(bold(r.host.clone(), 12.).min_w_0().truncate())
+                            b.child(bold(r.host.clone(), 13.).min_w_0().truncate())
                         })
-                        .child(txt(r.label.clone(), 11.5).text_color(self.sub).truncate()),
+                        .child(txt(r.label.clone(), 13.).text_color(self.sub).truncate()),
                 ),
                 _ => d.child(self.quick_routes(panel, routes)),
             }
@@ -446,11 +387,7 @@ impl Kit {
             })
             .flatten()
         } else {
-            Some((
-                DEV[self.m.peer.unwrap_or(0)].to_owned(),
-                self.m.on(0),
-                Switch(0),
-            ))
+            Some((DEV[0].to_owned(), self.m.on(0), Switch(0)))
         };
         let sharing = if self.liquid() || self.quick_panel {
             self.quick_plate("quick-sharing", Page(4))
@@ -466,8 +403,8 @@ impl Kit {
         .child(icon("right", 12.).text_color(self.sub))
         .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
         let peer = self
-            .quick_plate("quick-peer", Tab(1))
-            .tab_index(-2)
+            .quick_plate("quick-peer", Page(3))
+            .on_click(|_, _, _| dispatch(Action::Window(CENTER)))
             .h(ui(31.))
             .px(ui(8.))
             .gap(ui(5.))
@@ -541,8 +478,7 @@ impl Kit {
             (list, Some((None, self.m.muted, self.m.volume)))
         });
         let mixer = self
-            .quick_plate("quick-mixer", Tab(2))
-            .tab_index(-1)
+            .quick_plate("quick-mixer", Tab(MIXER_PANEL))
             .rounded_full()
             .when(!self.liquid() && !self.quick_panel, |b| {
                 b.bg(self.surface(Finish::Control))
@@ -600,14 +536,14 @@ impl Kit {
                         },
                     )
                     .when(focused.is_some_and(|(_, muted, _)| muted), |d| {
-                        d.child(txt("已静音", 11.).text_color(self.sub).flex_none())
+                        d.child(txt("已静音", 12.5).text_color(self.sub).flex_none())
                     }),
             )
             .child(mixer);
         col()
             .border_t_1()
             .border_color(self.line)
-            .py(ui(9.))
+            .py(ui(6.))
             .gap(ui(4.))
             .child(top)
             .when_some(focused, |d, (id, muted, volume)| {
@@ -656,25 +592,6 @@ impl Kit {
         col()
             .gap(ui(if self.liquid() { 9. } else { 10. }))
             .child(displays)
-            .when_some(
-                live::with(|s| s.hardware_available().then(|| s.hardware_busy())).flatten(),
-                |d, busy| {
-                    d.child(
-                        self.btn(
-                            "quick-hardware",
-                            Device(live::Op::Hardware),
-                            "swap",
-                            if busy {
-                                "查看切源进度"
-                            } else {
-                                "硬件切源"
-                            },
-                            false,
-                        )
-                        .on_click(|_, _, _| dispatch(Action::Window(CENTER))),
-                    )
-                },
-            )
             .child(
                 self.card()
                     .px(ui(12.))
@@ -683,131 +600,15 @@ impl Kit {
             )
     }
 
-    fn quick_tabs(&self) -> Div {
-        self.track().h(ui(43.)).flex_none().children(
-            TABS.iter()
-                .enumerate()
-                .filter(|(i, _)| *i != 2 || self.m.enabled(1))
-                .map(|(i, (sym, name))| {
-                    self.btn(name, Tab(i), sym, name, self.m.tab == i)
-                        .flex_1()
-                        .h_full()
-                }),
-        )
-    }
-
-    fn quick_footer(&self) -> Div {
-        let links = [
-            ("settings", "grid", "控制中心", Page(0)),
-            ("quick-clipboard", "copy", "剪贴板", Page(5)),
-            ("quick-files", "folder", "文件", Page(6)),
-            ("exit", "exit", "退出", Action::Window(QUIT)),
-        ];
-        if self.liquid() {
-            // The optical selection follows hover, but each destination keeps its
-            // normal GPUI click. Dragging across the bar must never trigger Quit.
-            let current = self.gestures.footer_hover().unwrap_or(0);
-            let group = "panel-footer";
-            let widths = [1.25, 1.0, 0.78, 1.0];
-            let total: f32 = widths.iter().sum();
-            return row()
-                .bg(self.surface(Finish::Control))
-                .rounded_full()
-                .p(ui(3.))
-                .h(ui(37.))
-                .flex_none()
-                .gap_0()
-                .children(
-                    links
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (id, sym, name, a))| {
-                            let t = self.selection(id, current == i);
-                            let color = motion::mix(self.ink, self.accent, t);
-                            let hover = self.gestures.clone();
-                            let action = act_plain(id, a)
-                                .when(i == 0 && self.m.tab == 0, |b| b.tab_index(-3))
-                                .w(relative(widths[i] / total))
-                                .min_w_0()
-                                .h_full()
-                                .gap(ui(5.))
-                                .rounded_full()
-                                .on_hover(move |over, w, _| {
-                                    hover.set_footer_hover(i, *over);
-                                    w.refresh();
-                                });
-                            let action = self.gestures.observe_button(action, group.into());
-                            let button = self
-                                .thumb(
-                                    action,
-                                    group,
-                                    t,
-                                    self.surface(Finish::Selection),
-                                    vec![shade(0.7, 1.9, 0x0a1c1929)],
-                                )
-                                .text_color(color)
-                                .child(icon(sym, 15.).text_color(color))
-                                .child(bold(name, 12.5));
-                            if matches!(a, Page(_)) {
-                                button.on_click(|_, _, _| dispatch(Action::Window(CENTER)))
-                            } else {
-                                self.panel_tip(button, "退出 MiDisplay")
-                            }
-                        }),
-                );
-        }
-        row()
-            .bg(self.surface(if self.m.soft {
-                Finish::Track
-            } else {
-                Finish::Control
-            }))
-            .rounded_full()
-            .shadow(self.shadow(true))
-            .when(self.quick_panel, |d| d.bg(self.bg).shadow(vec![]))
-            .p(ui(3.))
-            .h(ui(39.))
-            .flex_none()
-            .gap_0()
-            .justify_between()
-            .children(links.into_iter().map(|(id, sym, name, a)| {
-                let home = a == Page(0);
-                let fg = if home { self.accent } else { self.ink };
-                // Keep the three main destinations first in keyboard order
-                // regardless of how many screens or ports are attached.
-                let b = if home { self.keycap(id, a) } else { act(id, a) }
-                    .when(home && self.m.tab == 0, |b| b.tab_index(-3))
-                    .h_full()
-                    .px(ui(if home { 14. } else { 10. }))
-                    .gap(ui(5.))
-                    .rounded_full()
-                    .text_color(fg)
-                    .when(home && self.quick_panel, |b| b.bg(self.face))
-                    .when(home && !self.m.soft, |b| {
-                        b.bg(self.surface(Finish::Selection)).shadow_sm()
-                    })
-                    .child(icon(sym, 15.).text_color(fg))
-                    .child(bold(name, 12.5));
-                if matches!(a, Page(_)) {
-                    b.on_click(|_, _, _| dispatch(Action::Window(CENTER)))
-                } else {
-                    self.panel_tip(b, "退出 MiDisplay")
-                }
-            }))
-    }
-
     pub fn panel(&self) -> Div {
         let m = &self.m;
-        let (head, page) = match m.tab {
-            1 => (self.quick_tabs(), self.sync_page()),
-            2 if m.enabled(1) => (self.quick_tabs(), self.audio_sized(false)),
+        let page = match m.tab {
+            1 => self.history_feed(true),
+            MIXER_PANEL if m.enabled(1) => self.audio_sized(false),
             _ => {
                 let screens = live::with(|s| s.quick_panels(m.enabled(2), m.enabled(0)))
                     .unwrap_or_else(|| preview_screens(m));
-                (
-                    self.quick_header(screens.len()),
-                    self.quick_overview(&screens),
-                )
+                self.quick_overview(&screens)
             }
         };
         let message = if m.toast.is_empty() {
@@ -836,7 +637,7 @@ impl Kit {
                     )
                     .bg(self.surface(Finish::Toolbar)),
             )
-            .child(head)
+            .child(self.quick_header())
             .child(
                 col()
                     .id(("panel-scroll", m.tab))
@@ -847,14 +648,13 @@ impl Kit {
             )
             .when(!message.is_empty(), |d| {
                 d.child(
-                    txt(message, 12.)
+                    txt(message, 13.)
                         .text_center()
                         .text_color(self.sub)
                         .whitespace_normal()
                         .flex_none(),
                 )
             })
-            .child(self.quick_footer())
     }
 }
 
@@ -964,23 +764,19 @@ impl RenderOnce for OutputPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::{columns, miniature_size, preview_screens, status};
+    use super::{miniature_size, preview_screens, status};
     use crate::model::{Action, Model};
     use crate::panel::{V27Brightness, V27Power, V27Routes};
 
     #[test]
-    fn footer_hover_follows_live_destination_and_clears_on_dismissal() {
-        let tray = crate::gesture::Gestures::default();
-        assert_eq!(tray.footer_hover(), None);
-        tray.set_footer_hover(1, true);
-        tray.set_footer_hover(2, true);
-        tray.set_footer_hover(1, false);
-        assert_eq!(tray.footer_hover(), Some(2));
-        tray.set_footer_hover(2, false);
-        assert_eq!(tray.footer_hover(), None);
-        tray.set_footer_hover(3, true);
-        crate::gesture::cancel();
-        assert_eq!(tray.footer_hover(), None);
+    fn screens_and_clipboard_are_the_only_top_level_tabs() {
+        use crate::model::{MIXER_PANEL, TABS};
+        let mut model = Model::default();
+        assert_eq!(TABS.map(|(_, title)| title), ["屏幕", "剪贴板"]);
+        for tab in [1, 0, MIXER_PANEL, 1, 0] {
+            model.apply(Action::Tab(tab));
+            assert_eq!(model.tab, tab);
+        }
     }
 
     #[test]
@@ -1011,25 +807,6 @@ mod tests {
     }
 
     #[test]
-    fn measured_routes_keep_their_order_across_rows() {
-        for (count, expected) in [
-            (2, 2),
-            (3, 3),
-            (4, 4),
-            (5, 3),
-            (6, 3),
-            (7, 3),
-            (8, 3),
-            (12, 3),
-        ] {
-            let ids: Vec<_> = (0..count).collect();
-            let rows: Vec<_> = ids.chunks(columns(count)).collect();
-            assert_eq!(rows[0].len(), expected);
-            assert_eq!(rows.concat(), ids);
-        }
-    }
-
-    #[test]
     fn pending_and_unavailable_states_do_not_invent_an_active_input() {
         let mut screen = preview_screens(&Model::default()).remove(0);
         let V27Routes::Switch(routes) = &mut screen.card.routes else {
@@ -1039,16 +816,16 @@ mod tests {
             route.active = false;
             route.action = Some(Action::QuickRoute(0, 1));
         }
-        assert_eq!(status(&screen), "选择当前输入");
+        assert_eq!(status(&screen), Some("选择当前输入"));
         screen.pending = true;
-        assert_eq!(status(&screen), "正在切换…");
+        assert_eq!(status(&screen), Some("正在切换…"));
         screen.pending = false;
         screen.card.routes = V27Routes::Hidden;
         screen.card.brightness = V27Brightness::Unavailable;
-        assert_eq!(status(&screen), "亮度不可用");
+        assert_eq!(status(&screen), None);
         screen.card.power = Some(V27Power::RemoteOnly);
-        assert_eq!(status(&screen), "对端控制");
+        assert_eq!(status(&screen), None);
         screen.card.asleep = true;
-        assert_eq!(status(&screen), "");
+        assert_eq!(status(&screen), None);
     }
 }

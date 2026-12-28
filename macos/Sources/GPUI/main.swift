@@ -142,8 +142,9 @@ final class GPUIHost: NSObject {
   weak var noticeWindow: NSWindow?
   private weak var hudContent: NSView?
   private weak var noticeContent: NSView?
-  // Mirrors Model::prefs bit 7, including theme changes while an overlay is on screen.
+  // Mirror Model::prefs bits 7 and 8, including changes while a popup is visible.
   private var softControls = false
+  private var darkOverlays = false
   var openWindowRoles: UInt32 = 0
   var activeCenterPage: Int = 0
   var lastRustStatus: UInt32 = 0
@@ -417,7 +418,7 @@ final class GPUIHost: NSObject {
       if !automatic {
         configureMenu()
         if let v = prefs.object(forKey: "appearance-v1") as? NSNumber {
-          softControls = v.uint32Value & 128 != 0
+          setOverlayAppearance(v.uint32Value)
           send(13, v.uint32Value)
         }
       }
@@ -443,10 +444,11 @@ final class GPUIHost: NSObject {
               return nil
             }
             if e.keyCode == 53 && self.modal == 30 { send(18, 0); return nil }
-            // GPUI owns the workbench's picker, overlays and inspector. Let
-            // it dismiss only the topmost layer, in the same order as Windows.
+            // GPUI dismisses the topmost display/audio menu or inspector
+            // first. With no overlay it handles the ordinary Escape path.
             if e.keyCode == 53, let window = e.window, window == self.center,
-              self.activeCenterPage == 1, self.modal == 0, self.panel?.isVisible != true
+              (self.activeCenterPage == 1 || self.activeCenterPage == 7),
+              self.modal == 0, self.panel?.isVisible != true
             {
               return e
             }
@@ -561,6 +563,15 @@ final class GPUIHost: NSObject {
       b.setFrameOrigin(NSPoint(x: pos.x - b.frame.width / 2, y: pos.y - b.frame.height / 2))
     }
   }
+  private func setOverlayAppearance(_ value: UInt32) {
+    let soft = value & 128 != 0
+    let dark = value & 256 != 0
+    guard softControls != soft || darkOverlays != dark else { return }
+    softControls = soft
+    darkOverlays = dark
+    syncOverlayMaterials()
+  }
+
   @objc private func syncOverlayMaterials() {
     if let view = hudContent { syncOverlayMaterial(3, view) }
     if let view = noticeContent { syncOverlayMaterial(16, view) }
@@ -575,11 +586,16 @@ final class GPUIHost: NSObject {
       existing?.removeFromSuperview()
       return
     }
-    guard existing == nil else { return }
+    let appearance = NSAppearance(named: darkOverlays ? .darkAqua : .aqua)
+    if let existing {
+      existing.appearance = appearance
+      return
+    }
     let size = role == 3 ? NSSize(width: 356, height: 68) : NSSize(width: 347, height: 77)
     let blur = NSVisualEffectView(frame: NSRect(x: view.frame.midX - size.width / 2,
       y: view.frame.midY - size.height / 2, width: size.width, height: size.height))
     blur.identifier = NSUserInterfaceItemIdentifier("MiDisplayGlass")
+    blur.appearance = appearance
     blur.material = role == 3 ? .hudWindow : .popover
     blur.blendingMode = .behindWindow
     blur.state = .active
@@ -806,7 +822,7 @@ final class GPUIHost: NSObject {
           later(0.08) { [self] in testKey("\t", 48) }
           later(0.16) { [self] in testKey("\r", 36) }
           later(0.32) { [self] in
-            check(activeTab == 1, "keyboard selects collaboration")
+            check(activeTab == 1, "keyboard selects clipboard")
             let saved = center
             route(contextMenu().items[2])
             later(0.35) { [self] in
@@ -994,11 +1010,7 @@ final class GPUIHost: NSObject {
         center?.makeFirstResponder(center?.contentView?.subviews.first)
       }
     case 106:
-      let soft = value & 128 != 0
-      if softControls != soft {
-        softControls = soft
-        syncOverlayMaterials()
-      }
+      setOverlayAppearance(value)
       if !automatic { prefs.set(Int(value), forKey: "appearance-v1") }
     case 107: updateIcon(value)
     case 108:

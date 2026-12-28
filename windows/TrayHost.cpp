@@ -39,6 +39,7 @@
 #include "bridge_types.hpp"
 #include "display_names.hpp"
 #include "ipc_protocol.hpp"
+#include "transfer_history.hpp"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -1330,6 +1331,16 @@ namespace
             return DefSubclassProc(hwnd, msg, w, l);
         }
 
+        void ObserveTransferHistory(TrayProtocol::Snapshot const& snapshot)
+        {
+            if (transferHistory_.Observe(BoundedAsciiString(snapshot.peerHostId), snapshot))
+            {
+                finishedTransfers_.clear();
+                transferStarted_.clear();
+                transferPathsById_.clear();
+            }
+        }
+
         // Build enriched SnapshotBuildInput + all 4 modular sections (arrangement, collaboration, audio, preferences)
         void RefreshAllBridgeModels(
             TrayProtocol::Snapshot const& snapshot,
@@ -1923,10 +1934,18 @@ namespace
             collabIn.firewall.allowed = snapshot.kvmFirewallAllowed;
             collabIn.firewall.busy = snapshot.kvmFirewallBusy;
 
+            auto const displayName = [](wchar_t const* label) {
+                auto name = Util::WideToUtf8(label);
+                auto slash = name.find_last_of("/\\");
+                return slash == std::string::npos ? name : name.substr(slash + 1);
+            };
+            std::string const activePeerNameUtf8 = Util::WideToUtf8(snapshot.peerHostName);
+            static auto const localClipboardName = Config::LocalComputerNameUtf8();
+            collabIn.clipboardAndSharing.localName = localClipboardName;
             collabIn.clipboardAndSharing.syncEnabled = snapshot.clipboardSyncEnabled;
             collabIn.clipboardAndSharing.hasArmedRemoteFiles = snapshot.remoteFileArmed;
             collabIn.clipboardAndSharing.armedToken = "armed";
-            collabIn.clipboardAndSharing.armedFirstName = Util::WideToUtf8(snapshot.remoteFileName);
+            collabIn.clipboardAndSharing.armedFirstName = displayName(snapshot.remoteFileName);
             collabIn.clipboardAndSharing.armedItemCount = static_cast<uint32_t>((std::max)(0, snapshot.remoteFileItemCount));
             collabIn.clipboardAndSharing.defaultDirectoryDisplay = Util::WideToUtf8(Config::DefaultPasteDirectory());
 
@@ -1936,33 +1955,38 @@ namespace
                 ci.historyId = h.id;
                 ci.isImage = h.isImage;
                 ci.textPreview = h.textPreview;
-                ci.peerName = h.peerName;
+                ci.local = h.local;
+                ci.armed = h.armed;
+                ci.previewOnly = h.previewOnly;
+                ci.kind = h.kind;
+                ci.thumbnail = h.thumbnail;
+                ci.stamp = h.receivedEpochSec;
+                ci.peerName = h.local ? collabIn.clipboardAndSharing.localName
+                    : (h.peerName.empty() ? activePeerNameUtf8 : h.peerName);
                 ci.timeLabel = FormatLocalTimeHHMM(h.receivedEpochSec);
                 collabIn.clipboardAndSharing.clipboardHistory.push_back(std::move(ci));
             }
 
-            if (transferHistoryOwnerId_ != collabIn.peerOwnerId || !snapshot.clipboardSyncEnabled)
-            {
-                transferHistoryOwnerId_ = collabIn.peerOwnerId;
-                finishedTransfers_.clear();
-            }
+            ObserveTransferHistory(snapshot);
 
             auto const nowEpochSec = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count());
-            std::string const activePeerNameUtf8 = Util::WideToUtf8(snapshot.peerHostName);
             std::unordered_set<std::string> activeTransferIds;
             transferPathsById_.clear();
             int const trCount = (std::min)(snapshot.transferCount, MaxTransferSlots);
             for (int i = 0; i < trCount; ++i)
             {
                 auto const& s = snapshot.transfers[i];
+                // Only archive current-session completions. Live controls must
+                // remain available even during a sharing or peer transition.
+                bool const isTerminal = (s.phase == 2 || s.phase == 3 || s.phase == 4);
+                bool const current = transferHistory_.MayArchive(s.slotId);
+                if (!current && isTerminal) continue;
                 FileTransferInput ft{};
                 ft.transferId = std::to_string(s.slotId != 0u ? s.slotId : static_cast<uint32_t>(i + 1));
-                ft.titleWithCount = Util::WideToUtf8(s.headline);
-                if (ft.titleWithCount.empty()) ft.titleWithCount = "文件传输";
+                ft.stamp = nowEpochSec;
                 ft.isSending = (s.direction == 1);
-                ft.sizeSummary = FormatTransferSizeUtf8(s.bytesDone, s.totalBytes);
                 switch (s.phase)
                 {
                 case 1: ft.phase = "active"; break;
@@ -1973,6 +1997,19 @@ namespace
                 default: ft.phase = "preparing"; break;
                 }
                 ft.percent = std::clamp(s.percent, 0, 100);
+                if (!current)
+                {
+                    // Keep pause/resume/cancel reachable without exposing the
+                    // previous peer's name, file metadata or paths.
+                    ft.titleWithCount = "文件传输";
+                    ft.peerName = "先前连接";
+                    collabIn.clipboardAndSharing.transfers.push_back(std::move(ft));
+                    continue;
+                }
+                ft.titleWithCount = displayName(s.headline);
+                ft.kind = ClipboardAndFileSync::HistoryFileKind({ { ft.titleWithCount, false, 0 } }, s.totalFiles);
+                if (ft.titleWithCount.empty()) ft.titleWithCount = "文件传输";
+                ft.sizeSummary = FormatTransferSizeUtf8(s.bytesDone, s.totalBytes);
                 if (s.bytesPerSec > 1.0) ft.speedText = Util::WideToUtf8(TransferHud::FormatSpeedW(s.bytesPerSec));
                 if (s.etaSeconds >= 0) ft.etaText = Util::WideToUtf8(TransferHud::FormatEtaW(s.etaSeconds));
                 ft.failureReason = Util::WideToUtf8(s.error);
@@ -1986,7 +2023,6 @@ namespace
                 std::wstring firstPathW(s.firstPath);
                 std::wstring destDirW(s.destDir);
 
-                bool const isTerminal = (s.phase == 2 || s.phase == 3 || s.phase == 4);
                 if (isTerminal)
                 {
                     auto archIt = std::find_if(finishedTransfers_.begin(), finishedTransfers_.end(),
@@ -1994,7 +2030,9 @@ namespace
                     if (archIt != finishedTransfers_.end())
                     {
                         std::string existingTime = archIt->input.timeLabel;
-                        archIt->input = ft;
+                        ft.stamp = archIt->input.stamp;
+                        ft.thumbnail = std::move(archIt->input.thumbnail);
+                        archIt->input = std::move(ft);
                         archIt->input.timeLabel = !existingTime.empty() ? existingTime : FormatLocalTimeHHMM(nowEpochSec);
                         if (!firstPathW.empty() || !destDirW.empty())
                         {
@@ -2005,6 +2043,29 @@ namespace
                     else
                     {
                         ft.timeLabel = FormatLocalTimeHHMM(nowEpochSec);
+                        // The fixed-size snapshot may have truncated the path.
+                        // Never ask Shell for a thumbnail of an ambiguous prefix.
+                        if (s.phase == 2 && !ft.isSending && !firstPathW.empty()
+                            && firstPathW.size() < std::size(s.firstPath) - 1
+                            && (ft.kind == "image" || ft.kind == "video"))
+                        {
+                            ClipboardAndFileSync::RequestFileThumbnail(firstPathW,
+                                [queue = callbacks, weak = weak_from_this(), generation = transferHistory_.Generation(),
+                                 id = ft.transferId, stamp = ft.stamp, path = firstPathW](std::string preview) {
+                                    queue->Post([weak, generation, id, stamp, path, preview = std::move(preview)]() mutable {
+                                        auto self = weak.lock();
+                                        if (!self || self->transferHistory_.Generation() != generation) return;
+                                        for (auto& entry : self->finishedTransfers_)
+                                        {
+                                            if (entry.input.transferId != id || entry.input.stamp != stamp
+                                                || entry.firstPath != path) continue;
+                                            entry.input.thumbnail = std::move(preview);
+                                            self->QueuePublish();
+                                            break;
+                                        }
+                                    });
+                                });
+                        }
                         finishedTransfers_.insert(
                             finishedTransfers_.begin(),
                             ArchivedTransferEntry{ std::move(ft), std::move(firstPathW), std::move(destDirW) });
@@ -2017,11 +2078,13 @@ namespace
                 else
                 {
                     activeTransferIds.insert(ft.transferId);
+                    ft.stamp = transferStarted_.try_emplace(ft.transferId, nowEpochSec).first->second;
                     transferPathsById_[ft.transferId] = { std::move(firstPathW), std::move(destDirW) };
                     collabIn.clipboardAndSharing.transfers.push_back(std::move(ft));
                 }
             }
 
+            std::erase_if(transferStarted_, [&](auto const& item) { return !activeTransferIds.contains(item.first); });
             for (auto const& arch : finishedTransfers_)
             {
                 if (activeTransferIds.contains(arch.input.transferId)) continue;
@@ -4445,6 +4508,9 @@ namespace
             tray.SetVisualState(visual, state->TrayTooltip(), state->SelectedIsPortrait());
 
             auto snap = state->Snapshot();
+            // Publish messages coalesce. Observe even short off/on cycles
+            // before queued thumbnail callbacks or the next GUI publication.
+            ObserveTransferHistory(snap);
             UpdateTransferCapsule(snap);
             UpdateBannersFromSnapshot(snap);
             if (snap.hasPendingTrust && !lastSnapshotPendingTrust)
@@ -5014,7 +5080,8 @@ namespace
         std::vector<SystemDisplay::DisplayInfo> cachedDisplays_;
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayPlacement> layoutMetaByKey_;
         std::unordered_map<std::string, std::pair<std::wstring, std::wstring>> transferPathsById_;
-        std::string transferHistoryOwnerId_;
+        TransferHistoryScope transferHistory_;
+        std::unordered_map<std::string, uint64_t> transferStarted_;
         std::vector<ArchivedTransferEntry> finishedTransfers_;
 
         std::vector<std::string> unassignedDiscoveredIps_;

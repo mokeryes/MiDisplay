@@ -190,17 +190,14 @@ pub(super) fn select_last(
     assert!(gestures.test_target(id).is_none());
 }
 
-/// The drawer uses the same menu mechanics, but never emits an input switch.
+/// The inspector follows the workbench selection and has no independent picker.
 pub(super) fn verify_inspector(
     gestures: &gesture::Gestures,
     w: &mut Window,
     cx: &mut App,
     rx: &async_channel::Receiver<Message>,
 ) {
-    let trigger = gestures
-        .test_target("inspector-display")
-        .expect("drawer selector")
-        .center();
+    assert!(gestures.test_target("inspector-display").is_none());
     commands(rx);
     for (id, op, value) in [
         ("inspector-1-picture-1", "picture", 1),
@@ -215,20 +212,6 @@ pub(super) fn verify_inspector(
             "{id}"
         );
     }
-    drag(w, cx, trigger, trigger);
-    let row = gestures
-        .test_target("desk-inspect-topo-2")
-        .expect("other screen");
-    assert!(row.size.height > px(0.) && row.right() <= w.viewport_size().width);
-    key(w, cx, "escape");
-    assert!(gestures.test_target("desk-inspect-topo-2").is_none());
-    assert!(commands(rx).is_empty());
-    drag(w, cx, trigger, row.center());
-    assert_eq!(
-        commands(rx),
-        [Message::Ui(Action::Device(live::Op::SelectTopo(2)))]
-    );
-
     // The same desk stays underneath the card, even at widths that used to
     // dock it. The source control catches column reflow as well as row shifts.
     let underlay = || gestures.test_target("desk-trigger-topo-1").unwrap();
@@ -237,7 +220,7 @@ pub(super) fn verify_inspector(
     for open in [false, true] {
         view.update(cx, |s, _| s.model.apply(Action::ToggleInspector));
         draw(w, cx);
-        assert_eq!(gestures.test_target("inspector-display").is_some(), open);
+        assert_eq!(gestures.test_target("inspector-1-ble").is_some(), open);
         assert_eq!(underlay(), original, "inspector must not reflow the desk");
     }
 }

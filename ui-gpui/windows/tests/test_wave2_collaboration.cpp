@@ -937,6 +937,51 @@ void TestOrderedTrimmingInSnapshotSerializer()
     assert(json2->find("Clip-0") == std::string::npos);
 }
 
+void TestSharedHistoryAndPeerIdentity()
+{
+    StableIdTable ids;
+    CollaborationController controller;
+    MockCollabBackend backend;
+    auto snap = MakeFullSnapshot();
+    auto& c = snap.clipboardAndSharing;
+    c.localName = "mpc";
+    auto& text = c.clipboardHistory[0];
+    text.local = true;
+    text.peerName.clear();
+    text.stamp = 12345u;
+    auto& offer = c.clipboardHistory[1];
+    offer.armed = true;
+    offer.kind = "video";
+    offer.thumbnail = "offer-still";
+    c.armedItemCount = 1u;
+    offer.stamp = 12344u;
+    c.clipboardHistory[2].thumbnail = "fixture-base64";
+    c.clipboardHistory[4].previewOnly = true;
+    c.clipboardHistory[3].kind = "video";
+    c.clipboardHistory[3].thumbnail.assign(4097u, 'A');
+    const auto s = controller.BuildState(snap, ids);
+    assert(s.active[0].device && s.active[0].device == s.trusted[0].device);
+    assert(s.active[0].id != s.trusted[0].id && s.active[0].device != s.trusted[1].device);
+    assert(s.clipboard.size() == 9u && !FindByStableKey(s.clipboard, "clip:502"));
+    assert(s.sharing.back().host == 1 && s.sharing.back().stamp == offer.stamp);
+    assert(s.sharing.back().kind == "video" && HasAction(s.sharing.back(), "paste"));
+    assert(s.clipboard[0].host == 0 && s.clipboard[0].kind == "text");
+    assert(s.clipboard[0].stamp == text.stamp && s.clipboard[0].detail == "mpc · 21:55");
+    assert(s.clipboard[1].host == 1 && HasAction(s.clipboard[1], "copy"));
+    assert(s.clipboard[3].kind == "text" && s.clipboard[3].actions.empty());
+    assert(s.clipboard[2].kind == "video" && s.clipboard[2].actions.empty());
+    assert(controller.HandleCommand(MakePeerCmd("peer.copy", s.clipboard[2].id), backend) == "denied");
+    JsonWriter writer;
+    SerializeCollaborationSection(writer, s, SnapshotTrimLevel::Full, &ids);
+    const auto json = writer.Take();
+    assert(IsValidJson(json) && json.find("fixture-base64") != std::string::npos);
+    assert(json.find("offer-still") != std::string::npos);
+    assert(json.find(std::string(4097u, 'A')) == std::string::npos);
+    c.hasArmedRemoteFiles = false;
+    const auto archived = controller.BuildState(snap, ids);
+    assert(archived.clipboard.size() == 10u && archived.clipboard[1].actions.empty());
+}
+
 void TestStrictActionAllowlistAndBackendDispatch()
 {
     StableIdTable ids;
@@ -1094,7 +1139,8 @@ int main()
     TestK06InputServiceAndKvmVariantsAndCaps();
     TestInputServiceUpgradeAcrossPages();
     TestOrderedTrimmingInSnapshotSerializer();
+    TestSharedHistoryAndPeerIdentity();
     TestStrictActionAllowlistAndBackendDispatch();
-    std::printf("test_wave2_collaboration: all 6 suites passed\n");
+    std::printf("test_wave2_collaboration: all 7 suites passed\n");
     return 0;
 }
