@@ -188,6 +188,11 @@ impl Kit {
     pub fn still(&self) -> bool {
         self.resizing || self.m.on(12) || self.comfort.still
     }
+    pub(crate) fn tile_position(&self, id: u32, target: (f32, f32), immediate: bool) -> (f32, f32) {
+        self.motion
+            .borrow_mut()
+            .tile_position(id, target, immediate || self.still(), self.now)
+    }
     /// Gallery's depth preference scales shadow alpha without moving edges.
     pub fn shadow(&self, inset: bool) -> Vec<BoxShadow> {
         self.relief(inset, false)
