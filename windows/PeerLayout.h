@@ -2896,7 +2896,6 @@ namespace PeerLayout
         {
             return std::nullopt;
         }
-        PeerProtocol::RecordRememberedDisplayOrigins(rememberedOrigins, out);
         return out;
     }
 

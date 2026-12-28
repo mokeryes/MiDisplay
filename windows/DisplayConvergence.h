@@ -260,81 +260,48 @@ namespace DisplayConvergence
             double h{ 0.0 };
             double Right() const noexcept { return x + w; }
             double Bottom() const noexcept { return y + h; }
+            double MidX() const noexcept { return x + w * 0.5; }
+            double MidY() const noexcept { return y + h * 0.5; }
         };
 
         inline Rect RectOf(PeerProtocol::UnifiedDisplayPlacement const& d) noexcept
         {
             return Rect{ d.xMm, d.yMm, d.widthMm, d.heightMm };
         }
-    } // namespace Detail
 
-    // 逐个本机活跃屏判定夹心；返回 key（规范化 displayKey）→ 轴。
-    inline std::unordered_map<std::string, CrossHostSandwichAxes> DetectCrossHostSandwichPerDisplay(
-        std::unordered_set<std::string> const& activeLocalKeys,
-        std::string const& localHostId,
-        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const& canonicalOrigins,
-        PeerProtocol::UnifiedWorkspaceLayout const& currentLayout,
-        PeerProtocol::PhysicalTopologyConfig const* physicalTopology)
-    {
-        std::unordered_map<std::string, CrossHostSandwichAxes> out;
-        auto const activeNorm = Detail::NormalizeSet(activeLocalKeys);
-
-        for (auto const& local : currentLayout.displays)
+        inline PeerProtocol::PhysicalMergedGroup const* FindMergedGroupForEndpointCaseInsensitive(
+            PeerProtocol::PhysicalTopologyConfig const& topology,
+            std::string const& hostId,
+            std::string_view displayKey)
         {
-            if (local.hostId != localHostId) continue;
-            std::string const normKey = NormalizeKey(local.displayKey);
-            if (activeNorm.find(normKey) == activeNorm.end()) continue;
-
-            Detail::Rect lr = Detail::RectOf(local);
-            if (!(lr.w > 0.0 && lr.h > 0.0))
+            std::string const normKey = NormalizeKey(displayKey);
+            for (auto const& g : topology.mergedGroups)
             {
-                auto it = canonicalOrigins.find(PeerProtocol::MakeRememberedDisplayOriginKey(local.hostId, local.displayKey));
-                if (it == canonicalOrigins.end()) continue;
-                lr = Detail::Rect{ it->second.xMm, it->second.yMm, it->second.widthMm, it->second.heightMm };
-                if (!(lr.w > 0.0 && lr.h > 0.0)) continue;
-            }
-
-            PeerProtocol::PhysicalMergedGroup const* ownGroup = nullptr;
-            if (physicalTopology != nullptr)
-            {
-                ownGroup = PhysicalTopology::FindMergedGroupContaining(
-                    *physicalTopology, PhysicalTopology::MakeEndpointKey(local.hostId, local.displayKey));
-            }
-
-            bool left = false, right = false, above = false, below = false;
-            for (auto const& other : currentLayout.displays)
-            {
-                if (other.hostId == localHostId) continue;
-                if (ownGroup != nullptr)
+                for (auto const& ep : g.endpointKeys)
                 {
-                    auto ep = PhysicalTopology::MakeEndpointKey(other.hostId, other.displayKey);
-                    if (std::find(ownGroup->endpointKeys.begin(), ownGroup->endpointKeys.end(), ep)
-                        != ownGroup->endpointKeys.end())
+                    if (auto parsed = PhysicalTopology::ParseEndpointKey(ep);
+                        parsed && parsed->first == hostId && NormalizeKey(parsed->second) == normKey)
                     {
-                        continue; // 同一物理显示器的另一主机端点，不是邻居
+                        return &g;
                     }
                 }
-                Detail::Rect const rr = Detail::RectOf(other);
-                if (!(rr.w > 0.0 && rr.h > 0.0)) continue;
-                double const vOverlap = std::min(lr.Bottom(), rr.Bottom()) - std::max(lr.y, rr.y);
-                double const hOverlap = std::min(lr.Right(), rr.Right()) - std::max(lr.x, rr.x);
-                if (vOverlap > kSandwichMinBandOverlapMm)
+                for (auto const& p : g.ports)
                 {
-                    if (std::fabs(lr.x - rr.Right()) <= kSandwichTouchGapMm) left = true;
-                    if (std::fabs(rr.x - lr.Right()) <= kSandwichTouchGapMm) right = true;
-                }
-                if (hOverlap > kSandwichMinBandOverlapMm)
-                {
-                    if (std::fabs(lr.y - rr.Bottom()) <= kSandwichTouchGapMm) above = true;
-                    if (std::fabs(rr.y - lr.Bottom()) <= kSandwichTouchGapMm) below = true;
+                    if (!p.endpointKey.has_value()) continue;
+                    if (auto parsed = PhysicalTopology::ParseEndpointKey(*p.endpointKey);
+                        parsed && parsed->first == hostId && NormalizeKey(parsed->second) == normKey)
+                    {
+                        return &g;
+                    }
                 }
             }
-            out[normKey] = CrossHostSandwichAxes{ left && right, above && below };
+            return nullptr;
         }
-        return out;
-    }
+    } // namespace Detail
 
-    // 聚合：任一本机活跃屏在某轴上被异主机屏夹住，则该轴视为夹心。
+    // 跨主机夹心检测（与 macOS DisplayConvergenceEvaluator.detectCrossHostSandwich 严格对称：local–peer–local）：
+    // 判断是否存在两块当前活跃的本机显示器 (A, B) 与一块非本机/对端拥有的物理显示器 M，
+    // 在权威物理毫米坐标系中 M 水平或垂直夹在 A 与 B 之间（且另一轴重叠 >= 20mm）。
     inline CrossHostSandwichAxes DetectCrossHostSandwich(
         std::unordered_set<std::string> const& activeLocalKeys,
         std::string const& localHostId,
@@ -343,14 +310,282 @@ namespace DisplayConvergence
         PeerProtocol::PhysicalTopologyConfig const* physicalTopology = nullptr)
     {
         CrossHostSandwichAxes agg;
-        for (auto const& [k, axes] : DetectCrossHostSandwichPerDisplay(
-                 activeLocalKeys, localHostId, canonicalOrigins, currentLayout, physicalTopology))
+        if (activeLocalKeys.size() < 2u || localHostId.empty())
         {
-            (void)k;
-            agg.xSandwiched = agg.xSandwiched || axes.xSandwiched;
-            agg.ySandwiched = agg.ySandwiched || axes.ySandwiched;
+            return agg;
         }
+
+        PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = nullptr;
+        if (physicalTopology != nullptr && !physicalTopology->IsEmpty())
+        {
+            effectiveTopology = physicalTopology;
+        }
+        else if (currentLayout.physicalTopology.has_value() && !currentLayout.physicalTopology->IsEmpty())
+        {
+            effectiveTopology = &(*currentLayout.physicalTopology);
+        }
+
+        auto findOrigin = [&](std::string const& hostId, std::string const& displayKey)
+            -> PeerProtocol::UnifiedDisplayOriginMm const*
+        {
+            std::string const exactKey = PeerProtocol::MakeRememberedDisplayOriginKey(hostId, displayKey);
+            if (auto it = canonicalOrigins.find(exactKey); it != canonicalOrigins.end())
+            {
+                return &it->second;
+            }
+            std::string const wanted = NormalizeKey(exactKey);
+            for (auto const& [k, v] : canonicalOrigins)
+            {
+                if (NormalizeKey(k) == wanted) return &v;
+            }
+            return nullptr;
+        };
+
+        auto findLayoutDisplay = [&](std::string const& hostId, std::string const& displayKey)
+            -> PeerProtocol::UnifiedDisplayPlacement const*
+        {
+            std::string const normKey = NormalizeKey(displayKey);
+            for (auto const& d : currentLayout.displays)
+            {
+                if (d.hostId == hostId && NormalizeKey(d.displayKey) == normKey)
+                {
+                    return &d;
+                }
+            }
+            return nullptr;
+        };
+
+        auto makeRect = [&](std::string const& hostId, std::string const& displayKey) -> std::optional<Detail::Rect> {
+            auto const* rec = findOrigin(hostId, displayKey);
+            auto const* disp = findLayoutDisplay(hostId, displayKey);
+
+            double x = 0.0, y = 0.0;
+            bool hasPos = false;
+            if (rec != nullptr && std::isfinite(rec->xMm) && std::isfinite(rec->yMm))
+            {
+                x = rec->xMm;
+                y = rec->yMm;
+                hasPos = true;
+            }
+            else if (disp != nullptr && std::isfinite(disp->xMm) && std::isfinite(disp->yMm))
+            {
+                x = disp->xMm;
+                y = disp->yMm;
+                hasPos = true;
+            }
+            if (!hasPos) return std::nullopt;
+
+            double w = 0.0, h = 0.0;
+            if (rec != nullptr && std::isfinite(rec->widthMm) && rec->widthMm > 0.0)
+            {
+                w = rec->widthMm;
+            }
+            else if (disp != nullptr && std::isfinite(disp->widthMm) && disp->widthMm > 0.0)
+            {
+                w = disp->widthMm;
+            }
+            if (rec != nullptr && std::isfinite(rec->heightMm) && rec->heightMm > 0.0)
+            {
+                h = rec->heightMm;
+            }
+            else if (disp != nullptr && std::isfinite(disp->heightMm) && disp->heightMm > 0.0)
+            {
+                h = disp->heightMm;
+            }
+            if (!(w > 0.0 && h > 0.0)) return std::nullopt;
+            return Detail::Rect{ x, y, w, h };
+        };
+
+        std::vector<Detail::Rect> localRects;
+        localRects.reserve(activeLocalKeys.size());
+        std::unordered_set<std::string> activeLocalGroupIds;
+        std::unordered_set<std::string> seenLocalKeys;
+        for (auto const& displayKey : activeLocalKeys)
+        {
+            if (displayKey.empty()) continue;
+            std::string const normKey = NormalizeKey(displayKey);
+            if (!seenLocalKeys.insert(normKey).second) continue;
+            if (auto r = makeRect(localHostId, displayKey))
+            {
+                localRects.push_back(*r);
+            }
+            if (effectiveTopology != nullptr)
+            {
+                if (auto const* grp = Detail::FindMergedGroupForEndpointCaseInsensitive(
+                        *effectiveTopology, localHostId, displayKey))
+                {
+                    activeLocalGroupIds.insert(grp->groupId);
+                }
+            }
+        }
+        if (localRects.size() < 2u) return agg;
+
+        std::vector<Detail::Rect> offHostRects;
+        std::unordered_set<std::string> seenOffHostKeys;
+
+        // 1) mergedGroups 中当前非本机活跃的共享物理屏
+        if (effectiveTopology != nullptr)
+        {
+            for (auto const& g : effectiveTopology->mergedGroups)
+            {
+                if (activeLocalGroupIds.find(g.groupId) != activeLocalGroupIds.end()) continue;
+                auto const ownerHost = Detail::ActivePortHostId(g);
+                bool const explicitlyLocal = ownerHost.has_value() && *ownerHost == localHostId;
+                bool const explicitlyPeer = ownerHost.has_value() && *ownerHost != localHostId;
+
+                std::vector<std::pair<std::string, std::string>> peerIds;
+                std::vector<std::pair<std::string, std::string>> localIds;
+                auto collectEp = [&](std::string const& ep) {
+                    if (auto parsed = PhysicalTopology::ParseEndpointKey(ep))
+                    {
+                        if (parsed->first == localHostId) localIds.emplace_back(parsed->first, parsed->second);
+                        else peerIds.emplace_back(parsed->first, parsed->second);
+                    }
+                };
+                for (auto const& ep : g.endpointKeys) collectEp(ep);
+                for (auto const& p : g.ports)
+                {
+                    if (p.endpointKey.has_value()) collectEp(*p.endpointKey);
+                }
+                if (!(explicitlyPeer || (!explicitlyLocal && !peerIds.empty()))) continue;
+
+                std::optional<Detail::Rect> chosen;
+                for (auto const& [hId, dKey] : peerIds)
+                {
+                    if (auto r = makeRect(hId, dKey))
+                    {
+                        chosen = r;
+                        break;
+                    }
+                }
+                if (!chosen.has_value())
+                {
+                    for (auto const& [hId, dKey] : localIds)
+                    {
+                        if (auto r = makeRect(hId, dKey))
+                        {
+                            chosen = r;
+                            break;
+                        }
+                    }
+                }
+                if (chosen.has_value() && seenOffHostKeys.insert("grp:" + g.groupId).second)
+                {
+                    offHostRects.push_back(*chosen);
+                }
+            }
+        }
+
+        // 2) 当前布局中归属对端且未在本机活跃的屏幕（跳过与本机活跃屏共享 mergedGroup 的兄弟端点）
+        for (auto const& disp : currentLayout.displays)
+        {
+            if (disp.hostId == localHostId) continue;
+            if (effectiveTopology != nullptr)
+            {
+                if (auto const* grp = Detail::FindMergedGroupForEndpointCaseInsensitive(
+                        *effectiveTopology, disp.hostId, disp.displayKey))
+                {
+                    if (activeLocalGroupIds.find(grp->groupId) != activeLocalGroupIds.end()) continue;
+                    if (!seenOffHostKeys.insert("grp:" + grp->groupId).second) continue;
+                }
+                else
+                {
+                    std::string const k = NormalizeKey(
+                        PeerProtocol::MakeRememberedDisplayOriginKey(disp.hostId, disp.displayKey));
+                    if (!seenOffHostKeys.insert(k).second) continue;
+                }
+            }
+            else
+            {
+                std::string const k = NormalizeKey(
+                    PeerProtocol::MakeRememberedDisplayOriginKey(disp.hostId, disp.displayKey));
+                if (!seenOffHostKeys.insert(k).second) continue;
+            }
+            if (auto r = makeRect(disp.hostId, disp.displayKey))
+            {
+                offHostRects.push_back(*r);
+            }
+        }
+
+        if (offHostRects.empty()) return agg;
+
+        for (size_t i = 0; i + 1 < localRects.size(); ++i)
+        {
+            for (size_t j = i + 1; j < localRects.size(); ++j)
+            {
+                auto const& a = localRects[i];
+                auto const& b = localRects[j];
+
+                auto const& left = (a.MidX() <= b.MidX()) ? a : b;
+                auto const& right = (a.MidX() <= b.MidX()) ? b : a;
+                auto const& top = (a.MidY() <= b.MidY()) ? a : b;
+                auto const& bottom = (a.MidY() <= b.MidY()) ? b : a;
+
+                double const spanMinY = std::min(a.y, b.y);
+                double const spanMaxY = std::max(a.Bottom(), b.Bottom());
+                double const spanMinX = std::min(a.x, b.x);
+                double const spanMaxX = std::max(a.Right(), b.Right());
+
+                for (auto const& m : offHostRects)
+                {
+                    if (!agg.xSandwiched)
+                    {
+                        double const vOverlap = std::min(m.Bottom(), spanMaxY) - std::max(m.y, spanMinY);
+                        bool const sitsHorizontallyBetween =
+                            (right.x - left.Right() > kSandwichTouchGapMm)
+                            && (m.x < right.x)
+                            && (m.Right() > left.Right())
+                            && (m.MidX() > left.Right() - kSandwichTouchGapMm)
+                            && (m.MidX() < right.x + kSandwichTouchGapMm);
+                        if (sitsHorizontallyBetween && vOverlap >= kSandwichMinBandOverlapMm)
+                        {
+                            agg.xSandwiched = true;
+                        }
+                    }
+
+                    if (!agg.ySandwiched)
+                    {
+                        double const hOverlap = std::min(m.Right(), spanMaxX) - std::max(m.x, spanMinX);
+                        bool const sitsVerticallyBetween =
+                            (bottom.y - top.Bottom() > kSandwichTouchGapMm)
+                            && (m.y < bottom.y)
+                            && (m.Bottom() > top.Bottom())
+                            && (m.MidY() > top.Bottom() - kSandwichTouchGapMm)
+                            && (m.MidY() < bottom.y + kSandwichTouchGapMm);
+                        if (sitsVerticallyBetween && hOverlap >= kSandwichMinBandOverlapMm)
+                        {
+                            agg.ySandwiched = true;
+                        }
+                    }
+
+                    if (agg.xSandwiched && agg.ySandwiched)
+                    {
+                        return agg;
+                    }
+                }
+            }
+        }
+
         return agg;
+    }
+
+    // 逐个本机活跃屏返回跨主机夹心冻结轴（与 Swift 一致：任一活跃屏对被异机屏夹心时，该轴冻结所有活跃本机屏）。
+    inline std::unordered_map<std::string, CrossHostSandwichAxes> DetectCrossHostSandwichPerDisplay(
+        std::unordered_set<std::string> const& activeLocalKeys,
+        std::string const& localHostId,
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const& canonicalOrigins,
+        PeerProtocol::UnifiedWorkspaceLayout const& currentLayout,
+        PeerProtocol::PhysicalTopologyConfig const* physicalTopology)
+    {
+        std::unordered_map<std::string, CrossHostSandwichAxes> out;
+        auto const agg = DetectCrossHostSandwich(
+            activeLocalKeys, localHostId, canonicalOrigins, currentLayout, physicalTopology);
+        for (auto const& rawKey : activeLocalKeys)
+        {
+            if (rawKey.empty()) continue;
+            out[NormalizeKey(rawKey)] = agg;
+        }
+        return out;
     }
 
     struct StationaryOsChangeResult
@@ -444,6 +679,8 @@ namespace DisplayConvergence
     {
         // 本机应当上线（活动端口指向本机）但当前未激活的 displayKey。
         std::vector<std::string> desiredReconnectKeys;
+        // 本机在 mergedGroups 中所有活动端口指向本机的端点 displayKey（规范化），含尚未枚举完成的唤醒中屏幕。
+        std::unordered_set<std::string> desiredLocalOwnerKeys;
         // 本机当前仍激活、但已被异机合法认领（活动端口指向对端）的 displayKey：应再次软断开（HPD 幽灵复活）。
         std::vector<std::string> nonDesiredOffHostKeys;
         // 所有活动端口指向对端的本机 displayKey（规范化），传入 CCD SoftReconnect / EnsureTargetActive 作为排除集。
@@ -489,7 +726,8 @@ namespace DisplayConvergence
         PeerProtocol::PeerHostTopology const& localTopo,
         std::optional<PeerProtocol::PeerHostTopology> const& peerTopo,
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const& canonicalOrigins,
-        std::unordered_set<std::string> const& pendingHardwareSwitchGroupIds = {})
+        std::unordered_set<std::string> const& pendingHardwareSwitchGroupIds = {},
+        std::unordered_set<std::string> const& confirmedSwitchedGroupIds = {})
     {
         LevelTriggeredReconcilePlan plan;
         plan.topologyRevision = topology.revision;
@@ -521,18 +759,22 @@ namespace DisplayConvergence
                 for (auto const& key : localKeys)
                 {
                     bool isTarget = true;
-                    if (activePort != nullptr)
+                    bool isDesiredOwner = true;
+                    if (activePort != nullptr && activePort->endpointKey.has_value())
                     {
-                        if (activePort->endpointKey.has_value())
-                        {
-                            auto parsed = PhysicalTopology::ParseEndpointKey(*activePort->endpointKey);
-                            isTarget = parsed && parsed->first == localHostId
-                                && NormalizeKey(parsed->second) == NormalizeKey(key);
-                        }
-                        else
-                        {
-                            isTarget = (localKeys.size() == 1u);
-                        }
+                        auto parsed = PhysicalTopology::ParseEndpointKey(*activePort->endpointKey);
+                        isTarget = parsed && parsed->first == localHostId
+                            && NormalizeKey(parsed->second) == NormalizeKey(key);
+                        isDesiredOwner = isTarget;
+                    }
+                    else if (activePort != nullptr)
+                    {
+                        isTarget = (localKeys.size() == 1u);
+                        isDesiredOwner = true;
+                    }
+                    if (isDesiredOwner)
+                    {
+                        plan.desiredLocalOwnerKeys.insert(NormalizeKey(key));
                     }
                     if (!isTarget) continue;
                     auto const* disp = Detail::FindDisplayByKey(localTopo, key);
@@ -547,6 +789,7 @@ namespace DisplayConvergence
             // 活动端口指向对端：本机这些端点全部加入排除集
             for (auto const& key : localKeys) plan.excludedOffHostKeys.insert(NormalizeKey(key));
 
+            if (topology.manualAttributionOnly) continue;
             if (Detail::GroupIsExplicitlySplit(topology, g)) continue;
             if (pendingHardwareSwitchGroupIds.find(g.groupId) != pendingHardwareSwitchGroupIds.end()) continue;
 
@@ -565,9 +808,7 @@ namespace DisplayConvergence
                     }
                 }
             }
-            auto const* activePort = Detail::ActivePort(g);
-            bool const hardwareCommitted = !topology.manualAttributionOnly
-                && activePort != nullptr && activePort->confirmed;
+            bool const hardwareCommitted = confirmedSwitchedGroupIds.find(g.groupId) != confirmedSwitchedGroupIds.end();
             if (!peerConfirms && !hardwareCommitted) continue;
 
             for (auto const& key : localKeys)
@@ -616,7 +857,7 @@ namespace DisplayConvergence
         return plan;
     }
 
-    // 本机“应当处于活跃”的 displayKey（规范化）：当前活跃且未被异机认领的屏 + 待上线的屏。
+    // 本机“应当处于活跃”的 displayKey（规范化）：当前活跃且未被异机认领的屏 + 待上线的屏 + 活动端口指向本机的合并组端点（含唤醒中未枚举屏）。
     inline std::unordered_set<std::string> ComputeDesiredLocalActiveKeys(
         LevelTriggeredReconcilePlan const& plan,
         PeerProtocol::PeerHostTopology const& localTopo)
@@ -630,17 +871,20 @@ namespace DisplayConvergence
             out.insert(k);
         }
         for (auto const& k : plan.desiredReconnectKeys) out.insert(NormalizeKey(k));
+        for (auto const& k : plan.desiredLocalOwnerKeys) out.insert(NormalizeKey(k));
         return out;
     }
 
     // —— HPD 对账防死循环退避器 ——
-    // 每个 key 连续失败后指数退避：backoffMs = min(1500 * 2^(fail-1), 15000)；成功或拓扑版本变化即清零；
-    // 同一拓扑版本内连续失败达到上限（缺省 4 次）后停止重试，直至版本变化 / 成功。
+    // 每个 key 连续失败或快速 HPD 断开→复活循环后指数退避：backoffMs = min(1500 * 2^(strikes-1), 15000)；
+    // 同一拓扑版本内连续失败或快速复活达到上限（缺省 4 次）后停止重试，直至拓扑版本变化或干净断开 >= 30s。
     class HpdReconnectBackoffTracker
     {
     public:
         static constexpr int64_t kBaseBackoffMs = 1500;
         static constexpr int64_t kMaxBackoffMs = 15000;
+        static constexpr int64_t kRapidResurrectionWindowMs = 8000;
+        static constexpr int64_t kCleanDisconnectResetMs = 30000;
 
         explicit HpdReconnectBackoffTracker(int maxConsecutiveFailures = 4) noexcept
             : m_maxFailures(maxConsecutiveFailures < 1 ? 1 : maxConsecutiveFailures)
@@ -655,7 +899,7 @@ namespace DisplayConvergence
             return ms < kMaxBackoffMs ? ms : kMaxBackoffMs;
         }
 
-        // 观测当前拓扑版本；版本变化则清空全部失败记录。返回是否发生了重置。
+        // 观测当前拓扑版本；仅当版本实际变化时清空全部失败与复活记录。返回是否发生了重置。
         bool ObserveTopologyRevision(uint64_t revision)
         {
             if (m_hasRevision && m_revision == revision) return false;
@@ -666,30 +910,90 @@ namespace DisplayConvergence
             return hadState;
         }
 
+        bool CanAttempt(std::string const& key, uint64_t revision, int64_t nowMs)
+        {
+            ObserveTopologyRevision(revision);
+            return ShouldAttempt(key, nowMs);
+        }
+
         bool ShouldAttempt(std::string const& key, int64_t nowMs) const
         {
             auto it = m_entries.find(NormalizeKey(key));
             if (it == m_entries.end()) return true;
-            if (it->second.failures >= m_maxFailures) return false;
-            return nowMs >= it->second.nextAllowedMs;
+            auto& e = it->second;
+            if (e.failures >= m_maxFailures || e.resurrectionStrikes >= m_maxFailures) return false;
+            if (e.hasLastSuccessDisconnect && !e.resurrectionStrikeAccounted && nowMs >= e.lastSuccessDisconnectMs)
+            {
+                int64_t const elapsed = nowMs - e.lastSuccessDisconnectMs;
+                if (elapsed >= kCleanDisconnectResetMs)
+                {
+                    e.resurrectionStrikes = 0;
+                    e.failures = 0;
+                    e.nextAllowedMs = 0;
+                    e.hasLastSuccessDisconnect = false;
+                    return true;
+                }
+                if (elapsed < kRapidResurrectionWindowMs)
+                {
+                    e.resurrectionStrikeAccounted = true;
+                    if (e.resurrectionStrikes < m_maxFailures)
+                    {
+                        ++e.resurrectionStrikes;
+                    }
+                    e.nextAllowedMs = nowMs + BackoffMsForFailures(e.resurrectionStrikes);
+                    if (e.resurrectionStrikes >= m_maxFailures) return false;
+                }
+            }
+            if (e.failures >= m_maxFailures || e.resurrectionStrikes >= m_maxFailures) return false;
+            return nowMs >= e.nextAllowedMs;
         }
 
         void RecordFailure(std::string const& key, int64_t nowMs)
         {
             auto& e = m_entries[NormalizeKey(key)];
             if (e.failures < m_maxFailures) ++e.failures;
-            e.nextAllowedMs = nowMs + BackoffMsForFailures(e.failures);
+            int const effectiveStrikes = std::max(e.failures, e.resurrectionStrikes);
+            e.nextAllowedMs = nowMs + BackoffMsForFailures(effectiveStrikes);
         }
 
+        // 显式清空单键退避状态（兼容无时间戳旧调用）。
         void RecordSuccess(std::string const& key)
         {
             m_entries.erase(NormalizeKey(key));
+        }
+
+        // 记录一次成功软断开：保留条目并记录时间戳，用于识别 8s 内的快速 HPD 幽灵复活循环。
+        void RecordSuccess(std::string const& key, int64_t nowMs)
+        {
+            auto& e = m_entries[NormalizeKey(key)];
+            if (e.hasLastSuccessDisconnect && nowMs >= e.lastSuccessDisconnectMs
+                && (nowMs - e.lastSuccessDisconnectMs) >= kCleanDisconnectResetMs)
+            {
+                e.resurrectionStrikes = 0;
+            }
+            e.failures = 0;
+            e.nextAllowedMs = 0;
+            e.lastSuccessDisconnectMs = nowMs;
+            e.hasLastSuccessDisconnect = true;
+            e.resurrectionStrikeAccounted = false;
+        }
+
+        void RecordSuccess(std::string const& key, uint64_t revision, int64_t nowMs)
+        {
+            ObserveTopologyRevision(revision);
+            RecordSuccess(key, nowMs);
         }
 
         int FailureCount(std::string const& key) const
         {
             auto it = m_entries.find(NormalizeKey(key));
             return it == m_entries.end() ? 0 : it->second.failures;
+        }
+
+        int ResurrectionCount(std::string const& key) const
+        {
+            auto it = m_entries.find(NormalizeKey(key));
+            return it == m_entries.end() ? 0 : it->second.resurrectionStrikes;
         }
 
         int64_t NextAllowedMs(std::string const& key) const
@@ -700,7 +1004,10 @@ namespace DisplayConvergence
 
         bool IsExhausted(std::string const& key) const
         {
-            return FailureCount(key) >= m_maxFailures;
+            auto it = m_entries.find(NormalizeKey(key));
+            if (it == m_entries.end()) return false;
+            return it->second.failures >= m_maxFailures
+                || it->second.resurrectionStrikes >= m_maxFailures;
         }
 
         // 过滤出此刻允许尝试的 key（保持输入顺序）。
@@ -718,12 +1025,16 @@ namespace DisplayConvergence
         struct Entry
         {
             int failures{ 0 };
+            int resurrectionStrikes{ 0 };
             int64_t nextAllowedMs{ 0 };
+            int64_t lastSuccessDisconnectMs{ 0 };
+            bool hasLastSuccessDisconnect{ false };
+            bool resurrectionStrikeAccounted{ false };
         };
         int m_maxFailures;
         bool m_hasRevision{ false };
         uint64_t m_revision{ 0 };
-        std::unordered_map<std::string, Entry> m_entries;
+        mutable std::unordered_map<std::string, Entry> m_entries;
     };
 
     // 反无头保护：重连成功后（本机活跃屏已刷新为 refreshedActiveLocalCount 个），
@@ -815,11 +1126,13 @@ namespace DisplayConvergence
         std::optional<PeerProtocol::PeerHostTopology> const& peerTopo,
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const& canonicalOrigins,
         int transientRotationOnReconnect = -1,
-        std::unordered_set<std::string> const& pendingHardwareSwitchGroupIds = {})
+        std::unordered_set<std::string> const& pendingHardwareSwitchGroupIds = {},
+        std::unordered_set<std::string> const& confirmedSwitchedGroupIds = {})
     {
         SimulatedReconcileTrace trace;
         trace.initialPlan = ComputeLevelTriggeredDesiredDisplays(
-            topology, localHostId, localTopo, peerTopo, canonicalOrigins, pendingHardwareSwitchGroupIds);
+            topology, localHostId, localTopo, peerTopo, canonicalOrigins,
+            pendingHardwareSwitchGroupIds, confirmedSwitchedGroupIds);
 
         // 1) 软重连：把期望上线的屏置为活跃（可模拟 Windows 瞬时错误旋转）。
         for (auto const& key : trace.initialPlan.desiredReconnectKeys)
@@ -841,7 +1154,8 @@ namespace DisplayConvergence
 
         // 2) 电平触发复核：旋转纠正 + 反无头断开。
         auto refreshed = ComputeLevelTriggeredDesiredDisplays(
-            topology, localHostId, localTopo, peerTopo, canonicalOrigins, pendingHardwareSwitchGroupIds);
+            topology, localHostId, localTopo, peerTopo, canonicalOrigins,
+            pendingHardwareSwitchGroupIds, confirmedSwitchedGroupIds);
         for (auto const& m : refreshed.rotationMismatches)
         {
             for (auto& d : localTopo.displays)

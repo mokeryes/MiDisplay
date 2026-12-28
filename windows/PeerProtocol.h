@@ -3985,7 +3985,12 @@ namespace PeerProtocol
         std::unordered_map<std::string, UnifiedDisplayOriginMm> const& incoming,
         PhysicalTopologyConfig const* physicalTopology = nullptr)
     {
-        (void)physicalTopology;
+        bool const mayNeedCap = (localOrigins.size() + incoming.size()) > kMaxRememberedDisplayOrigins;
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> snapshotBefore;
+        if (mayNeedCap)
+        {
+            snapshotBefore = localOrigins;
+        }
         bool changed = false;
         for (auto const& [key, inc] : incoming)
         {
@@ -4041,6 +4046,26 @@ namespace PeerProtocol
                     changed = true;
                 }
             }
+        }
+        if (localOrigins.size() > kMaxRememberedDisplayOrigins)
+        {
+            std::unordered_set<std::string> protectedKeys;
+            if (physicalTopology != nullptr)
+            {
+                for (auto const& g : physicalTopology->mergedGroups)
+                {
+                    for (auto const& ep : g.endpointKeys)
+                    {
+                        auto const bar = ep.find('|');
+                        if (bar != std::string::npos && bar > 0 && bar + 1 < ep.size())
+                        {
+                            protectedKeys.insert(MakeRememberedDisplayOriginKey(ep.substr(0, bar), ep.substr(bar + 1)));
+                        }
+                    }
+                }
+            }
+            DisplayConstantsDetail::CapRememberedOrigins(localOrigins, protectedKeys);
+            changed = (localOrigins != snapshotBefore);
         }
         return changed;
     }

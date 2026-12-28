@@ -847,15 +847,19 @@ bool Config::SavePeerAuthoritativeLayout(
 {
     auto cfg = LoadPeerLinkConfig();
     cfg.unifiedLayout = layout;
-    PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = topology;
-    if (effectiveTopology == nullptr && cfg.physicalTopology.has_value())
+    cfg.unifiedLayout.canonicalOrigins.reset();
+    if (canonicalOrigins != nullptr)
     {
-        effectiveTopology = &(*cfg.physicalTopology);
+        cfg.rememberedDisplayOrigins = *canonicalOrigins;
     }
-    PeerProtocol::RecordAuthoritativeDisplayConstants(cfg.rememberedDisplayOrigins, layout, effectiveTopology, 0);
-    if (canonicalOrigins != nullptr && !canonicalOrigins->empty())
+    else
     {
-        PeerProtocol::MergeCanonicalDisplayOrigins(cfg.rememberedDisplayOrigins, *canonicalOrigins, effectiveTopology);
+        PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = topology;
+        if (effectiveTopology == nullptr && cfg.physicalTopology.has_value())
+        {
+            effectiveTopology = &(*cfg.physicalTopology);
+        }
+        PeerProtocol::RecordAuthoritativeDisplayConstants(cfg.rememberedDisplayOrigins, layout, effectiveTopology, 0);
     }
     return SavePeerLinkConfig(cfg);
 }
@@ -867,15 +871,19 @@ bool Config::SavePeerRuntimeLayout(
 {
     auto cfg = LoadPeerLinkConfig();
     cfg.unifiedLayout = layout;
-    PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = topology;
-    if (effectiveTopology == nullptr && cfg.physicalTopology.has_value())
+    cfg.unifiedLayout.canonicalOrigins.reset();
+    if (canonicalOrigins != nullptr)
     {
-        effectiveTopology = &(*cfg.physicalTopology);
+        cfg.rememberedDisplayOrigins = *canonicalOrigins;
     }
-    PeerProtocol::RecordInitialDisplayConstantsIfMissing(cfg.rememberedDisplayOrigins, layout, effectiveTopology);
-    if (canonicalOrigins != nullptr && !canonicalOrigins->empty())
+    else
     {
-        PeerProtocol::MergeCanonicalDisplayOrigins(cfg.rememberedDisplayOrigins, *canonicalOrigins, effectiveTopology);
+        PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = topology;
+        if (effectiveTopology == nullptr && cfg.physicalTopology.has_value())
+        {
+            effectiveTopology = &(*cfg.physicalTopology);
+        }
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(cfg.rememberedDisplayOrigins, layout, effectiveTopology);
     }
     return SavePeerLinkConfig(cfg);
 }

@@ -773,6 +773,8 @@ private:
     void ArmSwitchOsLayoutSuppression(uint64_t durationMs = 6000ULL);
     std::unordered_map<std::string, int> BuildObservedActiveRotations() const;
     void SeedKnownDisplayRotationsFromCanonicalOrigins();
+    void RecordConfirmedSwitchedGroupId(uint64_t revision, std::string const& groupId);
+    std::unordered_set<std::string> const& ConfirmedSwitchedGroupIdsForRevision(uint64_t revision) const;
     std::unordered_set<std::string> CollectPendingHardwareSwitchGroupIds(
         std::unordered_set<std::string> const& extraDeferredGroupIds = {}) const;
     bool IsLocalDesktopSandwiched() const;
@@ -1037,6 +1039,11 @@ private:
     std::wstring m_diagnosticFeedback;
     uint64_t m_ddcRelayReqSeq{ 0 };
     std::unordered_map<std::string, PendingDdcRelayContext> m_pendingDdcRelays;
+    uint64_t m_incomingDdcRelaySeq{ 0 };
+    std::unordered_map<std::string, std::string> m_inflightIncomingDdcRelayGroupIdsByReqId;
+    mutable std::unordered_map<std::string, uint64_t> m_incomingDdcHardGuardDeadlines;
+    uint64_t m_confirmedSwitchedTopologyRevision{ 0 };
+    std::unordered_set<std::string> m_confirmedSwitchedGroupIds;
     uint64_t m_localDdcSwitchSeq{ 0 };
     std::unordered_map<uint64_t, PendingLocalDdcSwitch> m_pendingLocalDdcSwitches;
     uint64_t m_peerBrightnessSyncToken{ 0 };
@@ -1062,6 +1069,7 @@ private:
     DisplayConvergence::DisplayWriteGateState m_displayWriteGate{};
     DisplayConvergence::HpdReconnectBackoffTracker m_hpdDisconnectBackoff{};
     bool m_inLevelTriggeredReconcile{ false };
+    bool m_deferredProjectionDuringReconcile{ false };
     bool m_pendingOsProjectionAfterConvergence{ false };
     uint64_t m_osProjectionPendingSinceMs{ 0 };
     uint64_t m_osProjectionTimerGeneration{ 0 };

@@ -496,7 +496,7 @@ namespace SystemDisplay
                 std::unique_lock<std::mutex> lock(g_ccdMutex, std::try_to_lock);
                 if (lock.owns_lock())
                 {
-                    g_knownRotationsByNormKey[normKey] = NormalizeKnownRotationDegrees(rotationDegrees);
+                    g_knownRotationsByNormKey.try_emplace(normKey, NormalizeKnownRotationDegrees(rotationDegrees));
                 }
             }
             catch (...)
@@ -2452,7 +2452,7 @@ namespace SystemDisplay
         SavedTargetTopology saved;
         saved.originalStableKey = stableKey;
         saved.savedPath = targetPath;
-        g_knownRotationsByNormKey[normTargetKey] = CcdRotationToDegrees(targetPath.targetInfo.rotation);
+        g_knownRotationsByNormKey.try_emplace(normTargetKey, CcdRotationToDegrees(targetPath.targetInfo.rotation));
         if (auto srcIdx = GetPathSourceModeIdx(targetPath, activeModes.size()))
         {
             saved.hasSourceMode = true;
@@ -2922,12 +2922,12 @@ namespace SystemDisplay
 
                 if (match != nullptr)
                 {
-                    if (!normKey.empty())
-                    {
-                        g_knownRotationsByNormKey[normKey] = deg;
-                    }
                     if (match->targetInfo.rotation == targetCcdRot)
                     {
+                        if (!normKey.empty())
+                        {
+                            g_knownRotationsByNormKey[normKey] = deg;
+                        }
                         return true;
                     }
 
@@ -2955,6 +2955,10 @@ namespace SystemDisplay
                         flags);
                     if (status == ERROR_SUCCESS)
                     {
+                        if (!normKey.empty())
+                        {
+                            g_knownRotationsByNormKey[normKey] = deg;
+                        }
                         // 软断开账本基线若仍记着旧旋转，同步修正，避免后续重连回放过期朝向
                         if (!normKey.empty() && !g_baselineActivePaths.empty())
                         {
@@ -2988,6 +2992,11 @@ namespace SystemDisplay
         }
         if (curOrientation == newOrientation)
         {
+            if (!normKey.empty())
+            {
+                std::lock_guard<std::mutex> lock(g_ccdMutex);
+                g_knownRotationsByNormKey[normKey] = deg;
+            }
             return true;
         }
         bool const curPortrait = (curOrientation == DMDO_90 || curOrientation == DMDO_270);
@@ -3004,7 +3013,16 @@ namespace SystemDisplay
             nullptr,
             saveToDatabase ? CDS_UPDATEREGISTRY : 0u,
             nullptr);
-        return rc == DISP_CHANGE_SUCCESSFUL;
+        if (rc == DISP_CHANGE_SUCCESSFUL)
+        {
+            if (!normKey.empty())
+            {
+                std::lock_guard<std::mutex> lock(g_ccdMutex);
+                g_knownRotationsByNormKey[normKey] = deg;
+            }
+            return true;
+        }
+        return false;
     }
 } // namespace SystemDisplay
 
