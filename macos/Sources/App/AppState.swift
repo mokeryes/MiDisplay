@@ -1235,7 +1235,7 @@ final class AppState: ObservableObject {
                 $0.stableSettingsKey.caseInsensitiveCompare(displayKey) == .orderedSame
             }) else { return }
             if self.displayManager.isTrackedDisabled(disp.id) || !disp.isActive {
-                self.peerLink.suppressOsLayoutPush(for: 3.0)
+                self.peerLink.suppressOsLayoutPush(for: 6.0)
                 self.setSystemDisplayEnabled(disp.id, enabled: true, syncTopologyActivePort: false)
             }
         }
@@ -2782,10 +2782,14 @@ final class AppState: ObservableObject {
         var blockedByAntiHeadless = false
         var performedAny = false
 
+        if !effectiveManualMarkOnly && (hardwareSwitchedAny || !pendingLocalDdcByGroupId.isEmpty || !pendingRelaysByGroupId.isEmpty) {
+            peerLink.suppressOsLayoutPush(for: 6.0)
+        }
+
         for action in actions {
             switch action {
             case .enable(let displayId, _):
-                peerLink.suppressOsLayoutPush(for: 3.0)
+                peerLink.suppressOsLayoutPush(for: 6.0)
                 setSystemDisplayEnabled(displayId, enabled: true, syncTopologyActivePort: false)
                 performedAny = true
 
@@ -2851,7 +2855,7 @@ final class AppState: ObservableObject {
                     )
                     continue
                 }
-                peerLink.suppressOsLayoutPush(for: 3.0)
+                peerLink.suppressOsLayoutPush(for: 6.0)
                 setSystemDisplayEnabled(displayId, enabled: false, syncTopologyActivePort: false)
                 performedAny = true
             }
@@ -3395,13 +3399,13 @@ final class AppState: ObservableObject {
 
         guard !evaluationActions.isEmpty else {
             if ownershipChanged {
-                peerLink.suppressOsLayoutPush(for: 2.5)
+                peerLink.suppressOsLayoutPush(for: 6.0)
                 syncPeerLinkTopology(fromOsDisplayChange: false)
             }
             return
         }
 
-        peerLink.suppressOsLayoutPush(for: 2.5)
+        peerLink.suppressOsLayoutPush(for: 6.0)
 
         for action in evaluationActions {
             switch action {
@@ -6027,6 +6031,7 @@ final class AppState: ObservableObject {
     }
 
     func setInputFromPanel(_ source: InputSource, for controller: MonitorController) {
+        peerLink.suppressOsLayoutPush(for: 6.0)
         let targetIds = InputHotkeyResolver.resolvePanelTargets(
             syncEnabled: syncInputSwitchInPanel,
             monitors: hotkeyMonitorCandidates,

@@ -767,6 +767,8 @@ private:
     int64_t CanonicalNowMs() const;
     void SendPeerTopologyIfConnected(uint64_t clipboardClockRequest = 0, uint64_t clipboardClockReply = 0);
     void SendPeerLayoutIfConnected(bool applyToSystem = false);
+    void ArmSwitchOsLayoutSuppression(uint64_t durationMs = 6000ULL);
+    void MaybeRestoreLocalOsOriginsAfterSwitch();
     void SyncLocalOsLayoutChangeToUnified(
         bool refreshLocalPositionsFromOs = true,
         char const* reasonTag = "os_change");
@@ -1046,6 +1048,7 @@ private:
     uint64_t m_lastClipboardClockRequest{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
+    std::string m_lastSwitchOsOriginRestoreSig;
     std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };

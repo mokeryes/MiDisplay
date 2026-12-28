@@ -2429,6 +2429,180 @@ void TestDetachedDisplayRename()
     assert(!rename());
 }
 
+void TestConsecutiveSwitchesPreserveCalibratedLayoutWithoutEdidKick()
+{
+    std::string const winId = "win-host";
+    std::string const macId = "mac-host";
+
+    PeerProtocol::PhysicalTopologyConfig cfg{};
+    cfg.revision = 10;
+    {
+        PeerProtocol::PhysicalMergedGroup g{};
+        g.groupId = "grp-land";
+        g.endpointKeys = { macId + "|mac-land", winId + "|win-land" };
+        g.activePortId = "p-win-land";
+        g.ports = {
+            PeerProtocol::PhysicalPortEntry{ "p-mac-land", "hdmi", "HDMI", macId, macId + "|mac-land", true, true },
+            PeerProtocol::PhysicalPortEntry{ "p-win-land", "dp", "DP", winId, winId + "|win-land", true, true },
+        };
+        cfg.mergedGroups.push_back(std::move(g));
+    }
+    {
+        PeerProtocol::PhysicalMergedGroup g{};
+        g.groupId = "grp-port";
+        g.endpointKeys = { macId + "|mac-port", winId + "|win-port" };
+        g.activePortId = "p-win-port";
+        g.ports = {
+            PeerProtocol::PhysicalPortEntry{ "p-mac-port", "dp", "DP", macId, macId + "|mac-port", true, true },
+            PeerProtocol::PhysicalPortEntry{ "p-win-port", "hdmi", "HDMI", winId, winId + "|win-port", true, true },
+        };
+        cfg.mergedGroups.push_back(std::move(g));
+    }
+
+    auto makeDesc = [](std::string key, std::string pnp, double x, double y, double w, double h,
+                       double mmW, double mmH, int rot, bool builtin, bool primary) {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = std::move(key);
+        d.name = d.displayKey;
+        d.pnpId = std::move(pnp);
+        d.serialNumber = builtin ? 1u : 0u;
+        d.boundsX = x;
+        d.boundsY = y;
+        d.boundsW = w;
+        d.boundsH = h;
+        d.pixelWidth = static_cast<int>(w);
+        d.pixelHeight = static_cast<int>(h);
+        d.scaleFactor = builtin ? 2.0 : 1.5;
+        d.rotationDegrees = rot;
+        d.orientedWidthMm = mmW;
+        d.orientedHeightMm = mmH;
+        d.isActive = true;
+        d.isBuiltin = builtin;
+        d.isPrimary = primary;
+        d.isSmartMonitor = !builtin;
+        return d;
+    };
+
+    auto findDisp = [](PeerProtocol::UnifiedWorkspaceLayout const& l, std::string const& host, std::string const& key)
+        -> PeerProtocol::UnifiedDisplayPlacement const* {
+        for (auto const& d : l.displays)
+            if (d.hostId == host && d.displayKey == key) return &d;
+        return nullptr;
+    };
+
+    PeerProtocol::PeerHostTopology winInit{};
+    winInit.hostId = winId;
+    winInit.hostName = "PC";
+    winInit.os = "windows";
+    winInit.activeDisplayCount = 2;
+    winInit.displays = {
+        makeDesc("win-port", "XMI27B3", 0, 0, 2160, 3840, 336.0, 597.0, 90, false, true),
+        makeDesc("win-land", "XMI27B3", 2160, 450, 3840, 2160, 597.0, 336.0, 0, false, false),
+    };
+    PeerProtocol::PeerHostTopology macInit{};
+    macInit.hostId = macId;
+    macInit.hostName = "Mac";
+    macInit.os = "macos";
+    macInit.activeDisplayCount = 1;
+    macInit.displays = {
+        makeDesc("mac-builtin", "APPA04E", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true),
+    };
+
+    PeerProtocol::UnifiedWorkspaceLayout layout{};
+    layout.v = PeerProtocol::kProtocolVersion;
+    layout.updatedAtMs = 10000;
+    layout.updatedByHostId = macId;
+    layout.physicalTopology = cfg;
+    layout.displays = {
+        PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winInit, winInit.displays[0], -594.3, 495.2),
+        PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winInit, winInit.displays[1], -258.3, 565.1),
+        PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(macInit, macInit.displays[0], 338.7, 699.2),
+    };
+
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> remembered{
+        { PeerProtocol::MakeRememberedDisplayOriginKey(winId, "win-port"), { -594.3, 495.2 } },
+        { PeerProtocol::MakeRememberedDisplayOriginKey(winId, "win-land"), { -258.3, 565.1 } },
+        { PeerProtocol::MakeRememberedDisplayOriginKey(macId, "mac-port"), { -598.5, 494.1 } },
+        { PeerProtocol::MakeRememberedDisplayOriginKey(macId, "mac-land"), { -258.3, 565.1 } },
+        { PeerProtocol::MakeRememberedDisplayOriginKey(macId, "mac-builtin"), { 338.7, 699.2 } },
+    };
+
+    // Switch 1: 横屏 Win -> Mac, macOS reports stale (-1920, -59) 1920x1080 alongside surviving Builtin.
+    // Previously Windows ignored rememberedOrigins whenever Builtin survived and computed yMm=623.3 (+58.2mm error)!
+    auto cfg1 = cfg;
+    cfg1.mergedGroups[0].activePortId = "p-mac-land";
+    PeerProtocol::PeerHostTopology win1 = winInit;
+    win1.activeDisplayCount = 1;
+    win1.displays.pop_back();
+    PeerProtocol::PeerHostTopology mac1 = macInit;
+    mac1.activeDisplayCount = 2;
+    mac1.displays.push_back(makeDesc("mac-land", "XMI27B3", -1920, -59, 1920, 1080, 598.4, 340.8, 0, false, false));
+
+    layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(layout, win1, mac1, 10000, false, &remembered, &cfg1);
+    PeerProtocol::RecordRememberedDisplayOrigins(remembered, layout);
+    auto const* s1Land = findDisp(layout, macId, "mac-land");
+    auto const* s1Port = findDisp(layout, winId, "win-port");
+    auto const* s1Built = findDisp(layout, macId, "mac-builtin");
+    assert(s1Land && s1Port && s1Built);
+    assert(std::fabs(s1Land->xMm - (-258.3)) < 0.2);
+    assert(std::fabs(s1Land->yMm - 565.1) < 0.2); // Must NOT jump to 623.3 or be kicked out of sandwich!
+    assert(std::fabs(s1Port->xMm - (-594.3)) < 0.2);
+    assert(std::fabs(s1Built->xMm - 338.7) < 0.2);
+
+    // Switch 2: 竖屏 Win -> Mac (Windows drops to 0 active; Mac brings up mac-port on wrong OS side)
+    auto cfg2 = cfg1;
+    cfg2.mergedGroups[1].activePortId = "p-mac-port";
+    PeerProtocol::PeerHostTopology win2 = win1;
+    win2.activeDisplayCount = 0;
+    win2.displays.clear();
+    PeerProtocol::PeerHostTopology mac2 = mac1;
+    mac2.activeDisplayCount = 3;
+    mac2.displays.push_back(makeDesc("mac-port", "XMI27B3", 1512, 0, 1440, 2560, 340.8, 598.4, 90, false, false));
+
+    layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(layout, win2, mac2, 10000, false, &remembered, &cfg2);
+    PeerProtocol::RecordRememberedDisplayOrigins(remembered, layout);
+    auto const* s2Port = findDisp(layout, macId, "mac-port");
+    auto const* s2Land = findDisp(layout, macId, "mac-land");
+    auto const* s2Built = findDisp(layout, macId, "mac-builtin");
+    assert(s2Port && s2Land && s2Built);
+    assert(std::fabs(s2Port->xMm - (-598.5)) < 0.2);
+    assert(std::fabs(s2Land->xMm - (-258.3)) < 0.2);
+    assert(std::fabs(s2Built->xMm - 338.7) < 0.2);
+
+    // Switch 3: Both monitors return to Windows with scrambled Windows CCD bounds (win-land on left of win-port)
+    auto cfg3 = cfg;
+    PeerProtocol::PeerHostTopology win3 = winInit;
+    win3.displays[0].boundsX = 3840;
+    win3.displays[0].boundsY = 0;
+    win3.displays[1].boundsX = 0;
+    win3.displays[1].boundsY = 0;
+    layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(layout, win3, macInit, 10000, false, &remembered, &cfg3);
+    auto const* s3Port = findDisp(layout, winId, "win-port");
+    auto const* s3Land = findDisp(layout, winId, "win-land");
+    auto const* s3Built = findDisp(layout, macId, "mac-builtin");
+    assert(s3Port && s3Land && s3Built);
+    assert(std::fabs(s3Port->xMm - (-594.3)) < 0.2);
+    assert(std::fabs(s3Port->yMm - 495.2) < 0.2);
+    assert(std::fabs(s3Land->xMm - (-258.3)) < 0.2);
+    assert(std::fabs(s3Land->yMm - 565.1) < 0.2);
+    assert(std::fabs(s3Built->xMm - 338.7) < 0.2);
+
+    // Projected Windows OS origins restore win-port on the left and win-land on the right!
+    std::vector<PeerLayout::OsDisplayTarget> winTargets{
+        { "win-port", "XMI27B3", 0u, 2160, 3840, true },
+        { "win-land", "XMI27B3", 0u, 3840, 2160, false },
+    };
+    auto winProj = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, winId, winTargets);
+    assert(winProj.size() == 2u);
+    int portX = 0, landX = 0;
+    for (auto const& p : winProj)
+    {
+        if (p.displayKey == "win-port") portX = p.osX;
+        if (p.displayKey == "win-land") landX = p.osX;
+    }
+    assert(portX == 0 && landX == 2160);
+}
+
 } // namespace
 
 int main()
@@ -2450,6 +2624,7 @@ int main()
     TestSharedNameConvergence();
     TestWindowsDisplayNames();
     TestDetachedDisplayRename();
+    TestConsecutiveSwitchesPreserveCalibratedLayoutWithoutEdidKick();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }

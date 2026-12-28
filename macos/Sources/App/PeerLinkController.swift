@@ -123,6 +123,7 @@ final class PeerLinkController: ObservableObject {
     private var workspaceSleepWakeObservers: [NSObjectProtocol] = []
     private var lastLocalOsBoundsSignature: String = ""
     private var hasInitializedLocalOsBoundsSignature: Bool = false
+    private var lastSwitchOsOriginRestoreSignature: String = ""
 
     private static let autoReconnectBackoffIntervals: [TimeInterval] = [2.5, 5.0, 10.0, 15.0]
     private var autoReconnectTimer: Timer?
@@ -692,6 +693,7 @@ final class PeerLinkController: ObservableObject {
     /// 仅当 `deferPartialTopologyBroadcast == true`（如系统休眠/唤醒窗口）时才同步延长 `wakeFreezeGate` 拦截残缺拓扑广播。
     func suppressOsLayoutPush(for duration: TimeInterval, deferPartialTopologyBroadcast: Bool = false) {
         guard duration > 0 else { return }
+        lastSwitchOsOriginRestoreSignature = ""
         let target = Date().addingTimeInterval(duration)
         if target > suppressOsLayoutPushUntil {
             suppressOsLayoutPushUntil = target
@@ -950,6 +952,24 @@ final class PeerLinkController: ObservableObject {
                 identityStore.saveUnifiedLayout(reconciled)
                 syncTopologyToRustBridge()
             }
+            if activeLocalDisplayKeys.count < 2 {
+                lastSwitchOsOriginRestoreSignature = ""
+            } else if fromOsDisplayChange && isOffHostLayoutPushSuppressed && !isWakeFrozen && !isCalibrationActiveProvider() {
+                let restoreSig = descriptors
+                    .filter(\.isActive)
+                    .sorted { $0.displayKey < $1.displayKey }
+                    .map { "\($0.displayKey):\(Int($0.boundsW.rounded()))x\(Int($0.boundsH.rounded()))@\($0.rotationDegrees)" }
+                    .joined(separator: "|")
+                if restoreSig != lastSwitchOsOriginRestoreSignature {
+                    lastSwitchOsOriginRestoreSignature = restoreSig
+                    _ = applyUnifiedLayoutToLocalSystem(
+                        reconciled,
+                        configureOption: .permanently,
+                        suppressWindowMs: 2500,
+                        forceApplyEvenIfUnchanged: false
+                    )
+                }
+            }
             if isConnected {
                 if topologyChanged || wasDeferredPartial {
                     sendLocalTopologyWithCurrentTransport()
@@ -1093,29 +1113,30 @@ final class PeerLinkController: ObservableObject {
         }
         identityStore.workspaceStore.savePhysicalTopology(nextConfig)
 
-        let stamp = canonicalNowMs()
+        let existingStamp = (unifiedLayout?.updatedAtMs ?? 0) > 0 ? unifiedLayout!.updatedAtMs : canonicalNowMs()
+        let existingBy = (unifiedLayout?.updatedAtMs ?? 0) > 0 ? (unifiedLayout?.updatedByHostId ?? identityStore.hostId) : identityStore.hostId
         var layoutToSync: UnifiedWorkspaceLayout
         if let localTopo = localTopology {
             layoutToSync = PeerLayoutEngine.reconcileUnifiedLayout(
                 existingLayout: unifiedLayout,
                 localTopology: localTopo,
                 peerTopology: peerTopology,
-                updatedByHostId: identityStore.hostId,
-                updatedAtMs: stamp,
+                updatedByHostId: existingBy,
+                updatedAtMs: existingStamp,
                 rememberedOrigins: identityStore.rememberedDisplayOrigins,
                 physicalTopology: nextConfig
             )
         } else if var existing = unifiedLayout {
-            existing.updatedAtMs = stamp
-            existing.updatedByHostId = identityStore.hostId
+            existing.updatedAtMs = existingStamp
+            existing.updatedByHostId = existingBy
             existing.applyToSystem = false
             existing.physicalTopology = nextConfig.isDefaultEmpty ? nil : nextConfig
             layoutToSync = existing
         } else {
             layoutToSync = UnifiedWorkspaceLayout(
                 v: PeerWireConstants.protocolVersion,
-                updatedAtMs: stamp,
-                updatedByHostId: identityStore.hostId,
+                updatedAtMs: existingStamp,
+                updatedByHostId: existingBy,
                 applyToSystem: false,
                 displays: [],
                 physicalTopology: nextConfig
@@ -1304,6 +1325,9 @@ final class PeerLinkController: ObservableObject {
         guard handoff.transaction == nil else { return .denied }
         // Only delegate to Windows proxy when Mac does NOT own a local online smart controller
         // for this monitor. If Mac is paired locally, always use Mac's own direct BLE/ADB engine (main behavior).
+        if !manualMarkOnly {
+            suppressOsLayoutPush(for: 6.0)
+        }
         if !manualMarkOnly, let monitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }) {
             let localKeys = monitor.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
                 .filter { $0.hostId == localHostId }
@@ -1755,6 +1779,7 @@ final class PeerLinkController: ObservableObject {
         guard handoff.transaction == nil, !localRebuildBusy(),
               handoff.panels.contains(where: { $0.key == key && $0.online && $0.inputs.contains(source) })
         else { return false }
+        suppressOsLayoutPush(for: 6.0)
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let frame = HandoffFrame(kind: .request, id: id, key: key, source: source)
         guard sendHandoff(frame), handoff.accept(frame, generation: handoff.generation) else { return false }
@@ -3214,6 +3239,9 @@ final class PeerLinkController: ObservableObject {
 
         // 3. 若远端推来更新的 revision 且合并屏 activePortId 变化，触发本机硬件切源 / OS 软断开重连闭环
         if !pendingChangedActiveGroups.isEmpty {
+            if !physicalTopology.manualAttributionOnly {
+                suppressOsLayoutPush(for: 6.0)
+            }
             _ = onPhysicalTopologyActivePortChanged?(
                 physicalTopology,
                 prevPhysicalTopology,

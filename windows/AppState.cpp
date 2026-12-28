@@ -560,6 +560,7 @@ bool AppState::SwitchHardwareInput(uint32_t key, uint32_t source)
 void AppState::SyncPhysicalTopologyAfterSmartSwitch(MonitorEntry const& entry, int sourceId)
 {
     if (m_physicalTopology.mergedGroups.empty() || !BleProtocol::IsValidSourceId(sourceId)) return;
+    ArmSwitchOsLayoutSuppression(6000ULL);
     auto const localHost = LocalPeerHostId();
     if (localHost.empty()) return;
 
@@ -687,6 +688,7 @@ bool AppState::ExecuteDirectHardwareSwitch(uint32_t key, uint32_t source, std::s
     };
 
     m_handoffStatus = "正在切换硬件输入…";
+    ArmSwitchOsLayoutSuppression(6000ULL);
     if (entry->selection.primary)
     {
         SwitchSourceForEntry(entry, requested, /*syncPhysicalTopology=*/true, std::move(done));
@@ -886,7 +888,7 @@ void AppState::FinishHardwareInput(std::shared_ptr<HandoffJob> const& job)
     case Result::Done: m_handoffStatus = job->plan.toMac ? "Mac 已确认接管" : "显示器已确认切源"; break;
     }
     // Ignore the final delayed WM_DISPLAYCHANGE as a user layout edit too.
-    m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, MonotonicNowMs() + 3000ULL);
+    ArmSwitchOsLayoutSuppression(6000ULL);
     m_handoff.reset();
     MiDisplay::AppLogger::Shared().Info(
         std::string("Display handoff ") + MacHandoff::WireResult(job->result), MiDisplay::LogCategory::Topology);
@@ -3685,6 +3687,7 @@ void AppState::SwitchDdcInputForEntry(
     }
 
     ClearScreenOffForExternalWake(*entry);
+    ArmSwitchOsLayoutSuppression(6000ULL);
     EnsureDdcManager();
     std::wstring key = entry->physicalDisplayKey;
     std::wstring gdi = entry->gdiDeviceName;
@@ -3942,6 +3945,7 @@ void AppState::SwitchSourceForEntry(
         return;
     }
     ClearScreenOffForExternalWake(*entry);
+    ArmSwitchOsLayoutSuppression(6000ULL);
     uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     entry->pendingLocalSwitchTarget = sourceId;
     entry->pendingLocalSwitchExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
@@ -3997,6 +4001,7 @@ void AppState::SwitchSourceForEntry(
                                     + " target=" + std::to_string(sourceId)
                                     + " actual=" + FormatOptInt(entry->currentSource),
                                 MiDisplay::LogCategory::Input);
+                            self->ArmSwitchOsLayoutSuppression(6000ULL);
                             self->SchedulePostSwitchPortHostReconcile(entry);
                             self->ReconcileOffHostDisconnect();
                             if (syncPhysicalTopology)
@@ -4096,6 +4101,7 @@ void AppState::SwitchSourceViaAdb(
         return;
     }
     std::wstring address = *addressOpt;
+    ArmSwitchOsLayoutSuppression(6000ULL);
     uint64_t generation = entry->connectionGeneration;
     auto self = shared_from_this();
     auto sharedCb = onComplete
@@ -4186,6 +4192,10 @@ void AppState::SwitchSourceViaAdb(
                     self->RecomputeRouting(*entry);
                     if (entry->sourceSwitchGeneration == switchGen)
                     {
+                        if (succeeded)
+                        {
+                            self->ArmSwitchOsLayoutSuppression(6000ULL);
+                        }
                         self->SchedulePostSwitchPortHostReconcile(entry);
                         self->ReconcileOffHostDisconnect();
                         if (succeeded && syncPhysicalTopology)
@@ -5961,6 +5971,10 @@ void AppState::RefreshPhysicalDisplays()
                 SyncAudioMixerRoutingAndHardware();
                 SendAudioCatalogSyncToPeer();
             }
+            if (m_displays.size() < 2u)
+            {
+                m_lastSwitchOsOriginRestoreSig.clear();
+            }
             if (m_handoff)
             {
                 // HPD removes a display temporarily. Do not broadcast or persist
@@ -5973,6 +5987,10 @@ void AppState::RefreshPhysicalDisplays()
                 SyncLocalOsLayoutChangeToUnified(
                     /*refreshLocalPositionsFromOs=*/!suppressPush,
                     suppressPush ? "offhost_display_change" : "os_change");
+                if (suppressPush)
+                {
+                    MaybeRestoreLocalOsOriginsAfterSwitch();
+                }
             }
             else
             {
@@ -9065,7 +9083,7 @@ void AppState::ReloadOffHostAutoDisconnectSetting()
         {
             uint64_t const nowMs = MonotonicNowMs();
             m_lastSoftReconnectAtMs = nowMs;
-            m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, nowMs + 2500ULL);
+            ArmSwitchOsLayoutSuppression(6000ULL);
             MiDisplay::AppLogger::Shared().Info(
                 anyPending
                     ? "Off-host auto-disconnect disabled; partially restored displays, retrying remaining"
@@ -9523,7 +9541,7 @@ void AppState::ReconcileOffHostDisconnect()
 
     if (topologyMutated)
     {
-        m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, MonotonicNowMs() + 2500ULL);
+        ArmSwitchOsLayoutSuppression(6000ULL);
         auto liveDisplays = EnumerateSortedDisplays();
         if (!liveDisplays.empty())
         {
@@ -9540,6 +9558,7 @@ void AppState::ReconcileOffHostDisconnect()
         {
             ReconcileAllPortHosts(false);
             SyncLocalOsLayoutChangeToUnified(/*refreshLocalPositionsFromOs=*/false, "offhost_reconcile");
+            MaybeRestoreLocalOsOriginsAfterSwitch();
             SyncSoftKvmContext();
             if (m_calibrationActive)
             {
@@ -10644,6 +10663,50 @@ void AppState::SendPeerTopologyIfConnected(uint64_t clipboardClockRequest, uint6
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::TopologyHello, json);
 }
 
+void AppState::ArmSwitchOsLayoutSuppression(uint64_t durationMs)
+{
+    m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, MonotonicNowMs() + durationMs);
+    m_lastSwitchOsOriginRestoreSig.clear();
+}
+
+void AppState::MaybeRestoreLocalOsOriginsAfterSwitch()
+{
+    uint64_t const nowMs = MonotonicNowMs();
+    if (m_displays.size() < 2u
+        || m_calibrationActive
+        || m_handoff
+        || m_peerConfig.unifiedLayout.IsEmpty()
+        || nowMs > m_suppressOsLayoutPushUntilMs
+        || nowMs <= m_wakeUnplugGraceUntilMs)
+    {
+        return;
+    }
+    std::vector<std::string> parts;
+    parts.reserve(m_displays.size());
+    for (auto const& d : m_displays)
+    {
+        parts.push_back(Util::WideToUtf8(d.stableKey) + ":" + std::to_string(d.bounds.Width()) + "x" + std::to_string(d.bounds.Height()));
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string sig;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        if (i > 0) sig.push_back('|');
+        sig += parts[i];
+    }
+    if (sig == m_lastSwitchOsOriginRestoreSig)
+    {
+        return;
+    }
+    m_lastSwitchOsOriginRestoreSig = sig;
+    (void)ApplyUnifiedLayoutToLocalSystem(
+        m_peerConfig.unifiedLayout,
+        /*useCcd=*/true,
+        /*saveToDatabase=*/true,
+        /*suppressMs=*/2500ULL,
+        /*forcePersist=*/false);
+}
+
 void AppState::SendPeerLayoutIfConnected(bool applyToSystem)
 {
     SyncSoftKvmContext();
@@ -10698,10 +10761,18 @@ void AppState::SyncLocalOsLayoutChangeToUnified(bool refreshLocalPositionsFromOs
             ? std::nullopt
             : std::optional<PeerProtocol::UnifiedWorkspaceLayout>(m_peerConfig.unifiedLayout);
 
-    int64_t nextTs = CanonicalNowMs();
+    bool const preserveExistingStamp = !refreshLocalPositionsFromOs
+        && existingOpt.has_value()
+        && existingOpt->updatedAtMs > 0;
+    int64_t const nextTs = preserveExistingStamp ? existingOpt->updatedAtMs : CanonicalNowMs();
+    std::string const preservedBy = preserveExistingStamp ? existingOpt->updatedByHostId : std::string{};
     m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
         existingOpt, localTopo, m_peerTopology, nextTs, refreshLocalPositionsFromOs,
         &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
+    if (preserveExistingStamp && !preservedBy.empty())
+    {
+        m_peerConfig.unifiedLayout.updatedByHostId = preservedBy;
+    }
     m_peerConfig.unifiedLayout.applyToSystem = false;
     if (!(m_peerConfig.unifiedLayout.displays == beforeDisplays))
     {
@@ -11544,6 +11615,7 @@ void AppState::HandleIncomingDdcRelayRequest(PeerProtocol::DdcRelayRequest const
         sendAck(false, "ddc_unsupported", matchedKey);
         return;
     }
+    ArmSwitchOsLayoutSuppression(6000ULL);
 
     std::shared_ptr<MonitorEntry> matchedDdc;
     for (auto const& entry : m_monitors)
@@ -15470,7 +15542,7 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
             }
             return SoftDisconnectResult::Ok;
         }
-        m_suppressOsLayoutPushUntilMs = MonotonicNowMs() + 3000ULL;
+        ArmSwitchOsLayoutSuppression(6000ULL);
         bool const ok = ccd.EnsureTargetActive(targetKey, &diag);
         m_lastSoftReconnectAtMs = MonotonicNowMs();
         if (ok || !ccd.IsSoftDisconnected(targetKey))
@@ -15545,7 +15617,7 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
     {
         targetName = L"外接显示器";
     }
-    m_suppressOsLayoutPushUntilMs = MonotonicNowMs() + 3000ULL;
+    ArmSwitchOsLayoutSuppression(6000ULL);
     bool const ok = ccd.SoftDisconnect(targetKey, &diag);
     if (ok)
     {
@@ -15825,7 +15897,9 @@ void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next,
             m_peerConfig.unifiedLayout.IsEmpty()
                 ? std::nullopt
                 : std::optional<PeerProtocol::UnifiedWorkspaceLayout>(m_peerConfig.unifiedLayout);
-        int64_t const nextTs = CanonicalNowMs();
+        bool const preserveExistingStamp = existingOpt.has_value() && existingOpt->updatedAtMs > 0;
+        int64_t const nextTs = preserveExistingStamp ? existingOpt->updatedAtMs : CanonicalNowMs();
+        std::string const preservedBy = preserveExistingStamp ? existingOpt->updatedByHostId : std::string{};
         m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
             existingOpt,
             localTopo,
@@ -15834,6 +15908,10 @@ void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next,
             /*refreshLocalPositionsFromOs=*/false,
             &m_peerConfig.rememberedDisplayOrigins,
             &m_physicalTopology);
+        if (preserveExistingStamp && !preservedBy.empty())
+        {
+            m_peerConfig.unifiedLayout.updatedByHostId = preservedBy;
+        }
         m_peerConfig.unifiedLayout.applyToSystem = false;
         PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
     }
@@ -16520,6 +16598,11 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         {
             if (p.endpointKey.has_value()) recordEp(*p.endpointKey);
         }
+    }
+
+    if (!isManualAttributionOnly && (!targetGroups.empty() || targetStandaloneEndpointKey.has_value()))
+    {
+        ArmSwitchOsLayoutSuppression(6000ULL);
     }
 
     // 1. reconnectDisplayKeys（唤醒切回本机的屏幕）始终允许执行

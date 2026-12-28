@@ -3360,6 +3360,184 @@ func runPeerTests() {
         discovery.stop()
     }
 
+    test("连续切换多屏输入源：跨系统 EDID 尺寸差与 OS 临时坐标漂移不导致布局错乱，并可从合并兄弟自愈") {
+        let macId = "mac-host"
+        let winId = "win-host"
+        let cfg = PhysicalTopologyConfig(
+            revision: 10,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-land",
+                    endpointKeys: ["\(macId)|mac-land", "\(winId)|win-land"],
+                    activePortId: "p-win-land",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac-land", kind: "hdmi", label: "HDMI", hostId: macId, endpointKey: "\(macId)|mac-land", confirmed: true),
+                        PhysicalPortEntry(portId: "p-win-land", kind: "dp", label: "DP", hostId: winId, endpointKey: "\(winId)|win-land", confirmed: true),
+                    ]
+                ),
+                PhysicalMergedGroup(
+                    groupId: "grp-port",
+                    endpointKeys: ["\(macId)|mac-port", "\(winId)|win-port"],
+                    activePortId: "p-win-port",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac-port", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-port", confirmed: true),
+                        PhysicalPortEntry(portId: "p-win-port", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-port", confirmed: true),
+                    ]
+                ),
+            ]
+        )
+
+        func makeMacDesc(_ key: String, x: Double, y: Double, w: Double, h: Double, mmW: Double, mmH: Double, rot: Int, builtin: Bool, primary: Bool, active: Bool) -> PeerDisplayDescriptor {
+            PeerDisplayDescriptor(
+                displayKey: key, name: key, pnpId: builtin ? "APPA04E" : "XMI27B3", serialNumber: builtin ? 1 : 0,
+                boundsX: x, boundsY: y, boundsW: w, boundsH: h,
+                pixelWidth: Int(w * 2), pixelHeight: Int(h * 2), scaleFactor: 2.0, rotationDegrees: rot,
+                orientedWidthMm: mmW, orientedHeightMm: mmH,
+                isActive: active, isBuiltin: builtin, isPrimary: primary,
+                isSmartMonitor: !builtin, supportsDdcInput: false, anchoredVcp60: 0
+            )
+        }
+        func makeWinDesc(_ key: String, x: Double, y: Double, w: Double, h: Double, mmW: Double, mmH: Double, rot: Int, primary: Bool, active: Bool) -> PeerDisplayDescriptor {
+            PeerDisplayDescriptor(
+                displayKey: key, name: key, pnpId: "XMI27B3", serialNumber: 0,
+                boundsX: x, boundsY: y, boundsW: w, boundsH: h,
+                pixelWidth: Int(w), pixelHeight: Int(h), scaleFactor: 1.5, rotationDegrees: rot,
+                orientedWidthMm: mmW, orientedHeightMm: mmH,
+                isActive: active, isBuiltin: false, isPrimary: primary,
+                isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0
+            )
+        }
+
+        // Tight 3-monitor desk: Builtin sits flush at 338.7 (Win landscape right edge),
+        // so Mac landscape (598.4mm) overlaps Builtin by 1.4mm and Mac portrait (340.8mm) is 4.8mm wider than Win (336mm).
+        var layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 10_000,
+            updatedByHostId: macId,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-port",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "竖屏", isBuiltin: false, isPrimary: true,
+                    rotationDegrees: 90, widthMm: 336.0, heightMm: 597.0, logicalW: 2160, logicalH: 3840,
+                    xMm: -594.3, yMm: 495.2
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-land",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "横屏", isBuiltin: false, isPrimary: false,
+                    rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160,
+                    xMm: -258.3, yMm: 565.1
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-builtin",
+                    pnpId: "APPA04E", serialNumber: 1, name: "内置", isBuiltin: true, isPrimary: true,
+                    rotationDegrees: 0, widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982,
+                    xMm: 338.7, yMm: 699.2
+                ),
+            ],
+            physicalTopology: cfg
+        )
+        var remembered: [String: CGPoint] = [
+            "\(winId)#win-port": CGPoint(x: -594.3, y: 495.2),
+            "\(winId)#win-land": CGPoint(x: -258.3, y: 565.1),
+            "\(macId)#mac-port": CGPoint(x: -598.5, y: 494.1),
+            // Intentionally inject corrupted stale Mac origin (+58.2mm Y error) to verify live sibling self-heal!
+            "\(macId)#mac-land": CGPoint(x: -258.3, y: 623.3),
+            "\(macId)#mac-builtin": CGPoint(x: 338.7, y: 699.2),
+        ]
+
+        // Switch 1: 横屏 Win -> Mac, macOS brings it up at stale (-1920, -59) 1920x1080
+        var cfg1 = cfg
+        cfg1.mergedGroups[0].activePortId = "p-mac-land"
+        let macTopo1 = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
+            displays: [
+                makeMacDesc("mac-builtin", x: 0, y: 0, w: 1512, h: 982, mmW: 301.2, mmH: 195.6, rot: 0, builtin: true, primary: true, active: true),
+                makeMacDesc("mac-land", x: -1920, y: -59, w: 1920, h: 1080, mmW: 598.4, mmH: 340.8, rot: 0, builtin: false, primary: false, active: true),
+            ]
+        )
+        let winTopo1 = PeerHostTopology(
+            hostId: winId, hostName: "PC", os: "windows", activeDisplayCount: 1,
+            displays: [
+                makeWinDesc("win-port", x: 0, y: 0, w: 2160, h: 3840, mmW: 336.0, mmH: 597.0, rot: 90, primary: true, active: true),
+            ]
+        )
+        layout = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: layout, localTopology: macTopo1, peerTopology: winTopo1,
+            updatedByHostId: macId, updatedAtMs: 10_000, rememberedOrigins: remembered, physicalTopology: cfg1
+        )
+        for d in layout.displays { remembered[d.id] = CGPoint(x: d.xMm, y: d.yMm) }
+        let s1Land = layout.displays.first(where: { $0.displayKey == "mac-land" })!
+        let s1Built = layout.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        let s1Port = layout.displays.first(where: { $0.displayKey == "win-port" })!
+        try peerExpectClose(s1Land.xMm, -259.0, tolerance: 2.0, "横屏切到 Mac 应从实时 Win 兄弟自愈，不得被挤出三屏夹心")
+        try peerExpectClose(s1Land.yMm, 562.7, tolerance: 2.0, "横屏切到 Mac 应自愈至 ~562.7mm，不得落到脏值 623.3mm")
+        try peerExpectClose(s1Built.xMm, 338.7, tolerance: 0.1, "Mac 内置屏坐标不得漂移")
+        try peerExpectClose(s1Port.xMm, -594.3, tolerance: 0.1, "对端 Win 竖屏不得被 1.4mm EDID 差异推飞")
+
+        // Verify projected OS origin snaps stale (-1920, -59) back to ~(-1920, -250)
+        let projected1 = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: layout,
+            hostId: macId,
+            localDisplaySizes: ["mac-builtin": CGSize(width: 1512, height: 982), "mac-land": CGSize(width: 1920, height: 1080)],
+            primaryDisplayKey: "mac-builtin"
+        )
+        let projLand = projected1.first(where: { $0.displayKey == "mac-land" })!
+        try peerExpectEqual(projLand.osX, -1920)
+        try peerExpect(projLand.osY < -200 && projLand.osY > -280, "投影 OS Y 应自动修正回校准高度(~-250)，而非停留在 -59 (actual=\(projLand.osY))")
+
+        // Switch 2: 竖屏 Win -> Mac (all 3 displays on Mac, with macOS stale bounds placing mac-port on wrong side!)
+        var cfg2 = cfg1
+        cfg2.mergedGroups[1].activePortId = "p-mac-port"
+        let macTopo2 = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 3,
+            displays: [
+                makeMacDesc("mac-builtin", x: 0, y: 0, w: 1512, h: 982, mmW: 301.2, mmH: 195.6, rot: 0, builtin: true, primary: true, active: true),
+                makeMacDesc("mac-land", x: -1920, y: -250, w: 1920, h: 1080, mmW: 598.4, mmH: 340.8, rot: 0, builtin: false, primary: false, active: true),
+                makeMacDesc("mac-port", x: 1512, y: 0, w: 1440, h: 2560, mmW: 340.8, mmH: 598.4, rot: 90, builtin: false, primary: false, active: true),
+            ]
+        )
+        let winTopo2 = PeerHostTopology(hostId: winId, hostName: "PC", os: "windows", activeDisplayCount: 0, displays: [])
+        layout = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: layout, localTopology: macTopo2, peerTopology: winTopo2,
+            updatedByHostId: macId, updatedAtMs: 10_000, rememberedOrigins: remembered, physicalTopology: cfg2
+        )
+        for d in layout.displays { remembered[d.id] = CGPoint(x: d.xMm, y: d.yMm) }
+        let s2Port = layout.displays.first(where: { $0.displayKey == "mac-port" })!
+        let s2Land = layout.displays.first(where: { $0.displayKey == "mac-land" })!
+        let s2Built = layout.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        try peerExpectClose(s2Port.xMm, -598.5, tolerance: 0.5, "竖屏切到 Mac 应忽略 OS 错放右侧并精确回到左侧记忆位置")
+        try peerExpectClose(s2Land.xMm, s1Land.xMm, tolerance: 0.1, "横屏保持不动")
+        try peerExpectClose(s2Built.xMm, 338.7, tolerance: 0.1, "内置屏保持不动")
+
+        // Switch 3: 横屏 Mac -> Win (middle display moves back to Win while Mac retains left + right)
+        var cfg3 = cfg2
+        cfg3.mergedGroups[0].activePortId = "p-win-land"
+        let macTopo3 = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
+            displays: [
+                makeMacDesc("mac-builtin", x: 0, y: 0, w: 1512, h: 982, mmW: 301.2, mmH: 195.6, rot: 0, builtin: true, primary: true, active: true),
+                // macOS closes the gap when middle monitor disappears
+                makeMacDesc("mac-port", x: -1440, y: -400, w: 1440, h: 2560, mmW: 340.8, mmH: 598.4, rot: 90, builtin: false, primary: false, active: true),
+            ]
+        )
+        let winTopo3 = PeerHostTopology(
+            hostId: winId, hostName: "PC", os: "windows", activeDisplayCount: 1,
+            displays: [
+                makeWinDesc("win-land", x: 0, y: 0, w: 3840, h: 2160, mmW: 597.0, mmH: 336.0, rot: 0, primary: true, active: true),
+            ]
+        )
+        layout = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: layout, localTopology: macTopo3, peerTopology: winTopo3,
+            updatedByHostId: macId, updatedAtMs: 10_000, rememberedOrigins: remembered, physicalTopology: cfg3
+        )
+        let s3Port = layout.displays.first(where: { $0.displayKey == "mac-port" })!
+        let s3Land = layout.displays.first(where: { $0.displayKey == "win-land" })!
+        let s3Built = layout.displays.first(where: { $0.displayKey == "mac-builtin" })!
+        try peerExpectClose(s3Port.xMm, -598.5, tolerance: 0.5, "中屏切走后左屏仍留在最左，不被 OS 闭合缝隙拉偏")
+        try peerExpectClose(s3Land.xMm, -258.3, tolerance: 0.5, "中屏回到 Win 后仍精确处于中间，不被 1-4mm EDID 差异踢飞")
+        try peerExpectClose(s3Land.yMm, 565.1, tolerance: 0.5)
+        try peerExpectClose(s3Built.xMm, 338.7, tolerance: 0.1)
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

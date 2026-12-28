@@ -2275,25 +2275,112 @@ enum PeerLayoutEngine {
         )
     }
 
+    private static let crossOsEdidOverlapToleranceMm: Double = 8.0
+    private static let siblingRelocationThresholdMm: Double = 15.0
+
+    private static func findLiveSiblingOrigin(
+        hostId: String,
+        displayKey: String,
+        widthMm: Double,
+        heightMm: Double,
+        existingDisplays: [UnifiedDisplayPlacement],
+        physicalTopology: PhysicalTopologyConfig?
+    ) -> CGPoint? {
+        guard let physicalTopology, !existingDisplays.isEmpty else { return nil }
+        let ep = PhysicalTopologyConfig.endpointKey(hostId: hostId, displayKey: displayKey)
+        guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { return nil }
+        let wantLandscape = widthMm >= heightMm
+        for candidateEp in group.endpointKeys {
+            guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
+            if parsed.hostId == hostId && parsed.displayKey == displayKey { continue }
+            if let sib = existingDisplays.first(where: { $0.hostId == parsed.hostId && $0.displayKey == parsed.displayKey }) {
+                let sibLandscape = sib.widthMm >= sib.heightMm
+                guard sibLandscape == wantLandscape else { continue }
+                let x = round1(sib.xMm + (sib.widthMm - widthMm) * 0.5)
+                let y = round1(sib.yMm + (sib.heightMm - heightMm) * 0.5)
+                return CGPoint(x: x, y: y)
+            }
+        }
+        return nil
+    }
+
+    private static func findRememberedSiblingOrigin(
+        hostId: String,
+        displayKey: String,
+        rememberedOrigins: [String: CGPoint],
+        physicalTopology: PhysicalTopologyConfig?
+    ) -> CGPoint? {
+        guard let physicalTopology, !rememberedOrigins.isEmpty else { return nil }
+        let ep = PhysicalTopologyConfig.endpointKey(hostId: hostId, displayKey: displayKey)
+        guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { return nil }
+        for candidateEp in group.endpointKeys {
+            guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
+            if parsed.hostId == hostId && parsed.displayKey == displayKey { continue }
+            if let rem = rememberedOrigins["\(parsed.hostId)#\(parsed.displayKey)"] {
+                return rem
+            }
+        }
+        return nil
+    }
+
+    private static func resolveReturningOrigin(
+        for item: UnifiedDisplayPlacement,
+        existingDisplays: [UnifiedDisplayPlacement],
+        rememberedOrigins: [String: CGPoint],
+        physicalTopology: PhysicalTopologyConfig?
+    ) -> CGPoint? {
+        let ownRem = rememberedOrigins["\(item.hostId)#\(item.displayKey)"]
+        let liveSib = findLiveSiblingOrigin(
+            hostId: item.hostId,
+            displayKey: item.displayKey,
+            widthMm: item.widthMm,
+            heightMm: item.heightMm,
+            existingDisplays: existingDisplays,
+            physicalTopology: physicalTopology
+        )
+        if let ownRem {
+            if let liveSib,
+               abs(Double(liveSib.x) - Double(ownRem.x)) > siblingRelocationThresholdMm
+                   || abs(Double(liveSib.y) - Double(ownRem.y)) > siblingRelocationThresholdMm {
+                return liveSib
+            }
+            return ownRem
+        }
+        if let liveSib { return liveSib }
+        return findRememberedSiblingOrigin(
+            hostId: item.hostId,
+            displayKey: item.displayKey,
+            rememberedOrigins: rememberedOrigins,
+            physicalTopology: physicalTopology
+        )
+    }
+
     static func alignClusterToExistingReference(
         topology: PeerHostTopology,
         existingByKey: [String: UnifiedDisplayPlacement],
         fallbackAnchor: CGPoint? = nil,
         preserveExistingCoordinates: Bool,
-        rememberedOrigins: [String: CGPoint] = [:]
+        rememberedOrigins: [String: CGPoint] = [:],
+        existingDisplays: [UnifiedDisplayPlacement] = [],
+        physicalTopology: PhysicalTopologyConfig? = nil
     ) -> [UnifiedDisplayPlacement] {
         let raw = convertHostTopologyToMmPlacements(topology: topology, anchorOriginMm: .zero)
         guard !raw.isEmpty else { return [] }
 
-        func rememberedOrigin(for displayKey: String) -> CGPoint? {
-            rememberedOrigins["\(topology.hostId)#\(displayKey)"]
+        func returningOrigin(for item: UnifiedDisplayPlacement) -> CGPoint? {
+            resolveReturningOrigin(
+                for: item,
+                existingDisplays: existingDisplays,
+                rememberedOrigins: rememberedOrigins,
+                physicalTopology: physicalTopology
+            )
         }
 
         let existingRef = raw.first(where: { $0.isPrimary && existingByKey[$0.displayKey] != nil })
             ?? raw.first(where: { existingByKey[$0.displayKey] != nil })
         let rememberedRef = existingRef == nil
-            ? (raw.first(where: { $0.isPrimary && rememberedOrigin(for: $0.displayKey) != nil })
-                ?? raw.first(where: { rememberedOrigin(for: $0.displayKey) != nil }))
+            ? (raw.first(where: { $0.isPrimary && returningOrigin(for: $0) != nil })
+                ?? raw.first(where: { returningOrigin(for: $0) != nil }))
             : nil
 
         let dx: Double
@@ -2301,7 +2388,7 @@ enum PeerLayoutEngine {
         if let ref = existingRef, let prevRef = existingByKey[ref.displayKey] {
             dx = prevRef.xMm - ref.xMm
             dy = prevRef.yMm - ref.yMm
-        } else if let ref = rememberedRef, let remOrigin = rememberedOrigin(for: ref.displayKey) {
+        } else if let ref = rememberedRef, let remOrigin = returningOrigin(for: ref) {
             dx = Double(remOrigin.x) - ref.xMm
             dy = Double(remOrigin.y) - ref.yMm
         } else if let fallbackAnchor {
@@ -2312,8 +2399,18 @@ enum PeerLayoutEngine {
             dy = 0.0
         }
 
+        enum AnchorTier {
+            case existing
+            case calibrated
+            case osInferred
+        }
+
+        var tiers: [AnchorTier] = []
+        tiers.reserveCapacity(raw.count)
+
         let aligned = raw.map { item -> UnifiedDisplayPlacement in
             if preserveExistingCoordinates, let prev = existingByKey[item.displayKey] {
+                tiers.append(.existing)
                 return UnifiedDisplayPlacement(
                     hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
                     displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
@@ -2324,7 +2421,8 @@ enum PeerLayoutEngine {
                     smartMonitorId: item.smartMonitorId
                 )
             }
-            if preserveExistingCoordinates, let remOrigin = rememberedOrigin(for: item.displayKey) {
+            if preserveExistingCoordinates, let remOrigin = returningOrigin(for: item) {
+                tiers.append(.calibrated)
                 return UnifiedDisplayPlacement(
                     hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
                     displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
@@ -2335,6 +2433,7 @@ enum PeerLayoutEngine {
                     smartMonitorId: item.smartMonitorId
                 )
             }
+            tiers.append(.osInferred)
             return UnifiedDisplayPlacement(
                 hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
                 displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
@@ -2346,7 +2445,35 @@ enum PeerLayoutEngine {
             )
         }
 
-        return preserveExistingCoordinates ? resolveInternalOverlaps(aligned) : aligned
+        guard preserveExistingCoordinates, aligned.count >= 2 else { return aligned }
+
+        // Resolve internal overlaps without displacing surviving existing displays,
+        // and tolerate <= 8mm cross-OS EDID mm variance for remembered/sibling-restored displays.
+        var result = aligned
+        var fixed: [UnifiedDisplayPlacement] = []
+        fixed.reserveCapacity(aligned.count)
+        for idx in result.indices where tiers[idx] == .existing {
+            fixed.append(result[idx])
+        }
+        for idx in result.indices where tiers[idx] == .calibrated {
+            let pushed = pushSingleDisplayOutward(
+                result[idx],
+                fixed: fixed,
+                marginMm: crossOsEdidOverlapToleranceMm
+            )
+            result[idx] = pushed
+            fixed.append(pushed)
+        }
+        for idx in result.indices where tiers[idx] == .osInferred {
+            let pushed = pushSingleDisplayOutward(
+                result[idx],
+                fixed: fixed,
+                marginMm: 1.0
+            )
+            result[idx] = pushed
+            fixed.append(pushed)
+        }
+        return result
     }
 
     /// 当双机建立连接或初次初始化时，将本机与对端活跃显示拓扑融合为单一 `UnifiedWorkspaceLayout`：
@@ -2389,7 +2516,9 @@ enum PeerLayoutEngine {
                     existingByKey: existingLocalByKey,
                     fallbackAnchor: fallbackAnchor,
                     preserveExistingCoordinates: true,
-                    rememberedOrigins: rememberedOrigins
+                    rememberedOrigins: rememberedOrigins,
+                    existingDisplays: existingDisplays,
+                    physicalTopology: effectivePhysicalTopology
                 )
             }
         }
@@ -2400,7 +2529,8 @@ enum PeerLayoutEngine {
             localHostId: localTopology.hostId,
             localPlacements: localPlacements,
             peerTopology: peerTopology,
-            rememberedOrigins: rememberedOrigins
+            rememberedOrigins: rememberedOrigins,
+            physicalTopology: effectivePhysicalTopology
         )
 
         // 3. 共享物理显示器去重（尊重权威 physicalTopology.mergedGroups 与 activePortId，以及 splitPairs 拆分声明）
@@ -2409,9 +2539,20 @@ enum PeerLayoutEngine {
             peerPlacements: peerPlacements,
             physicalTopology: effectivePhysicalTopology
         )
+        let existingPeerIds = Set(existingDisplays.filter { $0.hostId != localTopology.hostId }.map(\.id))
         let shiftedPeers = pushOverlappingDisplaysOutward(
             moving: dedup.peers,
-            fixed: dedup.locals
+            fixed: dedup.locals,
+            marginProvider: { item in
+                let isCalibrated = existingPeerIds.contains(item.id)
+                    || resolveReturningOrigin(
+                        for: item,
+                        existingDisplays: existingDisplays,
+                        rememberedOrigins: rememberedOrigins,
+                        physicalTopology: effectivePhysicalTopology
+                    ) != nil
+                return isCalibrated ? crossOsEdidOverlapToleranceMm : 1.0
+            }
         )
 
         return UnifiedWorkspaceLayout(
@@ -2457,7 +2598,8 @@ enum PeerLayoutEngine {
             localHostId: localTopology.hostId,
             localPlacements: updatedLocals,
             peerTopology: peerTopology,
-            rememberedOrigins: rememberedOrigins
+            rememberedOrigins: rememberedOrigins,
+            physicalTopology: effectivePhysicalTopology
         )
 
         let dedup = deduplicateSharedPeerDisplays(
@@ -2512,7 +2654,8 @@ enum PeerLayoutEngine {
         localHostId: String,
         localPlacements: [UnifiedDisplayPlacement],
         peerTopology: PeerHostTopology?,
-        rememberedOrigins: [String: CGPoint] = [:]
+        rememberedOrigins: [String: CGPoint] = [:],
+        physicalTopology: PhysicalTopologyConfig? = nil
     ) -> [UnifiedDisplayPlacement] {
         guard let peerTopo = peerTopology else {
             // 对端暂离线：保留旧布局中的对端条目，避免在断线重连瞬间丢失用户排布
@@ -2525,9 +2668,17 @@ enum PeerLayoutEngine {
             existingDisplays.filter { $0.hostId == peerTopo.hostId }.map { ($0.displayKey, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        let rawPeers = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
         let anyPeerExisted = peerActive.contains { existingPeerByKey[$0.displayKey] != nil }
-        let anyPeerRemembered = peerActive.contains { rememberedOrigins["\(peerTopo.hostId)#\($0.displayKey)"] != nil }
-        if anyPeerExisted || anyPeerRemembered {
+        let anyPeerRestorable = rawPeers.contains { item in
+            resolveReturningOrigin(
+                for: item,
+                existingDisplays: existingDisplays,
+                rememberedOrigins: rememberedOrigins,
+                physicalTopology: physicalTopology
+            ) != nil
+        }
+        if anyPeerExisted || anyPeerRestorable {
             let allPeersExisted = peerActive.allSatisfy { existingPeerByKey[$0.displayKey] != nil }
             if allPeersExisted {
                 return peerActive.map { desc in
@@ -2540,12 +2691,13 @@ enum PeerLayoutEngine {
                 existingByKey: existingPeerByKey,
                 fallbackAnchor: nil,
                 preserveExistingCoordinates: true,
-                rememberedOrigins: rememberedOrigins
+                rememberedOrigins: rememberedOrigins,
+                existingDisplays: existingDisplays,
+                physicalTopology: physicalTopology
             )
         }
         // 对端集群尚未出现在布局中且无历史记忆坐标 -> 整体放在本机集群右侧并物理毫米垂直居中
-        let peerCluster = convertHostTopologyToMmPlacements(topology: peerTopo, anchorOriginMm: .zero)
-        return placeClusterToRight(cluster: peerCluster, existing: localPlacements)
+        return placeClusterToRight(cluster: rawPeers, existing: localPlacements)
     }
 
     private static func updatedPlacement(
@@ -2649,26 +2801,18 @@ enum PeerLayoutEngine {
         return (keptLocals, keptPeers)
     }
 
-    private static func resolveInternalOverlaps(_ items: [UnifiedDisplayPlacement]) -> [UnifiedDisplayPlacement] {
-        guard items.count >= 2 else { return items }
-        var fixed: [UnifiedDisplayPlacement] = [items[0]]
-        for item in items.dropFirst() {
-            let pushed = pushSingleDisplayOutward(item, fixed: fixed)
-            fixed.append(pushed)
-        }
-        return fixed
-    }
-
     static func pushOverlappingDisplaysOutward(
         moving: [UnifiedDisplayPlacement],
-        fixed: [UnifiedDisplayPlacement]
+        fixed: [UnifiedDisplayPlacement],
+        marginProvider: ((UnifiedDisplayPlacement) -> Double)? = nil
     ) -> [UnifiedDisplayPlacement] {
         guard !fixed.isEmpty else { return moving }
         var placed = fixed
         var out: [UnifiedDisplayPlacement] = []
         out.reserveCapacity(moving.count)
         for item in moving {
-            let adjusted = pushSingleDisplayOutward(item, fixed: placed)
+            let margin = marginProvider?(item) ?? 1.0
+            let adjusted = pushSingleDisplayOutward(item, fixed: placed, marginMm: margin)
             out.append(adjusted)
             placed.append(adjusted)
         }
@@ -2677,11 +2821,12 @@ enum PeerLayoutEngine {
 
     private static func pushSingleDisplayOutward(
         _ item: UnifiedDisplayPlacement,
-        fixed: [UnifiedDisplayPlacement]
+        fixed: [UnifiedDisplayPlacement],
+        marginMm: Double = 1.0
     ) -> UnifiedDisplayPlacement {
         var current = item
         for _ in 0..<(fixed.count * 3 + 4) {
-            guard let blocker = fixed.first(where: { overlapAreaExceeds1Mm(current, $0) }) else {
+            guard let blocker = fixed.first(where: { overlapExceeds($0, current, marginMm: marginMm) }) else {
                 break
             }
             let candidates: [(x: Double, y: Double, dist: Double)] = [
@@ -2700,10 +2845,14 @@ enum PeerLayoutEngine {
         return current
     }
 
-    private static func overlapAreaExceeds1Mm(_ a: UnifiedDisplayPlacement, _ b: UnifiedDisplayPlacement) -> Bool {
+    private static func overlapExceeds(
+        _ a: UnifiedDisplayPlacement,
+        _ b: UnifiedDisplayPlacement,
+        marginMm: Double
+    ) -> Bool {
         let ox = min(a.maxXMm, b.maxXMm) - max(a.xMm, b.xMm)
         let oy = min(a.maxYMm, b.maxYMm) - max(a.yMm, b.yMm)
-        return ox > 1.0 && oy > 1.0
+        return ox > marginMm && oy > marginMm
     }
 
     static func boundingBoxMm(of displays: [UnifiedDisplayPlacement]) -> CGRect? {
