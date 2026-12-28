@@ -313,14 +313,13 @@ impl Kit {
             .overflow_hidden()
             .bg(self.bg);
         if self.theme == Theme::Glass && !self.comfort.opaque && !self.comfort.contrast {
-            d = d.child(
-                img(ambient(self.m.dark, panel))
-                    .size_full()
-                    .object_fit(ObjectFit::Fill)
-                    .rounded(ui(radius)),
-            );
+            d = d.child(self.ambient_image(panel).size_full().rounded(ui(radius)));
         }
         d
+    }
+
+    pub(crate) fn ambient_image(&self, panel: bool) -> Img {
+        img(ambient(self.m.dark, panel)).object_fit(ObjectFit::Fill)
     }
 }
 

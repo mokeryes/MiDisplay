@@ -510,7 +510,7 @@ impl Kit {
     // The swatch follows the sample's palette, contrast and relief depth. When
     // the app is in soft mode a static tint illustrates the other theme without
     // requesting a glass pass from Metal or D3D11.
-    fn theme_swatch(&self, active_soft: bool, illustrated: bool) -> Div {
+    fn theme_swatch(&self, active_soft: bool) -> Div {
         let soft = self.m.soft;
         let static_glass = active_soft && !soft;
         let tile: Hsla = if static_glass {
@@ -572,50 +572,47 @@ impl Kit {
                             }),
                     ),
             );
-        row()
-            .h(ui(if illustrated { 158. } else { 127. }))
+        // Keep the sample geometry independent of the active theme and transparency settings.
+        const RADIUS: f32 = 11.;
+        const HEIGHT: f32 = 158.;
+        col()
+            .items_center()
+            .justify_center()
+            .gap(ui(12.))
+            .h(ui(HEIGHT))
             .w_full()
             .relative()
-            .justify_center()
-            .rounded(ui(if illustrated { 11. } else { 14. }))
+            .rounded(ui(RADIUS))
             .overflow_hidden()
             .bg(self.bg)
-            .when(illustrated, |d| {
-                d.flex_col()
-                    .gap(ui(12.))
-                    .when(!soft, |d| d.child(self.backdrop(false)))
-                    .child(
-                        div()
-                            .w(ui(108.))
-                            .h(ui(61.))
-                            .rounded(ui(5.))
-                            .border(ui(3.))
-                            .border_color(rgb(0x1a2022))
-                            .overflow_hidden()
-                            .shadow(vec![shade(3., 8., 0x0a172533)])
-                            .child(art(11).size_full().object_fit(ObjectFit::Cover)),
-                    )
+            .when(self.liquid(), |d| {
+                d.child(
+                    self.ambient_image(false)
+                        .absolute()
+                        .inset_0()
+                        .w_full()
+                        .h(ui(HEIGHT))
+                        .rounded(ui(RADIUS)),
+                )
             })
-            .when(
-                !illustrated && !soft && !self.comfort.opaque && !self.comfort.contrast,
-                |d| {
-                    d.child(
-                        art(11)
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .rounded(ui(14.))
-                            .object_fit(ObjectFit::Cover),
-                    )
-                },
+            .child(
+                div()
+                    .w(ui(108.))
+                    .h(ui(61.))
+                    .rounded(ui(5.))
+                    .border(ui(3.))
+                    .border_color(rgb(0x1a2022))
+                    .overflow_hidden()
+                    .shadow(vec![shade(3., 8., 0x0a172533)])
+                    .child(art(11).size_full().object_fit(ObjectFit::Cover)),
             )
             .child(
                 row()
                     .gap(ui(12.))
                     .rounded_full()
-                    .w(ui(if illustrated { 202. } else { 218. }))
+                    .w(ui(202.))
                     .max_w_full()
-                    .h(ui(if illustrated { 38. } else { 55. }))
+                    .h(ui(38.))
                     .px(ui(16.))
                     .bg(tile)
                     .border_1()
@@ -650,7 +647,7 @@ impl Kit {
                     .flex_col()
                     .p(ui(10.))
                     .gap(ui(11.))
-                    .h(ui(if self.liquid() { 216. } else { 185. }))
+                    .h(ui(216.))
                     .min_w_0()
                     .rounded(ui(20.))
                     .bg(self.surface(if on {
@@ -660,7 +657,7 @@ impl Kit {
                     }))
                     .border_1()
                     .border_color(if on { self.jade } else { self.line })
-                    .child(sample.theme_swatch(m.soft, self.liquid()))
+                    .child(sample.theme_swatch(m.soft))
                     .child(
                         row()
                             .w_full()
