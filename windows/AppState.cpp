@@ -9753,14 +9753,19 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
 
         auto appendSoftDisconnectedDesc = [&](
             std::wstring const& key,
-            SystemDisplay::InactiveAvailableDisplay const* inactive)
+            SystemDisplay::InactiveAvailableDisplay const* inactive,
+            bool requireCurrentEvidence = false)
         {
             if (key.empty()) return;
+            // A failed CCD query retains the previous list. Require a
+            // successful query and the target's own physical dimensions.
+            if (requireCurrentEvidence && (!m_lastInactiveDisplayQueryOk || !inactive
+                || !(inactive->widthMm > 0.0 && inactive->heightMm > 0.0))) return;
             std::string keyUtf8 = Util::WideToUtf8(key);
             std::string keyLower = toLowerAscii(keyUtf8);
             if (keyUtf8.empty() || emittedKeysLower.contains(keyLower)) return;
 
-            auto const* cached = findCachedMeta(key);
+            auto const* cached = requireCurrentEvidence ? nullptr : findCachedMeta(key);
             PeerProtocol::PeerDisplayDescriptor d{};
             d.displayKey = keyUtf8;
             if (cached != nullptr)
@@ -9828,6 +9833,7 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
             }
             d.isActive = false;
             d.isPrimary = false;
+            if (requireCurrentEvidence && !PhysicalTopology::HasInactiveInputEvidence(d)) return;
 
             bool matchedSoftSmart = false;
             for (auto const& mon : m_monitors)
@@ -9854,7 +9860,9 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
                     d.name = aliasName;
                 }
             }
-            if (!d.isSmartMonitor)
+            // A topology-only observation must not enable a DDC relay
+            // based on a previously saved input code.
+            if (!requireCurrentEvidence && !d.isSmartMonitor)
             {
                 if (auto it = ddcAnchorByKeyLower.find(keyLower); it != ddcAnchorByKeyLower.end() && it->second != 0)
                 {
@@ -9884,8 +9892,10 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
 
         for (auto const& inact : m_inactiveAvailableDisplays)
         {
-            if (!ShouldRetainInactiveDisplay(inact)) continue;
-            appendSoftDisconnectedDesc(inact.stableKey, &inact);
+            // Older builds could drop the last reference to a connected input
+            // when splitting a panel. Only report live, EDID-backed CCD targets
+            // here. Leave the control panel and OS activation policy unchanged.
+            appendSoftDisconnectedDesc(inact.stableKey, &inact, !ShouldRetainInactiveDisplay(inact));
         }
     }
 

@@ -39,6 +39,7 @@ private func makeTopoDisplay(
     manufactureWeek: Int? = nil,
     manufactureYear: Int? = nil,
     transportFamily: String? = nil,
+    anchoredVcp60: UInt16 = 0x0F,
     refreshRateHz: Int? = nil
 ) -> PeerDisplayDescriptor {
     PeerDisplayDescriptor(
@@ -61,7 +62,7 @@ private func makeTopoDisplay(
         isPrimary: isPrimary,
         isSmartMonitor: smartMonitorId != nil,
         supportsDdcInput: true,
-        anchoredVcp60: 0x0F,
+        anchoredVcp60: anchoredVcp60,
         smartMonitorId: smartMonitorId,
         manufactureWeek: manufactureWeek,
         manufactureYear: manufactureYear,
@@ -537,7 +538,7 @@ func runPhysicalTopologyTests() {
 
         // 8) Separate suspect group -> adds canonical pair to splitPairs and clears suspect prompt
         cfg = try topoUnwrap(PhysicalTopologyEngine.separateSuspectGroup(
-            suspectGroupId: 1, in: cfg, resolved: res, localHostId: "MAC", nowMs: 900
+            suspectGroupId: res.monitors[0].suspectGroup, in: cfg, resolved: res, localHostId: "MAC", nowMs: 900
         ))
         try topoExpect(cfg.containsSplitPair("MAC|mac-1", "WIN|win-1"))
         res = resolve(cfg)
@@ -1201,6 +1202,7 @@ func runPhysicalTopologyTests() {
             nowMs: 100
         ))
         try topoExpect(splitHardCfg.containsSplitPair("MAC|mac-h1", "WIN|win-h1"))
+        try topoExpect(splitHardCfg.pendingSplitGroups.isEmpty)
         let afterSplitHard = resolve(splitHardCfg)
         try topoExpectEqual(afterSplitHard.monitors.count, 2)
         try topoExpect(afterSplitHard.monitors.allSatisfy { !$0.merged && $0.suspectGroup == 0 })
@@ -1228,6 +1230,7 @@ func runPhysicalTopologyTests() {
             nowMs: 300
         ))
         try topoExpect(splitMatCfg.containsSplitPair("MAC|mac-h1", "WIN|win-h1"))
+        try topoExpect(splitMatCfg.pendingSplitGroups.isEmpty)
         let afterSplitMat = resolve(splitMatCfg)
         try topoExpectEqual(afterSplitMat.monitors.count, 2)
         try topoExpect(afterSplitMat.monitors.allSatisfy { !$0.merged })
@@ -1932,6 +1935,156 @@ func runPhysicalTopologyTests() {
             peerHostId: peer.hostId, peerHostName: peer.hostName, peerOs: peer.os, peerOnline: true,
             config: config, activeLocalPhysicalCount: local.activeDisplayCount
         )
+    }
+
+    // Two identical panels. Each host drives one via HDMI and loses sight of its other DP endpoint.
+    func panel(_ key: String, _ transport: String) -> PeerDisplayDescriptor {
+        makeTopoDisplay(key: key, isActive: transport == "hdmi", manufactureWeek: 19, manufactureYear: 2025,
+                        transportFamily: transport, anchoredVcp60: transport == "hdmi" ? 0x11 : 0x0F)
+    }
+    let macHDMI = identifyHost("mac", [panel("a", "hdmi")])
+    let winHDMI = identifyHost("win", [panel("b", "hdmi")])
+    let macBoth = identifyHost("mac", macHDMI.displays + [panel("b", "dp")])
+    let winBoth = identifyHost("win", winHDMI.displays + [panel("a", "dp")])
+
+    func splitPanels() throws -> PhysicalTopologyConfig {
+        var config = PhysicalTopologyConfig.empty
+        for key in ["a", "b"] {
+            let full = identifyTopology(macBoth, winBoth, config: config)
+            let id = try topoUnwrap(full.monitors.first { $0.endpointKeys == ["mac|\(key)"] }?.suspectGroup)
+            config = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+                suspectGroupId: id, in: config, resolved: full, localHostId: "mac", nowMs: 10))
+            let i = try topoUnwrap(config.mergedGroups.firstIndex { $0.endpointKeys.contains("mac|\(key)") })
+            config.mergedGroups[i].groupId = "grp-\(key)"
+            config.mergedGroups[i].sharedName = "RedMi \(key)"
+            config.mergedGroups[i].sharedNameUpdatedAtMs = 20
+            let oldInput = try topoUnwrap(config.mergedGroups[i].ports.first { $0.kind == "dp" })
+            config.mergedGroups[i].activePortId = oldInput.portId
+        }
+        for key in ["a", "b"] {
+            let partial = identifyTopology(macHDMI, winHDMI, config: config)
+            let target = try topoUnwrap(partial.monitors.first { $0.endpointKeys.contains("mac|\(key)") })
+            try topoExpectEqual(Set(target.endpointKeys), ["mac|\(key)", "win|\(key)"])
+            let previous = config
+            config = try topoUnwrap(PhysicalTopologyEngine.splitGroup(
+                monitorKey: target.stableKey, in: config, resolved: partial, localHostId: "mac", nowMs: 30))
+            try topoExpectEqual(config.mergedGroups, previous.mergedGroups.filter { $0.groupId != target.groupId })
+            try topoExpect(PhysicalTopologyEngine.changedActivePortGroups(from: previous, to: config).isEmpty)
+        }
+        return config
+    }
+
+    test("双机同型号屏拆分后只上报 HDMI，重启仍可分别确认，不能重放历史 DP 切源") {
+        let legacy = try JSONDecoder().decode(PhysicalTopologyConfig.self, from: Data(#"{"revision":2}"#.utf8))
+        try topoExpect(legacy.pendingSplitGroups.isEmpty)
+        let split = try splitPanels()
+        let wire = try JSONEncoder().encode(split)
+        let config = try JSONDecoder().decode(PhysicalTopologyConfig.self, from: wire)
+        try topoExpectEqual(config, split)
+        try topoExpect(config.mergedGroups.isEmpty && config.splitPairs.isEmpty)
+        try topoExpectEqual(config.pendingSplitGroups.count, 2)
+        try topoExpect(config.pendingSplitGroups.allSatisfy { $0.activePortId == nil })
+        try topoExpectEqual(config.standaloneOverrides.count, 4)
+        for entry in config.standaloneOverrides {
+            try topoExpectEqual(entry.ports.compactMap(\.endpointKey), [entry.endpointKey])
+            try topoExpect(entry.ports.count == 1 && entry.ports[0].detected)
+        }
+        let rows = identifyTopology(macHDMI, winHDMI, config: config)
+        try topoExpectEqual(rows.suspectCount, 2)
+        try topoExpectEqual(rows.monitors.count, 2)
+        for row in rows.monitors {
+            try topoExpect(!row.merged && row.suspectGroup >= 0x40000000)
+            try topoExpect(row.suspectHint.contains("DP") && row.suspectHint.contains("当前未上报"))
+            try topoExpectEqual(row.ports.map(\.kind), ["hdmi"])
+            try topoExpectEqual(row.ports.compactMap(\.endpointKey), row.endpointKeys)
+        }
+        let a = try topoUnwrap(rows.monitors.first { $0.endpointKeys == ["mac|a"] })
+        let b = try topoUnwrap(rows.monitors.first { $0.endpointKeys == ["win|b"] })
+        try topoExpect(a.suspectGroup != b.suspectGroup)
+        try topoExpect(!DisplayIdentifyRouting.participates(b, hostId: "mac"))
+        let old = try topoUnwrap(config.pendingSplitGroups.first { $0.endpointKeys.contains("mac|a") })
+        let merged = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: a.suspectGroup, in: config, resolved: rows, localHostId: "mac", nowMs: 40))
+        let group = try topoUnwrap(merged.mergedGroups.first)
+        try topoExpect(group.groupId != old.groupId && group.activePortId == nil)
+        try topoExpectEqual(Set(group.endpointKeys), ["mac|a", "win|a"])
+        try topoExpectEqual(group.sharedName, "RedMi a")
+        try topoExpectEqual(group.sharedNameUpdatedAtMs, 20)
+        try topoExpectEqual(Set(group.ports.map(\.label)), ["HDMI 1", "DP 1"])
+        try topoExpect(PhysicalTopologyEngine.changedActivePortGroups(from: config, to: merged).isEmpty)
+        try topoExpectEqual(merged.pendingSplitGroups.count, 1)
+        try topoExpectEqual(Set(merged.standaloneOverrides.map(\.endpointKey)), ["mac|b", "win|b"])
+        try topoExpect(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: a.suspectGroup, in: merged, resolved: rows, localHostId: "mac", nowMs: 41) == nil)
+        let reverse = identifyTopology(winHDMI, macHDMI, config: merged)
+        try topoExpectEqual(reverse.suspectCount, 1)
+        try topoExpectEqual(reverse.monitors.first { !$0.merged }?.suspectGroup, b.suspectGroup)
+        let separate = try topoUnwrap(PhysicalTopologyEngine.separateSuspectGroup(
+            suspectGroupId: b.suspectGroup, in: merged, resolved: reverse, localHostId: "win", nowMs: 50))
+        try topoExpect(separate.pendingSplitGroups.isEmpty)
+        try topoExpectEqual(separate.splitPairs, [PhysicalTopologyConfig.canonicalSplitPairKey("mac|b", "win|b")])
+        try topoExpectEqual(separate.mergedGroups, [group])
+        try topoExpectEqual(identifyTopology(macBoth, winBoth, config: separate).suspectCount, 0)
+    }
+
+    test("拆分候选依赖准确端点，缺席时不生成幽灵屏，端点恢复时不串组") {
+        let config = try splitPanels()
+        let none = identifyTopology(identifyHost("mac", []), identifyHost("win", []), config: config)
+        try topoExpect(none.monitors.isEmpty && none.suspectCount == 0)
+        let returned = identifyTopology(macBoth, winBoth, config: config)
+        try topoExpectEqual(returned.suspectCount, 2)
+        try topoExpectEqual(returned.monitors.count, 4)
+        for key in ["a", "b"] {
+            let local = try topoUnwrap(returned.monitors.first { $0.endpointKeys == ["mac|\(key)"] })
+            let peer = try topoUnwrap(returned.monitors.first { $0.endpointKeys == ["win|\(key)"] })
+            try topoExpect(local.suspectGroup >= 0x40000000 && local.suspectGroup == peer.suspectGroup)
+            try topoExpect(!local.suspectHint.contains("当前未上报"))
+            let restored = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+                suspectGroupId: local.suspectGroup, in: config, resolved: returned, localHostId: "mac", nowMs: 45))
+            try topoExpect(PhysicalTopologyEngine.changedActivePortGroups(from: config, to: restored).isEmpty)
+        }
+        let other = identifyHost("other", [panel("b", "hdmi")])
+        try topoExpectEqual(identifyTopology(macHDMI, other, config: config).suspectCount, 0)
+        let newDP = identifyHost("win", [panel("new", "dp")])
+        let unrelated = identifyTopology(macHDMI, newDP, config: config)
+        try topoExpectEqual(unrelated.monitors.first { $0.endpointKeys == ["win|new"] }?.suspectGroup, 0)
+        try topoExpectEqual(unrelated.suspectCount, 1)
+        let changed = try topoUnwrap(PhysicalTopologyEngine.mergeMonitors(
+            monitorKeyA: "ep:mac|a", monitorKeyB: "ep:win|new", in: config,
+            resolved: unrelated, localHostId: "mac", nowMs: 60))
+        try topoExpectEqual(changed.pendingSplitGroups.map(\.groupId), ["grp-b"])
+        try topoExpect(changed.mergedGroups.first?.sharedName == nil)
+        try topoExpectEqual(config.pendingSplitGroups.first?.ports.count, 2)
+        var invalid = config
+        invalid.pendingSplitGroups[0].ports[0].hostId = "other"
+        try topoExpectEqual(identifyTopology(macHDMI, winHDMI, config: invalid).suspectCount, 1)
+        var conflict = config
+        var duplicate = config.pendingSplitGroups[0]
+        duplicate.groupId += "-duplicate"
+        conflict.pendingSplitGroups.append(duplicate)
+        try topoExpectEqual(identifyTopology(macHDMI, winHDMI, config: conflict).suspectCount, 1)
+    }
+
+    test("拆分历史不生成新标识、不携带活跃输入、不把缺席内置屏当作外接屏") {
+        let config = try splitPanels()
+        let data = try JSONEncoder().encode(config)
+        var obj = try topoUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var records = try topoUnwrap(obj["pendingSplitGroups"] as? [[String: Any]])
+        records[0].removeValue(forKey: "groupId")
+        records[1]["activePortId"] = "stale"
+        obj["pendingSplitGroups"] = records
+        let decoded = try JSONDecoder().decode(PhysicalTopologyConfig.self,
+                                               from: JSONSerialization.data(withJSONObject: obj))
+        try topoExpectEqual(decoded.pendingSplitGroups.map(\.groupId), ["grp-b"])
+        try topoExpect(decoded.pendingSplitGroups[0].activePortId == nil)
+
+        var invalid = config
+        var group = invalid.pendingSplitGroups[0]
+        let index = try topoUnwrap(group.endpointKeys.firstIndex(of: "win|a"))
+        group.endpointKeys[index] = "win|builtin"
+        group.ports[index].endpointKey = "win|builtin"
+        invalid.pendingSplitGroups[0] = group
+        try topoExpectEqual(identifyTopology(macHDMI, winHDMI, config: invalid).suspectCount, 1)
     }
 
     test("DisplayIdentify 0x18 与 TopologyHello 能力协商兼容旧端") {

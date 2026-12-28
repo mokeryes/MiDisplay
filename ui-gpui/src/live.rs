@@ -1725,6 +1725,8 @@ mod tests {
 
         for (key, op, value) in [
             (1u32, "layout.topo.merge", 0u32),
+            (0x4000_0001, "layout.topo.merge", 0),
+            (0x4000_0002, "layout.topo.separate", 0),
             (10, "layout.topo.merge", 20),
             (10, "layout.topo.split", 0),
             (101, "layout.topo.wire", 1),

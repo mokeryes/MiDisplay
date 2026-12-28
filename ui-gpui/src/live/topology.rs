@@ -386,7 +386,19 @@ fn menu_pos(e_pos: Point<Pixels>, window: &Window) -> (i32, i32) {
     )
 }
 
+// The hosts reserve bit 30 for an exact pair saved at split time. One input
+// may be missing from the OS, so don't manufacture an actionable second row.
+fn is_split_prompt(mon: &TopoMonitor) -> bool {
+    (0x4000_0000..0x8000_0000).contains(&mon.suspect_group)
+        && !mon.suspect_hint.is_empty()
+        && !mon.merged
+        && !mon.builtin
+}
+
 fn suspect_evidence_text(mon: &TopoMonitor) -> String {
+    if is_split_prompt(mon) {
+        return mon.suspect_hint.clone();
+    }
     if !mon.pnp.is_empty() && mon.year > 0 && mon.week > 0 {
         format!(
             "型号 {} · {} 年第 {} 周 · 物理尺寸相同",
@@ -516,7 +528,7 @@ fn partition_monitors(
                 .iter()
                 .filter(|x| x.suspect_group == m.suspect_group)
                 .collect();
-            if members.len() >= 2 {
+            if members.len() == 2 || (members.len() == 1 && is_split_prompt(m)) {
                 for member in &members {
                     grouped_ids.insert(member.id);
                 }
@@ -773,6 +785,11 @@ impl Kit {
         } else {
             for (group_id, members) in suspect_groups {
                 let evidence = suspect_evidence_text(members[0]);
+                let question = if members.len() == 1 {
+                    "这块屏幕和上次记录的是同一块吗？"
+                } else {
+                    "这两条记录是否来自同一块屏幕？"
+                };
                 let group_header = row()
                     .when(columns.stack_ports, |r| r.flex_col().items_start())
                     .justify_between()
@@ -784,11 +801,7 @@ impl Kit {
                         col()
                             .when_else(columns.stack_ports, |d| d.w_full(), |d| d.flex_1())
                             .min_w_0()
-                            .child(
-                                bold("这两条记录是否来自同一块屏幕？", 14.)
-                                    .text_color(self.ink)
-                                    .whitespace_normal(),
-                            )
+                            .child(bold(question, 14.).text_color(self.ink).whitespace_normal())
                             .child(
                                 txt(evidence, 12.)
                                     .text_color(self.sub)
@@ -1516,6 +1529,27 @@ mod tests {
         assert_eq!(groups[0].0, 1);
         assert_eq!(groups[0].1.len(), 2);
         assert_eq!(regular.len(), 2);
+    }
+
+    #[test]
+    fn pending_split_keeps_distinct_prompts_without_creating_live_inputs() {
+        let mut t = preview_topology();
+        for (index, m) in t.monitors[..2].iter_mut().enumerate() {
+            m.suspect_group = 0x4000_0301 + index as u32;
+            m.suspect_hint = "上次连接 · 主机 · DP（当前未上报）".to_owned();
+            m.ports.truncate(1);
+        }
+        let (groups, rest) = partition_monitors(&t.monitors);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(rest.len(), 2);
+        for (_, members) in groups {
+            assert_eq!(members.len(), 1);
+            assert_eq!(suspect_evidence_text(members[0]), members[0].suspect_hint);
+            assert_eq!(detected_ports(members[0]).len(), 1);
+        }
+        t.monitors[0].suspect_group = 3;
+        t.monitors[1].suspect_hint.clear();
+        assert!(partition_monitors(&t.monitors).0.is_empty());
     }
 
     #[test]

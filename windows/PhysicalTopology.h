@@ -94,6 +94,17 @@ namespace PhysicalTopology
         return std::find(cfg.splitPairs.begin(), cfg.splitPairs.end(), key) != cfg.splitPairs.end();
     }
 
+    // Called only for a target that CCD currently reports as available.
+    // Never recover an input solely from a saved name or an old active path.
+    inline bool HasInactiveInputEvidence(PeerProtocol::PeerDisplayDescriptor const& d)
+    {
+        return !d.isActive && !d.isBuiltin && !d.displayKey.empty()
+            && (d.transportFamily == "dp" || d.transportFamily == "hdmi") && d.pnpId.size() == 7
+            && d.manufactureWeek >= 1 && d.manufactureWeek <= 54
+            && d.manufactureYear >= 1990 && d.manufactureYear <= 2245
+            && d.orientedWidthMm > 0 && d.orientedHeightMm > 0;
+    }
+
     inline PeerProtocol::PhysicalMergedGroup const* FindMergedGroupContainingBoth(
         PeerProtocol::PhysicalTopologyConfig const& cfg,
         std::string_view epA,
@@ -427,6 +438,63 @@ namespace PhysicalTopology
                 out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
             }
             return out;
+        }
+
+        inline uint32_t PendingSuspectId(std::string_view groupId) noexcept
+        {
+            uint32_t hash = 2166136261u;
+            for (unsigned char byte : groupId) hash = (hash ^ byte) * 16777619u;
+            return (hash & 0x3fffffffu) | 0x40000000u;
+        }
+
+        inline bool Overlaps(PeerProtocol::PhysicalMergedGroup const& group,
+                             std::vector<std::string> const& keys)
+        {
+            return std::any_of(group.endpointKeys.begin(), group.endpointKeys.end(),
+                [&](auto const& key) { return std::find(keys.begin(), keys.end(), key) != keys.end(); });
+        }
+
+        inline void ForgetPending(PeerProtocol::PhysicalTopologyConfig& cfg,
+                                  std::vector<std::string> const& keys)
+        {
+            std::erase_if(cfg.pendingSplitGroups, [&](auto const& group) { return Overlaps(group, keys); });
+        }
+
+        inline bool CanRestoreSplit(PeerProtocol::PhysicalMergedGroup const& group)
+        {
+            if (group.groupId.empty() || group.endpointKeys.size() != 2 || group.ports.size() != 2
+                || group.endpointKeys[0] == group.endpointKeys[1]
+                || group.ports[0].hostId == group.ports[1].hostId
+                || group.ports[0].portId == group.ports[1].portId) return false;
+            for (auto const& key : group.endpointKeys)
+            {
+                auto const ep = ParseEndpointKey(key);
+                if (!ep || ToAsciiLower(ep->second) == "builtin"
+                    || std::none_of(group.ports.begin(), group.ports.end(), [&](auto const& port) {
+                        return port.detected && !port.portId.empty() && port.hostId == ep->first
+                            && port.endpointKey == key;
+                    })) return false;
+            }
+            return true;
+        }
+
+        // The UI sends a short-lived numeric action key. Resolve it back to one
+        // exact pair only, failing closed on collisions and competing records.
+        inline bool EligiblePending(PeerProtocol::PhysicalMergedGroup const& group,
+                                    PeerProtocol::PhysicalTopologyConfig const& cfg,
+                                    std::vector<ResolvedPhysicalHost> const& hosts)
+        {
+            auto const& keys = group.endpointKeys;
+            if (hosts.size() != 2 || !CanRestoreSplit(group)
+                || ContainsSplitPair(cfg, keys[0], keys[1])) return false;
+            for (auto const& port : group.ports)
+                if (port.hostId != hosts[0].hostId && port.hostId != hosts[1].hostId) return false;
+            for (auto const& other : cfg.mergedGroups)
+                if (other.groupId == group.groupId || Overlaps(other, keys)) return false;
+            auto const id = PendingSuspectId(group.groupId);
+            for (auto const& other : cfg.pendingSplitGroups)
+                if (&other != &group && (PendingSuspectId(other.groupId) == id || Overlaps(other, keys))) return false;
+            return true;
         }
 
         inline bool IsMacOsTag(std::string_view osTag)
@@ -1430,11 +1498,41 @@ namespace PhysicalTopology
             }
         }
 
-        // 3. Suspected Same-Physical-Monitor Pairing (deterministic 1-to-1 greedy matching per CONTRACT.md §2)
+        // 3. Prioritize the exact endpoints of a split over heuristic matching.
+        // Never manufacture an endpoint for the missing input: the surviving
+        // row can ask for confirmation without gaining any device controls.
+        std::unordered_map<std::string, std::pair<uint32_t, std::string>> suspectGroupByEndpoint;
+        for (auto const& group : config.pendingSplitGroups)
+        {
+            if (!Detail::EligiblePending(group, config, out.hosts)) continue;
+            auto const& keys = group.endpointKeys;
+            if (assignedEndpoints.contains(keys[0]) || assignedEndpoints.contains(keys[1])) continue;
+            auto const* a = findLiveEndpoint(keys[0]);
+            auto const* b = findLiveEndpoint(keys[1]);
+            if ((!a && !b) || (a && a->descriptor.isBuiltin) || (b && b->descriptor.isBuiltin)) continue;
+            std::string hint = "此前已合并，拆分后请重新确认";
+            if (!a || !b)
+            {
+                auto const& missing = keys[a ? 1 : 0];
+                auto const port = std::find_if(group.ports.begin(), group.ports.end(),
+                    [&](auto const& p) { return p.detected && p.endpointKey == missing; });
+                if (port == group.ports.end()) continue;
+                auto const& host = out.hosts[out.hosts[0].hostId == port->hostId ? 0 : 1];
+                hint = "上次连接 · " + PeerProtocol::TruncateUtf8CodePointsStrict(host.name, 18)
+                    + " · " + PeerProtocol::TruncateUtf8CodePointsStrict(port->label, 29) + "（当前未上报）";
+            }
+            auto const id = Detail::PendingSuspectId(group.groupId);
+            if (a) suspectGroupByEndpoint[keys[0]] = { id, hint };
+            if (b) suspectGroupByEndpoint[keys[1]] = { id, hint };
+            ++out.suspectCount;
+        }
+
+        // Deterministic 1-to-1 greedy matching for the remaining live endpoints.
         std::vector<Detail::LiveEndpoint const*> remainingForSuspect;
         for (auto const& ep : orderedEndpoints)
         {
-            if (!assignedEndpoints.contains(ep.endpointKey) && !ep.descriptor.isBuiltin)
+            if (!assignedEndpoints.contains(ep.endpointKey) && !ep.descriptor.isBuiltin
+                && !suspectGroupByEndpoint.contains(ep.endpointKey))
             {
                 remainingForSuspect.push_back(&ep);
             }
@@ -1501,7 +1599,6 @@ namespace PhysicalTopology
                 return lhs.maxEp < rhs.maxEp;
             });
 
-        std::unordered_map<std::string, std::pair<uint32_t, std::string>> suspectGroupByEndpoint;
         uint32_t nextSuspectGroup = 1u;
         std::unordered_set<std::string> matchedSuspectEndpoints;
         for (auto const& cand : suspectCandidates)
@@ -1521,7 +1618,7 @@ namespace PhysicalTopology
             matchedSuspectEndpoints.insert(cand.b->endpointKey);
             ++nextSuspectGroup;
         }
-        out.suspectCount = nextSuspectGroup - 1u;
+        out.suspectCount += nextSuspectGroup - 1u;
 
         // 4. Standalone monitors (remaining unassigned endpoints, including builtin & suspected)
         std::unordered_map<std::string, PeerProtocol::PhysicalStandaloneOverride const*> overrideByEp;
@@ -1846,6 +1943,86 @@ namespace PhysicalTopology
         return changed;
     }
 
+    namespace Detail
+    {
+        inline PeerProtocol::PhysicalMergedGroup const* PendingSelection(
+            uint32_t id, std::vector<ResolvedPhysicalMonitor const*> const& members,
+            PeerProtocol::PhysicalTopologyConfig const& cfg, ResolvedPhysicalTopology const& resolved)
+        {
+            if (members.empty() || members.size() > 2) return nullptr;
+            for (auto const& group : cfg.pendingSplitGroups)
+            {
+                if (PendingSuspectId(group.groupId) != id || !EligiblePending(group, cfg, resolved.hosts)) continue;
+                for (auto const* m : members)
+                    if (m->endpointKeys.size() != 1 || !Overlaps(group, m->endpointKeys)) return nullptr;
+                for (auto const& m : resolved.monitors)
+                    if (Overlaps(group, m.endpointKeys) && m.suspectGroup != id) return nullptr;
+                return &group;
+            }
+            return nullptr;
+        }
+
+        inline PeerProtocol::PhysicalTopologyConfig FinishMerge(
+            std::vector<std::string> endpointKeys, std::vector<PeerProtocol::PhysicalPortEntry> ports,
+            std::optional<std::string> activePortId, PeerProtocol::PhysicalTopologyConfig const& config,
+            ResolvedPhysicalTopology const& resolved, std::string const& localHostId, int64_t nowMs)
+        {
+            std::unordered_set<std::string> const epSet(endpointKeys.begin(), endpointKeys.end());
+            PeerProtocol::PhysicalTopologyConfig next = config;
+            ForgetPending(next, endpointKeys);
+            next.standaloneOverrides.erase(
+                std::remove_if(next.standaloneOverrides.begin(), next.standaloneOverrides.end(),
+                    [&](PeerProtocol::PhysicalStandaloneOverride const& ov) {
+                        return epSet.contains(ov.endpointKey);
+                    }),
+                next.standaloneOverrides.end());
+            next.mergedGroups.erase(
+                std::remove_if(next.mergedGroups.begin(), next.mergedGroups.end(),
+                    [&](PeerProtocol::PhysicalMergedGroup const& g) {
+                        for (auto const& ep : g.endpointKeys)
+                        {
+                            if (epSet.contains(ep)) return true;
+                        }
+                        return false;
+                    }),
+                next.mergedGroups.end());
+
+            std::unordered_set<std::string> pairKeysToRemove;
+            for (size_t i = 0; i < endpointKeys.size(); ++i)
+            {
+                for (size_t j = i + 1; j < endpointKeys.size(); ++j)
+                {
+                    pairKeysToRemove.insert(CanonicalSplitPairKey(endpointKeys[i], endpointKeys[j]));
+                }
+            }
+            next.splitPairs.erase(
+                std::remove_if(next.splitPairs.begin(), next.splitPairs.end(),
+                    [&](std::string const& sp) { return pairKeysToRemove.contains(sp); }),
+                next.splitPairs.end());
+
+            PeerProtocol::PhysicalMergedGroup grp{};
+            for (auto const& group : config.pendingSplitGroups)
+            {
+                if (std::is_permutation(endpointKeys.begin(), endpointKeys.end(),
+                                        group.endpointKeys.begin(), group.endpointKeys.end())
+                    && EligiblePending(group, config, resolved.hosts))
+                {
+                    grp.sharedName = group.sharedName;
+                    grp.sharedNameUpdatedAtMs = group.sharedNameUpdatedAtMs;
+                    // Reconfirming the pair is not an input/OS activation request.
+                    activePortId.reset();
+                    break;
+                }
+            }
+            grp.groupId = GenerateShortId("grp-", config.revision, nowMs, endpointKeys.front() + "+" + endpointKeys.back());
+            grp.endpointKeys = std::move(endpointKeys);
+            grp.activePortId = std::move(activePortId);
+            grp.ports = std::move(ports);
+            next.mergedGroups.push_back(std::move(grp));
+            return BumpRevision(std::move(next), localHostId, nowMs);
+        }
+    }
+
     inline std::optional<PeerProtocol::PhysicalTopologyConfig> MergeEndpoints(
         std::string const& monitorKeyA,
         std::string const& monitorKeyB,
@@ -1901,44 +2078,8 @@ namespace PhysicalTopology
             activePortId = std::move(singleActivePortId);
         }
 
-        PeerProtocol::PhysicalTopologyConfig next = config;
-        next.standaloneOverrides.erase(
-            std::remove_if(next.standaloneOverrides.begin(), next.standaloneOverrides.end(),
-                [&](PeerProtocol::PhysicalStandaloneOverride const& ov) {
-                    return epSet.contains(ov.endpointKey);
-                }),
-            next.standaloneOverrides.end());
-        next.mergedGroups.erase(
-            std::remove_if(next.mergedGroups.begin(), next.mergedGroups.end(),
-                [&](PeerProtocol::PhysicalMergedGroup const& g) {
-                    for (auto const& ep : g.endpointKeys)
-                    {
-                        if (epSet.contains(ep)) return true;
-                    }
-                    return false;
-                }),
-            next.mergedGroups.end());
-
-        std::unordered_set<std::string> pairKeysToRemove;
-        for (size_t i = 0; i < endpointKeys.size(); ++i)
-        {
-            for (size_t j = i + 1; j < endpointKeys.size(); ++j)
-            {
-                pairKeysToRemove.insert(CanonicalSplitPairKey(endpointKeys[i], endpointKeys[j]));
-            }
-        }
-        next.splitPairs.erase(
-            std::remove_if(next.splitPairs.begin(), next.splitPairs.end(),
-                [&](std::string const& sp) { return pairKeysToRemove.contains(sp); }),
-            next.splitPairs.end());
-
-        PeerProtocol::PhysicalMergedGroup grp{};
-        grp.groupId = Detail::GenerateShortId("grp-", config.revision, nowMs, endpointKeys.front() + "+" + endpointKeys.back());
-        grp.endpointKeys = std::move(endpointKeys);
-        grp.activePortId = std::move(activePortId);
-        grp.ports = std::move(ports);
-        next.mergedGroups.push_back(std::move(grp));
-        return Detail::BumpRevision(std::move(next), localHostId, nowMs);
+        return Detail::FinishMerge(std::move(endpointKeys), std::move(ports), std::move(activePortId),
+                                   config, resolved, localHostId, nowMs);
     }
 
     inline std::optional<PeerProtocol::PhysicalTopologyConfig> MergeSuspectGroup(
@@ -1957,7 +2098,30 @@ namespace PhysicalTopology
                 pair.push_back(&m);
             }
         }
-        if (pair.size() < 2u) return std::nullopt;
+        if (suspectGroupId & 0x40000000u)
+        {
+            auto const* previous = Detail::PendingSelection(suspectGroupId, pair, config, resolved);
+            if (!previous) return std::nullopt;
+            if (pair.size() == 1u)
+            {
+                // Reuse only the known pair. An absent endpoint never issues a
+                // display activation, even if it used to be the active input.
+                auto ports = previous->ports;
+                auto const* row = pair.front();
+                auto const& liveKey = row->endpointKeys.front();
+                auto const live = std::find_if(row->ports.begin(), row->ports.end(),
+                    [&](auto const& p) { return p.detected && p.endpointKey == liveKey; });
+                auto const saved = std::find_if(ports.begin(), ports.end(),
+                    [&](auto const& p) { return p.endpointKey == liveKey; });
+                if (live == row->ports.end() || saved == ports.end() || live->hostId != saved->hostId)
+                    return std::nullopt;
+                saved->label = live->label;
+                saved->kind = live->kind;
+                return Detail::FinishMerge(previous->endpointKeys, std::move(ports), std::nullopt,
+                                           config, resolved, localHostId, nowMs);
+            }
+        }
+        if (pair.size() != 2u) return std::nullopt;
         return MergeEndpoints(pair[0]->stableKey, pair[1]->stableKey, config, resolved, localHostId, nowMs);
     }
 
@@ -1977,6 +2141,35 @@ namespace PhysicalTopology
 
         PeerProtocol::PhysicalTopologyConfig next = config;
         std::unordered_set<std::string> epSet(mon->endpointKeys.begin(), mon->endpointKeys.end());
+        Detail::ForgetPending(next, mon->endpointKeys);
+        if (!mon->isHardMatch && !mon->builtin && mon->groupId && mon->stableKey == "grp:" + *mon->groupId)
+        {
+            if (auto index = Detail::UniqueSharedGroup(config, *mon->groupId, mon->endpointKeys))
+            {
+                auto record = config.mergedGroups[*index];
+                record.activePortId.reset();
+                record.ports.clear();
+                for (auto const& key : record.endpointKeys)
+                {
+                    for (auto const& port : mon->ports)
+                        if (port.detected && port.endpointKey == key)
+                            record.ports.push_back(Detail::MaterializePort(port));
+                }
+                if (Detail::CanRestoreSplit(record))
+                {
+                    // Preserve each endpoint independently. These overrides
+                    // cannot control the other host's input while split.
+                    std::erase_if(next.standaloneOverrides,
+                        [&](auto const& ov) { return epSet.contains(ov.endpointKey); });
+                    for (auto const& port : record.ports)
+                        next.standaloneOverrides.push_back({ *port.endpointKey, std::nullopt, { port } });
+                    next.pendingSplitGroups.push_back(std::move(record));
+                    if (next.pendingSplitGroups.size() > PeerProtocol::kMaxPendingSplitGroups)
+                        next.pendingSplitGroups.erase(next.pendingSplitGroups.begin(),
+                            next.pendingSplitGroups.end() - PeerProtocol::kMaxPendingSplitGroups);
+                }
+            }
+        }
         next.mergedGroups.erase(
             std::remove_if(next.mergedGroups.begin(), next.mergedGroups.end(),
                 [&](PeerProtocol::PhysicalMergedGroup const& g) {
@@ -2035,15 +2228,24 @@ namespace PhysicalTopology
                 pair.push_back(&m);
             }
         }
-        if (pair.size() < 2u) return std::nullopt;
-
-        std::set<std::string> epSet;
-        for (auto const& ep : pair[0]->endpointKeys) epSet.insert(ep);
-        for (auto const& ep : pair[1]->endpointKeys) epSet.insert(ep);
-        if (epSet.size() < 2u) return std::nullopt;
-        std::vector<std::string> endpointKeys(epSet.begin(), epSet.end());
+        std::vector<std::string> endpointKeys;
+        if (suspectGroupId & 0x40000000u)
+        {
+            auto const* previous = Detail::PendingSelection(suspectGroupId, pair, config, resolved);
+            if (!previous) return std::nullopt;
+            endpointKeys = previous->endpointKeys;
+        }
+        else
+        {
+            if (pair.size() != 2u) return std::nullopt;
+            std::set<std::string> epSet;
+            for (auto const* m : pair) epSet.insert(m->endpointKeys.begin(), m->endpointKeys.end());
+            if (epSet.size() < 2u) return std::nullopt;
+            endpointKeys.assign(epSet.begin(), epSet.end());
+        }
 
         PeerProtocol::PhysicalTopologyConfig next = config;
+        Detail::ForgetPending(next, endpointKeys);
         auto pairs = next.splitPairs;
         for (size_t i = 0; i < endpointKeys.size(); ++i)
         {

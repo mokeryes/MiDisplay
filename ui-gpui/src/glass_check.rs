@@ -101,6 +101,16 @@ fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
             monitors[i]["suspectHint"] = json!("硬件特征相近");
         }
         sample["layout"]["topology"]["suspectCount"] = json!(1);
+    } else if kind == 11 {
+        for (i, peer) in ["Windows", "Mac"].iter().enumerate() {
+            monitors[i]["suspectGroup"] = json!(0x4000_0001 + i);
+            monitors[i]["suspectHint"] = json!(format!("上次连接 · {peer} · DP（当前未上报）"));
+            monitors[i]["ports"] = json!([{
+                "id": i + 1, "label": "HDMI", "kind": "hdmi", "host": 1 - i,
+                "detected": true, "confirmed": true, "active": true, "canActivate": false
+            }]);
+        }
+        sample["layout"]["topology"]["suspectCount"] = json!(2);
     } else if kind == 7 {
         sample["layout"] = serde_json::Value::Null;
         sample["displays"] = json!([]);
@@ -415,6 +425,8 @@ pub fn run() {
                 (CENTER, 0, sources::MENU, true),
                 (CENTER, 0, sources::LONG_MENU, false),
                 (CENTER, 0, sources::LONG_MENU, true),
+                (CENTER, 2, 11, false),
+                (CENTER, 2, 11, true),
             ]);
             if tones {
                 // Synthetic data only. Use the same resting states across backends,
@@ -516,7 +528,7 @@ pub fn run() {
                         size: size(px(1410.), px(880.)),
                     }));
                 } else if role == RULERS
-                    || (role == CENTER && (tab == 4 || tab == sources::LONG_MENU))
+                    || (role == CENTER && (matches!(tab, 4 | 11) || tab == sources::LONG_MENU))
                 {
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(60.), px(60.)),

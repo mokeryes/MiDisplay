@@ -220,11 +220,16 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
     var standaloneOverrides: [PhysicalStandaloneOverride]
     var splitPairs: [String]
     var manualAttributionOnly: Bool
+    // Evidence for a question only. Never feed these groups into routing,
+    // layout deduplication, active-port reconciliation or display identification.
+    var pendingSplitGroups: [PhysicalMergedGroup]
+    static let maxPendingSplits = 16
 
     static let empty = PhysicalTopologyConfig()
 
     var isDefaultEmpty: Bool {
-        revision == 0 && mergedGroups.isEmpty && standaloneOverrides.isEmpty && splitPairs.isEmpty && !manualAttributionOnly
+        revision == 0 && mergedGroups.isEmpty && standaloneOverrides.isEmpty && splitPairs.isEmpty
+            && pendingSplitGroups.isEmpty && !manualAttributionOnly
     }
 
     enum CodingKeys: String, CodingKey {
@@ -235,6 +240,7 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         case standaloneOverrides
         case splitPairs
         case manualAttributionOnly
+        case pendingSplitGroups
     }
 
     init(
@@ -244,7 +250,8 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         mergedGroups: [PhysicalMergedGroup] = [],
         standaloneOverrides: [PhysicalStandaloneOverride] = [],
         splitPairs: [String] = [],
-        manualAttributionOnly: Bool = false
+        manualAttributionOnly: Bool = false,
+        pendingSplitGroups: [PhysicalMergedGroup] = []
     ) {
         self.revision = revision
         self.updatedAtMs = updatedAtMs
@@ -253,6 +260,7 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         self.standaloneOverrides = standaloneOverrides
         self.splitPairs = Self.canonicalizeSplitPairs(splitPairs)
         self.manualAttributionOnly = manualAttributionOnly
+        self.pendingSplitGroups = Array(pendingSplitGroups.prefix(Self.maxPendingSplits))
     }
 
     init(from decoder: Decoder) throws {
@@ -264,6 +272,28 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         self.standaloneOverrides = try c.decodeIfPresent([PhysicalStandaloneOverride].self, forKey: .standaloneOverrides) ?? []
         self.splitPairs = Self.canonicalizeSplitPairs(try c.decodeIfPresent([String].self, forKey: .splitPairs) ?? [])
         self.manualAttributionOnly = try c.decodeIfPresent(Bool.self, forKey: .manualAttributionOnly) ?? false
+        let pending = (try? c.decode([PendingSplit].self, forKey: .pendingSplitGroups)) ?? []
+        self.pendingSplitGroups = pending.prefix(Self.maxPendingSplits).compactMap(\.group)
+    }
+
+    // The legacy group/port decoders create missing IDs. History must always
+    // refer to the same IDs on both hosts, and must never replay an input.
+    private struct PendingSplit: Decodable {
+        private struct PortID: Decodable { let portId: String }
+        let group: PhysicalMergedGroup?
+
+        init(from decoder: Decoder) throws {
+            guard let c = try? decoder.container(keyedBy: PhysicalMergedGroup.CodingKeys.self),
+                  let id = try? c.decode(String.self, forKey: .groupId),
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let ports = try? c.decode([PortID].self, forKey: .ports), ports.count == 2,
+                  var record = try? PhysicalMergedGroup(from: decoder), record.canRestoreSplit else {
+                group = nil
+                return
+            }
+            record.activePortId = nil
+            group = record
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -276,6 +306,9 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         try c.encode(Self.canonicalizeSplitPairs(splitPairs), forKey: .splitPairs)
         if manualAttributionOnly {
             try c.encode(true, forKey: .manualAttributionOnly)
+        }
+        if !pendingSplitGroups.isEmpty {
+            try c.encode(Array(pendingSplitGroups.prefix(Self.maxPendingSplits)), forKey: .pendingSplitGroups)
         }
     }
 
@@ -344,6 +377,33 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         mergedGroups.first { $0.endpointKeys.contains(ep) }
     }
 
+    mutating func discardPendingSplits(touching endpoints: Set<String>) {
+        pendingSplitGroups.removeAll { !endpoints.isDisjoint(with: $0.endpointKeys) }
+    }
+
+    // Reject ambiguous or stale evidence even if a peer supplied it.
+    func pendingSplits(for hosts: Set<String>) -> [PhysicalMergedGroup] {
+        guard hosts.count == 2, !pendingSplitGroups.isEmpty else { return [] }
+        var seen = Set<String>()
+        var repeated = Set<String>()
+        var ids = Set<UInt32>()
+        var collisions = Set<UInt32>()
+        for group in pendingSplitGroups {
+            if !ids.insert(group.splitPromptId).inserted { collisions.insert(group.splitPromptId) }
+            for key in group.endpointKeys where !seen.insert(key).inserted { repeated.insert(key) }
+        }
+        return pendingSplitGroups.filter { group in
+            guard group.canRestoreSplit, !collisions.contains(group.splitPromptId),
+                  repeated.isDisjoint(with: group.endpointKeys),
+                  !containsSplitPair(group.endpointKeys[0], group.endpointKeys[1]),
+                  !mergedGroups.contains(where: { $0.groupId == group.groupId }) else { return false }
+            return group.endpointKeys.allSatisfy {
+                guard let key = Self.parseEndpointKey($0) else { return false }
+                return hosts.contains(key.hostId) && mergedGroup(containingEndpoint: $0) == nil
+            }
+        }
+    }
+
     // Never turn an inferred hard match into a persisted group by renaming it.
     private func sharedGroupIndex(id: String, endpoints: [String]) -> Int? {
         let keys = Set(endpoints)
@@ -402,6 +462,27 @@ struct PhysicalTopologyConfig: Codable, Equatable, Sendable {
         var result = self
         result.mergeSharedNames(from: source)
         return result
+    }
+}
+
+private extension PhysicalMergedGroup {
+    // Keep a pending prompt stable when a second display appears or disappears.
+    // Same FNV-1a handle as Windows, disjoint from numbered live suggestions.
+    var splitPromptId: UInt32 {
+        let hash = groupId.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+        return (hash & 0x3fff_ffff) | 0x4000_0000
+    }
+
+    var canRestoreSplit: Bool {
+        guard !groupId.isEmpty, endpointKeys.count == 2, endpointKeys[0] != endpointKeys[1], ports.count == 2,
+              ports[0].portId != ports[1].portId, ports[0].hostId != ports[1].hostId else { return false }
+        return endpointKeys.allSatisfy { key in
+            guard let ep = PhysicalTopologyConfig.parseEndpointKey(key),
+                  ep.displayKey.lowercased() != "builtin" else { return false }
+            return ports.contains {
+                $0.endpointKey == key && $0.hostId == ep.hostId && $0.detected && !$0.portId.isEmpty
+            }
+        }
     }
 }
 
@@ -1307,6 +1388,29 @@ enum PhysicalTopologyEngine {
         var suspectGroupByEndpoint: [String: (group: UInt32, hint: String)] = [:]
         var nextSuspectGroup: UInt32 = 1
         var matchedSuspectEndpoints = Set<String>()
+        var pendingCount: UInt32 = 0
+        // A switched-away input may disappear from the OS entirely. Attach the
+        // question to its live counterpart without adding a phantom monitor.
+        for group in config.pendingSplits(for: Set(hosts.map(\.hostId))) {
+            let live = group.endpointKeys.compactMap { endpointsByKey[$0] }
+            guard !live.isEmpty, assignedEndpoints.isDisjoint(with: group.endpointKeys),
+                  !live.contains(where: { $0.descriptor.isBuiltin }) else { continue }
+            let hint: String
+            if live.count == 1 {
+                guard let missing = group.ports.first(where: { $0.endpointKey != live[0].endpointKey }),
+                      let host = hosts.first(where: { $0.hostId == missing.hostId }) else { continue }
+                let name = PhysicalPortEntry.truncate(host.name, maxCodePoints: 18)
+                let label = PhysicalPortEntry.truncate(missing.label, maxCodePoints: 29)
+                hint = "上次连接 · \(name) · \(label)（当前未上报）"
+            } else {
+                hint = "此前已合并，拆分后请重新确认"
+            }
+            for ep in live {
+                suspectGroupByEndpoint[ep.endpointKey] = (group.splitPromptId, hint)
+                matchedSuspectEndpoints.insert(ep.endpointKey)
+            }
+            pendingCount += 1
+        }
         for cand in suspectCandidates {
             guard !matchedSuspectEndpoints.contains(cand.a.endpointKey),
                   !matchedSuspectEndpoints.contains(cand.b.endpointKey) else { continue }
@@ -1317,7 +1421,7 @@ enum PhysicalTopologyEngine {
             matchedSuspectEndpoints.insert(cand.b.endpointKey)
             nextSuspectGroup += 1
         }
-        let suspectCount = nextSuspectGroup - 1
+        let suspectCount = nextSuspectGroup - 1 + pendingCount
 
         // 4. Standalone monitors (all remaining unassigned endpoints, including builtin & suspected)
         let standaloneOverridesByKey = Dictionary(
@@ -1552,6 +1656,21 @@ enum PhysicalTopologyEngine {
 
     // MARK: - Config Mutations (Pure Functions Bumping Revision + Timestamp)
 
+    private static func pendingSplit(
+        id: UInt32, members: [ResolvedPhysicalMonitor],
+        config: PhysicalTopologyConfig, resolved: ResolvedPhysicalTopology
+    ) -> PhysicalMergedGroup? {
+        guard !members.isEmpty, members.count <= 2,
+              let group = config.pendingSplits(for: Set(resolved.hosts.map(\.hostId)))
+                .first(where: { $0.splitPromptId == id }) else { return nil }
+        let keys = Set(group.endpointKeys)
+        guard members.allSatisfy({ $0.endpointKeys.count == 1 && keys.contains($0.endpointKeys[0]) }),
+              resolved.monitors.allSatisfy({
+                  keys.isDisjoint(with: $0.endpointKeys) || $0.suspectGroup == id
+              }) else { return nil }
+        return group
+    }
+
     static func mergeSuspectGroup(
         suspectGroupId: UInt32,
         in config: PhysicalTopologyConfig,
@@ -1561,7 +1680,23 @@ enum PhysicalTopologyEngine {
     ) -> PhysicalTopologyConfig? {
         guard suspectGroupId > 0 else { return nil }
         let pair = resolved.monitors.filter { $0.suspectGroup == suspectGroupId && !$0.merged && !$0.builtin }
-        guard pair.count >= 2 else { return nil }
+        if suspectGroupId & 0x4000_0000 != 0 {
+            guard let group = pendingSplit(id: suspectGroupId, members: pair, config: config, resolved: resolved)
+            else { return nil }
+            if pair.count == 1 {
+                // The absent input has no live handle. Restore just the exact
+                // remembered pair, with no active-port command for either OS.
+                var ports = group.ports
+                guard let live = pair[0].ports.first(where: { $0.detected && $0.endpointKey == pair[0].endpointKeys[0] }),
+                      let index = ports.firstIndex(where: { $0.endpointKey == live.endpointKey }),
+                      ports[index].hostId == live.hostId else { return nil }
+                ports[index].label = live.label
+                ports[index].kind = live.kind
+                return finishMerge(group.endpointKeys, ports: ports, activePortId: nil, in: config,
+                                   resolved: resolved, localHostId: localHostId, nowMs: nowMs)
+            }
+        }
+        guard pair.count == 2 else { return nil }
         return mergeMonitors(
             monitorKeyA: pair[0].stableKey,
             monitorKeyB: pair[1].stableKey,
@@ -1619,9 +1754,20 @@ enum PhysicalTopologyEngine {
         // active simultaneously (dual-active) or none is active, leave activePortId = nil.
         let liveActivePorts = mergedResolvedPorts.filter { $0.active }
         let activePortId: String? = (liveActivePorts.count == 1) ? liveActivePorts[0].portId : nil
+        return finishMerge(endpointKeys, ports: ports, activePortId: activePortId, in: config,
+                           resolved: resolved, localHostId: localHostId, nowMs: nowMs)
+    }
 
+    private static func finishMerge(
+        _ endpointKeys: [String], ports: [PhysicalPortEntry], activePortId: String?,
+        in config: PhysicalTopologyConfig, resolved: ResolvedPhysicalTopology,
+        localHostId: String, nowMs: Int64
+    ) -> PhysicalTopologyConfig {
         var next = config
         let epSet = Set(endpointKeys)
+        let previous = config.pendingSplits(for: Set(resolved.hosts.map(\.hostId)))
+            .first { Set($0.endpointKeys) == epSet }
+        next.discardPendingSplits(touching: epSet)
         next.standaloneOverrides.removeAll { epSet.contains($0.endpointKey) }
         next.mergedGroups.removeAll { group in
             group.endpointKeys.contains(where: { epSet.contains($0) })
@@ -1639,8 +1785,12 @@ enum PhysicalTopologyEngine {
         next.mergedGroups.append(PhysicalMergedGroup(
             groupId: groupId,
             endpointKeys: endpointKeys,
-            activePortId: activePortId,
-            ports: ports
+            // Reconfirming identity must not be interpreted by the peer as
+            // a new OS activation request, even if both inputs are visible.
+            activePortId: previous == nil ? activePortId : nil,
+            ports: ports,
+            sharedName: previous?.sharedName,
+            sharedNameUpdatedAtMs: previous?.sharedNameUpdatedAtMs ?? 0
         ))
         return bumpRevision(next, localHostId: localHostId, nowMs: nowMs)
     }
@@ -1654,13 +1804,20 @@ enum PhysicalTopologyEngine {
     ) -> PhysicalTopologyConfig? {
         guard suspectGroupId > 0 else { return nil }
         let pair = resolved.monitors.filter { $0.suspectGroup == suspectGroupId && !$0.merged && !$0.builtin }
-        guard pair.count >= 2 else { return nil }
-
-        let endpointKeys = Array(Set(pair[0].endpointKeys + pair[1].endpointKeys))
-            .sorted(by: PhysicalTopologyConfig.asciiLessThan)
+        let endpointKeys: [String]
+        if suspectGroupId & 0x4000_0000 != 0 {
+            guard let group = pendingSplit(id: suspectGroupId, members: pair, config: config, resolved: resolved)
+            else { return nil }
+            endpointKeys = group.endpointKeys
+        } else {
+            guard pair.count == 2 else { return nil }
+            endpointKeys = Array(Set(pair[0].endpointKeys + pair[1].endpointKeys))
+                .sorted(by: PhysicalTopologyConfig.asciiLessThan)
+        }
         guard endpointKeys.count >= 2 else { return nil }
 
         var next = config
+        next.discardPendingSplits(touching: Set(endpointKeys))
         var pairs = next.splitPairs
         for i in 0..<endpointKeys.count {
             for j in (i + 1)..<endpointKeys.count {
@@ -1686,6 +1843,27 @@ enum PhysicalTopologyEngine {
 
         var next = config
         let epSet = Set(mon.endpointKeys)
+        next.discardPendingSplits(touching: epSet)
+        if !mon.isHardMatch, !mon.builtin, let index = config.sharedGroupIndex(for: mon) {
+            var history = config.mergedGroups[index]
+            history.activePortId = nil
+            history.ports = history.endpointKeys.compactMap { key in
+                let matches = mon.ports.filter { $0.detected && $0.endpointKey == key }
+                guard matches.count == 1, let p = matches.first else { return nil }
+                return PhysicalPortEntry(portId: p.portId, kind: p.kind, label: p.label,
+                                         hostId: p.hostId, endpointKey: key, confirmed: p.confirmed, detected: true)
+            }
+            if history.canRestoreSplit {
+                // Retain port edits for each endpoint independently. History
+                // cannot activate an input or claim another host's display.
+                next.standaloneOverrides.removeAll { epSet.contains($0.endpointKey) }
+                for (key, port) in zip(history.endpointKeys, history.ports) {
+                    next.standaloneOverrides.append(PhysicalStandaloneOverride(endpointKey: key, ports: [port]))
+                }
+                next.pendingSplitGroups.append(history)
+                next.pendingSplitGroups = Array(next.pendingSplitGroups.suffix(PhysicalTopologyConfig.maxPendingSplits))
+            }
+        }
         next.mergedGroups.removeAll { group in
             group.groupId == mon.groupId || group.endpointKeys.contains(where: { epSet.contains($0) })
         }

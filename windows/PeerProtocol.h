@@ -2205,6 +2205,7 @@ namespace PeerProtocol
     // —— Section 3.1b: Physical Display Topology Config (Wire 0x11 + Local Persistence, CONTRACT.md §2) ——
 
     inline constexpr size_t kMaxPhysicalTopologyPortsPerMonitor = 8;
+    inline constexpr size_t kMaxPendingSplitGroups = 16;
 
     inline std::string NormalizePhysicalPortKind(std::string_view raw)
     {
@@ -2371,13 +2372,15 @@ namespace PeerProtocol
         std::vector<PhysicalStandaloneOverride> standaloneOverrides;
         std::vector<std::string> splitPairs;
         bool manualAttributionOnly{ false };
+        std::vector<PhysicalMergedGroup> pendingSplitGroups;
 
         bool IsEmpty() const noexcept
         {
             return revision == 0
                 && mergedGroups.empty()
                 && standaloneOverrides.empty()
-                && splitPairs.empty();
+                && splitPairs.empty()
+                && pendingSplitGroups.empty();
         }
 
         bool IsDefaultEmpty() const noexcept { return IsEmpty(); }
@@ -2592,6 +2595,13 @@ namespace PeerProtocol
             groups.push_back(ToJson(g));
         }
         obj["mergedGroups"] = std::move(groups);
+        Json::Array pending;
+        for (auto const& group : cfg.pendingSplitGroups)
+        {
+            if (pending.size() >= kMaxPendingSplitGroups) break;
+            pending.push_back(ToJson(group));
+        }
+        if (!pending.empty()) obj["pendingSplitGroups"] = std::move(pending);
 
         Json::Array overrides;
         overrides.reserve(cfg.standaloneOverrides.size());
@@ -2640,6 +2650,18 @@ namespace PeerProtocol
                 if (auto parsed = ParsePhysicalMergedGroup(item))
                 {
                     out.mergedGroups.push_back(std::move(*parsed));
+                }
+            }
+        }
+        if (auto const* p = v.Get("pendingSplitGroups"); p && p->AsArray())
+        {
+            for (auto const& item : *p->AsArray())
+            {
+                if (out.pendingSplitGroups.size() >= kMaxPendingSplitGroups) break;
+                if (auto parsed = ParsePhysicalMergedGroup(item))
+                {
+                    parsed->activePortId.reset();
+                    out.pendingSplitGroups.push_back(std::move(*parsed));
                 }
             }
         }
