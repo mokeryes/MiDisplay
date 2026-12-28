@@ -163,11 +163,58 @@ private struct InputSwitchHUDView: View {
 final class InputSwitchHUD {
     static let shared = InputSwitchHUD()
 
+    private struct ContentSignature: Equatable {
+        let iconMode: InputSwitchHUDModel.IconMode
+        let title: String
+        let subtitle: String?
+        let isOnline: Bool
+        let isWarning: Bool
+    }
+
     private let model = InputSwitchHUDModel()
     private var panel: InputSwitchHUDPanel?
     private var hostingView: NSHostingView<InputSwitchHUDView>?
     private var hideWorkItem: DispatchWorkItem?
     private var fadeGeneration: Int = 0
+
+    private var cachedScreens: [(displayId: CGDirectDisplayID, frame: NSRect)] = []
+    private var cachedPrimaryScreenFrame: NSRect?
+    private var hasLoadedScreenCache = false
+    private var cachedReduceMotion: Bool?
+    private var lastContentSignature: ContentSignature?
+    private var cachedFittingSize: NSSize?
+    private var screenParametersObserver: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
+
+    private init() {
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshScreenCache()
+            }
+        }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshAccessibilityCache()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = screenParametersObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
 
     func show(
         symbolName: String,
@@ -223,22 +270,42 @@ final class InputSwitchHUD {
             }
             return
         }
-        model.iconMode = iconMode
-        model.title = title
-        model.subtitle = subtitle
-        model.isOnline = isOnline
-        model.isWarning = isWarning
+        let normalizedSubtitle = subtitle.flatMap { $0.isEmpty ? nil : $0 }
+        let signature = ContentSignature(
+            iconMode: iconMode,
+            title: title,
+            subtitle: normalizedSubtitle,
+            isOnline: isOnline,
+            isWarning: isWarning
+        )
+        let contentChanged = (signature != lastContentSignature)
+        if contentChanged {
+            model.iconMode = iconMode
+            model.title = title
+            model.subtitle = normalizedSubtitle
+            model.isOnline = isOnline
+            model.isWarning = isWarning
+        }
 
         let panel = ensurePanel()
         let inset = InputSwitchHUDView.shadowInset
-        hostingView?.layoutSubtreeIfNeeded()
-        let fitting = hostingView?.fittingSize ?? NSSize(width: 256 + inset * 2, height: 58 + inset * 2)
-        let size = NSSize(
-            width: max(224 + inset * 2, ceil(fitting.width)),
-            height: max(56 + inset * 2, ceil(fitting.height))
-        )
-        panel.setContentSize(size)
-        hostingView?.frame = NSRect(origin: .zero, size: size)
+        let size: NSSize
+        if !contentChanged, let cachedFittingSize {
+            size = cachedFittingSize
+        } else {
+            hostingView?.layoutSubtreeIfNeeded()
+            let fitting = hostingView?.fittingSize ?? NSSize(width: 256 + inset * 2, height: 58 + inset * 2)
+            size = NSSize(
+                width: max(224 + inset * 2, ceil(fitting.width)),
+                height: max(56 + inset * 2, ceil(fitting.height))
+            )
+            lastContentSignature = signature
+            cachedFittingSize = size
+        }
+        if panel.frame.size != size {
+            panel.setContentSize(size)
+            hostingView?.frame = NSRect(origin: .zero, size: size)
+        }
         position(panel, size: size, targetDisplayId: targetDisplayId)
 
         fadeGeneration &+= 1
@@ -249,7 +316,6 @@ final class InputSwitchHUD {
         panel.animator().alphaValue = 1
         NSAnimationContext.endGrouping()
         panel.alphaValue = 1
-        panel.displayIfNeeded()
         panel.orderFrontRegardless()
 
         let currentGen = fadeGeneration
@@ -294,15 +360,40 @@ final class InputSwitchHUD {
         return newPanel
     }
 
-    private func position(_ panel: InputSwitchHUDPanel, size: NSSize, targetDisplayId: CGDirectDisplayID?) {
-        let targetScreen: NSScreen? = targetDisplayId.flatMap { id in
-            NSScreen.screens.first {
-                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
-            }
+    private func refreshScreenCache() {
+        let screens = NSScreen.screens
+        cachedScreens = screens.map { screen in
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            return (displayId: id, frame: screen.frame)
         }
-        let mouseScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-        guard let screen = targetScreen ?? mouseScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
-        let frame = screen.frame
+        cachedPrimaryScreenFrame = cachedScreens.first(where: { $0.frame.origin == .zero })?.frame
+            ?? cachedScreens.first?.frame
+        hasLoadedScreenCache = true
+    }
+
+    private func refreshAccessibilityCache() {
+        cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func reduceMotionEnabled() -> Bool {
+        if let cachedReduceMotion {
+            return cachedReduceMotion
+        }
+        let value = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        cachedReduceMotion = value
+        return value
+    }
+
+    private func position(_ panel: InputSwitchHUDPanel, size: NSSize, targetDisplayId: CGDirectDisplayID?) {
+        if !hasLoadedScreenCache {
+            refreshScreenCache()
+        }
+        let targetFrame = targetDisplayId.flatMap { id in
+            cachedScreens.first(where: { $0.displayId == id })?.frame
+        }
+        let mouseLocation = NSEvent.mouseLocation
+        let mouseFrame = cachedScreens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })?.frame
+        guard let frame = targetFrame ?? mouseFrame ?? cachedPrimaryScreenFrame ?? cachedScreens.first?.frame else { return }
         let x = round(frame.midX - size.width / 2)
         let y = round(frame.minY + max(110, frame.height * 0.14) - InputSwitchHUDView.shadowInset)
         panel.setFrameOrigin(NSPoint(x: x, y: y))
@@ -310,7 +401,7 @@ final class InputSwitchHUD {
 
     private func fadeOut(expectedGeneration: Int) {
         guard let panel, fadeGeneration == expectedGeneration else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if reduceMotionEnabled() {
             panel.orderOut(nil)
             return
         }
