@@ -34,6 +34,13 @@ pub fn path(name: &str) -> &'static str {
         "copy" => {
             "M9 8h10q2 0 2 2v10q0 2-2 2H9q-2 0-2-2V10q0-2 2-2M16 5V4q0-2-2-2H5q-2 0-2 2v10q0 2 2 2"
         }
+        "photo" => {
+            "M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2zM3 17l5-5 4 4 4-5 5 5M16 7a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"
+        }
+        "video" => "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2zM10 9l5 3-5 3z",
+        "file" => "M6 2h8l5 5v13q0 2-2 2H6q-2 0-2-2V4q0-2 2-2zM14 2v6h5",
+        "document" => "M6 2h8l5 5v13q0 2-2 2H6q-2 0-2-2V4q0-2 2-2zM14 2v6h5M8 12h7M8 16h5",
+        "archive" => "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
         "folder" => "M2 7V5q0-1 2-1h6l2 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V7M2 10h20",
         "exit" => "M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5M10 12h11m-5-5 5 5-5 5",
         "ethernet" => "M3 5h18v12h-5v3H8v-3H3zM7 5v5m3-5v5m4-5v5m3-5v5",

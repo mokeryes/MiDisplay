@@ -2858,8 +2858,10 @@ name = "midisplay-gpui-probe"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "base64",
  "gpui",
  "gpui_platform",
+ "image",
  "libc",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

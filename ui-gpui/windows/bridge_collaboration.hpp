@@ -40,6 +40,10 @@ struct PeerEntryDto
     std::optional<int32_t> progress;
     bool isActiveTransfer{ false };
     std::string permissionLabel;
+    uint32_t device{ 0 };
+    std::string kind{};
+    std::string thumbnail{};
+    uint64_t stamp{ 0 };
 };
 
 struct CollaborationStateDto
@@ -152,6 +156,12 @@ struct ClipboardHistorySummaryInput
     std::string textPreview;
     std::string peerName;
     std::string timeLabel;
+    std::string kind{};
+    std::string thumbnail{};
+    bool local{ false };
+    uint64_t stamp{ 0 };
+    bool armed{ false };
+    bool previewOnly{ false };
 };
 
 struct FileTransferInput
@@ -170,6 +180,9 @@ struct FileTransferInput
     std::string peerName;
     std::string timeLabel;
     bool canReveal{ false };
+    uint64_t stamp{ 0 };
+    std::string kind{};
+    std::string thumbnail{};
 };
 
 struct ClipboardAndSharingInput
@@ -182,6 +195,7 @@ struct ClipboardAndSharingInput
     std::string defaultDirectoryDisplay;
     std::vector<ClipboardHistorySummaryInput> clipboardHistory;
     std::vector<FileTransferInput> transfers;
+    std::string localName{};
 };
 
 // N08 Windows firewall status input.
@@ -509,7 +523,7 @@ inline bool ContainsAction(const std::vector<std::string>& actions, std::string_
 
 } // namespace collab
 
-inline void WritePeerEntry(JsonWriter& w, const PeerEntryDto& e, uint32_t fallbackId, StableIdTable* idTable)
+inline void WritePeerEntry(JsonWriter& w, const PeerEntryDto& e, uint32_t fallbackId, StableIdTable* idTable, size_t* previewBudget = nullptr)
 {
     uint32_t id = e.id;
     if (id == 0u && idTable && !e.stableKey.empty())
@@ -525,6 +539,15 @@ inline void WritePeerEntry(JsonWriter& w, const PeerEntryDto& e, uint32_t fallba
     w.KeyString("title", e.title);
     w.KeyString("detail", e.detail);
     w.KeyInt("host", e.host);
+    if (e.device) w.KeyUint("device", e.device);
+    if (e.stamp) w.KeyUint("stamp", e.stamp);
+    if (!e.kind.empty()) w.KeyString("kind", e.kind);
+    if (previewBudget && !e.thumbnail.empty() && e.thumbnail.size() <= 4096u &&
+        e.thumbnail.size() <= *previewBudget)
+    {
+        w.KeyString("thumbnail", e.thumbnail);
+        *previewBudget -= e.thumbnail.size();
+    }
     w.KeyString("link", e.link);
     w.Key("actions");
     w.BeginArray();
@@ -550,13 +573,13 @@ inline void WritePeerList(
     std::string_view key,
     const std::vector<PeerEntryDto>& list,
     uint32_t idBase,
-    StableIdTable* idTable)
+    StableIdTable* idTable, size_t* previewBudget = nullptr)
 {
     w.Key(key);
     w.BeginArray();
     for (size_t i = 0; i < list.size(); ++i)
     {
-        WritePeerEntry(w, list[i], idBase + static_cast<uint32_t>(i), idTable);
+        WritePeerEntry(w, list[i], idBase + static_cast<uint32_t>(i), idTable, previewBudget);
     }
     w.EndArray();
 }
@@ -578,7 +601,11 @@ inline bool SerializeCollaborationSection(
     detail::WritePeerList(w, "trusted", state.trusted, 300u, idTable);
     detail::WritePeerList(w, "relay", state.relay, 400u, idTable);
     detail::WritePeerList(w, "keyboard", state.keyboard, 500u, idTable);
-    detail::WritePeerList(w, "sharing", state.sharing, 600u, idTable);
+
+    // Only bounded, re-encoded previews enter the GUI process. Drop them before
+    // sacrificing controls when the 128 KiB snapshot needs to be trimmed.
+    size_t previewBudget = trimLevel == SnapshotTrimLevel::Full ? 40u * 1024u : 0u;
+    detail::WritePeerList(w, "sharing", state.sharing, 600u, idTable, &previewBudget);
     detail::WritePeerList(w, "pending", state.pending, 700u, idTable);
 
     // Clipboard history is trimmed on level 2 (TrimInactiveTransfersAndClipboard).
@@ -595,7 +622,7 @@ inline bool SerializeCollaborationSection(
     {
         for (size_t i = 0; i < state.clipboard.size(); ++i)
         {
-            detail::WritePeerEntry(w, state.clipboard[i], 800u + static_cast<uint32_t>(i), idTable);
+            detail::WritePeerEntry(w, state.clipboard[i], 800u + static_cast<uint32_t>(i), idTable, &previewBudget);
         }
     }
     w.EndArray();
@@ -612,7 +639,7 @@ inline bool SerializeCollaborationSection(
             trimmed = true;
             continue;
         }
-        detail::WritePeerEntry(w, t, 900u + static_cast<uint32_t>(i), idTable);
+        detail::WritePeerEntry(w, t, 900u + static_cast<uint32_t>(i), idTable, &previewBudget);
     }
     w.EndArray();
 
@@ -714,6 +741,12 @@ public:
             row.enabled = enabled;
             row.progress = progress;
             row.isActiveTransfer = isActiveTransfer;
+            if (!originalId.empty() && (group == EntryGroup::Active ||
+                group == EntryGroup::Nearby || group == EntryGroup::Trusted))
+            {
+                // Same physical peer, different action handles. Never merge by display name.
+                row.device = ids.Intern("peer:host/" + std::string(originalId));
+            }
 
             nextBindings[id] = EntryBinding{
                 group,
@@ -987,6 +1020,13 @@ public:
             c.defaultDirectoryDisplay,
             { "open", "choose" }));
 
+        const int remote = in.active ? detail::collab::EncodeHostOs(in.active->os) : -1;
+        if (c.hasArmedRemoteFiles)
+        {
+            auto& index = model.sharing.back();
+            index.host = remote;
+            index.detail = detail::collab::JoinNonEmpty({activePeerName, index.detail}, " · ");
+        }
         // 9. clipboard summaries (<= 10, zero raw PNG bytes ever)
         std::unordered_set<uint32_t> seenClips;
         for (const auto& clip : c.clipboardHistory)
@@ -999,15 +1039,28 @@ public:
             {
                 continue;
             }
+            const bool indexed = !clip.kind.empty() && clip.kind != "text" && !clip.isImage;
+            if (indexed && clip.armed && c.hasArmedRemoteFiles)
+            {
+                auto& offer = model.sharing.back();
+                offer.kind = clip.kind;
+                offer.thumbnail = clip.thumbnail;
+                offer.stamp = clip.stamp;
+                offer.detail = detail::collab::JoinNonEmpty({
+                    !clip.peerName.empty() ? clip.peerName : activePeerName, clip.timeLabel,
+                    "共 " + std::to_string(c.armedItemCount) + " 项", "待粘贴" }, " · ");
+                continue;
+            }
             const std::string title = clip.isImage ? std::string("图片") : clip.textPreview;
-            const std::string peer = !clip.peerName.empty() ? clip.peerName : activePeerName;
+            const std::string peer = !clip.peerName.empty() ? clip.peerName :
+                (clip.local ? c.localName : activePeerName);
             const std::string clipDetail = detail::collab::JoinNonEmpty({ peer, clip.timeLabel }, " · ");
             model.clipboard.push_back(makeRow(
                 EntryGroup::Clipboard,
                 "clip:" + std::to_string(clip.historyId),
                 title,
                 clipDetail,
-                { "copy" },
+                (indexed || clip.previewOnly) ? std::vector<std::string>{} : std::vector<std::string>{"copy"},
                 {},
                 {},
                 std::nullopt,
@@ -1015,6 +1068,11 @@ public:
                 false,
                 std::to_string(clip.historyId),
                 clip.historyId));
+            auto& item = model.clipboard.back();
+            item.host = clip.local ? 0 : remote;
+            item.kind = clip.kind.empty() ? (clip.isImage ? "image" : "text") : clip.kind;
+            item.stamp = clip.stamp;
+            item.thumbnail = clip.thumbnail;
         }
 
         // 10. transfers (up to 8 active first + up to 20 finished, total <= 28)
@@ -1107,7 +1165,8 @@ public:
                 }
             }
 
-            const std::string peer = !t.peerName.empty() ? t.peerName : activePeerName;
+            const std::string peer = t.isSending && !c.localName.empty() ? c.localName :
+                (!t.peerName.empty() ? t.peerName : activePeerName);
             const std::string stamp = detail::collab::JoinNonEmpty({ peer, t.timeLabel }, " · ");
             if (!stamp.empty())
             {
@@ -1126,6 +1185,11 @@ public:
                 progress,
                 ongoing,
                 t.transferId));
+            auto& item = model.transfers.back();
+            item.host = t.isSending ? 0 : remote;
+            item.kind = t.kind;
+            item.stamp = t.stamp;
+            item.thumbnail = t.thumbnail;
         };
 
         for (const auto* t : activeTransfers)

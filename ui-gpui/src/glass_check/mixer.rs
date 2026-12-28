@@ -39,7 +39,7 @@ pub(super) fn verify(
         assert_eq!(
             actions(),
             [Tab(1)],
-            "two Tab stops and Enter must open collaboration"
+            "two Tab stops and Enter must open clipboard"
         );
     } else if tab == 2 {
         let scale = layout::scale(win);

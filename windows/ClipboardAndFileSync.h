@@ -844,6 +844,11 @@ namespace ClipboardAndFileSync
         std::string textPreview;
         std::string peerName;
         uint64_t receivedEpochSec{ 0u };
+        std::string kind;
+        std::string thumbnail; // base64 JPEG, <= 4096 bytes
+        bool local{ false };
+        bool armed{ false };
+        bool previewOnly{ false };
     };
 
     // 将换行符规范化为空格，并在完整 UTF-8 码点边界上安全截断（同时满足 <= maxCodepoints 与 <= maxBytes）
@@ -945,10 +950,25 @@ namespace ClipboardAndFileSync
         return out;
     }
 
-    // 线程安全最近 10 条接收剪贴板历史环形缓冲区（纯 C++20，零 Win32 依赖）
-    // - 单条上限 2 MiB（对齐 Mac 端 Collaboration.swift）
-    // - 对端 owner 变更或 syncEnabled=false 时自动清空历史，防止跨对端串号泄露
-    // - ClipboardHistorySummary 绝不暴露原始 PNG 字节
+    inline std::string HistoryFileKind(std::vector<ClipboardSync::FileIndexItem> const& items, int count)
+    {
+        if (count > 1 || items.size() > 1) return "bundle";
+        switch (ClipboardSync::ResolveDragFileIconKind(items))
+        {
+        case ClipboardSync::DragFileIconKind::Folder: return "folder";
+        case ClipboardSync::DragFileIconKind::Image: return "image";
+        case ClipboardSync::DragFileIconKind::Video: return "video";
+        default: return "file";
+        }
+    }
+
+#ifdef _WIN32
+    // Only call for a locally available file. Completion runs on a worker thread.
+    void RequestFileThumbnail(std::wstring path, std::function<void(std::string)> completion);
+#endif
+
+    // Both directions share one owner-scoped ring. File indexes retain display
+    // metadata only, never a usable file path, capability token or payload.
     class ClipboardHistoryStore
     {
     public:
@@ -959,66 +979,137 @@ namespace ClipboardAndFileSync
             std::vector<uint8_t> pngBytes;
         };
 
+        uint64_t Generation() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_generation;
+        }
+
+        // A newer copy may invalidate a blob while it is finishing on
+        // the send thread. Never let a late completion disarm the new item.
+        void CancelPendingSend()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ++m_generation;
+        }
+
         uint32_t RecordText(
             std::string const& utf8Text,
             std::string const& peerHostId,
             std::string const& peerName,
-            uint64_t epochSec)
+            uint64_t epochSec,
+            bool local = false,
+            std::optional<uint64_t> generation = {})
         {
-            if (utf8Text.empty() || utf8Text.size() > kMaxClipboardHistoryPayloadBytes)
-            {
-                return 0u;
-            }
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (peerHostId != m_currentOwnerHostId)
-            {
-                m_entries.clear();
-                m_currentOwnerHostId = peerHostId;
-            }
+            if (utf8Text.empty() || utf8Text.size() > kMaxClipboardHistoryPayloadBytes) return 0u;
             Entry entry{};
-            entry.id = AllocateIdLocked();
-            entry.isImage = false;
+            entry.kind = "text";
             entry.textPreview = BuildClipboardHistoryTextPreview(utf8Text);
-            entry.peerName = peerName;
-            entry.receivedEpochSec = epochSec;
             entry.utf8Text = utf8Text;
-            m_entries.push_front(std::move(entry));
-            while (m_entries.size() > kMaxClipboardHistoryEntries)
-            {
-                m_entries.pop_back();
-            }
-            return m_entries.front().id;
+            return Append(std::move(entry), peerHostId, peerName, epochSec, local, generation);
         }
 
         uint32_t RecordImagePng(
             std::vector<uint8_t> pngBytes,
             std::string const& peerHostId,
             std::string const& peerName,
-            uint64_t epochSec)
+            uint64_t epochSec,
+            bool local = false,
+            std::optional<uint64_t> generation = {})
         {
-            if (pngBytes.empty() || pngBytes.size() > kMaxClipboardHistoryPayloadBytes)
-            {
-                return 0u;
-            }
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (peerHostId != m_currentOwnerHostId)
-            {
-                m_entries.clear();
-                m_currentOwnerHostId = peerHostId;
-            }
+            if (pngBytes.empty() || pngBytes.size() > kMaxClipboardHistoryPayloadBytes) return 0u;
             Entry entry{};
-            entry.id = AllocateIdLocked();
+            entry.kind = "image";
             entry.isImage = true;
-            entry.textPreview = "\xE5\x9B\xBE\xE7\x89\x87"; // "图片"
-            entry.peerName = peerName;
-            entry.receivedEpochSec = epochSec;
+            entry.textPreview = "图片";
             entry.pngBytes = std::move(pngBytes);
-            m_entries.push_front(std::move(entry));
-            while (m_entries.size() > kMaxClipboardHistoryEntries)
+            return Append(std::move(entry), peerHostId, peerName, epochSec, local, generation);
+        }
+
+        // This path is only for a successfully shared item above the payload
+        // limit. Keep at most the display summary, never a copyable body.
+        uint32_t RecordLargePreview(std::string_view mime, std::string_view bytes,
+                                    std::string const& peerHostId, uint64_t epochSec,
+                                    bool local = false, std::optional<uint64_t> generation = {})
+        {
+            if (bytes.size() <= kMaxClipboardHistoryPayloadBytes
+                || (mime != "text/plain" && mime != "image/png")) return 0u;
+            Entry entry{};
+            entry.previewOnly = true;
+            entry.isImage = mime == "image/png";
+            entry.kind = entry.isImage ? "image" : "text";
+            entry.textPreview = entry.isImage ? "图片" : BuildClipboardHistoryTextPreview(bytes.substr(0, 512));
+            return Append(std::move(entry), peerHostId, {}, epochSec, local, generation);
+        }
+
+        uint32_t RecordFiles(ClipboardSync::RemoteFileIndexPayload const& index, bool local, uint64_t epochSec)
+        {
+            if (index.cleared || index.itemCount <= 0) return 0u;
+            Entry entry{};
+            entry.kind = index.itemCount == 1 && index.hasDirectories
+                ? "folder" : HistoryFileKind(index.items, index.itemCount);
+            if (!index.items.empty())
             {
-                m_entries.pop_back();
+                std::string_view name = index.items.front().name;
+                const auto slash = name.find_last_of("/\\");
+                if (slash != std::string_view::npos) name.remove_prefix(slash + 1);
+                entry.textPreview = BuildClipboardHistoryTextPreview(name);
             }
-            return m_entries.front().id;
+            if (entry.textPreview.empty())
+                entry.textPreview = std::to_string(index.itemCount) + " 项文件";
+            else if (index.itemCount > 1)
+                entry.textPreview += " 等 " + std::to_string(index.itemCount) + " 项";
+            entry.fileClock = index.clock;
+            entry.armed = !local;
+            return Append(std::move(entry), index.originHostId, {}, epochSec, local, {});
+        }
+
+        // Bind at paste time. A later copy (even the same basename) must
+        // neither receive this thumbnail nor invalidate the original row.
+        struct FilePreview
+        {
+            uint32_t id{};
+            uint64_t control{};
+            uint64_t bulk{};
+
+            bool Matches(uint64_t currentControl, uint64_t currentBulk) const
+            {
+                return id && control && bulk && control == currentControl && bulk == currentBulk;
+            }
+        };
+
+        FilePreview BindFilePreview(ClipboardSync::RemoteFileIndexPayload const& index,
+                                    uint64_t control, uint64_t bulk) const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_entries.empty() || !index.clock || index.originHostId.empty()
+                || index.originHostId != m_currentOwnerHostId || index.itemCount != 1
+                || index.hasDirectories || index.cleared || index.token.empty()) return {};
+            auto const& row = m_entries.front();
+            if (!row.armed || row.fileClock != index.clock || !row.thumbnail.empty()
+                || (row.kind != "image" && row.kind != "video")) return {};
+            return { row.id, control, bulk };
+        }
+
+        bool SetThumbnail(uint32_t id, std::string data)
+        {
+            if (!id || data.empty() || data.size() > 4096) return false;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& entry : m_entries)
+            {
+                if (entry.id == id && (entry.kind == "image" || entry.kind == "video"))
+                {
+                    entry.thumbnail = std::move(data);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void Disarm()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_entries.empty()) m_entries.front().armed = false;
         }
 
         void SyncOwner(std::string const& peerHostId, bool syncEnabled)
@@ -1038,13 +1129,7 @@ namespace ClipboardAndFileSync
             out.reserve(m_entries.size());
             for (auto const& entry : m_entries)
             {
-                out.push_back(ClipboardHistorySummary{
-                    entry.id,
-                    entry.isImage,
-                    entry.textPreview,
-                    entry.peerName,
-                    entry.receivedEpochSec,
-                });
+                out.push_back(static_cast<ClipboardHistorySummary const&>(entry));
             }
             return out;
         }
@@ -1055,7 +1140,7 @@ namespace ClipboardAndFileSync
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto const& entry : m_entries)
             {
-                if (entry.id == id)
+                if (entry.id == id && !entry.previewOnly && (entry.isImage || entry.kind == "text"))
                 {
                     return HistoryPayload{ entry.isImage, entry.utf8Text, entry.pngBytes };
                 }
@@ -1066,16 +1151,36 @@ namespace ClipboardAndFileSync
     private:
         friend class Manager;
 
-        struct Entry
+        struct Entry : ClipboardHistorySummary
         {
-            uint32_t id{ 0u };
-            bool isImage{ false };
-            std::string textPreview;
-            std::string peerName;
-            uint64_t receivedEpochSec{ 0u };
+            uint64_t fileClock{};
             std::string utf8Text;
             std::vector<uint8_t> pngBytes;
         };
+
+        uint32_t Append(Entry entry, std::string const& peerHostId, std::string const& peerName,
+                        uint64_t epochSec, bool local, std::optional<uint64_t> generation)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_enabled || (generation && *generation != m_generation)) return 0u;
+            // A local copy belongs to the current peer session. Its own origin
+            // must never replace that owner or erase the peer's previous copy.
+            if (local && m_currentOwnerHostId.empty()) return 0u;
+            if (!local && peerHostId != m_currentOwnerHostId)
+            {
+                ++m_generation;
+                m_entries.clear();
+                m_currentOwnerHostId = peerHostId;
+            }
+            entry.id = AllocateIdLocked();
+            entry.local = local;
+            entry.peerName = peerName;
+            entry.receivedEpochSec = epochSec;
+            if (!m_entries.empty()) m_entries.front().armed = false;
+            m_entries.push_front(std::move(entry));
+            if (m_entries.size() > kMaxClipboardHistoryEntries) m_entries.pop_back();
+            return m_entries.front().id;
+        }
 
         uint32_t AllocateIdLocked() noexcept
         {
@@ -1090,8 +1195,10 @@ namespace ClipboardAndFileSync
         bool SyncOwnerInternal(std::string const& peerHostId, bool syncEnabled)
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            m_enabled = syncEnabled;
             if (!syncEnabled || peerHostId != m_currentOwnerHostId)
             {
+                ++m_generation;
                 bool const hadEntries = !m_entries.empty();
                 m_entries.clear();
                 m_currentOwnerHostId = peerHostId;
@@ -1103,6 +1210,7 @@ namespace ClipboardAndFileSync
         bool ClearInternal()
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            ++m_generation;
             bool const hadEntries = !m_entries.empty();
             m_entries.clear();
             return hadEntries;
@@ -1110,6 +1218,8 @@ namespace ClipboardAndFileSync
 
         mutable std::mutex m_mutex;
         std::string m_currentOwnerHostId;
+        uint64_t m_generation{ 1 };
+        bool m_enabled{ true };
         uint32_t m_nextId{ 1u };
         std::deque<Entry> m_entries;
     };
@@ -1244,7 +1354,7 @@ namespace ClipboardAndFileSync
         bool CancelTransferBySlot(uint32_t slotId, std::string const& reason = "user_cancelled");
         void DismissTransferBySlot(uint32_t slotId);
 
-        // 最近 10 条接收剪贴板历史接口（线程安全）
+        // 最近 10 条双向剪贴板历史接口（线程安全）
         std::vector<ClipboardHistorySummary> GetClipboardHistorySummaries() const;
         bool CopyClipboardHistoryEntry(uint32_t id);
         void ClearClipboardHistory();

@@ -208,11 +208,18 @@ fn glass_surface(kind: Finish, dark: bool, opaque: bool) -> Hsla {
     }
     #[cfg(feature = "snapshots")]
     GLASS_REQUESTS.set(GLASS_REQUESTS.get() + 1);
+    // A standalone notification has no in-window scene to refract. Leave room
+    // for its native blurred backdrop without fading text or controls.
+    let alpha = match (kind, dark) {
+        (Finish::Overlay, false) => 0.80,
+        (Finish::Overlay, true) => 0.84,
+        _ => 0.999,
+    };
     hsla(
         (432. + kind as u8 as f32) / 1024.,
         137. / 1024.,
         if dark { 0.375 } else { 0.875 },
-        0.999,
+        alpha,
     )
 }
 impl Kit {
@@ -424,6 +431,28 @@ mod tests {
                 assert_eq!(key.s * 1024., 137.);
                 assert!(glass_surface(k, d, true).is_opaque());
             }
+        }
+    }
+    #[test]
+    fn notification_glass_keeps_backdrop_visible_only_when_transparency_is_allowed() {
+        for dark in [false, true] {
+            let overlay = |theme: Theme, opaque, contrast| {
+                theme.resolve(
+                    Finish::Overlay,
+                    dark,
+                    Comfort {
+                        opaque,
+                        contrast,
+                        still: false,
+                    },
+                )
+            };
+            let glass = overlay(Theme::Glass, false, false);
+            assert_eq!(glass.h * 1024., 442.);
+            assert_eq!(glass.a, if dark { 0.84 } else { 0.80 });
+            assert!(overlay(Theme::Glass, true, false).is_opaque());
+            assert!(overlay(Theme::Glass, false, true).is_opaque());
+            assert!(overlay(Theme::Relief, false, false).is_opaque());
         }
     }
     #[test]

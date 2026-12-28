@@ -20,12 +20,6 @@ const NAMES: [&str; 5] = [
     "本机扬声器",
     "录音室耳机",
 ];
-pub const CLIPS: [&str; 4] = [
-    "周五 14:00 产品评审",
-    "https://gpui.rs/",
-    "会议记录已同步至共享目录",
-    "设计稿 v3",
-];
 const FILES: [&str; 3] = ["项目素材.zip", "会议记录.pdf", "界面预览.png"];
 pub(crate) const HUD_LABEL_MAX_WIDTH: f32 = 212.;
 pub(crate) const SIZE: [(i32, i32); 5] =
@@ -790,143 +784,12 @@ impl Kit {
                     ),
             )
     }
-    fn records(&self, files: bool) -> Div {
-        if let Some(view) = live::peers(|c| self.peer_records(c, files)) {
-            return view;
-        }
-        let m = self.m;
-        let filter = self.track().h(ui(38.)).my(ui(15.)).children(
-            ["全部", DEV[0], DEV[1]].iter().enumerate().map(|(i, n)| {
-                self.segment(
-                    "filter",
-                    n,
-                    Filter((i + 2) % 3),
-                    m.peer.unwrap_or(2) == (i + 2) % 3,
-                )
-                .child(txt(*n, 13.))
-            }),
-        );
-        let mut list = self
-            .sheet()
-            .child(row().h(ui(32.)).child(bold(
-                if files {
-                    "传输记录"
-                } else {
-                    "剪贴板历史"
-                },
-                17.,
-            )))
-            .child(filter);
-        for (i, &name) in (if files {
-            FILES.as_slice()
-        } else {
-            CLIPS.as_slice()
-        })
-        .iter()
-        .enumerate()
-        {
-            let h = i % 2;
-            if m.peer.is_some_and(|p| p != h) {
-                continue;
-            }
-            let pause = m.status == 2;
-            let sub = if files {
-                [
-                    if pause {
-                        "已暂停 · 37%"
-                    } else {
-                        "接收中 · 37%"
-                    },
-                    "已发送 · 2.4 MB",
-                    "已接收 · 860 KB",
-                ][i]
-            } else {
-                ["刚刚", "5 分钟前", "12 分钟前", "25 分钟前"][i]
-            };
-            let current = files && i == 0;
-            let action = if current {
-                Status(if pause { 1 } else { 2 })
-            } else if files {
-                Modal(10 + i)
-            } else {
-                Copy(i)
-            };
-            let ic = if current {
-                if pause { "play" } else { "pause" }
-            } else if files {
-                "folder"
-            } else {
-                "copy"
-            };
-            list = list.child(
-                self.item(73., i > 0)
-                    .child(
-                        self.bubble(46.)
-                            .child(self.icon(if files { "folder" } else { "text" }, 20.)),
-                    )
-                    .child(
-                        self.line(name, &format!("{} · {sub}", DEV[h]))
-                            .when(current, |d| {
-                                d.child(
-                                    div()
-                                        .h(ui(4.))
-                                        .rounded_full()
-                                        .mt(ui(4.))
-                                        .bg(self.line)
-                                        .child(
-                                            div()
-                                                .rounded_full()
-                                                .h_full()
-                                                .bg(self.ink)
-                                                .w(relative(0.37)),
-                                        ),
-                                )
-                            }),
-                    )
-                    .child(self.btn(name, action, ic, "", false).size(ui(40.)).p_0()),
-            );
-        }
-        col()
-            .gap(ui(16.))
-            .child(list)
-            .child(self.sheet().child(if files {
-                self.setting(10, "接收前确认", "收到新文件时询问是否接收", false)
-            } else {
-                self.setting(1, "剪贴板同步", "同步连接设备间复制的内容", false)
-            }))
-    }
     fn collaboration(&self) -> Div {
-        if let Some(view) = live::peers(|c| self.peer_list(c)) {
-            return view;
-        }
-        col()
-            .gap(ui(16.))
-            .child(
-                self.sheet()
-                    .child(
-                        row()
-                            .child(bold("已连接设备", 17.))
-                            .child(self.count(2))
-                            .child(div().flex_1())
-                            .child(self.pill(
-                                "重新扫描",
-                                if live::enabled() {
-                                    Device(live::Op::Refresh)
-                                } else {
-                                    Toast("已刷新 · 2 台电脑，3 台外接显示器")
-                                },
-                                "reset",
-                            )),
-                    )
-                    .child(self.device(0, false))
-                    .child(self.device(1, false)),
-            )
-            .child(
-                self.group("共享功能")
-                    .child(self.setting(0, "键鼠共享", "在相邻屏幕间移动指针", false))
-                    .child(self.setting(1, "剪贴板同步", "两台电脑共享复制的内容", true))
-                    .child(self.setting(2, "文件传输", "通过局域网发送和接收文件", true)),
-            )
+        live::peers(|c| self.peer_list(c)).unwrap_or_else(|| {
+            self.sheet()
+                .child(self.device(0, false))
+                .child(self.device(1, false))
+        })
     }
     fn kvm(&self) -> Div {
         if let Some(view) = live::peers(|c| self.peer_keyboard(c)) {
@@ -1103,13 +966,19 @@ impl Kit {
     pub(crate) fn popup_edge(&self) -> Rgba {
         if self.liquid() { rgba(0) } else { self.line }
     }
-    fn overlay_edge(&self) -> Rgba {
+    fn overlay_caption(&self) -> Rgba {
+        // Secondary labels need extra contrast over a translucent desktop.
         if self.liquid() {
-            rgba(0)
-        } else if self.m.soft || self.comfort.opaque || self.comfort.contrast {
-            self.line
+            rgb(if self.m.dark { 0xdce9e7 } else { 0x35464a })
         } else {
-            rgba(if self.m.dark { 0xffffff24 } else { 0xffffffdb })
+            self.sub
+        }
+    }
+    fn overlay_shadow(&self) -> Vec<BoxShadow> {
+        if self.m.soft && self.m.depth > 0 && !self.comfort.contrast {
+            self.shadow(false)
+        } else {
+            self.floating()
         }
     }
     pub fn notice_box(&self, floating: bool) -> Button {
@@ -1119,7 +988,7 @@ impl Kit {
         let i = banner.as_ref().map_or(self.m.notice, |b| b.kind.min(2));
         let page = banner.as_ref().map_or([6, 3, 1][i], |b| b.page);
         let ink = self.ink;
-        let sub = self.sub;
+        let sub = self.overlay_caption();
         act_plain("open-notice", Page(page))
             .when_some(
                 banner.as_ref().map(|b| b.screen).filter(|id| *id != 0),
@@ -1142,9 +1011,11 @@ impl Kit {
                     .active(|s| s.bg(self.pad).shadow(self.shadow(true)))
             })
             .border_1()
-            .border_color(self.overlay_edge())
+            .border_color(self.popup_edge())
             .rounded(ui(21.))
-            .when(!cfg!(windows) || !floating, |d| d.shadow(self.floating()))
+            .when(!cfg!(windows) || !floating, |d| {
+                d.shadow(self.overlay_shadow())
+            })
             .child(
                 div()
                     .relative()
@@ -1282,8 +1153,10 @@ impl Kit {
             .rounded_full()
             .bg(self.surface(Finish::Overlay))
             .border_1()
-            .border_color(self.overlay_edge())
-            .when(!cfg!(windows) || !hardware, |d| d.shadow(self.floating()))
+            .border_color(self.popup_edge())
+            .when(!cfg!(windows) || !hardware, |d| {
+                d.shadow(self.overlay_shadow())
+            })
             .child(
                 self.bubble(42.)
                     .bg(self.surface(Finish::Highlight))
@@ -1311,7 +1184,7 @@ impl Kit {
                                     .when_some(state.detail, |d, sub_text| {
                                         d.child(
                                             txt(sub_text, 11.)
-                                                .text_color(self.sub)
+                                                .text_color(self.overlay_caption())
                                                 .max_w(ui(HUD_LABEL_MAX_WIDTH))
                                                 .truncate(),
                                         )
@@ -1598,12 +1471,13 @@ impl Kit {
                             .child(s.ports[h].unwrap()),
                     )
                 }
-                for i in [5, 6] {
-                    content = content.child(
-                        self.btn(NAV[i].1, Filter(h), NAV[i].0, NAV[i].1, false)
-                            .on_click(move |_, _, _| dispatch(Page(i))),
-                    )
-                }
+                content = content.child(self.btn(
+                    "transfer-history",
+                    Page(5),
+                    "transfer",
+                    "跨设备传输",
+                    false,
+                ));
             }
             8 => {
                 for (i, v) in ["自动", "低延迟", "稳定优先"].into_iter().enumerate() {
@@ -1804,9 +1678,11 @@ impl Kit {
                                 .rounded_full()
                                 .px_5()
                                 .py_3()
-                                .bg(self.surface(Finish::Badge))
-                                .text_color(rgb(0xffffff))
-                                .shadow(self.floating()),
+                                .bg(self.surface(Finish::Overlay))
+                                .border_1()
+                                .border_color(self.popup_edge())
+                                .text_color(self.ink)
+                                .shadow(self.overlay_shadow()),
                         ),
                 )
             })

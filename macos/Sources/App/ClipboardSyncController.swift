@@ -717,6 +717,7 @@ final class ClipboardSyncController: ObservableObject {
                 }
                 self.syncRemoteFileIndexToSystemPasteboard(index)
                 self.reconcileCmdVInterception()
+                if let index { self.receivedIndexForHistory?(index) }
             }
         }
 
@@ -871,7 +872,9 @@ final class ClipboardSyncController: ObservableObject {
                 return
             }
             lastObservedChangeCount = currentCount
-            engine.handleLocalCopy(changeCount: currentCount, pasteboardTypes: typeNames, payload: payload)
+            if engine.handleLocalCopy(changeCount: currentCount, pasteboardTypes: typeNames, payload: payload) {
+                sharedCopyForHistory?(payload)
+            }
         }
 
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
@@ -897,6 +900,10 @@ final class ClipboardSyncController: ObservableObject {
 
     var onOpenFilesPanel: (() -> Void)?
     var receivedContent: ((String?, Data?) -> Void)?
+    // View-only notifications, after the engine's privacy, ownership and revision checks.
+    var sharedCopyForHistory: ((LocalClipboardPayload) -> Void)?
+    var receivedIndexForHistory: ((RemoteFileIndexPayload) -> Void)?
+    var filePasteForHistory: ((_ transferID: String, _ clock: UInt64) -> Void)?
     func copyReceived(_ text: String?, _ png: Data?) {
         if let text { applyRemoteTextToPasteboard(text) }
         else if let png { applyRemoteImageToPasteboard(png) }
@@ -1110,6 +1117,7 @@ final class ClipboardSyncController: ObservableObject {
         ) else {
             return
         }
+        if !isDragDrop { filePasteForHistory?(transferId, index.clock) }
         pendingPullContexts[transferId] = PendingPullContext(
             transferId: transferId,
             targetKind: targetKind,

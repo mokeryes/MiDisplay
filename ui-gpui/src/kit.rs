@@ -468,7 +468,7 @@ impl Kit {
             b = b.child(bold(label.to_owned(), 13.))
         }
         #[cfg(feature = "snapshots")]
-        let b = crate::glass_check::handoff::observe(id, b);
+        let b = crate::glass_check::buttons::observe(id, b);
         b
     }
     // Paint once behind the labels. Each group is scoped to this render and window.

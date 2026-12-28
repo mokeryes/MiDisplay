@@ -64,15 +64,15 @@ impl Kit {
                     .flex_1()
                     .whitespace_normal(),
             )
-            .when(!self.m.audio_settings, |d| {
-                d.child(
-                    self.btn(id, AudioSettings, "", "", false)
-                        .h(ui(28.))
-                        .px(ui(10.))
-                        .flex_none()
-                        .child(txt(action.to_owned(), 12.)),
-                )
-            })
+            // Keep the action in flow under the inspector's click shield.
+            // Removing it changes both the minimum row height and text wrapping.
+            .child(
+                self.btn(id, AudioSettings, "", "", false)
+                    .h(ui(28.))
+                    .px(ui(10.))
+                    .flex_none()
+                    .child(txt(action.to_owned(), 12.)),
+            )
     }
 
     pub(super) fn audio_notice(&self, a: &Mixer) -> Option<Div> {

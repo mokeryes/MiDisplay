@@ -1,13 +1,33 @@
 //! Off-screen integration runner. Built only by the snapshots feature.
 //! No native host is started and the command sink is deliberately disconnected.
 mod audio;
-pub(crate) mod handoff;
+pub(crate) mod buttons;
+mod handoff;
 mod lift;
 mod mixer;
 mod resize;
 mod sources;
 use super::*;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::json;
+
+// Exercise the actual native metadata and thumbnail decoder without accessing
+// either host's clipboard, filesystem or peer connection.
+fn preview_jpeg() -> &'static str {
+    static JPEG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    JPEG.get_or_init(|| {
+        let photo = image::load_from_memory(include_bytes!("../assets/panorama.png"))
+            .unwrap()
+            .thumbnail(96, 96)
+            .to_rgb8();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 70)
+            .encode_image(&photo)
+            .unwrap();
+        BASE64_STANDARD.encode(bytes)
+    })
+}
+
 use std::time::Duration;
 
 fn fixture() -> Vec<u8> {
@@ -59,15 +79,37 @@ fn fixture() -> Vec<u8> {
         "addresses":[],"devices":[],"ports":[],"candidates":[]}
     });
     let track = |id, name, icon| json!({"id":id,"name":name,"icon":icon,"volume":67,"muted":false,"bits":3,"active":true,"effective":[67,67],"hint":"48 kHz"});
-    let peer = json!({"id":18,"title":"Windows","host":0,"detail":"局域网","link":"ethernet","actions":["disconnect"]});
+    let mut peer = json!({"id":18,"title":"Windows","host":0,"detail":"局域网","link":"ethernet","actions":["disconnect"]});
     let keyboard = json!({"id":19,"title":"跨屏控制","host":0,"detail":"局域网","link":"","actions":["cross"],"enabled":true});
+    // Keep the resize baseline independent of history, thumbnail decoding
+    // and device discovery. Match the desktop benchmark's host data.
+    let collaboration = if std::env::var_os("MIDISPLAY_RESIZE_CHECK").is_some() {
+        json!({"active":[peer],"nearby":[],"trusted":[],"relay":[],"keyboard":[keyboard],
+            "sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],
+            "scanning":false,"status":"已连接"})
+    } else {
+        peer["device"] = json!(2);
+        json!({"active":[peer],"nearby":[],
+            "trusted":[{"id":20,"device":2,"title":"Windows","host":0,"detail":"当前设备","link":"","actions":["forget"]}],
+            "relay":[],"keyboard":[keyboard],
+            "sharing":[{"id":21,"title":"剪贴板与文件同步","host":-1,"detail":"","link":"","actions":["sync"],"enabled":true}],
+            "pending":[],
+            "clipboard":[
+                {"id":22,"title":"桌面布局与设备协同","host":0,"detail":"Windows · 14:32","stamp":18,"link":"","actions":["copy"],"kind":"text"},
+                {"id":23,"title":"图片","host":1,"detail":"Mac · 14:30","stamp":16,"link":"","actions":["copy"],"kind":"image","thumbnail":preview_jpeg()},
+                {"id":24,"title":"外接屏演示.mov","host":0,"detail":"Windows · 14:29","stamp":15,"link":"","actions":[],"kind":"video","thumbnail":preview_jpeg()},
+                {"id":25,"title":"项目资料","host":1,"detail":"Mac · 14:26","stamp":12,"link":"","actions":[],"kind":"folder"},
+                {"id":26,"title":"界面说明.pdf","host":1,"detail":"Mac · 14:25","stamp":11,"link":"","actions":[],"kind":"file"}],
+            "transfers":[{"id":27,"title":"设计稿.zip","host":0,"detail":"接收 · 4.2 MB · 已完成 · Windows · 14:31","stamp":17,"link":"","actions":["dismiss","reveal"]}],
+            "directory":[{"id":28,"title":"默认接收目录","host":-1,"detail":"Downloads","link":"","actions":["open","choose"]}],"scanning":false,"status":"已连接"})
+    };
     json!({
         "version":1,"session":1,"generation":1,"ack":0,"result":"ok","overflow":false,
         "displays":screens,"layout":{"tiles":tiles,"warp":false,"recommended":true,"active":false,"initiator":false,"available":true,"undo":false,
         "topology":{"hosts":[{"id":1,"name":"Mac","local":true,"online":true},{"id":0,"name":"Windows","online":true}],"monitors":monitors}},
         "audio":{"hosts":[track(11,"Windows","windows"),track(12,"Mac","mac")],"outputs":[track(13,"WH-1000XM6","ear")],
         "inputs":[track(14,"内置麦克风","mic")],"dial":false,"visible":true,"aec":true,"processing":false,"keys":false,"tap":true,"bridge":"","master":track(15,"系统输出","sound")},
-        "collaboration":{"active":[peer],"nearby":[],"trusted":[],"relay":[],"keyboard":[keyboard],"sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],"scanning":false,"status":"已连接"},
+        "collaboration": collaboration,
         "preferences":{"login":false,"dock":false,"brightness":true,"debug":false,"hud":true,"files":true,"devices":true,"approval":true,"loginError":"","access":true,"bluetooth":true,"network":"已连接","tap":true,
         "version":"Test","update":"","action":"","size":"","feedback":"","targets":[],"selected":0,
         "level":{"label":"内置显示器","value":79,"volume":false,"muted":false},
@@ -270,7 +312,13 @@ fn check_controls(
     if role == PANEL {
         let start = bounds("route-topo-1-2").center();
         let end = bounds("route-topo-1-3").center();
+        assert!(end.y > start.y && (end.x - start.x).abs() < px(1.));
         drag(win, cx, start, end);
+        assert!(
+            actions().is_empty(),
+            "scrolling across inputs must not switch screens"
+        );
+        drag(win, cx, end, end);
         assert_eq!(
             actions(),
             [Action::Device(live::Op::Setting(
@@ -340,7 +388,7 @@ fn check_controls(
         assert_eq!(
             actions(),
             [Action::ToggleInspector],
-            "close inspector after picker"
+            "close display inspector"
         );
         let blank =
             bounds("layout-tab-overview").center() + point(px(0.), px(64. * layout::scale(win)));
@@ -415,7 +463,7 @@ pub fn run() {
                     (CENTER, 0, 3, dark),
                     (CENTER, 0, 4, dark),
                     (CENTER, 1, 3, dark), // Wide floating inspector.
-                    (CENTER, 1, 4, dark), // Smallest drawer and chooser.
+                    (CENTER, 1, 4, dark), // Smallest floating inspector.
                     (CENTER, 2, 4, dark), // Narrow topology.
                     (CENTER, 8, 1, dark),
                 ]);
@@ -502,6 +550,9 @@ pub fn run() {
                 }
                 let audio_scene = check_audio.then(|| audio::SCENES[tab].0);
                 let handoff_scene = check_handoff.then(|| handoff::SCENES[tab]);
+                let history = (role == CENTER && matches!(page, 5 | 6) && tab == 0)
+                    || (role == PANEL && tab == 1);
+                buttons::begin(check_handoff || history);
                 if !check_handoff && audio_scene.is_none() && tab >= 5 {
                     change_fixture(tab, &rx);
                 }
@@ -561,7 +612,8 @@ pub fn run() {
                         size: size(px(1410.), px(880.)),
                     }));
                 } else if role == RULERS
-                    || (role == CENTER && (matches!(tab, 4 | 11) || tab == sources::LONG_MENU))
+                    || (role == CENTER
+                        && (page == 6 || matches!(tab, 4 | 11) || tab == sources::LONG_MENU))
                 {
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(60.), px(60.)),
@@ -678,6 +730,21 @@ pub fn run() {
                                 && frame.height() > 50
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
+                        #[cfg(target_os = "macos")]
+                        if role == NOTICE {
+                            // Below the text but inside the card. The Metal
+                            // snapshot precedes AppKit's behind-window blur.
+                            let alpha =
+                                frame.get_pixel(frame.width() / 2, frame.height() * 2 / 3).0[3];
+                            if soft || material::Comfort::current().opaque {
+                                assert_eq!(alpha, 255, "unexpected transparency in {name}");
+                            } else {
+                                assert!(
+                                    (190..=245).contains(&alpha),
+                                    "notice alpha {alpha} in {name}"
+                                );
+                            }
+                        }
                         frame.save(out.join(format!("{name}.png"))).unwrap();
                         if let Some(scene) = handoff_scene {
                             scene.verify(w, cx, &rx);
@@ -762,6 +829,31 @@ pub fn run() {
                         }
                         if role == CENTER && page == 1 && matches!(tab, 3 | 4) {
                             sources::verify_inspector(&gestures, w, cx, &rx);
+                        }
+                        if history {
+                            assert!(gestures.test_target("subpage-5").is_none());
+                            assert!(gestures.test_target("subpage-6").is_none());
+                            assert!(buttons::target("peer-24-copy").is_none());
+                            let copy = buttons::target("peer-22-copy")
+                                .expect("history action")
+                                .center();
+                            while rx.try_recv().is_ok() {}
+                            drag(w, cx, copy, copy);
+                            assert_eq!(
+                                rx.try_recv().unwrap(),
+                                Message::Ui(Action::Device(live::Op::Setting(0, "peer.copy", 22)))
+                            );
+                            if role == CENTER {
+                                let filter = gestures
+                                    .test_target("图片与视频")
+                                    .expect("media filter")
+                                    .center();
+                                drag(w, cx, filter, filter);
+                                assert_eq!(
+                                    rx.try_recv().unwrap(),
+                                    Message::Ui(Action::Filter(model::HistoryFilter::Media))
+                                );
+                            }
                         }
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
                             check_controls(&gestures, role, page, w, cx, &rx);

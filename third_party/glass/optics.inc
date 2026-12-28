@@ -69,7 +69,7 @@ float3 md_face(float3 rgb, float ceiling, float black, float white, float chroma
 // Interior ring, directional absorption and paired vertical catchlights.
 // Exterior shadows are GPUI primitives, so they do not clip at quad bounds.
 float3 md_rim(float3 rgb, float2 n, float depth, float scale, float m,
-              float ringDepth, bool lens, bool dark, float ringOpacity) {
+              float ringDepth, bool lens, bool dark, float ringOpacity, bool overlay) {
     float d = depth / scale;
     float offset = ringDepth / scale - 2.0;
     float blur = lens ? 3.0 : 5.0;
@@ -79,7 +79,8 @@ float3 md_rim(float3 rgb, float2 n, float depth, float scale, float m,
     float height = lens ? 1.0 : 8.0 / 15.0;
     float side = 1.0 - smoothstep(0.0, height + 0.5 / scale,
                                  lens ? abs(depth - 2.0) / scale : d);
-    float spread = lens ? -0.5 : (dark ? 0.258819 : -0.275637);
+    // Keep side absorption away from the notification's top highlight.
+    float spread = lens ? -0.5 : ((dark || overlay) ? 0.258819 : -0.275637);
     float lobe = saturate((abs(n.x) - spread) / (1.0 - spread));
     float absorption = side * lobe * (lens ? 0.5 : 0.4);
     rgb *= (1.0 - ringOpacity * ring) * exp(-0.6 * absorption);
@@ -113,7 +114,7 @@ float3 md_lens(float2 pos, float2 texel, float2 n, float depth, float scale,
         face += 0.1 * (1.0 - md_luma(face));
     }
     float shadow = control ? 0.1 : (dark ? 0.4 : 0.15);
-    return MD_MIX(rest, md_rim(face, n, depth, scale, m, ringDepth, true, dark, shadow), lift);
+    return MD_MIX(rest, md_rim(face, n, depth, scale, m, ringDepth, true, dark, shadow, false), lift);
 }
 
 // Regular glass uses a variable-radius refracted layer and a wider stationary
@@ -207,15 +208,22 @@ float4 md_glass(float2 pos, float2 origin, float2 size_px, float4 hsla,
         color = MD_MIX(color, dark ? float3(0.20, 0.35, 0.25) : float3(0.86, 1.0, 0.98),
                        dark ? 0.09 : 0.11);
     }
-    color = md_rim(color, normal2, depth, scale, m, ringDepth, false, dark, kind == 7 ? 0.0 : 0.06);
+    if (kind == 10) {
+        // Tint the notification face before adding the rim so the legibility
+        // layer does not wash out the glass edge on a transparent window.
+        float3 paper = dark ? float3(0.10, 0.12, 0.13) : float3(0.98, 1.0, 1.0);
+        color = MD_MIX(color, paper, 0.83);
+    }
+    color = md_rim(color, normal2, depth, scale, m, ringDepth, false, dark,
+                   kind == 7 ? 0.0 : 0.06, kind == 10);
     // VisualEffectView tints from the Swift gallery. The sidebar and tray
     // intentionally acquire their color from the real window, not a gradient.
     if (kind == 1) {
         color = dark ? 0.77 * color : MD_MIX(color, float3(0.08, 0.20, 0.24), 0.095);
-    } else if (kind == 6 || kind == 10) {
+    } else if (kind == 6) {
         // Additional separation for text drawn over other window content.
         float3 floating = dark ? float3(0.10, 0.12, 0.13) : float3(0.98, 1.0, 1.0);
-        color = MD_MIX(color, floating, kind == 10 ? 0.83 : (dark ? 0.53 : 0.52));
+        color = MD_MIX(color, floating, dark ? 0.53 : 0.52);
     } else if (kind == 7) {
         color = MD_MIX(color, float3(0.015, 0.095, 0.087), 0.55);
         // Keep white captions readable even across the brightest image band.

@@ -157,9 +157,13 @@ import Combine
   var lockObservers = [NSObjectProtocol]()
   var lastAudio: Audio?
   var lastCollaboration: Collaboration?
-  var clips = [Received]()
+  var clips = [HistoryItem]()
   var finished = [TransferProgressSnapshot]()
+  var transferPreviews = [String: ClipboardPreview]()
+  var historySubscription: AnyCancellable?
+  var pastedClocks = [String: UInt64]()
   var historyOwner: String?
+  var historyStart = ProcessInfo.processInfo.systemUptime
   var recording: NSObjectProtocol?
   var recordingHint = ""
   var lastOverflow = false
@@ -275,6 +279,7 @@ import Combine
   }
   func schedule() {
     guard !stopped else { return }
+    syncOwner()
     updateMenuBarIconIfNeeded()
     if openWindowRoles == 0 && level == nil && banner == nil {
       needsPublishOnPresent = true
@@ -739,6 +744,12 @@ import Combine
     state.stopBleDiscovery()
     signals.forEach { $0.cancel() }
     observers.removeAll()
+    historySubscription = nil
+    lastCollaboration = nil
+    pastedClocks.removeAll()
+    clips.removeAll()
+    finished.removeAll()
+    transferPreviews.removeAll()
     jobs.values.forEach { $0.cancel() }
     state.restoreSystemDisplaysBeforeExit()
     AppLogger.shared.flush()

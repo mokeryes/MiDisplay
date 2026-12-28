@@ -11,7 +11,6 @@ pub(crate) struct AudioFocus {
     opener: Option<FocusHandle>,
     menu: Option<u32>,
     inspector: bool,
-    overlay: bool,
 }
 
 impl AudioFocus {
@@ -36,13 +35,10 @@ impl AudioFocus {
                 opener: None,
                 menu: None,
                 inspector: false,
-                overlay: false,
             }
         });
-        // A docked inspector can coexist with the row menu. Once it covers the
-        // mixer, never draw a deferred menu above it, even for one frame.
-        let overlay = m.audio_settings && navigation::audio_overlay(w);
-        if overlay && m.audio_menu.take().is_some() {
+        // A deferred row menu must never paint above the floating inspector.
+        if m.audio_settings && m.audio_menu.take().is_some() {
             dispatch(AudioMenu(None));
         }
         if f.menu != m.audio_menu {
@@ -56,11 +52,10 @@ impl AudioFocus {
             }
             f.menu = m.audio_menu;
         }
-        if f.inspector != m.audio_settings || (overlay && !f.overlay) {
+        if f.inspector != m.audio_settings {
             f.inspector = m.audio_settings;
             w.focus(if f.inspector { &f.close } else { &f.settings }, cx);
         }
-        f.overlay = overlay;
     }
 
     pub(crate) fn key(&self, key: &Keystroke, w: &mut gpui::Window, cx: &mut App) -> bool {
@@ -93,7 +88,7 @@ impl AudioFocus {
             );
             return true;
         }
-        if self.overlay && key.key == "tab" {
+        if self.inspector && key.key == "tab" {
             if key.modifiers.shift {
                 if self.close.is_focused(w) {
                     w.focus(&self.diagnostics, cx);

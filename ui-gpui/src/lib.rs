@@ -465,17 +465,6 @@ fn md_run_inner(callback: Event) {
                             _ => continue,
                         };
                         let old = model;
-                        let a = match a {
-                            Action::Copy(i) if i < 4 => {
-                                cx.update(|cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        center::CLIPS[i].to_owned(),
-                                    ))
-                                });
-                                Action::Toast("已复制")
-                            }
-                            other => other,
-                        };
                         if let Action::Cal(op) = a
                             && op != calibration::Op::Idle
                         {
@@ -622,9 +611,6 @@ fn md_run_inner(callback: Event) {
                         }
                         if old.tab != model.tab {
                             callback(108, 0, model.tab as u32);
-                        }
-                        if old.status != model.status {
-                            callback(107, 0, model.status as u32);
                         }
                         cx.update(|cx| {
                             for item in &windows {
