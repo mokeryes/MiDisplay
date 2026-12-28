@@ -6,6 +6,49 @@
 
 namespace MacHandoff
 {
+    // Compare configured identities, not just the transport that happens to be
+    // online. A fallback must never end up addressing the other display.
+    struct ControlIdentity
+    {
+        std::string bleId, bleAddress;
+        std::wstring adbAddress;
+
+        bool operator==(ControlIdentity const&) const = default;
+        bool Overlaps(ControlIdentity const& other) const
+        {
+            return (!bleId.empty() && bleId == other.bleId)
+                || (!bleAddress.empty() && bleAddress == other.bleAddress)
+                || (!adbAddress.empty() && adbAddress == other.adbAddress);
+        }
+    };
+
+    struct ControlLinks
+    {
+        bool bluetooth{}, adb{};
+        bool Online() const { return bluetooth || adb; }
+    };
+
+    // Shared by the advertised catalog and both sides of a handoff. A BLE
+    // profile must be authenticated, not merely enabled or still connecting.
+    template<class Profile>
+    ControlLinks Reachable(Profile const& profile, bool bleReady, bool adbOnline)
+    {
+        return { bleReady && profile.HasValidBle(), adbOnline && profile.HasValidAdb() };
+    }
+
+    template<class Profile>
+    ControlIdentity Identity(Profile const& profile)
+    {
+        ControlIdentity id;
+        if (profile.HasValidBle())
+        {
+            id.bleId = BleProtocol::NormalizeDeviceId(profile.bleDeviceId).value_or("");
+            id.bleAddress = BleProtocol::NormalizeBluetoothAddress(profile.bleAddress);
+        }
+        if (profile.HasValidAdb()) id.adbAddress = *profile.NormalizedAdbAddress();
+        return id;
+    }
+
     inline bool HasHandoffEndpoint(std::vector<std::string> const& endpoints,
                                    std::string const& hostId, std::string const& displayKey)
     {

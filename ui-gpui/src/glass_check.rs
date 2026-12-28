@@ -45,6 +45,19 @@ fn fixture() -> Vec<u8> {
             "input":if remote {15}else if book {0}else{17},"writable":!book}));
         tiles.push(json!({"id":key,"name":name,"host":i32::from(!remote),"x":x,"y":y,"w":w,"h":h}));
     }
+    // A locally controlled Bluetooth panel with no ADB session or address.
+    // This exercises actual inspector controls without starting a native host.
+    monitors[0]["hardwareSwitchKind"] = json!("smart");
+    screens[0]["channel"] = json!("智能背光");
+    screens[0]["detail"] = json!({
+        "kind":"display","main":true,"smart":true,"ddc":false,"connected":true,
+        "status":"蓝牙","picture":0,"hdr":true,"dimming":1,"contrast":-1,"probing":false,
+        "sync":false,"multi":false,"swap":false,"rebuild":false,"phase":"",
+        "tools":{"address":"","feedback":"","backend":"","capabilities":"","inches":"",
+        "ble":true,"paired":true,"adb":false,"scanning":false,"searching":false,"busy":false,
+        "available":false,"repair":false,"gamma":false,"alpha":false,"peer":false,
+        "addresses":[],"devices":[],"ports":[],"candidates":[]}
+    });
     let track = |id, name, icon| json!({"id":id,"name":name,"icon":icon,"volume":67,"muted":false,"bits":3,"active":true,"effective":[67,67],"hint":"48 kHz"});
     let peer = json!({"id":18,"title":"Windows","host":0,"detail":"局域网","link":"ethernet","actions":["disconnect"]});
     let keyboard = json!({"id":19,"title":"跨屏控制","host":0,"detail":"局域网","link":"","actions":["cross"],"enabled":true});

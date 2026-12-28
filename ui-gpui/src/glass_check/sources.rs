@@ -202,6 +202,19 @@ pub(super) fn verify_inspector(
         .expect("drawer selector")
         .center();
     commands(rx);
+    for (id, op, value) in [
+        ("inspector-1-picture-1", "picture", 1),
+        ("inspector-1-dimming-3", "dimming", 3),
+        ("inspector-1-ble", "ble", 0),
+    ] {
+        let center = gestures.test_target(id).expect(id).center();
+        drag(w, cx, center, center);
+        assert_eq!(
+            commands(rx),
+            [Message::Ui(Action::Device(live::Op::Setting(1, op, value)))],
+            "{id}"
+        );
+    }
     drag(w, cx, trigger, trigger);
     let row = gestures
         .test_target("desk-inspect-topo-2")

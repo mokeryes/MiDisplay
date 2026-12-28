@@ -1588,12 +1588,16 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func rebuildOffer(for observation: HandoffFrame) -> RebuildProxyOffer {
-        guard isConnected, let peer = pairedPeer?.peerHostId, handoff.generation != 0,
-              handoffHelloGeneration == handoff.generation,
-              connection.isActiveControlSession(generation: handoff.generation, peerHostId: peer)
-        else { return .unavailable("请连接已配置显示器 ADB 的 Windows 设备") }
-        guard peerTopology?.supportsRebuildProxy == true else {
-            return .unavailable("请将 Windows 端 MiDisplay 更新至支持代理重建的版本")
+        guard isConnected, let peer = pairedPeer?.peerHostId else {
+            return .unavailable("请连接已配对的 Windows 电脑")
+        }
+        guard connection.isActiveControlSession(generation: handoffHelloGeneration, peerHostId: peer) else {
+            return .unavailable("尚未收到 Windows 的控制信息，请稍后重试")
+        }
+        if let block = RebuildProxyOffer.sessionBlock(
+            hello: peerTopology, generation: handoffHelloGeneration, windows: peer, session: handoff
+        ) {
+            return block
         }
         guard handoff.transaction == nil, !localRebuildBusy() else {
             return .unavailable("请等待当前显示操作完成", supported: true)
@@ -1653,7 +1657,7 @@ final class PeerLinkController: ObservableObject {
             return false
         }
         if kind == .rebuild { proxySubmitted = true }
-        // Final verification includes two bounded ADB reads and two fresh
+        // Final verification includes two bounded input reads and two fresh
         // telemetry windows. Windows also enforces a 34 s overall deadline.
         let deadline = ContinuousClock.now + .seconds(kind == .rebuild ? 11 : (kind == .finish ? 10 : 7))
         while !Task.isCancelled, generation == handoff.generation, request.id == handoff.transaction?.id {

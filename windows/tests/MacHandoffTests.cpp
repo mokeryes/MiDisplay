@@ -109,6 +109,34 @@ namespace
 
 int main()
 {
+    {
+        struct Profile
+        {
+            std::string bleDeviceId, bleAddress;
+            std::wstring adb;
+            bool HasValidBle() const { return !bleDeviceId.empty(); }
+            bool HasValidAdb() const { return !adb.empty(); }
+            std::optional<std::wstring> NormalizedAdbAddress() const { return adb; }
+        };
+        Profile portrait{ "A1-B2-C3-D4", "aa:bb:cc:dd:ee:01", {} };
+        Profile landscape{ "00000001", "AA:BB:CC:DD:EE:02", L"192.0.2.12:5555" };
+        Check(Reachable(portrait, true, false).Online(), "BLE alone controls an unmerged target");
+        Check(!Reachable(portrait, false, true).Online(), "ignore stale ADB health without a profile");
+        Check(Reachable(landscape, true, false).Online(), "BLE stays available when configured ADB is offline");
+        Check(Reachable(landscape, false, true).Online(), "holder can use a different transport");
+        Check(!Reachable(landscape, false, false).Online(), "no link means no hardware operation");
+        Check(!Identity(portrait).Overlaps(Identity(landscape)), "separate identities");
+        landscape.adb.clear();
+        Check(!Identity(portrait).Overlaps(Identity(landscape)), "empty ADB addresses are not a collision");
+        auto other = landscape;
+        other.bleDeviceId = "a1b2c3d4";
+        Check(Identity(portrait).Overlaps(Identity(other)), "same normalized Bluetooth ID");
+        other = landscape;
+        other.bleAddress = "AA:BB:CC:DD:EE:01";
+        Check(Identity(portrait).Overlaps(Identity(other)), "same Bluetooth address");
+        portrait.adb = landscape.adb = L"192.0.2.12:5555";
+        Check(Identity(portrait).Overlaps(Identity(landscape)), "conflicting fallback identity");
+    }
     Check(SourceForPort("hdmi", "HDMI", true, true) == 0, "never guess the HDMI index");
     Check(SourceForPort("hdmi", "HDMI", true, true, 24) == 24, "explicit known source");
     Check(SourceForPort("hdmi", "hdmi-1", true, true, 24) == 23, "explicit label wins");

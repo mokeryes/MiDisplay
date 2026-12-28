@@ -112,5 +112,100 @@ int main()
     Check(Pulse(panel, 29, 800), "verified DP wake pulse");
     Check(commands[1].find(L"pulse\\${IFS}dp\\${IFS}800") != std::wstring::npos, "pulse serialisation");
     Check(replies.empty(), "all mock replies used");
+
+    using BleProtocol::Command;
+    using BleProtocol::Response;
+    using BleProtocol::HandoffReply;
+    using BleProtocol::HandoffTicket;
+    using namespace std::chrono_literals;
+    Check(Command::HpdHold(23, 15000).Encode() == "HPD_HOLD 23 15000\n", "BLE HDMI hold");
+    Check(Command::HpdRelease(24).Encode() == "HPD_RELEASE 24\n", "BLE HDMI release");
+    Check(Command::HpdPulse(29, 800).Encode() == "HPD_PULSE 29 800\n", "BLE DP pulse");
+    Check(Command::HpdRelease(0).Encode() == "HPD_RELEASE 0\n", "Android current source syntax");
+    Check(!Command::HpdHold(23, 499).Encode() && !Command::HpdHold(24, 15001).Encode()
+          && !Command::HpdPulse(29, 299).Encode() && !Command::HpdPulse(30, 5001).Encode()
+          && !Command::HpdRelease(25).Encode(), "BLE input and timing limits");
+    auto const state = Response::Decode(R"({"cmd":"STATE","ok":true,"source":29})");
+    auto const stale = Response::Decode(R"({"cmd":"STATE","ok":true,"source":23})");
+    auto const noInput = Response::Decode(R"({"cmd":"STATE","ok":true})");
+    auto const source = Response::Decode(R"({"cmd":"SOURCE","ok":true,"source":29})");
+    auto const pending = Response::Decode(R"({"cmd":"SOURCE","ok":false,"source":23,"err":"not_applied"})");
+    auto const refused = Response::Decode(R"({"cmd":"SOURCE","ok":false,"err":"invalid_argument"})");
+    auto const held = Response::Decode(R"({"cmd":"HPD_HOLD","ok":true})");
+    auto const released = Response::Decode(R"({"cmd":"HPD_RELEASE","ok":true})");
+    auto const pulsed = Response::Decode(R"({"cmd":"HPD_PULSE","ok":true})");
+    auto const unsupported = Response::Decode(R"({"cmd":"HPD_HOLD","ok":false,"err":"unknown_command"})");
+    Check(state && stale && noInput && source && pending && refused && held && released && pulsed && unsupported,
+          "BLE decode");
+
+    std::vector<std::string> sent;
+    std::vector<HandoffReply> notifications;
+    BleProtocol::HandoffTransport const ble = [&](Command const& command, Detail::Clock::time_point until) {
+        auto remaining = until - Detail::Clock::now();
+        Check(remaining > 0ms && remaining <= Detail::Budget, "bounded BLE command");
+        Check(!notifications.empty(), "unexpected GATT command");
+        sent.push_back(command.Encode().value());
+        auto reply = notifications.front();
+        notifications.erase(notifications.begin());
+        return reply;
+    };
+    Target const radio{ L"", ble };
+    Target const dual{ panel.address, ble };
+    Check(!Target{}.Available() && panel.Available() && radio.Available() && dual.Available(), "transport eligibility");
+    Check(!Hold(radio, 0, 500) && !SwitchSource(radio, 0), "no implicit ports for handoff");
+    Prepare({});
+    notifications = { {true, stale}, {true, held}, {true, source}, {true, state}, {true, pulsed}, {true, released} };
+    Check(ReadSource(radio) == 23 && Hold(radio, 23, 15000) && SwitchSource(radio, 29)
+          && Pulse(radio, 29, 800) && Release(radio, 23), "no ADB profile needed");
+    Check(sent == std::vector<std::string>{"STATE\n", "HPD_HOLD 23 15000\n", "SOURCE 29\n",
+                                         "STATE\n", "HPD_PULSE 29 800\n", "HPD_RELEASE 23\n"}
+          && notifications.empty() && commands.empty(), "verified BLE round trips in order");
+    sent.clear();
+    notifications = { {true, source}, {true, stale}, {true, noInput}, {true, state} };
+    Check(SwitchSource(radio, 29) && notifications.empty()
+          && sent == std::vector<std::string>{"SOURCE 29\n", "STATE\n", "STATE\n", "STATE\n"},
+          "delayed STATE converges without reissuing SOURCE");
+    notifications = { {true, pending}, {true, state}, {true, refused} };
+    Check(SwitchSource(dual, 29) && !SwitchSource(dual, 29) && notifications.empty() && commands.empty(),
+          "verify a late source change and never replay rejected arguments over ADB");
+    notifications = { {true, noInput}, {true, source} };
+    for (int i = 0; i < 6; ++i) notifications.push_back({true, i % 2 ? stale : noInput});
+    Check(!ReadSource(radio) && !SwitchSource(radio, 29) && notifications.empty(),
+          "never infer input from missing or stale STATE after SOURCE");
+    notifications = { {true, source}, {true, released}, {true, std::nullopt}, {true, std::nullopt} };
+    Check(!ReadSource(radio) && !Hold(dual, 23, 15000) && !Pulse(dual, 29, 800) && !SwitchSource(dual, 29)
+          && notifications.empty() && commands.empty(), "do not replay uncertain BLE writes over ADB");
+    notifications = { {true, held}, {true, released} };
+    Check(Hold(dual, 23, 15000) && Release(dual, 23) && notifications.empty() && commands.empty(),
+          "healthy BLE preferred even with ADB online");
+    notifications = { {true, unsupported} };
+    Prepare({old, L"Result: Parcel", fresh, fresh, L"Result: Parcel", restored});
+    Check(Hold(dual, 23, 15000) && Release(dual, 23) && notifications.empty() && replies.empty(),
+          "legacy BLE firmware falls back to ADB and releases on the same channel");
+    notifications = { {true, held}, {true, std::nullopt} };
+    Prepare({fresh, L"Result: Parcel", restored});
+    Check(Hold(dual, 23, 15000) && Release(dual, 23) && notifications.empty() && replies.empty(),
+          "if BLE drops, release idempotently over ADB");
+    notifications = { {true, noInput}, {}, {true, source}, {true, noInput} };
+    Prepare({L"23", L"23", L"Starting: Intent", L"29", L"29"});
+    Check(ReadSource(dual) == 23 && SwitchSource(dual, 29) && SwitchSource(dual, 29)
+          && replies.empty() && notifications.empty(), "ADB fallback for missing STATE and undispatched SOURCE");
+
+    HandoffTicket expired(Detail::Clock::now() - 1ms);
+    Check(!expired.Begin() && !expired.Wait().started, "do not dispatch after deadline");
+    HandoffTicket queued(Detail::Clock::now() + 2s);
+    Check(!queued.Wait().started && !queued.Begin(), "queued command cannot run after worker cancellation");
+    HandoffTicket outstanding(Detail::Clock::now() + 75ms);
+    Check(outstanding.Begin() && !outstanding.Begin(), "single worker owns a pending BLE command");
+    auto lost = outstanding.Wait();
+    outstanding.Complete(held);
+    Check(lost.started && !lost.response, "late reply stays unconfirmed");
+    HandoffTicket inTime(Detail::Clock::now() + 2s);
+    std::thread responder([&] {
+        if (inTime.Begin()) inTime.Complete(state);
+    });
+    auto completed = inTime.Wait();
+    responder.join();
+    Check(completed.started && completed.response && completed.response->source == 29, "BLE worker completion");
     std::cout << "MacHandoffHardware: " << checks << " checks passed in " << turns << " simulated turns.\n";
 }

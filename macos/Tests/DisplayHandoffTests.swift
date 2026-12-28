@@ -79,8 +79,26 @@ func runDisplayHandoffTests() {
     ], builtin: false)
     check(unknown.dp == 2 && unknown.dpKey == "" && unknown.hdmi == 0, "no ambiguous proof")
     check(roundTripHello().supportsRebuildProxy == nil, "handoff alone does not enable proxy")
+    var negotiated = HandoffSession()
+    func block(_ peer: PeerHostTopology, generation: UInt64 = 1) -> RebuildProxyOffer? {
+        RebuildProxyOffer.sessionBlock(hello: peer, generation: generation, windows: "mpc", session: negotiated)
+    }
+    check(block(roundTripHello())?.hint.contains("更新") == true, "handoff-only Windows needs a version update")
+    var legacy = hello
+    legacy.supportsDisplayHandoff = nil
+    check(block(legacy)?.hint.contains("更新") == true, "a connected legacy peer is not a missing ADB profile")
     hello.supportsRebuildProxy = true
     check(roundTripHello() == hello, "rebuild negotiation survives Hello")
+    negotiated.reset(to: 1)
+    check(block(hello)?.hint.contains("列表") == true, "wait for catalogue after current Hello")
+    check(negotiated.accept(.init(kind: .catalog, panels: []), generation: 1) && block(hello) == nil,
+          "a received empty catalogue differs from the initial unknown state")
+    check(block(hello, generation: 2) != nil, "a new connection never uses the previous catalogue")
+    negotiated.reset(to: 2)
+    check(!negotiated.receivedCatalog && !negotiated.accept(offer, generation: 1)
+          && block(hello, generation: 2) != nil, "stale catalogue cannot unblock reconnect")
+    check(negotiated.accept(offer, generation: 2) && block(hello, generation: 2) == nil,
+          "only the new session can restore readiness")
     let holder = HandoffPanel(key: 9, name: "同型号", source: 23, inputs: [23, 29], online: true,
                               displayKey: "screen-1", localSource: 29)
     let holderGroup = PhysicalMergedGroup(groupId: "held", endpointKeys: ["Mac|horizontal", "mpc|screen-1"], ports: [
@@ -94,6 +112,29 @@ func runDisplayHandoffTests() {
     }
     let proposal = evaluate(initial, [panel, holder], config)
     check(proposal.holder == holder && proposal.ports == [123: [29]], "only offer unmerged target's opposite family")
+    check(evaluate(initial, [], config).hint.contains("配置"), "an empty catalogue requests configuration")
+    // The v1 wire carries a single availability bit. Exercise the same
+    // coordinator with synthetic Bluetooth, ADB, and mixed control routes.
+    func routed(_ p: HandoffPanel, ble: Bool, adb: Bool) -> HandoffPanel {
+        let route = TransportRouter.selectSticky(
+            bluetooth: TransportHealth(configured: ble, online: ble),
+            adb: TransportHealth(configured: adb, online: adb))
+        return HandoffPanel(key: p.key, name: p.name, source: p.source, inputs: p.inputs,
+                            online: route.isOnline, displayKey: p.displayKey, localSource: p.localSource)
+    }
+    let bluetoothHolder = routed(holder, ble: true, adb: false)
+    let bluetoothTarget = routed(panel, ble: true, adb: false)
+    let adbTarget = routed(panel, ble: false, adb: true)
+    let offlineTarget = routed(panel, ble: false, adb: false)
+    let offlineOffer = evaluate(initial, [bluetoothHolder, offlineTarget], config)
+    check(offlineOffer.ports.isEmpty && offlineOffer.hint.contains(panel.name)
+          && offlineOffer.hint.contains("蓝牙或无线 ADB"), "name the offline controller without requiring ADB")
+    for (route, target) in [("Bluetooth only", bluetoothTarget), ("mixed Bluetooth and ADB", adbTarget)] {
+        let wire = try! JSONEncoder().encode(HandoffFrame(kind: .catalog, panels: [bluetoothHolder, target]))
+        let decoded = HandoffFrame.decodeIncoming(wire)!
+        check(negotiated.accept(decoded, generation: 2)
+              && evaluate(initial, negotiated.panels, config) == proposal, "\(route) restores the same safe DP route")
+    }
     check(evaluate(initial, [holder, panel], config) == proposal, "never depend on panel order")
     check(evaluate(initial, [holder, panel], .empty).ports.isEmpty, "never infer holder wiring")
     check(evaluate(observation, [holder, panel], config).hint.contains("无需重建"), "already active")

@@ -11,7 +11,7 @@ pub(super) struct Detail {
     pub(super) connected: bool,
     pub status: String,
     picture: i32,
-    hdr: bool,
+    pub(super) hdr: bool,
     dimming: i32,
     contrast: i32,
     probing: bool,
@@ -26,6 +26,15 @@ impl Screen {
     pub(super) fn physical(&self) -> bool {
         !matches!(self.detail.kind.as_str(), "virtual" | "offline")
     }
+    pub(super) fn smart_picture_available(&self) -> bool {
+        self.detail.smart
+            && !self.builtin
+            && self.physical()
+            && self.detail.connected
+            && !self.off
+            && !self.detail.tools.busy
+    }
+
     pub(super) fn kind_label(&self) -> &'static str {
         match self.detail.kind.as_str() {
             "offline" => "未接视频线",
@@ -44,7 +53,7 @@ impl Kit {
             .px(ui(13.))
             .py(ui(7.))
             .min_w_0()
-            .child(row().h(ui(36.)).child(bold(title, 13.5)))
+            .child(row().h(ui(36.)).child(bold(title, 14.)))
     }
 
     fn port_badge(&self, label: String, active: bool) -> Div {
@@ -52,7 +61,7 @@ impl Kit {
             .gap(ui(6.))
             .min_w_0()
             .child(
-                bold(label, 12.)
+                bold(label, 13.)
                     .min_w_0()
                     .truncate()
                     .rounded(ui(7.))
@@ -71,7 +80,7 @@ impl Kit {
                     .py(ui(4.)),
             )
             .when(active, |d| {
-                d.child(txt("当前显示", 11.).flex_none().text_color(self.accent))
+                d.child(txt("当前显示", 12.).flex_none().text_color(self.accent))
             })
     }
 
@@ -81,7 +90,7 @@ impl Kit {
             return self.inspector_section("内置屏幕").child(
                 self.item(42., true)
                     .gap(ui(7.))
-                    .child(txt("所属设备", 12.).flex_none().text_color(self.sub))
+                    .child(txt("所属设备", 13.).flex_none().text_color(self.sub))
                     .child(div().flex_1())
                     .child(self.logo(LOCAL, 20.))
                     .child(model::HOSTS[LOCAL]),
@@ -116,20 +125,9 @@ impl Kit {
                     ),
             );
         }
-        map.child(
-            txt(
-                if count == 0 {
-                    "无可切换信号源"
-                } else if count == 1 {
-                    "仅有一个输入端口。"
-                } else {
-                    "更换设备时，两个接口的归属将互换。"
-                },
-                12.,
-            )
-            .mt(ui(8.))
-            .text_color(self.sub),
-        )
+        map.when(count == 0, |d| {
+            d.child(txt("未读取到接口", 13.).text_color(self.sub))
+        })
     }
 
     pub(super) fn topo_mapping_card(
@@ -149,13 +147,13 @@ impl Kit {
                 return card.child(
                     self.item(42., true)
                         .gap(ui(7.))
-                        .child(txt("所属设备", 12.).flex_none().text_color(self.sub))
+                        .child(txt("所属设备", 13.).flex_none().text_color(self.sub))
                         .child(div().flex_1())
                         .child(self.logo(id, 18.))
-                        .child(txt(host, 12.).min_w_0().truncate()),
+                        .child(txt(host, 13.).min_w_0().truncate()),
                 );
             }
-            return card.child(txt("未读取到所属设备", 12.).text_color(self.sub));
+            return card.child(txt("未读取到所属设备", 13.).text_color(self.sub));
         }
         let mut count = 0;
         for p in mon.ports.iter().filter(|p| p.detected) {
@@ -177,26 +175,27 @@ impl Kit {
                         r.gap(ui(7.)).child(self.connection_wire(active))
                     })
                     .child(
-                        txt(host.to_owned(), 12.)
+                        txt(host.to_owned(), 13.)
                             .min_w_0()
                             .max_w(relative(0.46))
                             .truncate(),
                     ),
             );
         }
-        let tip = if count == 0 {
-            "未读取到可用接口。"
-        } else if remote_only {
-            "由对端电脑管理此屏幕。"
-        } else {
-            return card;
-        };
-        card.child(
-            txt(tip, 11.5)
+        card.when(count == 0, |d| {
+            d.child(
+                txt(
+                    if remote_only {
+                        "由对端管理"
+                    } else {
+                        "未读取到接口"
+                    },
+                    13.,
+                )
                 .py(ui(6.))
-                .text_color(self.sub)
-                .whitespace_normal(),
-        )
+                .text_color(self.sub),
+            )
+        })
     }
 
     // Hardware presets and custom ports remain configurable here. They are
@@ -209,16 +208,9 @@ impl Kit {
             .mt(ui(8.))
             .child(bold("硬件输入与映射", 14.))
             .child(
-                txt(
-                    if l.topo_id_for_screen(key) != 0 {
-                        "包含显示器预设和自定义端口，实际连接请查看「连接拓扑」。"
-                    } else {
-                        "这里包含预设和自定义端口，请确认已接线再切换。"
-                    },
-                    11.5,
-                )
-                .text_color(self.sub)
-                .whitespace_normal(),
+                txt("预设和自定义端口可能未接线，切换前请确认。", 13.)
+                    .text_color(self.sub)
+                    .whitespace_normal(),
             );
         for p in &s.ports {
             let host = model::HOSTS
@@ -266,6 +258,56 @@ impl Kit {
             .child(div().flex_1())
             .child(body)
     }
+    // The floating inspector and native management shortcut must agree on
+    // preset order. Scope gesture IDs to the surface and the host's handle.
+    pub(super) fn picture_controls(&self, s: &Screen, compact: bool) -> Div {
+        let detail = &s.detail;
+        let mut controls = col().flex_none();
+        for (title, op, items, active) in [
+            (
+                "画面模式",
+                "picture",
+                &["标准", "游戏", "电影"][..],
+                detail.picture,
+            ),
+            (
+                "精密控光",
+                "dimming",
+                &["关", "低", "中", "高"][..],
+                detail.dimming,
+            ),
+        ] {
+            let surface = if compact { "inspector" } else { "options" };
+            let group = format!("{surface}-{}-{op}", s.key);
+            let track = self
+                .track()
+                .h(ui(36.))
+                .when_else(compact, |r| r.flex_1().min_w_0(), |r| r.w(ui(232.)))
+                .children(items.iter().enumerate().map(|(index, &label)| {
+                    let action = Device(Op::Setting(s.key, op, index as u32));
+                    self.choice(
+                        &group,
+                        &format!("{group}-{index}"),
+                        Some(action),
+                        index as i32 == active,
+                    )
+                    .child(txt(label, 13.))
+                }));
+            let label = if !compact && op == "picture" && detail.hdr {
+                "画面模式 · HDR"
+            } else {
+                title
+            };
+            controls = controls.child(
+                self.item(50., true)
+                    .justify_between()
+                    .child(txt(label, 14.).flex_none())
+                    .child(track),
+            );
+        }
+        controls
+    }
+
     fn options_body(&self, l: &State, s: &Screen, port: Option<u32>) -> Div {
         let key = s.key;
         let set = move |name, value| Device(Op::Setting(key, name, value));
@@ -278,6 +320,16 @@ impl Kit {
                         txt(format!("{} · {}", s.name, p.label), 14.)
                             .text_color(self.sub)
                             .truncate(),
+                    )
+                    .when(
+                        s.ports
+                            .iter()
+                            .any(|other| other.code != code && other.host >= 0),
+                        |d| {
+                            d.child(
+                                txt("选择已分配的设备将互换接口归属。", 13.).text_color(self.sub),
+                            )
+                        },
                     )
                     .child(self.track().h(ui(42.)).children((0..2).map(|h| {
                         self.choice(
@@ -303,38 +355,8 @@ impl Kit {
             header.push_str(&format!(" · {}", d.status));
         }
         body = body.child(txt(header, 13.).text_color(self.sub).whitespace_normal());
-        if d.smart && d.connected && s.physical() && !s.off {
-            for (label, op, items, active) in [
-                (
-                    if d.hdr {
-                        "画面模式 · HDR"
-                    } else {
-                        "画面模式"
-                    },
-                    "picture",
-                    &["标准", "游戏", "电影"][..],
-                    d.picture,
-                ),
-                (
-                    "精密控光",
-                    "dimming",
-                    &["关", "低", "中", "高"][..],
-                    d.dimming,
-                ),
-            ] {
-                body = body.child(
-                    self.option_row(
-                        label,
-                        self.track()
-                            .w(ui(232.))
-                            .h(ui(36.))
-                            .children(items.iter().enumerate().map(|(j, name)| {
-                                self.choice(op, name, Some(set(op, j as u32)), active == j as i32)
-                                    .child(txt(*name, 13.))
-                            })),
-                    ),
-                );
-            }
+        if s.smart_picture_available() {
+            body = body.child(self.picture_controls(s, false));
         }
         if d.ddc {
             if d.contrast >= 0 && !s.off {

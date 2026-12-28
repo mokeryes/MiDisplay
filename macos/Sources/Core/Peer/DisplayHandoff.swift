@@ -7,6 +7,8 @@ struct HandoffPanel: Codable, Equatable, Sendable {
     let name: String
     let source: UInt32
     let inputs: [UInt32]
+    /// Windows reports control availability independently of the current video
+    /// output. A ready Bluetooth link or wireless ADB can provide that control.
     let online: Bool
     let displayKey: String
     var localSource: UInt32 = 0
@@ -115,6 +117,7 @@ struct HandoffFrame: Codable, Equatable, Sendable {
 /// finish an unrelated request. Only Windows owns the rollback decision.
 struct HandoffSession {
     private(set) var generation: UInt64 = 0
+    private(set) var receivedCatalog = false
     private(set) var panels: [HandoffPanel] = []
     private(set) var transaction: HandoffFrame?
     private(set) var status = ""
@@ -127,6 +130,7 @@ struct HandoffSession {
         guard self.generation != generation else { return }
         self.generation = generation
         rebuildStep = nil
+        receivedCatalog = false
         panels = []
         recent.removeAll()
         status = transaction == nil ? "" : "连接已中断，请确认原信号源是否已恢复"
@@ -137,6 +141,7 @@ struct HandoffSession {
     mutating func accept(_ f: HandoffFrame, generation: UInt64) -> Bool {
         guard generation != 0, generation == self.generation else { return false }
         if f.kind == .catalog, let incoming = f.panels {
+            receivedCatalog = true
             panels = incoming
             return true
         }
@@ -190,7 +195,7 @@ struct HandoffSession {
                 status = rebuildStep == nil ? "切换完成" : "双屏显示拓扑已重建"
             case .restored: status = "已回切原信号源"
             case .failed:
-                status = rebuildStep == nil ? "未能切换，请检查显示器控制连接和接线" : "重建未完成，请检查 Windows 端 ADB 连接和接线"
+                status = rebuildStep == nil ? "未能切换，请检查显示器控制连接和接线" : "重建未完成，请检查 Windows 端的显示器控制连接和接线"
             default: status = "未能确认回切，请在硬件切源中选择原接口"
             }
             rebuildStep = nil

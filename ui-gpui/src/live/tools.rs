@@ -8,19 +8,19 @@ struct Choice {
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 pub(super) struct Tools {
-    address: String,
-    feedback: String,
+    pub(super) address: String,
+    pub(super) feedback: String,
     backend: String,
     capabilities: String,
     inches: String,
     #[serde(default)]
     device_id: String,
-    ble: bool,
+    pub(super) ble: bool,
     pub(super) paired: bool,
-    adb: bool,
+    pub(super) adb: bool,
     scanning: bool,
     pub searching: bool,
-    busy: bool,
+    pub(super) busy: bool,
     available: bool,
     repair: bool,
     gamma: bool,
@@ -61,12 +61,12 @@ pub(super) fn smart_deploy_plan(t: &Tools) -> SmartDeployPlan {
         SmartDeployPlan::Busy
     } else if t.address.is_empty() {
         SmartDeployPlan::NeedsAddress {
-            guidance: "绑定上方无线 ADB 地址后，即可使用「通过 ADB 一键配置（推荐）」自动安装蓝牙服务并完成配对",
+            guidance: "一键配置需先绑定无线 ADB 地址，也可手动配对蓝牙。",
             show_scan: !t.scanning,
         }
     } else if t.available {
         SmartDeployPlan::Ready {
-            button_label: "通过 ADB 一键配置（推荐）",
+            button_label: "通过 ADB 一键配置",
         }
     } else {
         SmartDeployPlan::Unavailable
@@ -101,11 +101,28 @@ impl Binding {
     }
 }
 
+impl Screen {
+    fn has_display_tools(&self) -> bool {
+        !self.builtin && self.detail.kind != "virtual" && (self.detail.smart || self.detail.ddc)
+    }
+}
+
 impl State {
+    pub(super) fn ble_discovery_active(&self) -> bool {
+        self.snapshot
+            .displays
+            .iter()
+            .any(|s| s.detail.tools.searching)
+    }
+
     pub(super) fn editor_target(&self, key: u32) -> Option<u32> {
-        let valid = |s: &&Screen| s.detail.smart || s.detail.ddc;
-        let id = if key == 0 { self.selected } else { key };
-        self.screen(id)
+        let valid = |s: &&Screen| s.has_display_tools();
+        // Only the native global shortcut may select a default. A missing
+        // inspector target must never redirect configuration to a sibling.
+        if key != 0 {
+            return self.screen(key).filter(valid).map(|s| s.key);
+        }
+        self.screen(self.selected)
             .filter(valid)
             .or_else(|| self.snapshot.displays.iter().find(valid))
             .map(|s| s.key)
@@ -363,46 +380,12 @@ impl Kit {
         let deploy_plan = smart_deploy_plan(t);
         if let SmartDeployPlan::NeedsAddress {
             guidance,
-            show_scan,
+            show_scan: true,
         } = deploy_plan
+            && !t.paired
         {
-            items = items.child(
-                col()
-                    .rounded(ui(14.))
-                    .bg(self.surface(Finish::Highlight))
-                    .p(ui(12.))
-                    .gap(ui(10.))
-                    .child(txt(guidance, 12.).text_color(self.sub).whitespace_normal())
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(ui(8.))
-                            .child(
-                                self.btn(
-                                    &format!("tool-ble-guide-{key}-address"),
-                                    Device(Op::Setting(key, "address", 0)),
-                                    "",
-                                    "输入地址",
-                                    true,
-                                )
-                                .h(ui(32.))
-                                .px(ui(12.)),
-                            )
-                            .when(show_scan, |r| {
-                                r.child(
-                                    self.btn(
-                                        &format!("tool-ble-guide-{key}-scan"),
-                                        Device(Op::Setting(key, "scan", 0)),
-                                        "",
-                                        "扫描局域网",
-                                        false,
-                                    )
-                                    .h(ui(32.))
-                                    .px(ui(12.)),
-                                )
-                            }),
-                    ),
-            );
+            // The address and scan actions already live in the ADB section.
+            items = items.child(txt(guidance, 13.).text_color(self.sub).whitespace_normal());
         }
         if !t.busy {
             items = items.child(
@@ -462,7 +445,7 @@ impl Kit {
     }
     fn tool_content(&self, l: &State, key: u32) -> Div {
         let mut body = col().gap(ui(14.)).min_h_0();
-        let Some(s) = l.screen(key) else {
+        let Some(s) = l.screen(key).filter(|s| s.has_display_tools()) else {
             return body.child(txt("未发现可配置的外接屏", 14.));
         };
         let generation = l.snapshot.generation;
@@ -475,7 +458,7 @@ impl Kit {
                 l.snapshot
                     .displays
                     .iter()
-                    .filter(|p| p.detail.smart || p.detail.ddc)
+                    .filter(|p| p.has_display_tools())
                     .map(|p| {
                         let id = p.key;
                         self.btn(
@@ -647,7 +630,7 @@ mod tests {
                 guidance,
                 show_scan,
             } => {
-                assert!(guidance.contains("通过 ADB 一键配置（推荐）"));
+                assert!(guidance.contains("手动配对蓝牙"));
                 assert!(show_scan);
             }
             other => panic!("expected NeedsAddress, got {other:?}"),
@@ -670,7 +653,7 @@ mod tests {
         assert_eq!(
             smart_deploy_plan(&t),
             SmartDeployPlan::Ready {
-                button_label: "通过 ADB 一键配置（推荐）",
+                button_label: "通过 ADB 一键配置",
             }
         );
 

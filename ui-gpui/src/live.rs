@@ -414,7 +414,11 @@ impl State {
         s.hardware = s.hardware.filter(hardware::Hardware::valid);
         self.refresh_hardware(s.hardware.as_ref());
         self.snapshot = s;
-        if let Some(k) = self.tools {
+        // Keep the close action available during discovery, even if its
+        // original target disappears. Cancel must still send endDiscovery.
+        if let Some(k) = self.tools
+            && !self.ble_discovery_active()
+        {
             self.tools = self.editor_target(k);
         }
         if let Some(topo_sel) = self.topo().map(|topo| {
@@ -608,8 +612,12 @@ impl State {
                 self.hardware_dialog = None;
                 self.options = None;
                 self.confirm = None;
-                self.tools = Some(self.editor_target(k).unwrap_or(0));
-                self.error = "";
+                self.tools = self.editor_target(k).or_else(|| (k == 0).then_some(0));
+                self.error = if self.tools.is_some() {
+                    ""
+                } else {
+                    "显示器已变化，请重新选择"
+                };
                 return;
             }
             Op::Options(k, port) => {
@@ -676,13 +684,7 @@ impl State {
                 self.desk_outputs = false;
                 self.options = None;
                 self.confirm = None;
-                if self.tools.take().is_some()
-                    && self
-                        .snapshot
-                        .displays
-                        .iter()
-                        .any(|s| s.detail.tools.searching)
-                {
+                if self.tools.take().is_some() && self.ble_discovery_active() {
                     (0, "endDiscovery", 0)
                 } else {
                     return;
@@ -1248,7 +1250,7 @@ pub(crate) fn smart_tools_entry_label(smart: bool, paired: bool) -> Option<&'sta
     } else if paired {
         Some("连接与配对")
     } else {
-        Some("通过 ADB 一键配置")
+        Some("扫描与配对")
     }
 }
 
@@ -2919,7 +2921,7 @@ mod tests {
         assert_eq!(super::smart_tools_entry_label(false, true), None);
         assert_eq!(
             super::smart_tools_entry_label(true, false),
-            Some("通过 ADB 一键配置")
+            Some("扫描与配对")
         );
         assert_eq!(
             super::smart_tools_entry_label(true, true),

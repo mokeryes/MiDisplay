@@ -1,6 +1,6 @@
 import Foundation
 
-/// Windows owns the ADB connections and rollback. Only the Mac plans and
+/// Windows owns the display controls and rollback. Only the Mac plans and
 /// sequences the manual rebuild. None of these helpers edit saved wiring.
 struct RebuildProxyOffer: Equatable {
     let supported: Bool
@@ -12,6 +12,23 @@ struct RebuildProxyOffer: Equatable {
         Self(supported: supported, hint: hint)
     }
 
+    /// A legacy peer can send a valid Hello without ever opening a handoff
+    /// session. Check its capabilities before interpreting an empty catalogue.
+    static func sessionBlock(
+        hello: PeerHostTopology?, generation: UInt64, windows: String, session: HandoffSession
+    ) -> Self? {
+        guard generation != 0, let hello, hello.hostId == windows, hello.os == "windows" else {
+            return .unavailable("请连接已配对的 Windows 电脑")
+        }
+        guard hello.supportsDisplayHandoff == true, hello.supportsRebuildProxy == true else {
+            return .unavailable("当前版本不支持代控重建，请更新 Windows 端 MiDisplay")
+        }
+        guard session.generation == generation, session.receivedCatalog else {
+            return .unavailable("尚未收到 Windows 的显示器列表，请稍后重试", supported: true)
+        }
+        return nil
+    }
+
     // This uses the latest display report for UI, then fresh CG/IOKit evidence
     // when the user actually requests a rebuild. Never poll hardware for UI.
     static func evaluate(
@@ -19,8 +36,14 @@ struct RebuildProxyOffer: Equatable {
         mac: String, windows: String
     ) -> Self {
         func denied(_ text: String) -> Self { .unavailable(text, supported: true) }
-        guard panels.count >= 2 else { return denied("需在 Windows 配置两台显示器的无线 ADB") }
-        guard panels.filter(\.online).count >= 2 else { return denied("需有两台显示器的无线 ADB 在线") }
+        guard panels.count >= 2 else { return denied("请在 Windows 端配置两台智能显示器") }
+        guard panels.filter(\.online).count >= 2 else {
+            let offline = panels.filter { !$0.online }
+            if offline.count == 1, let name = offline.first?.name, name.utf8.count <= 128 {
+                return denied("「\(name)」控制离线，请在 Windows 端检查蓝牙或无线 ADB")
+            }
+            return denied("Windows 端需能通过蓝牙或无线 ADB 控制两台显示器")
+        }
         guard state.builtin == true else { return denied("请先打开 Mac 内置显示器") }
         if state.external == 2, state.hdmi == 1, state.dp == 1 {
             return denied("Mac 已检测到两台外接屏和内置屏，无需重建")
@@ -42,7 +65,7 @@ struct RebuildProxyOffer: Equatable {
                   $0.confirmed && $0.hostId == windows && $0.endpointKey?.lowercased() ==
                       PhysicalTopologyConfig.endpointKey(hostId: windows, displayKey: holder.displayKey).lowercased()
               }) else {
-            return denied("请核对当前外接屏的双端接线和 Windows 的 ADB 绑定")
+            return denied("请核对当前外接屏的双端接线和 Windows 端的显示器绑定")
         }
 
         var choices = [UInt32: [UInt32]]()

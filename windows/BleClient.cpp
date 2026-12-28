@@ -261,6 +261,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         BleProtocol::Command command;
         std::string encoded;
         std::function<void(std::optional<BleProtocol::Response>, std::optional<int>)> completion;
+        std::shared_ptr<BleProtocol::HandoffTicket> handoff{};
     };
 
     struct ConnectionNotifyBridge
@@ -285,6 +286,8 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         BleStatus status{ BleStatus::Stopped };
         std::optional<int> latencyMs;
         std::deque<PendingCommand> queue;
+        uint64_t readyGeneration{};
+        std::string authenticatedDeviceId;
         bool wakeRequested{ false };
         // 健康在线（Ready 主循环内）：Reconnect 不得无故打断；退避重置请求由 Reconnect / ReconnectAll 置位
         std::atomic<bool> ready{ false };
@@ -686,7 +689,8 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         GattCharacteristic const& commandChar,
         std::string const& payload,
         size_t maxChunkSize,
-        std::atomic<bool> const& cancelled)
+        std::atomic<bool> const& cancelled,
+        std::chrono::steady_clock::time_point until)
     {
         size_t chunkCap = std::max<size_t>(20, maxChunkSize);
         size_t offset = 0;
@@ -696,9 +700,14 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
             IBuffer buffer = BytesToBuffer(
                 reinterpret_cast<uint8_t const*>(payload.data() + offset),
                 len);
+            auto budget = std::chrono::duration_cast<std::chrono::milliseconds>(kCommandTimeout);
+            if (until != std::chrono::steady_clock::time_point::max())
+                budget = (std::min)(budget, std::chrono::duration_cast<std::chrono::milliseconds>(
+                    until - std::chrono::steady_clock::now()));
+            if (cancelled.load() || budget.count() <= 0) return false;
             auto statusOpt = AwaitWithTimeout(
                 commandChar.WriteValueAsync(buffer, GattWriteOption::WriteWithResponse),
-                kCommandTimeout,
+                budget,
                 cancelled);
             if (!statusOpt || *statusOpt != GattCommunicationStatus::Success)
             {
@@ -715,15 +724,16 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
         GattCharacteristic const& commandChar,
         BleProtocol::CommandName expectedCmd,
         std::string const& encodedPayload,
-        size_t maxChunkSize)
+        size_t maxChunkSize,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max())
     {
         auto started = std::chrono::steady_clock::now();
-        if (!WriteCommandChunks(commandChar, encodedPayload, maxChunkSize, session->stopped))
+        if (!WriteCommandChunks(commandChar, encodedPayload, maxChunkSize, session->stopped, until))
         {
             return std::nullopt;
         }
 
-        auto deadline = std::chrono::steady_clock::now() + kCommandTimeout;
+        auto deadline = (std::min)(until, std::chrono::steady_clock::now() + kCommandTimeout);
         std::vector<BleProtocol::Response> unsolicitedStates;
 
         std::optional<BleProtocol::Response> matched;
@@ -1258,6 +1268,8 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                     std::lock_guard<std::mutex> lock(session->mutex);
                                     session->wakeRequested = false;
                                     session->resetBackoffRequested.store(false);
+                                    ++session->readyGeneration;
+                                    session->authenticatedDeviceId = authResp.deviceId.value_or("");
                                     session->ready.store(true);
                                 }
                                 EmitStatus(session, BleStatus::Ready, authRtt);
@@ -1379,13 +1391,36 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
 
                                     if (nextCmd)
                                     {
+                                        auto const& ticket = nextCmd->handoff;
+                                        if (ticket)
+                                        {
+                                            // A STATE broadcast from another controller may
+                                            // have arrived while this queue was asleep. Don't
+                                            // consume it as the result of our new readback.
+                                            std::deque<BleProtocol::Response> queued;
+                                            {
+                                                std::lock_guard lock(bridge->mutex);
+                                                queued.swap(bridge->responses);
+                                                linkBroken = bridge->disconnected || bridge->protocolFailed;
+                                            }
+                                            for (auto const& r : queued)
+                                                if (r.cmd == BleProtocol::CommandName::State && r.ok)
+                                                    EmitState(session->monitorId, r);
+                                            if (linkBroken || !ticket->Begin())
+                                            {
+                                                ticket->Complete(std::nullopt);
+                                                if (linkBroken) break;
+                                                continue;
+                                            }
+                                        }
                                         auto rt = ExecuteRoundTrip(
                                             session,
                                             bridge,
                                             commandChar,
                                             nextCmd->command.name,
                                             nextCmd->encoded,
-                                            maxChunkSize);
+                                            maxChunkSize,
+                                            ticket ? ticket->deadline : std::chrono::steady_clock::time_point::max());
                                         if (!rt)
                                         {
                                             if (nextCmd->completion)
@@ -1762,6 +1797,53 @@ void BleManager::Send(
         return;
     }
     session->cv.notify_all();
+}
+
+BleProtocol::HandoffTransport BleManager::BindHandoff(
+    std::string const& monitorId, std::string const& expectedDeviceId) const
+{
+    auto const id = BleProtocol::NormalizeDeviceId(expectedDeviceId);
+    if (!id) return {};
+    std::shared_ptr<Impl::Session> bound;
+    {
+        std::lock_guard lock(m_impl->mutex);
+        auto const it = m_impl->sessions.find(monitorId);
+        if (it == m_impl->sessions.end()) return {};
+        bound = it->second;
+    }
+    uint64_t generation;
+    {
+        std::lock_guard lock(bound->mutex);
+        if (!bound->ready.load() || bound->stopped.load() || bound->authenticatedDeviceId != *id)
+            return {};
+        generation = bound->readyGeneration;
+    }
+    return [weak = std::weak_ptr<Impl::Session>(bound), generation](
+        BleProtocol::Command const& command, BleProtocol::HandoffClock::time_point until)
+        -> BleProtocol::HandoffReply {
+        using Kind = BleProtocol::CommandName;
+        if (command.name != Kind::State && command.name != Kind::Source && command.name != Kind::HpdHold
+            && command.name != Kind::HpdRelease && command.name != Kind::HpdPulse) return {};
+        auto encoded = command.Encode();
+        auto session = weak.lock();
+        if (!encoded || !session || BleProtocol::HandoffClock::now() >= until) return {};
+        auto ticket = std::make_shared<BleProtocol::HandoffTicket>(until);
+        {
+            std::lock_guard lock(session->mutex);
+            if (!session->ready.load() || session->stopped.load() || session->readyGeneration != generation)
+                return {};
+            // Stay behind any in-flight normal adjustment. A pre-existing
+            // SOURCE must never run after a handoff has read the old input.
+            session->queue.push_back(Impl::PendingCommand{
+                command, std::move(*encoded),
+                [ticket](std::optional<BleProtocol::Response> reply, std::optional<int>) {
+                    ticket->Complete(std::move(reply));
+                }, ticket
+            });
+        }
+        session->cv.notify_one();
+        return ticket->Wait();
+    };
 }
 
 void BleManager::Ping(

@@ -714,11 +714,7 @@ impl Kit {
                     .justify_center()
                     .gap(ui(12.))
                     .child(self.icon("topology", 32.).text_color(self.sub))
-                    .child(bold("当前连接端暂未上报物理拓扑信息", 15.))
-                    .child(
-                        txt("升级或重新连接对端后，可在此查看显示器与接口连接。", 12.)
-                            .text_color(self.sub),
-                    )
+                    .child(bold("尚未收到连接拓扑，请重新连接设备", 15.))
                     .child(self.pill("切换到空间排列", Action::LayoutTab(0), "layout")),
             )
             .child(with(|s| self.live_status(s)).unwrap_or_else(div))
@@ -732,12 +728,6 @@ impl Kit {
             .iter()
             .any(|m| m.merged && m.needs_active_choice);
         let (suspect_groups, regular_monitors) = partition_monitors(&topology.monitors);
-        let mergeable_external_count = topology
-            .monitors
-            .iter()
-            .filter(|m| !m.builtin && !m.merged)
-            .count();
-
         let head = self
             .topology_header(topology.monitors.len(), is_live)
             .mb(ui(14.))
@@ -780,7 +770,7 @@ impl Kit {
                         .text_size(ui(12.))
                         .line_height(ui(17.))
                         .text_color(self.ink)
-                        .child("部分合并屏双端同时在线，请点击当前正在显示的接口确认归属（另一端将自动软断开）"),
+                        .child("请选择当前显示的接口。另一端将自动软断开。"),
                 )
         });
 
@@ -894,21 +884,7 @@ impl Kit {
             }
         }
 
-        let footer = row()
-            .border_t_1()
-            .border_color(self.line)
-            .pt(ui(14.))
-            .w_full()
-            .flex_wrap()
-            .justify_between()
-            .gap(ui(8.))
-            .text_color(self.sub)
-            .child(txt("点击接口切换当前显示，右键管理连接", 12.).whitespace_normal())
-            .when(mergeable_external_count >= 2, |r| {
-                r.child(txt("点击屏幕名称可合并", 12.))
-            });
-
-        sheet.child(footer).when(is_live, |d| {
+        sheet.when(is_live, |d| {
             d.child(
                 div()
                     .mt(ui(6.))
@@ -1017,7 +993,7 @@ impl Kit {
                                     }
                                 },
                             )
-                            .child(txt("已合并 · 拆分", 12.).font_weight(FontWeight::MEDIUM)),
+                            .child(txt("已合并 · 拆分", 13.).font_weight(FontWeight::MEDIUM)),
                     )
                 })
         };
@@ -1032,7 +1008,7 @@ impl Kit {
             .gap(ui(2.))
             .text_color(self.sub)
             .child(row().min_h(ui(26.)).child(title_left))
-            .child(txt(format!("{res} · {diag}"), 12.).whitespace_normal());
+            .child(txt(format!("{res} · {diag}"), 13.).whitespace_normal());
         let scale = columns.art / 144.;
         let art_box = row()
             .w(ui(columns.art))
@@ -1040,7 +1016,7 @@ impl Kit {
             .flex_none()
             .justify_center();
         let art_box = if let Some(panel) = art {
-            info = info.child(txt(panel.caption, 12.).whitespace_normal());
+            info = info.child(txt(panel.caption, 13.).whitespace_normal());
             let radius = ui(panel.radius * scale);
             art_box.child(
                 div()

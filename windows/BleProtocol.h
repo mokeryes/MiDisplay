@@ -1065,6 +1065,9 @@ namespace BleProtocol
         PicMode,
         Dimming,
         PortHost,
+        HpdHold,
+        HpdRelease,
+        HpdPulse,
     };
 
     inline std::string_view CommandNameToString(CommandName cmd) noexcept
@@ -1081,6 +1084,9 @@ namespace BleProtocol
         case CommandName::PicMode: return "PICMODE";
         case CommandName::Dimming: return "DIMMING";
         case CommandName::PortHost: return "PORT_HOST";
+        case CommandName::HpdHold: return "HPD_HOLD";
+        case CommandName::HpdRelease: return "HPD_RELEASE";
+        case CommandName::HpdPulse: return "HPD_PULSE";
         }
         return "PING";
     }
@@ -1097,6 +1103,9 @@ namespace BleProtocol
         if (raw == "PICMODE") return CommandName::PicMode;
         if (raw == "DIMMING") return CommandName::Dimming;
         if (raw == "PORT_HOST") return CommandName::PortHost;
+        if (raw == "HPD_HOLD") return CommandName::HpdHold;
+        if (raw == "HPD_RELEASE") return CommandName::HpdRelease;
+        if (raw == "HPD_PULSE") return CommandName::HpdPulse;
         return std::nullopt;
     }
 
@@ -1107,6 +1116,7 @@ namespace BleProtocol
         int intArg{ 0 };
         bool showOsd{ false };
         std::string secondArg;
+        int durationMs{};
 
         static Command Auth(std::string token)
         {
@@ -1121,6 +1131,21 @@ namespace BleProtocol
         static Command Source(int sourceId)
         {
             return Command{ CommandName::Source, {}, sourceId, false, {} };
+        }
+
+        static Command HpdHold(int sourceId, int leaseMs)
+        {
+            return Command{ CommandName::HpdHold, {}, sourceId, false, {}, leaseMs };
+        }
+
+        static Command HpdRelease(int sourceId)
+        {
+            return Command{ CommandName::HpdRelease, {}, sourceId, false, {} };
+        }
+
+        static Command HpdPulse(int sourceId, int holdMs)
+        {
+            return Command{ CommandName::HpdPulse, {}, sourceId, false, {}, holdMs };
         }
 
         static Command Volume(int level, bool showOsd = false)
@@ -1181,6 +1206,17 @@ namespace BleProtocol
                 if (!IsValidSourceId(intArg)) return std::nullopt;
                 line.push_back(' ');
                 line += std::to_string(intArg);
+                break;
+            case CommandName::HpdHold:
+            case CommandName::HpdPulse:
+            case CommandName::HpdRelease:
+                // The Android protocol accepts 0 for the current port. The
+                // handoff worker always uses a verified, explicit port.
+                if (intArg != 0 && !IsValidSourceId(intArg)) return std::nullopt;
+                if (name == CommandName::HpdHold && (durationMs < 500 || durationMs > 15000)) return std::nullopt;
+                if (name == CommandName::HpdPulse && (durationMs < 300 || durationMs > 5000)) return std::nullopt;
+                line += " " + std::to_string(intArg);
+                if (name != CommandName::HpdRelease) line += " " + std::to_string(durationMs);
                 break;
             case CommandName::Volume:
                 if (intArg < 0 || intArg > 100) return std::nullopt;

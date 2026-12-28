@@ -1,13 +1,13 @@
 #pragma once
 
 #include "Adb.h"
-#include "BleProtocol.h"
+#include "BleHandoff.h"
 #include <chrono>
 #include <string_view>
 #include <thread>
 
-// Called only on the handoff worker. The immutable serial comes from a local
-// Windows profile, never a peer frame, the selected display or a GPUI handle.
+// Called only on the handoff worker. The authenticated BLE session and any
+// fallback ADB serial are bound locally before the worker starts.
 // Source readback confirms the input selector only. Mac enumeration must be
 // verified separately before declaring the handoff successful.
 namespace MacHandoffHardware
@@ -15,6 +15,11 @@ namespace MacHandoffHardware
     struct Target
     {
         std::wstring address;
+        BleProtocol::HandoffTransport ble{};
+        enum class Channel { None, Bluetooth, Adb };
+        mutable Channel lease{ Channel::None };
+
+        bool Available() const { return ble || !address.empty(); }
     };
 
     namespace Detail
@@ -79,11 +84,9 @@ namespace MacHandoffHardware
             return accepted;
         }
 
-        inline bool RunHpd(Target const& target, int source, Op op, int duration)
+        inline bool RunHpdAdb(Target const& target, int source, Op op, int duration, Clock::time_point deadline)
         {
-            if (!BleProtocol::IsValidSourceId(source)) return false;
-            if (op == Op::Hold && (duration < 500 || duration > 15000)) return false;
-            if (op == Op::Pulse && (duration < 300 || duration > 5000)) return false;
+            if (target.address.empty() || Clock::now() >= deadline) return false;
             std::wstring const mode = (source == 23 || source == 24) ? L"hdmi" : L"dp";
             std::vector<std::wstring> args{
                 L"CLASSPATH=/data/data/mitv.service/cache/HpdDirectTool.jar",
@@ -91,7 +94,6 @@ namespace MacHandoffHardware
                 op == Op::Hold ? L"hold" : op == Op::Pulse ? L"pulse" : L"release", mode
             };
             if (op != Op::Release) args.push_back(std::to_wstring(duration));
-            auto const deadline = Clock::now() + Budget;
             return Adb::WithDeviceShell(target.address, deadline, [&](Adb::ShellCall const& shell) {
                 auto const before = shell(HpdLog, 650);
                 // Always attempt release, even if logging is unavailable.
@@ -110,12 +112,64 @@ namespace MacHandoffHardware
                 return false;
             });
         }
+        inline bool Accepted(BleProtocol::HandoffReply const& result, BleProtocol::CommandName expected)
+        {
+            return result.started && result.response && result.response->cmd == expected && result.response->ok;
+        }
+
+        inline bool CanRetryWrite(BleProtocol::HandoffReply const& result, BleProtocol::CommandName expected)
+        {
+            if (!result.started) return true;
+            if (!result.response || result.response->ok || result.response->cmd != expected) return false;
+            // Only fall back if the monitor explicitly declined to dispatch.
+            // "not_applied" may be a delayed switch, not a safe second write.
+            auto const& error = result.response->err;
+            return BleProtocol::IsUnknownCommandError(error) || error == "unsupported" || error == "unavailable";
+        }
+
+        inline bool RunHpd(Target const& target, int source, Op op, int duration)
+        {
+            using Command = BleProtocol::Command;
+            using Channel = Target::Channel;
+            if (!BleProtocol::IsValidSourceId(source)) return false;
+            auto const command = op == Op::Hold ? Command::HpdHold(source, duration) :
+                op == Op::Pulse ? Command::HpdPulse(source, duration) : Command::HpdRelease(source);
+            if (!command.Encode()) return false;
+            auto const deadline = Clock::now() + Budget;
+            bool const adbFirst = op == Op::Release && target.lease == Channel::Adb;
+            if (adbFirst && RunHpdAdb(target, source, op, duration, target.ble ? deadline - Ms{650} : deadline))
+                return true;
+            if (target.ble)
+            {
+                // Android dispatches hold/pulse asynchronously. The ACK
+                // only signals acceptance. Mac scanout checks remain mandatory.
+                if (op == Op::Hold) target.lease = Channel::Bluetooth;
+                auto const result = target.ble(command, op == Op::Release && !target.address.empty() && !adbFirst
+                                               ? deadline - Ms{1400} : deadline);
+                if (Accepted(result, command.name)) return true;
+                // Only release is idempotent if the original ACK was lost.
+                if (op != Op::Release && !CanRetryWrite(result, command.name)) return false;
+            }
+            if (adbFirst || target.address.empty()) return false;
+            if (op == Op::Hold) target.lease = Channel::Adb;
+            return RunHpdAdb(target, source, op, duration, deadline);
+        }
     }
 
-    inline std::optional<int> ReadSource(Target const& target)
+    inline std::optional<int> ReadSource(Target const& target,
+                                         Detail::Clock::time_point deadline = Detail::Clock::now() + Detail::Ms{1800})
     {
+        if (target.ble && Detail::Clock::now() < deadline)
+        {
+            auto const until = (std::min)(deadline, Detail::Clock::now() + Detail::Ms{1050});
+            auto const state = target.ble(BleProtocol::Command::State(), until);
+            if (Detail::Accepted(state, BleProtocol::CommandName::State)
+                && BleProtocol::IsValidSourceId(state.response->source.value_or(0)))
+                return state.response->source;
+        }
+        if (target.address.empty() || Detail::Clock::now() >= deadline) return std::nullopt;
         std::optional<int> result;
-        Adb::WithDeviceShell(target.address, Detail::Clock::now() + Detail::Budget,
+        Adb::WithDeviceShell(target.address, deadline,
             [&](Adb::ShellCall const& shell) {
                 result = Detail::ParseSource(shell(Detail::SourceQuery, 1500));
                 return result.has_value();
@@ -127,6 +181,27 @@ namespace MacHandoffHardware
     {
         if (!BleProtocol::IsValidSourceId(source)) return false;
         auto const deadline = Detail::Clock::now() + Detail::Budget;
+        if (target.ble)
+        {
+            auto const result = target.ble(BleProtocol::Command::Source(source), deadline);
+            if (Detail::Accepted(result, BleProtocol::CommandName::Source) ||
+                (result.started && result.response && result.response->cmd == BleProtocol::CommandName::Source
+                 && result.response->err == "not_applied"))
+            {
+                // SOURCE and the first STATE can race LAST_SOURCE updates.
+                // Poll the selector only, never reissue SOURCE. All transports
+                // share one deadline within the coordinator's wake budget.
+                for (int i = 0; i < 6 && Detail::Clock::now() < deadline; ++i)
+                {
+                    if (ReadSource(target, deadline) == source) return true;
+                    if (i == 5 || Detail::Clock::now() + Detail::Ms{120} >= deadline) break;
+                    std::this_thread::sleep_for(Detail::Ms{120});
+                }
+                return false;
+            }
+            if (!Detail::CanRetryWrite(result, BleProtocol::CommandName::Source)) return false;
+        }
+        if (target.address.empty() || Detail::Clock::now() >= deadline) return false;
         return Adb::WithDeviceShell(target.address, deadline, [&](Adb::ShellCall const& shell) {
             auto const current = Detail::ParseSource(shell(Detail::SourceQuery, 500));
             if (Detail::Clock::now() + Detail::Ms{ 500 } >= deadline) return false;

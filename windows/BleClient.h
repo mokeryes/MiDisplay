@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "BleProtocol.h"
+#include "BleHandoff.h"
 
 enum class BleStatus
 {
@@ -62,6 +62,11 @@ public:
         std::string const& monitorId,
         BleProtocol::Command const& command,
         std::function<void(std::optional<BleProtocol::Response>, std::optional<int>)> completion);
+
+    // Pin the authenticated monitor and GATT session. Invoke the returned
+    // synchronous transport only from the handoff worker, never the tray UI.
+    BleProtocol::HandoffTransport BindHandoff(std::string const& monitorId,
+                                               std::string const& expectedDeviceId) const;
 
     void Ping(
         std::string const& monitorId,

@@ -212,16 +212,16 @@ impl Kit {
         } else if panel.input == 0 {
             "当前输入未知".to_string()
         } else {
-            format!("当前输入 {}", label(panel.input))
+            format!("当前 {}", label(panel.input))
         };
         let mut card = self.card().flex_none().p(ui(14.)).gap(ui(10.)).child(
             row()
                 .child(icon("monitor", 17.).text_color(self.sub))
                 .child(bold(title, 14.).flex_1().min_w_0().whitespace_normal())
-                .child(txt(current, 12.).flex_none().text_color(self.sub)),
+                .child(txt(current, 13.).flex_none().text_color(self.sub)),
         );
         if panel.online && panel.ports.is_empty() {
-            return card.child(txt("未读取到支持的输入口", 12.).text_color(self.sub));
+            return card.child(txt("未检测到输入口", 13.).text_color(self.sub));
         }
         let mut buttons = row().flex_wrap().gap(ui(8.));
         let ports = if rebuild {
@@ -279,12 +279,12 @@ impl Kit {
             && operation == kind
         {
             let note = if rebuild {
-                "Windows 将切换这台显示器的输入并协助 Mac 重新连接两块外接屏。画面可能短暂中断。失败时将尝试回切，请备好遥控器。"
+                "两块外接屏可能短暂黑屏。失败时会尝试回切，请备好遥控器。"
             } else {
-                "切换至 Mac 时可能需要重建显示拓扑，期间画面会短暂中断。"
+                "切到 Mac 时可能重建拓扑，画面会短暂中断。"
             };
             card = card
-                .child(txt(note, 12.).text_color(self.sub).whitespace_normal())
+                .child(txt(note, 13.).text_color(self.sub).whitespace_normal())
                 .child(self.btn(
                     &format!("hw-confirm-{id}-{port}"),
                     Device(Op::HardwareCommit(id, kind, port)),
@@ -313,15 +313,15 @@ impl Kit {
         let rebuild = l.hardware_dialog == Some(HardwareDialog::Rebuild);
         let ready = hw.panels.iter().any(|p| hw.can_rebuild(p));
         let instruction = if !rebuild {
-            "仅切换所选显示器。以下是支持的输入口，实际接线请查看连接拓扑。"
+            ""
         } else if l.hardware_busy() {
             "关闭此窗口不会中止操作。"
         } else if ready {
-            "选择要接入 Mac 的显示器和实际连接 Mac 的输入口。由 Windows 代控，无需在 Mac 上配置 ADB。"
+            "选择连接 Mac 的输入口。"
         } else if !hw.rebuild_hint.is_empty() {
             &hw.rebuild_hint
         } else {
-            "暂无可重建的显示器。请确认 Windows 已连接、版本支持代控且两台显示器均已配置 ADB。"
+            "请检查 Windows 连接及两台显示器的控制状态。"
         };
         let mut dialog = col()
             .bg(self.surface(Finish::Popover))
@@ -352,12 +352,14 @@ impl Kit {
                             .p_0(),
                     ),
             )
-            .child(
-                txt(instruction.to_owned(), 13.)
-                    .whitespace_normal()
-                    .flex_none()
-                    .text_color(self.sub),
-            );
+            .when(!instruction.is_empty() && l.confirm.is_none(), |d| {
+                d.child(
+                    txt(instruction.to_owned(), 14.)
+                        .whitespace_normal()
+                        .flex_none()
+                        .text_color(self.ink),
+                )
+            });
         let status = l.status_label();
         if !status.is_empty() {
             dialog = dialog.child(

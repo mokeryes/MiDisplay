@@ -87,6 +87,21 @@ fn rename_action(s: &Screen) -> Option<Action> {
     }
 }
 
+fn smart_status(s: &Screen) -> &'static str {
+    let t = &s.detail.tools;
+    if t.busy {
+        "处理中…"
+    } else if s.detail.connected {
+        "本机已连接"
+    } else if !t.paired && t.address.is_empty() {
+        "本机未配置"
+    } else if !(t.paired && t.ble || !t.address.is_empty() && t.adb) {
+        "控制已关闭"
+    } else {
+        "控制离线"
+    }
+}
+
 impl Kit {
     fn inspector_close(&self) -> Button {
         self.btn("inspector-close", Action::ToggleInspector, "x", "", false)
@@ -132,7 +147,10 @@ impl Kit {
                             .line_clamp(2)
                             .text_ellipsis(),
                     )
-                    .child(txt(kind.to_owned(), 11.5).text_color(self.sub)),
+                    .when(
+                        kind != r.card.name && !local.is_some_and(|s| s.detail.smart),
+                        |d| d.child(txt(kind.to_owned(), 13.).text_color(self.sub)),
+                    ),
             )
             .when_some(
                 local
@@ -155,9 +173,9 @@ impl Kit {
         self.item(38., true)
             .justify_between()
             .gap(ui(6.))
-            .child(txt(name, 12.).text_color(self.sub).flex_none())
+            .child(txt(name, 13.).text_color(self.sub).flex_none())
             .child(
-                txt(value, 12.)
+                txt(value, 13.)
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM),
@@ -207,7 +225,7 @@ impl Kit {
             .when(divider, |d| d.border_t_1().border_color(self.line))
             .child(icon(symbol, 16.).text_color(self.sub))
             .child(
-                txt(label, 12.5)
+                txt(label, 13.)
                     .font_weight(FontWeight::MEDIUM)
                     .flex_1()
                     .min_w_0()
@@ -257,23 +275,108 @@ impl Kit {
         })
     }
 
-    fn inspector_tools(&self, s: &Screen) -> Option<Div> {
-        let (label, symbol) = smart_tools_entry_label(s.detail.smart, s.detail.tools.paired)
-            .map(|label| (label, "link"))
-            .or_else(|| s.detail.ddc.then_some(("调光与输入端口", "sun")))?;
-        Some(
+    // A profile here always belongs to the local host. In particular, a peer
+    // panel seen via hardware discovery does not grant access to its settings.
+    fn smart_inspector(&self, s: &Screen) -> Div {
+        let t = &s.detail.tools;
+        let key = s.key;
+        let heading = if s.smart_picture_available() && s.detail.hdr {
+            "智能屏幕 · HDR"
+        } else {
+            "智能屏幕"
+        };
+        let mut card = self
+            .card()
+            .rounded(ui(15.))
+            .px(ui(13.))
+            .py(ui(6.))
+            .child(
+                row()
+                    .h(ui(38.))
+                    .justify_between()
+                    .child(bold(heading, 14.))
+                    .child(txt(smart_status(s), 13.).text_color(if s.detail.connected {
+                        self.accent
+                    } else {
+                        self.sub
+                    })),
+            )
+            .when(s.smart_picture_available(), |c| {
+                c.child(self.picture_controls(s, true))
+            });
+        if !t.busy {
+            for (label, op, configured, enabled, setup, button) in [
+                ("蓝牙", "ble", t.paired, t.ble, "pair", "手动配对"),
+                (
+                    "无线 ADB",
+                    "adb",
+                    !t.address.is_empty(),
+                    t.adb,
+                    "address",
+                    "绑定地址",
+                ),
+            ] {
+                let id = format!("inspector-{key}-{op}");
+                let control = if configured {
+                    self.toggle(
+                        &id,
+                        enabled,
+                        Device(Op::Setting(key, op, u32::from(!enabled))),
+                    )
+                } else {
+                    self.btn(&id, Device(Op::Setting(key, setup, 0)), "", button, false)
+                        .h(ui(32.))
+                        .px(ui(12.))
+                };
+                card = card.child(
+                    self.item(44., true)
+                        .justify_between()
+                        .child(txt(label, 14.))
+                        .child(control),
+                );
+            }
+        }
+        // Keep the multi-screen binding, diagnostics, and repair tools on
+        // demand. The initial card never exposes addresses or device IDs.
+        let label = match tools::smart_deploy_plan(t) {
+            // Show the address and explicit deploy button before the Windows
+            // host installs the companion service.
+            tools::SmartDeployPlan::Ready { button_label } if !t.paired => button_label,
+            _ => smart_tools_entry_label(s.detail.smart, t.paired).unwrap_or("连接与配对"),
+        };
+        card.child(self.inspector_link(
+            "inspector-tools",
+            label,
+            "link",
+            Device(Op::Setting(key, "tools", 0)),
+            true,
+        ))
+        // Windows multiplexes the advanced tools' feedback across all panels.
+        // Only the Mac host scopes this message to the selected display.
+        .when(cfg!(target_os = "macos") && !t.feedback.is_empty(), |d| {
+            d.child(
+                txt(t.feedback.clone(), 13.)
+                    .text_color(self.sub)
+                    .whitespace_normal()
+                    .py(ui(6.)),
+            )
+        })
+    }
+
+    fn inspector_ddc_tools(&self, s: &Screen) -> Option<Div> {
+        (s.detail.ddc && !s.detail.smart && !s.builtin).then(|| {
             self.card()
                 .rounded(ui(15.))
                 .px(ui(13.))
                 .py(ui(3.))
                 .child(self.inspector_link(
                     "inspector-tools",
-                    label,
-                    symbol,
+                    "调光与输入端口",
+                    "sun",
                     Device(Op::Setting(s.key, "tools", 0)),
                     false,
-                )),
-        )
+                ))
+        })
     }
 
     // The overview already owns these controls for its local screens. Only
@@ -351,7 +454,7 @@ impl Kit {
             body = body.child(
                 row()
                     .flex_none()
-                    .child(txt("切换屏幕", 12.).text_color(self.sub).flex_none())
+                    .child(txt("切换屏幕", 13.).text_color(self.sub).flex_none())
                     .child(col().flex_1().min_w_0().child(self.picker_trigger(
                         "inspector-display".into(),
                         "选择显示器",
@@ -389,6 +492,28 @@ impl Kit {
                 .child(self.inspector_catalogue(s))
                 .child(self.live_status(l));
         }
+        if let Some(s) = local.filter(|s| s.detail.smart && !s.builtin) {
+            body = body.child(self.smart_inspector(s));
+        } else if local.is_none()
+            && mon.is_some_and(|m| !m.builtin && m.hardware_switch_kind == "smart")
+        {
+            body = body.child(
+                self.inspector_section("智能屏幕")
+                    .child(self.inspector_pair("本机识别", "未检测到".into()))
+                    .when(l.hardware_available(), |d| {
+                        d.child(self.inspector_link(
+                            "inspector-hardware",
+                            "硬件切源",
+                            "monitor",
+                            Device(Op::Hardware),
+                            true,
+                        ))
+                    }),
+            );
+        }
+        if !l.status_label().is_empty() {
+            body = body.child(self.live_status(l));
+        }
         body = body.child(self.inspector_info(r, mon, local));
         let listed = l.topo().is_none_or(|t| {
             mon.is_some_and(|m| overview_local_monitors(t).iter().any(|d| d.id == m.id))
@@ -415,10 +540,7 @@ impl Kit {
                 ))
             },
         ));
-        body.children(local.and_then(|s| self.inspector_tools(s)))
-            .when(!l.status_label().is_empty(), |d| {
-                d.child(self.live_status(l))
-            })
+        body.children(local.and_then(|s| self.inspector_ddc_tools(s)))
     }
 }
 
@@ -439,6 +561,57 @@ mod tests {
         .unwrap();
         s.detail.kind = kind.to_owned();
         s
+    }
+
+    #[test]
+    fn inspector_accepts_ble_without_adb_and_never_redirects_an_explicit_target() {
+        let mut s = screen(21, "Panel", "");
+        s.detail.smart = true;
+        assert_eq!(super::smart_status(&s), "本机未配置");
+        assert!(!s.smart_picture_available());
+        s.detail.tools.paired = true;
+        assert_eq!(super::smart_status(&s), "控制已关闭");
+        s.detail.tools.ble = true;
+        assert_eq!(super::smart_status(&s), "控制离线");
+        s.detail.connected = true;
+        assert!(s.smart_picture_available());
+        assert!(!s.detail.tools.adb);
+        s.detail.tools.busy = true;
+        assert!(!s.smart_picture_available());
+        s.detail.tools.busy = false;
+        let mut l = State::default();
+        l.snapshot.displays.push(s.clone());
+        assert_eq!(l.editor_target(0), Some(21));
+        assert_eq!(l.editor_target(21), Some(21));
+        assert_eq!(l.editor_target(22), None);
+        s.off = true;
+        assert!(!s.smart_picture_available());
+        s.off = false;
+        s.detail.kind = "offline".into();
+        assert!(!s.smart_picture_available());
+        s.detail.kind.clear();
+        s.builtin = true;
+        assert!(!s.smart_picture_available());
+    }
+
+    #[test]
+    fn removed_target_during_discovery_keeps_cancel_without_selecting_a_sibling() {
+        let mut state = State::default();
+        let mut sibling = screen(21, "Panel", "");
+        sibling.detail.smart = true;
+        sibling.detail.tools.searching = true;
+        state.tools = Some(22);
+        let mut first = Snapshot::default();
+        first.displays.push(sibling.clone());
+        state.apply(first);
+        assert!(state.ble_discovery_active());
+        assert_eq!(state.tools, Some(22));
+        assert_eq!(state.editor_target(22), None);
+        sibling.detail.tools.searching = false;
+        let mut second = Snapshot::default();
+        second.displays.push(sibling);
+        state.apply(second);
+        assert_eq!(state.tools, None);
     }
 
     #[test]
@@ -490,6 +663,11 @@ mod tests {
             inspector_measurements(&rows[0]),
             ("27.5″".into(), "340 × 610 mm".into())
         );
+        l.select_topo_request(2);
+        assert!(matches!(
+            super::resolve_manage_selection(&l),
+            super::ManageSelection::TopoRemote { mon_id: 2 }
+        ));
         l.select_screen_request(2);
         let selected = managed_rows(&l)
             .into_iter()
