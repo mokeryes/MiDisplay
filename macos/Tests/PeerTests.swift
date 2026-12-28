@@ -3149,7 +3149,7 @@ func runPeerTests() {
         try peerExpectEqual(afterLayoutDisk.unifiedLayout, updatedLayout, "回退写入 peer_identity.json 时必须保留最新 unifiedLayout")
         try peerExpectEqual(
             afterLayoutDisk.rememberedDisplayOrigins?["mac-m5#mac-ext"],
-            PeerRememberedOrigin(xMm: 412.5, yMm: -88.0, updatedAtMs: 200_000)
+            PeerRememberedOrigin(xMm: 412.5, yMm: -88.0, updatedAtMs: 200_000, widthMm: 597.3, heightMm: 336.1)
         )
         try peerExpectEqual(
             afterLayoutDisk.rememberedDisplayOrigins?["mac-m5#mac-extra-offline"],
@@ -3536,6 +3536,261 @@ func runPeerTests() {
         try peerExpectClose(s3Land.xMm, -258.3, tolerance: 0.5, "中屏回到 Win 后仍精确处于中间，不被 1-4mm EDID 差异踢飞")
         try peerExpectClose(s3Land.yMm, 565.1, tolerance: 0.5)
         try peerExpectClose(s3Built.xMm, 338.7, tolerance: 0.1)
+    }
+
+    test("PeerRememberedOrigin JSON 新旧格式编解码兼容与零值省略") {
+        let legacyJson = #"{"xMm":-594.3,"yMm":495.2}"#
+        let legacy = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(legacyJson.utf8))
+        try peerExpectEqual(legacy, PeerRememberedOrigin(xMm: -594.3, yMm: 495.2, updatedAtMs: nil, widthMm: nil, heightMm: nil))
+
+        let withZeroSizeJson = #"{"xMm":10.0,"yMm":20.0,"updatedAtMs":500,"widthMm":0,"heightMm":-1}"#
+        let sanitized = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(withZeroSizeJson.utf8))
+        try peerExpectEqual(sanitized, PeerRememberedOrigin(xMm: 10.0, yMm: 20.0, updatedAtMs: 500, widthMm: nil, heightMm: nil))
+
+        let minimalEncoded = String(data: try JSONEncoder().encode(PeerRememberedOrigin(xMm: 1.0, yMm: 2.0, updatedAtMs: 3)), encoding: .utf8) ?? ""
+        try peerExpect(!minimalEncoded.contains("widthMm") && !minimalEncoded.contains("heightMm"))
+
+        let full = PeerRememberedOrigin(xMm: -598.5, yMm: 494.1, updatedAtMs: 200, widthMm: 340.8, heightMm: 598.4)
+        let roundTripped = try JSONDecoder().decode(PeerRememberedOrigin.self, from: JSONEncoder().encode(full))
+        try peerExpectEqual(roundTripped, full)
+    }
+
+    test("DisplayWorkspaceStore 同组脏兄弟缓存淘汰、<=15mm 精细校准保留、savePhysicalTopology 清理与保护键裁剪") {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midisplay-origins-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let macId = "mac-sync"
+        let winId = "win-sync"
+        let topo = PhysicalTopologyConfig(
+            revision: 5,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-main",
+                    endpointKeys: ["\(macId)|mac-port", "\(winId)|win-port"],
+                    activePortId: "p-win",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-port", confirmed: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-port", confirmed: true),
+                    ]
+                ),
+            ]
+        )
+
+        let store = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace.json"))
+        // 1) 同组兄弟偏差 <= 15mm 且活跃端未移动：必须保留精细校准缓存
+        store.saveRememberedDisplayOrigins([
+            "\(winId)#win-port": PeerRememberedOrigin(xMm: -594.3, yMm: 495.2, updatedAtMs: 100, widthMm: 336.0, heightMm: 597.0),
+            "\(macId)#mac-port": PeerRememberedOrigin(xMm: -598.5, yMm: 494.1, updatedAtMs: 90, widthMm: 340.8, heightMm: 598.4),
+        ])
+        let winDisp = UnifiedDisplayPlacement(
+            hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-port",
+            pnpId: "XMI27B3", serialNumber: 0, name: "竖屏", isBuiltin: false, isPrimary: true,
+            rotationDegrees: 90, widthMm: 336.0, heightMm: 597.0, logicalW: 2160, logicalH: 3840,
+            xMm: -594.3, yMm: 495.2
+        )
+        let fineLayout = UnifiedWorkspaceLayout(updatedAtMs: 150, updatedByHostId: winId, displays: [winDisp], physicalTopology: topo)
+        store.saveUnifiedLayout(fineLayout)
+        try peerExpect(store.rememberedDisplayOrigins["\(macId)#mac-port"] != nil, "<=15mm 且未移动时必须保留精细校准兄弟缓存")
+
+        // 2) updatedAtMs <= 0 且坐标未变：不得伪造 currentEpochMs()，应保留原 updatedAtMs=150
+        let uncalibratedLayout = UnifiedWorkspaceLayout(updatedAtMs: 0, updatedByHostId: winId, displays: [winDisp], physicalTopology: topo)
+        store.saveUnifiedLayout(uncalibratedLayout)
+        try peerExpectEqual(store.rememberedDisplayOrigins["\(winId)#win-port"]?.updatedAtMs, 150)
+
+        // 3) 活跃端自身位移 > 1.0mm：即使兄弟缓存距新位置 <= 15mm 也必须淘汰
+        var movedWin = winDisp
+        movedWin.xMm = -584.3 // +10mm
+        store.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 200, updatedByHostId: winId, displays: [movedWin], physicalTopology: topo))
+        try peerExpectEqual(store.rememberedDisplayOrigins["\(macId)#mac-port"], nil, "ownMoved > 1mm 必须淘汰非活跃同组兄弟缓存")
+
+        // 4) 同组兄弟偏差 > 15mm（陈旧脏缓存 -855.3）：saveUnifiedLayout 必须淘汰
+        store.saveRememberedDisplayOrigins([
+            "\(winId)#win-port": PeerRememberedOrigin(xMm: -594.3, yMm: 495.2, updatedAtMs: 100, widthMm: 336.0, heightMm: 597.0),
+            "\(macId)#mac-port": PeerRememberedOrigin(xMm: -855.3, yMm: 494.1, updatedAtMs: 90, widthMm: 340.8, heightMm: 598.4),
+        ])
+        store.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 250, updatedByHostId: winId, displays: [winDisp], physicalTopology: topo))
+        try peerExpectEqual(store.rememberedDisplayOrigins["\(macId)#mac-port"], nil, ">15mm 脏兄弟缓存必须淘汰")
+
+        // 5) 不同方向兄弟按中心点比较：中心一致则保留，中心偏移 > 15mm 则淘汰
+        let landDisp = UnifiedDisplayPlacement(
+            hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-port",
+            pnpId: "XMI27B3", serialNumber: 0, name: "横屏", isBuiltin: false, isPrimary: true,
+            rotationDegrees: 0, widthMm: 600.0, heightMm: 340.0, logicalW: 3840, logicalH: 2160,
+            xMm: 0.0, yMm: 0.0 // center = (300, 170)
+        )
+        store.saveRememberedDisplayOrigins([
+            "\(winId)#win-port": PeerRememberedOrigin(xMm: 0.0, yMm: 0.0, updatedAtMs: 100, widthMm: 600.0, heightMm: 340.0),
+            "\(macId)#mac-port": PeerRememberedOrigin(xMm: 130.0, yMm: -130.0, updatedAtMs: 90, widthMm: 340.0, heightMm: 600.0), // center = (300, 170)
+        ])
+        store.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 260, updatedByHostId: winId, displays: [landDisp], physicalTopology: topo))
+        try peerExpect(store.rememberedDisplayOrigins["\(macId)#mac-port"] != nil, "旋转兄弟中心一致时不应误删")
+
+        // 6) savePhysicalTopology 保存新合组时应清理 >15mm 脏兄弟缓存且不修改活跃条目时间戳
+        let store2 = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace_2.json"))
+        store2.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 300, updatedByHostId: winId, displays: [winDisp], physicalTopology: nil))
+        store2.upsertRememberedDisplayOrigins([
+            "\(macId)#mac-port": PeerRememberedOrigin(xMm: -855.3, yMm: 495.2, updatedAtMs: 299, widthMm: 340.8, heightMm: 598.4),
+        ])
+        store2.savePhysicalTopology(topo)
+        try peerExpectEqual(store2.rememberedDisplayOrigins["\(macId)#mac-port"], nil, "savePhysicalTopology 应剔除合组前 >15mm 脏兄弟缓存")
+        try peerExpectEqual(store2.rememberedDisplayOrigins["\(winId)#win-port"]?.updatedAtMs, 300, "savePhysicalTopology 不得改动活跃条目时间戳")
+
+        // 7) 超过 32 条上限时，即使活跃屏 updatedAtMs 为 0 也应优先保留活跃 key
+        let store3 = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace_3.json"))
+        var many: [String: PeerRememberedOrigin] = [:]
+        for i in 0..<35 {
+            many["old#d\(i)"] = PeerRememberedOrigin(xMm: Double(i), yMm: 0.0, updatedAtMs: Int64(1000 + i))
+        }
+        store3.saveRememberedDisplayOrigins(many)
+        let activeZeroTs = UnifiedDisplayPlacement(
+            hostId: "active", hostOs: "macos", hostName: "Mac", displayKey: "main",
+            pnpId: "APPA04E", serialNumber: 1, name: "Main", isBuiltin: true, isPrimary: true,
+            rotationDegrees: 0, widthMm: 300.0, heightMm: 200.0, logicalW: 1500, logicalH: 1000,
+            xMm: 0.0, yMm: 0.0
+        )
+        store3.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 0, updatedByHostId: "active", displays: [activeZeroTs], physicalTopology: nil))
+        try peerExpectEqual(store3.rememberedDisplayOrigins.count, DisplayWorkspaceStore.maxRememberedOriginEntries)
+        try peerExpect(store3.rememberedDisplayOrigins["active#main"] != nil, "裁剪时必须优先保留当前活跃屏")
+    }
+
+    test("两步切源 (liveSib == nil) 自愈、方向守卫与 updateLocalClusterFromOsChange 同组恢复") {
+        let macId = "mac-2s"
+        let winId = "win-2s"
+        let topo = PhysicalTopologyConfig(
+            revision: 8,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-shared",
+                    endpointKeys: ["\(macId)|mac-shared", "\(winId)|win-shared"],
+                    activePortId: "p-win",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-shared", confirmed: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-shared", confirmed: true),
+                    ]
+                ),
+            ]
+        )
+
+        func makeDesc(_ key: String, w: Double, h: Double, mmW: Double, mmH: Double, rot: Int, primary: Bool) -> PeerDisplayDescriptor {
+            PeerDisplayDescriptor(
+                displayKey: key, name: key, pnpId: "XMI27B3", serialNumber: 0,
+                boundsX: 0, boundsY: 0, boundsW: w, boundsH: h,
+                pixelWidth: Int(w), pixelHeight: Int(h), scaleFactor: 1.5, rotationDegrees: rot,
+                orientedWidthMm: mmW, orientedHeightMm: mmH,
+                isActive: true, isBuiltin: false, isPrimary: primary,
+                isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0
+            )
+        }
+
+        // 1) 两步切源：旧端点先失活 (existingLayout 不含 win-shared，即 liveSib == nil)
+        //    mac-shared 旧记忆 (-855.3, t=100) + 更新的同组兄弟 win-shared (-598.5, t=200) -> 应中心对齐回到 -599.2
+        let recordsNewerSib: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-shared": PeerRememberedOrigin(xMm: -855.3, yMm: 500.0, updatedAtMs: 100, widthMm: 598.4, heightMm: 340.8),
+            "\(winId)#win-shared": PeerRememberedOrigin(xMm: -598.5, yMm: 495.2, updatedAtMs: 200, widthMm: 597.0, heightMm: 336.0),
+        ]
+        let macSharedTopo = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1,
+            displays: [makeDesc("mac-shared", w: 1920, h: 1080, mmW: 598.4, mmH: 340.8, rot: 0, primary: true)]
+        )
+        let twoStep = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: macSharedTopo,
+            peerTopology: nil,
+            updatedByHostId: macId,
+            updatedAtMs: 300,
+            rememberedOriginRecords: recordsNewerSib,
+            physicalTopology: topo
+        )
+        let restored = twoStep.displays.first!
+        try peerExpectClose(restored.xMm, -599.2, tolerance: 0.2, "两步切源应选用更新兄弟并中心对齐，不得回到脏值 -855.3")
+        try peerExpectClose(restored.yMm, 492.8, tolerance: 0.2)
+
+        // 2) 若偏差 <= 15mm，即使兄弟时间戳更新也应保留自身精细校准
+        let fineRecords: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-shared": PeerRememberedOrigin(xMm: -594.3, yMm: 495.2, updatedAtMs: 100, widthMm: 336.0, heightMm: 597.0),
+            "\(winId)#win-shared": PeerRememberedOrigin(xMm: -598.5, yMm: 494.1, updatedAtMs: 200, widthMm: 340.8, heightMm: 598.4),
+        ]
+        let macPortTopo = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 1,
+            displays: [makeDesc("mac-shared", w: 1440, h: 2560, mmW: 336.0, mmH: 597.0, rot: 90, primary: true)]
+        )
+        let preserved = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: macPortTopo,
+            peerTopology: nil,
+            updatedByHostId: macId,
+            updatedAtMs: 300,
+            rememberedOriginRecords: fineRecords,
+            physicalTopology: topo
+        )
+        try peerExpectClose(preserved.displays.first!.xMm, -594.3, tolerance: 0.1, "<=15mm 精细校准不得被更新兄弟覆盖")
+
+        // 3) 若兄弟时间戳更旧，不得覆盖自身记忆
+        let olderSibRecords: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-shared": PeerRememberedOrigin(xMm: -855.3, yMm: 500.0, updatedAtMs: 300, widthMm: 598.4, heightMm: 340.8),
+            "\(winId)#win-shared": PeerRememberedOrigin(xMm: -598.5, yMm: 495.2, updatedAtMs: 100, widthMm: 597.0, heightMm: 336.0),
+        ]
+        let keptOwn = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: macSharedTopo,
+            peerTopology: nil,
+            updatedByHostId: macId,
+            updatedAtMs: 350,
+            rememberedOriginRecords: olderSibRecords,
+            physicalTopology: topo
+        )
+        try peerExpectClose(keptOwn.displays.first!.xMm, -855.3, tolerance: 0.1, "更旧的兄弟记忆不得覆盖自身记录")
+
+        // 4) 方向不匹配守卫：竖屏兄弟记忆不得污染横屏返回显示
+        let mismatchSibRecords: [String: PeerRememberedOrigin] = [
+            "\(winId)#win-shared": PeerRememberedOrigin(xMm: -999.0, yMm: 123.0, updatedAtMs: 400, widthMm: 336.0, heightMm: 597.0),
+        ]
+        let ignoredMismatch = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: macSharedTopo,
+            peerTopology: nil,
+            updatedByHostId: macId,
+            updatedAtMs: 450,
+            rememberedOriginRecords: mismatchSibRecords,
+            physicalTopology: topo
+        )
+        try peerExpectClose(ignoredMismatch.displays.first!.xMm, 0.0, tolerance: 0.1, "竖屏兄弟记忆不得污染横屏返回显示")
+
+        // 5) updateLocalClusterFromOsChange 必须透传 existingDisplays 与 physicalTopology 以从同组实时兄弟恢复
+        //    （此处刻意仅提供陈旧 ownRem 且不提供 remSib，严格证明恢复来自 liveSib = existingDisplays + physicalTopology）
+        var topoMacActive = topo
+        topoMacActive.mergedGroups[0].activePortId = "p-mac"
+        let existingWithWin = UnifiedWorkspaceLayout(
+            updatedAtMs: 500,
+            updatedByHostId: winId,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-shared",
+                    pnpId: "XMI27B3", serialNumber: 0, name: "横屏", isBuiltin: false, isPrimary: true,
+                    rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160,
+                    xMm: -598.5, yMm: 495.2
+                ),
+            ],
+            physicalTopology: topoMacActive
+        )
+        let staleOwnOnly: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-shared": PeerRememberedOrigin(xMm: -855.3, yMm: 500.0, updatedAtMs: 500, widthMm: 598.4, heightMm: 340.8),
+        ]
+        let afterOsChange = PeerLayoutEngine.updateLocalClusterFromOsChange(
+            existingLayout: existingWithWin,
+            localTopology: macSharedTopo,
+            peerTopology: nil,
+            updatedAtMs: 600,
+            rememberedOriginRecords: staleOwnOnly,
+            physicalTopology: topoMacActive
+        )
+        guard let osRestored = afterOsChange.displays.first(where: { $0.hostId == macId && $0.displayKey == "mac-shared" }) else {
+            throw PeerTestError(description: "updateLocalClusterFromOsChange 后应保留已激活的 mac-shared")
+        }
+        try peerExpectClose(osRestored.xMm, -599.2, tolerance: 0.2, "updateLocalClusterFromOsChange 应借助 existingDisplays 与 physicalTopology 恢复同组坐标")
+        try peerExpectClose(osRestored.yMm, 492.8, tolerance: 0.2)
     }
 
     if failed > 0 {

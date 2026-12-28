@@ -1735,17 +1735,36 @@ namespace
         EXPECT_TRUE(parsedLegacyPl.has_value());
         EXPECT_EQ(parsedLegacyPl->smartMonitorId, std::string(""));
 
-        // 3) PeerLinkConfig rememberedDisplayOrigins 往返与 32 条上限
+        // 3) PeerLinkConfig rememberedDisplayOrigins 往返（含 updatedAtMs/widthMm/heightMm 与旧版缺省字段兼容）
         PeerProtocol::PeerLinkConfig cfg{};
         cfg.localHostId = "win-1";
-        cfg.rememberedDisplayOrigins["win-1#win-portrait"] = PeerProtocol::UnifiedDisplayOriginMm{ -336.0, 20.5 };
+        cfg.rememberedDisplayOrigins["win-1#win-portrait"] = PeerProtocol::UnifiedDisplayOriginMm{ -336.0, 20.5, 200000, 336.0, 597.0 };
         cfg.rememberedDisplayOrigins["mac-1#mac-main"] = PeerProtocol::UnifiedDisplayOriginMm{ 0.0, 0.0 };
         auto cfgJson = PeerProtocol::SerializePeerLinkConfig(cfg);
+        EXPECT_TRUE(cfgJson.find("\"updatedAtMs\":200000") != std::string::npos);
+        EXPECT_TRUE(cfgJson.find("\"widthMm\":336") != std::string::npos);
+        EXPECT_TRUE(cfgJson.find("\"heightMm\":597") != std::string::npos);
         auto parsedCfg = PeerProtocol::ParsePeerLinkConfig(cfgJson);
         EXPECT_TRUE(parsedCfg.has_value());
         EXPECT_EQ(parsedCfg->rememberedDisplayOrigins.size(), size_t(2));
         EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").xMm, -336.0, 0.01);
         EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").yMm, 20.5, 0.01);
+        EXPECT_EQ(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").updatedAtMs, int64_t(200000));
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").widthMm, 336.0, 0.01);
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("win-1#win-portrait").heightMm, 597.0, 0.01);
+        EXPECT_EQ(parsedCfg->rememberedDisplayOrigins.at("mac-1#mac-main").updatedAtMs, int64_t(0));
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("mac-1#mac-main").widthMm, 0.0, 0.01);
+        EXPECT_NEAR(parsedCfg->rememberedDisplayOrigins.at("mac-1#mac-main").heightMm, 0.0, 0.01);
+
+        // 旧版 rememberedDisplayOrigins 条目（无 updatedAtMs/widthMm/heightMm）向后兼容
+        auto legacyOriginCfg = PeerProtocol::ParsePeerLinkConfig(
+            R"({"v":2,"localHostId":"win-1","rememberedDisplayOrigins":{"win-1#win-old":{"xMm":-594.3,"yMm":495.2}}})");
+        EXPECT_TRUE(legacyOriginCfg.has_value());
+        EXPECT_EQ(legacyOriginCfg->rememberedDisplayOrigins.size(), size_t(1));
+        EXPECT_NEAR(legacyOriginCfg->rememberedDisplayOrigins.at("win-1#win-old").xMm, -594.3, 0.01);
+        EXPECT_EQ(legacyOriginCfg->rememberedDisplayOrigins.at("win-1#win-old").updatedAtMs, int64_t(0));
+        EXPECT_NEAR(legacyOriginCfg->rememberedDisplayOrigins.at("win-1#win-old").widthMm, 0.0, 0.01);
+        EXPECT_NEAR(legacyOriginCfg->rememberedDisplayOrigins.at("win-1#win-old").heightMm, 0.0, 0.01);
 
         // 旧版 PeerLinkConfig JSON（无 rememberedDisplayOrigins）向后兼容
         auto legacyCfg = PeerProtocol::ParsePeerLinkConfig(R"({"v":2,"localHostId":"win-1"})");

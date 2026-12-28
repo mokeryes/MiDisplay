@@ -83,11 +83,49 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
     var xMm: Double
     var yMm: Double
     var updatedAtMs: Int64?
+    var widthMm: Double?
+    var heightMm: Double?
 
-    init(xMm: Double, yMm: Double, updatedAtMs: Int64? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case xMm, yMm, updatedAtMs, widthMm, heightMm
+    }
+
+    init(
+        xMm: Double,
+        yMm: Double,
+        updatedAtMs: Int64? = nil,
+        widthMm: Double? = nil,
+        heightMm: Double? = nil
+    ) {
         self.xMm = xMm
         self.yMm = yMm
         self.updatedAtMs = updatedAtMs
+        self.widthMm = widthMm
+        self.heightMm = heightMm
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.xMm = try c.decode(Double.self, forKey: .xMm)
+        self.yMm = try c.decode(Double.self, forKey: .yMm)
+        self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
+        let w = try c.decodeIfPresent(Double.self, forKey: .widthMm)
+        let h = try c.decodeIfPresent(Double.self, forKey: .heightMm)
+        self.widthMm = (w.map { $0.isFinite && $0 > 0 } == true) ? w : nil
+        self.heightMm = (h.map { $0.isFinite && $0 > 0 } == true) ? h : nil
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(xMm, forKey: .xMm)
+        try c.encode(yMm, forKey: .yMm)
+        try c.encodeIfPresent(updatedAtMs, forKey: .updatedAtMs)
+        if let w = widthMm, w.isFinite, w > 0 {
+            try c.encode(w, forKey: .widthMm)
+        }
+        if let h = heightMm, h.isFinite, h > 0 {
+            try c.encode(h, forKey: .heightMm)
+        }
     }
 }
 
