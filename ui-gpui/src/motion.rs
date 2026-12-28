@@ -77,6 +77,8 @@ enum Channel {
     Optics,
     Inset,
     Tracking,
+    TileX,
+    TileY,
 }
 
 impl Channel {
@@ -85,6 +87,13 @@ impl Channel {
             self,
             Self::Expansion | Self::Optics | Self::Inset | Self::Tracking
         )
+    }
+
+    fn settle_thresholds(self) -> (f32, f32) {
+        match self {
+            Self::TileX | Self::TileY => (0.25, 0.5),
+            _ => (0.0001, 0.001),
+        }
     }
 }
 
@@ -144,7 +153,7 @@ impl Spring {
 
     // Closed-form damped spring. No time-step integration or frame-rate
     // dependence, including when a drag changes direction before settling.
-    fn advance(&mut self, now: Instant) {
+    fn advance_with_eps(&mut self, now: Instant, pos_eps: f32, vel_eps: f32) {
         let dt = now.saturating_duration_since(self.at).as_secs_f32();
         self.at = now;
         if dt == 0. || (self.position == self.target && self.velocity == 0.) {
@@ -160,10 +169,15 @@ impl Spring {
         let v = self.velocity;
         self.position = self.target + decay * (x * c + (v + h * x) * s);
         self.velocity = decay * (v * c - (h * v + w * w * x) * s);
-        if (self.target - self.position).abs() < 0.0001 && self.velocity.abs() < 0.001 {
+        if (self.target - self.position).abs() < pos_eps && self.velocity.abs() < vel_eps {
             self.position = self.target;
             self.velocity = 0.;
         }
+    }
+
+    #[cfg(test)]
+    fn advance(&mut self, now: Instant) {
+        self.advance_with_eps(now, 0.0001, 0.001);
     }
 
     fn retarget(&mut self, target: f32, curve: Curve) {
@@ -198,13 +212,35 @@ impl Motion {
             }),
         };
         t.seen = true;
+        let (pos_eps, vel_eps) = channel.settle_thresholds();
         if t.target != target {
-            t.advance(edge.unwrap_or(now).min(now).max(t.at));
+            t.advance_with_eps(edge.unwrap_or(now).min(now).max(t.at), pos_eps, vel_eps);
             t.retarget(target, curve);
         }
-        t.advance(now);
+        t.advance_with_eps(now, pos_eps, vel_eps);
         self.running |= t.position != t.target || t.velocity != 0.;
         t.position
+    }
+
+    pub fn tile_position(
+        &mut self,
+        id: u32,
+        target: (f32, f32),
+        immediate: bool,
+        now: Instant,
+    ) -> (f32, f32) {
+        let key = id.to_string();
+        let curve = Curve::new(0.22, 0.86, 0.0);
+        if immediate {
+            for (channel, value) in [(Channel::TileX, target.0), (Channel::TileY, target.1)] {
+                let items = self.springs.entry(channel).or_default();
+                items.insert(key.clone(), Spring::at(value, curve, now));
+            }
+            return target;
+        }
+        let x = self.spring(&key, Channel::TileX, target.0, curve, now, None);
+        let y = self.spring(&key, Channel::TileY, target.1, curve, now, None);
+        (x, y)
     }
 
     pub fn selection(&mut self, id: &str, on: bool, now: Instant) -> f32 {
@@ -600,5 +636,29 @@ mod tests {
         assert_eq!(step(290, false, false), (0., false));
         assert_eq!(step(300, true, true), (1., false));
         assert_eq!(step(490, true, false), (1., false));
+    }
+
+    #[test]
+    fn tile_position_snaps_when_immediate_and_settles_smoothly() {
+        let mut m = Motion::default();
+        let start = Instant::now();
+        let ms = |t| start + Duration::from_millis(t);
+        assert_eq!(m.tile_position(1, (0., 60.), false, start), (0., 60.));
+        assert!(!m.finish());
+        // Immediate drag snaps with zero running frames.
+        assert_eq!(m.tile_position(1, (120., 80.), true, ms(16)), (120., 80.));
+        assert!(!m.finish());
+        // Retarget non-dragged tile animates smoothly and settles with zero idle polling.
+        assert_eq!(m.tile_position(2, (0., 0.), false, start), (0., 0.));
+        assert!(!m.finish());
+        // First frame at retarget stays at origin and schedules animation frame.
+        assert_eq!(m.tile_position(2, (-340., 0.), false, ms(16)), (0., 0.));
+        assert!(m.finish());
+        let mid = m.tile_position(2, (-340., 0.), false, ms(96));
+        assert!(mid.0 < 0. && mid.0 > -340., "mid={mid:?}");
+        assert!(m.finish());
+        let settled = m.tile_position(2, (-340., 0.), false, ms(1000));
+        assert_eq!(settled, (-340., 0.));
+        assert!(!m.finish());
     }
 }

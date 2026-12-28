@@ -73,6 +73,10 @@ fn inspector_keystroke(stroke: &Keystroke, w: &mut Window, cx: &mut App) -> bool
     }
     if open {
         dispatch(Action::Page(1));
+    } else if surface.model.page == 2 && live::is_dragging_arrangement() {
+        dispatch(Action::Device(live::Op::Arrange(
+            live::arrangement::Drag::Cancel,
+        )));
     } else if surface.model.page == 7 && surface.model.audio_menu.is_some() {
         dispatch(Action::AudioMenu(None));
     } else if surface.model.page == 7 && surface.model.audio_settings {

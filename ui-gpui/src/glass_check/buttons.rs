@@ -10,6 +10,7 @@ thread_local! {
 pub(crate) fn observe(id: &str, b: Button) -> Button {
     if !(id.starts_with("hw-")
         || id.starts_with("peer-")
+        || id.starts_with("layout_draft_")
         || matches!(
             id,
             "quick-hardware" | "硬件切源" | "切源进度" | "重建显示拓扑"
