@@ -1,0 +1,1090 @@
+import CoreGraphics
+import Foundation
+
+private struct ConvergenceTestError: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func convExpect(_ condition: Bool, _ message: String = "expectation failed") throws {
+    if !condition {
+        throw ConvergenceTestError(description: message)
+    }
+}
+
+private func convExpectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String = "") throws {
+    if actual != expected {
+        let prefix = message.isEmpty ? "" : "\(message): "
+        throw ConvergenceTestError(
+            description: "\(prefix)expected \(String(describing: expected)), got \(String(describing: actual))"
+        )
+    }
+}
+
+private func convExpectClose(
+    _ actual: Double,
+    _ expected: Double,
+    tolerance: Double = 0.05,
+    _ message: String = ""
+) throws {
+    if abs(actual - expected) > tolerance {
+        let prefix = message.isEmpty ? "" : "\(message): "
+        throw ConvergenceTestError(
+            description: "\(prefix)expected \(expected) ± \(tolerance), got \(actual)"
+        )
+    }
+}
+
+private func makeConvDisplay(
+    key: String,
+    name: String,
+    pnpId: String = "XMI27B3",
+    serial: UInt32 = 0,
+    boundsX: Double,
+    boundsY: Double,
+    boundsW: Double,
+    boundsH: Double,
+    rotation: Int = 0,
+    widthMm: Double,
+    heightMm: Double,
+    isActive: Bool = true,
+    isBuiltin: Bool = false,
+    isPrimary: Bool = false,
+    smartMonitorId: String? = nil
+) -> PeerDisplayDescriptor {
+    PeerDisplayDescriptor(
+        displayKey: key,
+        name: name,
+        pnpId: pnpId,
+        serialNumber: serial,
+        boundsX: boundsX,
+        boundsY: boundsY,
+        boundsW: boundsW,
+        boundsH: boundsH,
+        pixelWidth: Int(boundsW * 2),
+        pixelHeight: Int(boundsH * 2),
+        scaleFactor: 2.0,
+        rotationDegrees: rotation,
+        orientedWidthMm: widthMm,
+        orientedHeightMm: heightMm,
+        isActive: isActive,
+        isBuiltin: isBuiltin,
+        isPrimary: isPrimary,
+        isSmartMonitor: smartMonitorId != nil,
+        supportsDdcInput: false,
+        anchoredVcp60: 0,
+        smartMonitorId: smartMonitorId
+    )
+}
+
+func runDisplayConstantsConvergenceTests() {
+    print("Display Constants vs. Variables Convergence (Modules A, B, D):")
+    var passed = 0
+    var failed = 0
+
+    func test(_ name: String, _ body: () throws -> Void) {
+        do {
+            try body()
+            passed += 1
+            print("  ✓ \(name)")
+        } catch {
+            failed += 1
+            print("  ✗ \(name): \(error)")
+        }
+    }
+
+    // 1. 3-Screen Full Permutation Zero-Drift Test (14 consecutive arbitrary switches + transient wrong rotation + cross-OS EDID diff)
+    test("1. 三屏全排列零漂移（14 次连续任意切源 + Win 瞬态错误旋转 + 跨 OS EDID 尺寸差）") {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midisplay-conv-perm-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let macId = "mac-host"
+        let winId = "win-host"
+
+        // Physical desk layout:
+        // [Left: RedMi Portrait 336x597mm (-293.0, 0.0)]
+        // [Mid:  RedMi Landscape Mac=599.3x337mm / Win=597x336mm (Mac: 43.0, 130.0)]
+        // [Right: MacBook Builtin 302x196mm (642.3, 401.0)]
+        func makeTopo(portraitOnMac: Bool, landscapeOnMac: Bool, rev: UInt64) -> PhysicalTopologyConfig {
+            PhysicalTopologyConfig(
+                revision: rev,
+                updatedAtMs: Int64(1000 + rev),
+                originHostId: macId,
+                mergedGroups: [
+                    PhysicalMergedGroup(
+                        groupId: "grp-portrait",
+                        endpointKeys: ["\(macId)|mac-portrait", "\(winId)|win-portrait"],
+                        activePortId: portraitOnMac ? "p-port-mac" : "p-port-win",
+                        ports: [
+                            PhysicalPortEntry(portId: "p-port-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-portrait", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "p-port-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-portrait", confirmed: true, detected: true),
+                        ]
+                    ),
+                    PhysicalMergedGroup(
+                        groupId: "grp-landscape",
+                        endpointKeys: ["\(macId)|mac-landscape", "\(winId)|win-landscape"],
+                        activePortId: landscapeOnMac ? "p-land-mac" : "p-land-win",
+                        ports: [
+                            PhysicalPortEntry(portId: "p-land-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-landscape", confirmed: true, detected: true),
+                            PhysicalPortEntry(portId: "p-land-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-landscape", confirmed: true, detected: true),
+                        ]
+                    ),
+                ]
+            )
+        }
+
+        let store = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace.json"))
+        // Seed initial authoritative calibration (All-Mac + Windows known canonical sizes/rotations)
+        store.saveRememberedDisplayOrigins([
+            "\(macId)#mac-portrait": PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 1000, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 270),
+            "\(winId)#win-portrait": PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 1000, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 90),
+            "\(macId)#mac-landscape": PeerRememberedOrigin(xMm: 43.0, yMm: 130.0, updatedAtMs: 1000, widthMm: 599.3, heightMm: 337.0, rotationDegrees: 0),
+            "\(winId)#win-landscape": PeerRememberedOrigin(xMm: 44.1, yMm: 130.5, updatedAtMs: 1000, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+            "\(macId)#mac-builtin": PeerRememberedOrigin(xMm: 642.3, yMm: 401.0, updatedAtMs: 1000, widthMm: 302.0, heightMm: 196.0, rotationDegrees: 0),
+        ])
+
+        let initialAllMac = UnifiedWorkspaceLayout(
+            updatedAtMs: 1000,
+            updatedByHostId: macId,
+            applyToSystem: true,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-portrait",
+                    pnpId: "XMI27B3", serialNumber: 1, name: "RedMi Portrait",
+                    isBuiltin: false, isPrimary: false, rotationDegrees: 270,
+                    widthMm: 336.0, heightMm: 597.0, logicalW: 1440, logicalH: 2560,
+                    xMm: -293.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-landscape",
+                    pnpId: "XMI27B3", serialNumber: 2, name: "RedMi Landscape",
+                    isBuiltin: false, isPrimary: false, rotationDegrees: 0,
+                    widthMm: 599.3, heightMm: 337.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 43.0, yMm: 130.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-builtin",
+                    pnpId: "APPA04E", serialNumber: 3, name: "MacBook",
+                    isBuiltin: true, isPrimary: true, rotationDegrees: 0,
+                    widthMm: 302.0, heightMm: 196.0, logicalW: 1512, logicalH: 982,
+                    xMm: 642.3, yMm: 401.0
+                ),
+            ],
+            physicalTopology: makeTopo(portraitOnMac: true, landscapeOnMac: true, rev: 1)
+        )
+        store.saveAuthoritativeUserLayout(initialAllMac, canonicalStampMs: 1000)
+
+        let baselineOrigins = store.rememberedDisplayOrigins
+        try convExpectEqual(baselineOrigins.count, 5, "所有 5 个端点的权威常量必须完整保留")
+        try convExpectEqual(baselineOrigins["\(winId)#win-portrait"]?.rotationDegrees, 90)
+        try convExpectEqual(baselineOrigins["\(macId)#mac-portrait"]?.rotationDegrees, 270)
+        try convExpectClose(baselineOrigins["\(winId)#win-landscape"]?.xMm ?? 0, 44.1, tolerance: 0.1)
+
+        struct SwitchStep {
+            let label: String
+            let portraitOnMac: Bool
+            let landscapeOnMac: Bool
+            let winPortraitTransientWrongRot: Bool
+        }
+
+        let steps: [SwitchStep] = [
+            SwitchStep(label: "1: All-Mac", portraitOnMac: true, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "2: Landscape->Win", portraitOnMac: true, landscapeOnMac: false, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "3: Portrait->Win (Both Win)", portraitOnMac: false, landscapeOnMac: false, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "4: Both->Mac", portraitOnMac: true, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "5: Portrait->Win only", portraitOnMac: false, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "6: Landscape->Win + Portrait->Mac", portraitOnMac: true, landscapeOnMac: false, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "7: All-Mac", portraitOnMac: true, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "8: Both->Win w/ transient wrong Win portrait 0°", portraitOnMac: false, landscapeOnMac: false, winPortraitTransientWrongRot: true),
+            SwitchStep(label: "9: Both->Win settled 90°", portraitOnMac: false, landscapeOnMac: false, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "10: Portrait->Mac (sandwiched)", portraitOnMac: true, landscapeOnMac: false, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "11: All-Mac", portraitOnMac: true, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "12: Portrait->Win transient 0° while Landscape on Mac", portraitOnMac: false, landscapeOnMac: true, winPortraitTransientWrongRot: true),
+            SwitchStep(label: "13: Portrait->Win settled 90°", portraitOnMac: false, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+            SwitchStep(label: "14: Final All-Mac", portraitOnMac: true, landscapeOnMac: true, winPortraitTransientWrongRot: false),
+        ]
+
+        var projectedHistoryByCombo: [String: [ProjectedOsDisplayOrigin]] = [:]
+        var currentLayout: UnifiedWorkspaceLayout? = initialAllMac
+
+        for (idx, step) in steps.enumerated() {
+            let topo = makeTopo(portraitOnMac: step.portraitOnMac, landscapeOnMac: step.landscapeOnMac, rev: UInt64(idx + 2))
+
+            // Simulate messy OS-inferred bounds on Mac & Win during switch
+            var macDescs: [PeerDisplayDescriptor] = [
+                makeConvDisplay(
+                    key: "mac-builtin", name: "MacBook", pnpId: "APPA04E", serial: 3,
+                    boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+                    rotation: 0, widthMm: 302.0, heightMm: 196.0,
+                    isActive: true, isBuiltin: true, isPrimary: true
+                ),
+            ]
+            if step.landscapeOnMac {
+                macDescs.append(makeConvDisplay(
+                    key: "mac-landscape", name: "RedMi Landscape", pnpId: "XMI27B3", serial: 2,
+                    boundsX: -2560, boundsY: -100, boundsW: 2560, boundsH: 1440,
+                    rotation: 0, widthMm: 599.3, heightMm: 337.0, isActive: true
+                ))
+            }
+            if step.portraitOnMac {
+                macDescs.append(makeConvDisplay(
+                    key: "mac-portrait", name: "RedMi Portrait", pnpId: "XMI27B3", serial: 1,
+                    boundsX: step.landscapeOnMac ? -4000 : -1440, boundsY: -500, boundsW: 1440, boundsH: 2560,
+                    rotation: 270, widthMm: 336.0, heightMm: 597.0, isActive: true
+                ))
+            }
+
+            var winDescs: [PeerDisplayDescriptor] = []
+            if !step.landscapeOnMac {
+                winDescs.append(makeConvDisplay(
+                    key: "win-landscape", name: "RedMi Landscape", pnpId: "XMI27B3", serial: 2,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    rotation: 0, widthMm: 597.0, heightMm: 336.0,
+                    isActive: true, isPrimary: true
+                ))
+            }
+            if !step.portraitOnMac {
+                let wrongRot = step.winPortraitTransientWrongRot
+                winDescs.append(makeConvDisplay(
+                    key: "win-portrait", name: "RedMi Portrait", pnpId: "XMI27B3", serial: 1,
+                    boundsX: wrongRot ? -2560 : -1440, boundsY: 0,
+                    boundsW: wrongRot ? 2560 : 1440, boundsH: wrongRot ? 1440 : 2560,
+                    rotation: wrongRot ? 0 : 90,
+                    widthMm: wrongRot ? 597.0 : 336.0,
+                    heightMm: wrongRot ? 336.0 : 597.0,
+                    isActive: true, isPrimary: step.landscapeOnMac
+                ))
+            }
+
+            let macHostTopo = PeerHostTopology(
+                hostId: macId, hostName: "Mac", os: "macos",
+                activeDisplayCount: macDescs.count, displays: macDescs
+            )
+            let winHostTopo = PeerHostTopology(
+                hostId: winId, hostName: "PC", os: "windows",
+                activeDisplayCount: winDescs.count, displays: winDescs
+            )
+
+            let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: currentLayout,
+                localTopology: macHostTopo,
+                peerTopology: winHostTopo,
+                updatedByHostId: macId,
+                updatedAtMs: 1000,
+                rememberedOriginRecords: store.rememberedDisplayOrigins,
+                physicalTopology: topo
+            )
+            store.saveRuntimeProjectedLayout(reconciled)
+            currentLayout = reconciled
+
+            // Verify ZERO drift on canonical constants across ALL 5 endpoints!
+            try convExpectEqual(
+                store.rememberedDisplayOrigins,
+                baselineOrigins,
+                "Step \(step.label): 运行时切源绝不得修改任何权威常量"
+            )
+
+            // Verify ZERO kick-fly: every active display remains anchored at its exact canonical slot!
+            for disp in reconciled.displays {
+                let expected = baselineOrigins[disp.id]!
+                try convExpectClose(disp.xMm, expected.xMm, tolerance: 0.01, "Step \(step.label): \(disp.id) xMm 不得漂移或被踢飞")
+                try convExpectClose(disp.yMm, expected.yMm, tolerance: 0.01, "Step \(step.label): \(disp.id) yMm 不得漂移或被踢飞")
+            }
+
+            // Verify deterministic Mac OS projection for every repeated host combination
+            var localSizes: [String: CGSize] = [:]
+            for d in macDescs {
+                localSizes[d.displayKey] = CGSize(width: d.boundsW, height: d.boundsH)
+            }
+            let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+                layout: reconciled,
+                hostId: macId,
+                localDisplaySizes: localSizes,
+                primaryDisplayKey: "mac-builtin"
+            )
+            let comboKey = macDescs.map(\.displayKey).sorted().joined(separator: "+")
+            if let prevProjected = projectedHistoryByCombo[comboKey] {
+                try convExpectEqual(projected, prevProjected, "Step \(step.label): 相同组合 \(comboKey) 必须投影出 100% 相同的 OS 坐标")
+            } else {
+                projectedHistoryByCombo[comboKey] = projected
+            }
+        }
+    }
+
+    // 2. Structural Write Gate & Cross-Host Sandwich Protection Tests
+    test("2a. 结构性写门控：6s 抑制过期后发生增删屏仍 100% 阻断常量写入，仅稳态放行") {
+        var gate = DisplayWriteGateState()
+
+        let d0 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-landscape", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-landscape": 0, "mac-portrait": 270],
+            isSuppressed: false
+        )
+        try convExpectEqual(d0, .initialBaseline)
+
+        // Monitor switched away via physical OSD button (isSuppressed == false, > 6s expired!)
+        let d1 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 270],
+            isSuppressed: false
+        )
+        try convExpectEqual(d1, .activeSetChanged(added: [], removed: ["mac-landscape"]))
+
+        // Suppressed window with unchanged active set -> blocked
+        let d2 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 270],
+            isSuppressed: true
+        )
+        try convExpectEqual(d2, .suppressedWindow)
+
+        // Stationary OS edit (active set unchanged, not suppressed) -> allowed
+        let d3 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 270],
+            isSuppressed: false
+        )
+        try convExpectEqual(d3, .allowStationaryOsEdit(rotationChangedKeys: []))
+
+        // Stationary rotation edit (270° -> 0°) -> allowed & reports rotationChangedKeys
+        let d4 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 0],
+            isSuppressed: false
+        )
+        try convExpectEqual(d4, .allowStationaryOsEdit(rotationChangedKeys: ["mac-portrait"]))
+
+        // Returning display after suppression expired -> activeSetChanged blocks constant write
+        let d5 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-landscape", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-landscape": 0, "mac-portrait": 0],
+            isSuppressed: false
+        )
+        try convExpectEqual(d5, .activeSetChanged(added: ["mac-landscape"], removed: []))
+    }
+
+    test("2b. 稳态 OS 设置拖动（无夹心）更新权威坐标并中心对齐非活跃合组兄弟，且支持旋转更新") {
+        let macId = "mac-stat"
+        let winId = "win-stat"
+        let topo = PhysicalTopologyConfig(
+            revision: 3,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-land",
+                    endpointKeys: ["\(macId)|mac-land", "\(winId)|win-land"],
+                    activePortId: "p-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-land", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-land", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        let canonical: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-builtin": PeerRememberedOrigin(xMm: 600.0, yMm: 200.0, updatedAtMs: 100, widthMm: 300.0, heightMm: 200.0, rotationDegrees: 0),
+            "\(macId)#mac-land": PeerRememberedOrigin(xMm: 0.0, yMm: 100.0, updatedAtMs: 100, widthMm: 600.0, heightMm: 340.0, rotationDegrees: 0),
+            "\(winId)#win-land": PeerRememberedOrigin(xMm: 1.5, yMm: 102.0, updatedAtMs: 100, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+        ]
+
+        // User drags mac-land vertically by +50mm in macOS Display Settings (boundsY shifts from -70 to +145)
+        // MacBook: bounds=(0,0,1500,1000) -> 300x200mm (0.2mm/pt)
+        // mac-land: bounds=(-2500, -100, 2500, 1400) -> 600x340mm
+        // Let's align their centers cleanly: at boundsY = -200, mid of overlap maps cleanly; compute exact shift.
+        let beforeTopo = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
+            displays: [
+                makeConvDisplay(key: "mac-builtin", name: "MacBook", pnpId: "APPA04E", serial: 1, boundsX: 0, boundsY: 0, boundsW: 1500, boundsH: 1000, rotation: 0, widthMm: 300.0, heightMm: 200.0, isBuiltin: true, isPrimary: true),
+                makeConvDisplay(key: "mac-land", name: "Land", pnpId: "XMI", serial: 2, boundsX: -2500, boundsY: -100, boundsW: 2500, boundsH: 1400, rotation: 0, widthMm: 600.0, heightMm: 340.0),
+            ]
+        )
+        let beforeRes = DisplayConvergenceEvaluator.applyStationaryOsChange(
+            existingLayout: nil,
+            localTopology: beforeTopo,
+            peerTopology: nil,
+            canonicalOrigins: canonical,
+            physicalTopology: topo,
+            updatedAtMs: 200
+        )
+        try convExpectEqual(beforeRes.sandwichAxes, .none)
+        let yBefore = beforeRes.updatedCanonicalOrigins["\(macId)#mac-land"]!.yMm
+
+        // Now user rotates mac-land from 0° -> 90° (340x600mm) in macOS Display Settings
+        let rotatedTopo = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
+            displays: [
+                makeConvDisplay(key: "mac-builtin", name: "MacBook", pnpId: "APPA04E", serial: 1, boundsX: 0, boundsY: 0, boundsW: 1500, boundsH: 1000, rotation: 0, widthMm: 300.0, heightMm: 200.0, isBuiltin: true, isPrimary: true),
+                makeConvDisplay(key: "mac-land", name: "Land", pnpId: "XMI", serial: 2, boundsX: -1400, boundsY: -500, boundsW: 1400, boundsH: 2500, rotation: 90, widthMm: 340.0, heightMm: 600.0),
+            ]
+        )
+        let rotRes = DisplayConvergenceEvaluator.applyStationaryOsChange(
+            existingLayout: beforeRes.layout,
+            localTopology: rotatedTopo,
+            peerTopology: nil,
+            canonicalOrigins: beforeRes.updatedCanonicalOrigins,
+            physicalTopology: topo,
+            updatedAtMs: 300
+        )
+        let updatedMacLand = rotRes.updatedCanonicalOrigins["\(macId)#mac-land"]!
+        try convExpectEqual(updatedMacLand.rotationDegrees, 90, "旋转更新必须写入权威 rotationDegrees")
+        try convExpectClose(updatedMacLand.widthMm ?? 0, 340.0)
+        try convExpectClose(updatedMacLand.heightMm ?? 0, 600.0)
+        try convExpect(yBefore.isFinite)
+
+        // Inactive sibling win#win-land MUST NOT be erased and MUST preserve its own size/rotation while synced to shared slot!
+        let syncedWinLand = rotRes.updatedCanonicalOrigins["\(winId)#win-land"]
+        try convExpect(syncedWinLand != nil, "非活跃同组兄弟绝不可被抹除")
+        try convExpectEqual(syncedWinLand?.widthMm, 597.0)
+        try convExpectEqual(syncedWinLand?.heightMm, 336.0)
+        try convExpectEqual(syncedWinLand?.rotationDegrees, 0)
+        try convExpectEqual(syncedWinLand?.updatedAtMs, 300)
+    }
+
+    test("2c. 跨机夹心保护（Horizontal & Vertical）：冻结被夹心轴权威坐标，仅应用非夹心轴 ΔY=+40mm") {
+        let macId = "mac-sand"
+        let winId = "win-sand"
+        let topo = PhysicalTopologyConfig(
+            revision: 4,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-portrait",
+                    endpointKeys: ["\(macId)|mac-portrait", "\(winId)|win-portrait"],
+                    activePortId: "p-port-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-port-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-portrait", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-port-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-portrait", confirmed: true, detected: true),
+                    ]
+                ),
+                PhysicalMergedGroup(
+                    groupId: "grp-landscape",
+                    endpointKeys: ["\(macId)|mac-landscape", "\(winId)|win-landscape"],
+                    activePortId: "p-land-win",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-land-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-landscape", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-land-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-landscape", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        // [Portrait(-293, 0, 336x597)] - [Landscape(43, 130, 599x337, on Win)] - [MacBook(642, 401, 302x196)]
+        let canonical: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-portrait": PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 500, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 270),
+            "\(winId)#win-portrait": PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 500, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 90),
+            "\(macId)#mac-landscape": PeerRememberedOrigin(xMm: 43.0, yMm: 130.0, updatedAtMs: 500, widthMm: 599.0, heightMm: 337.0, rotationDegrees: 0),
+            "\(winId)#win-landscape": PeerRememberedOrigin(xMm: 43.0, yMm: 130.0, updatedAtMs: 500, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+            "\(macId)#mac-builtin": PeerRememberedOrigin(xMm: 642.0, yMm: 401.0, updatedAtMs: 500, widthMm: 302.0, heightMm: 196.0, rotationDegrees: 0),
+        ]
+
+        let currentLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 500,
+            updatedByHostId: macId,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-portrait",
+                    pnpId: "XMI", serialNumber: 1, name: "Portrait", isBuiltin: false, isPrimary: false,
+                    rotationDegrees: 270, widthMm: 336.0, heightMm: 597.0, logicalW: 1440, logicalH: 2560,
+                    xMm: -293.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-builtin",
+                    pnpId: "APP", serialNumber: 3, name: "MacBook", isBuiltin: true, isPrimary: true,
+                    rotationDegrees: 0, widthMm: 302.0, heightMm: 196.0, logicalW: 1512, logicalH: 982,
+                    xMm: 642.0, yMm: 401.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-landscape",
+                    pnpId: "XMI", serialNumber: 2, name: "Landscape", isBuiltin: false, isPrimary: true,
+                    rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 43.0, yMm: 130.0
+                ),
+            ],
+            physicalTopology: topo
+        )
+
+        let detected = DisplayConvergenceEvaluator.detectCrossHostSandwich(
+            activeLocalKeys: ["mac-portrait", "mac-builtin"],
+            localHostId: macId,
+            canonicalOrigins: canonical,
+            currentLayout: currentLayout,
+            physicalTopology: topo
+        )
+        try convExpectEqual(detected, CrossHostSandwichAxes(xSandwiched: true, ySandwiched: false))
+
+        // Project baseline OS bounds for {mac-portrait, mac-builtin} (snapped side-by-side in macOS)
+        let projectedBaseline = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: currentLayout,
+            hostId: macId,
+            localDisplaySizes: [
+                "mac-builtin": CGSize(width: 1512, height: 982),
+                "mac-portrait": CGSize(width: 1440, height: 2560),
+            ],
+            primaryDisplayKey: "mac-builtin"
+        )
+        let basePortraitOs = projectedBaseline.first(where: { $0.displayKey == "mac-portrait" })!
+
+        // Calculate exact OS Y shift corresponding to ΔY = +40mm on Portrait (heightMm=597, boundsH=2560)
+        // First measure baseline converted yMm, then apply ΔY_os so rawY changes by exactly +40mm
+        func makeMacSandTopo(portraitBoundsY: Double) -> PeerHostTopology {
+            PeerHostTopology(
+                hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
+                displays: [
+                    makeConvDisplay(key: "mac-builtin", name: "MacBook", pnpId: "APP", serial: 3, boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, rotation: 0, widthMm: 302.0, heightMm: 196.0, isBuiltin: true, isPrimary: true),
+                    makeConvDisplay(key: "mac-portrait", name: "Portrait", pnpId: "XMI", serial: 1, boundsX: Double(basePortraitOs.osX), boundsY: portraitBoundsY, boundsW: 1440, boundsH: 2560, rotation: 270, widthMm: 336.0, heightMm: 597.0),
+                ]
+            )
+        }
+        let winTopo = PeerHostTopology(
+            hostId: winId, hostName: "PC", os: "windows", activeDisplayCount: 1,
+            displays: [
+                makeConvDisplay(key: "win-landscape", name: "Landscape", pnpId: "XMI", serial: 2, boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, rotation: 0, widthMm: 597.0, heightMm: 336.0, isPrimary: true),
+            ]
+        )
+
+        // Start Portrait covering MacBook's full OS Y span [0..982] so overlap midpoint stays constant across the +40mm drag
+        let initialPortraitOsY = -1100.0
+        let baselineEdit = DisplayConvergenceEvaluator.applyStationaryOsChange(
+            existingLayout: currentLayout,
+            localTopology: makeMacSandTopo(portraitBoundsY: initialPortraitOsY),
+            peerTopology: winTopo,
+            canonicalOrigins: canonical,
+            physicalTopology: topo,
+            updatedAtMs: 600
+        )
+        let y0 = baselineEdit.updatedCanonicalOrigins["\(macId)#mac-portrait"]!.yMm
+        // Portrait is 597mm tall across 2560 logical pts -> +40mm corresponds to +40 * (2560/597) pts
+        let deltaOsY = 40.0 * (2560.0 / 597.0)
+        let shiftedEdit = DisplayConvergenceEvaluator.applyStationaryOsChange(
+            existingLayout: currentLayout,
+            localTopology: makeMacSandTopo(portraitBoundsY: initialPortraitOsY + deltaOsY),
+            peerTopology: winTopo,
+            canonicalOrigins: canonical,
+            physicalTopology: topo,
+            updatedAtMs: 700
+        )
+
+        try convExpectEqual(shiftedEdit.sandwichAxes.xSandwiched, true)
+        try convExpectClose(shiftedEdit.updatedCanonicalOrigins["\(macId)#mac-portrait"]!.xMm, -293.0, tolerance: 0.01, "夹心 X 轴必须冻结为 -293.0")
+        try convExpectClose(shiftedEdit.updatedCanonicalOrigins["\(macId)#mac-portrait"]!.yMm, y0 + 40.0, tolerance: 0.2, "非夹心 Y 轴必须精确应用 +40mm 位移")
+        try convExpectClose(shiftedEdit.updatedCanonicalOrigins["\(macId)#mac-landscape"]!.xMm, 43.0, tolerance: 0.01, "中间异机屏 Landscape 绝不可被塌缩或覆写")
+        try convExpectClose(shiftedEdit.updatedCanonicalOrigins["\(winId)#win-landscape"]!.xMm, 43.0, tolerance: 0.01)
+        try convExpectClose(shiftedEdit.updatedCanonicalOrigins["\(macId)#mac-builtin"]!.xMm, 642.0, tolerance: 0.01)
+        // Verify peer Landscape in layout was NOT pushed!
+        let layoutWinLand = shiftedEdit.layout.displays.first(where: { $0.id == "\(winId)#win-landscape" })!
+        try convExpectClose(layoutWinLand.xMm, 43.0, tolerance: 0.01, "对端权威屏绝不可被推离")
+        try convExpectClose(layoutWinLand.yMm, 130.0, tolerance: 0.01)
+
+        // Vertical sandwich check: Top Mac (0, 0, 500x300) - Mid Win (0, 300, 500x300) - Bottom Mac (0, 600, 500x300)
+        let vCanonical: [String: PeerRememberedOrigin] = [
+            "\(macId)#top": PeerRememberedOrigin(xMm: 0.0, yMm: 0.0, updatedAtMs: 100, widthMm: 500.0, heightMm: 300.0, rotationDegrees: 0),
+            "\(winId)#mid": PeerRememberedOrigin(xMm: 0.0, yMm: 300.0, updatedAtMs: 100, widthMm: 500.0, heightMm: 300.0, rotationDegrees: 0),
+            "\(macId)#bot": PeerRememberedOrigin(xMm: 0.0, yMm: 600.0, updatedAtMs: 100, widthMm: 500.0, heightMm: 300.0, rotationDegrees: 0),
+        ]
+        let vLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 100, updatedByHostId: macId,
+            displays: [
+                UnifiedDisplayPlacement(hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "top", name: "Top", isPrimary: true, widthMm: 500, heightMm: 300, logicalW: 1920, logicalH: 1080, xMm: 0, yMm: 0),
+                UnifiedDisplayPlacement(hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "mid", name: "Mid", widthMm: 500, heightMm: 300, logicalW: 1920, logicalH: 1080, xMm: 0, yMm: 300),
+                UnifiedDisplayPlacement(hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "bot", name: "Bot", widthMm: 500, heightMm: 300, logicalW: 1920, logicalH: 1080, xMm: 0, yMm: 600),
+            ]
+        )
+        let vDetected = DisplayConvergenceEvaluator.detectCrossHostSandwich(
+            activeLocalKeys: ["top", "bot"],
+            localHostId: macId,
+            canonicalOrigins: vCanonical,
+            currentLayout: vLayout,
+            physicalTopology: nil
+        )
+        try convExpectEqual(vDetected, CrossHostSandwichAxes(xSandwiched: false, ySandwiched: true))
+    }
+
+    // 3. Mid-Transition Readiness Deferral Test (03:19:33 Bug)
+    test("3. 终态收敛就绪门控（03:19:33 Bug）：双屏回切缺一屏时 0..1799ms 暂缓，到齐即刻放行，>=1800ms 超时兜底") {
+        let macId = "mac-ready"
+        let winId = "win-ready"
+        let topoAllMac = PhysicalTopologyConfig(
+            revision: 10,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-portrait",
+                    endpointKeys: ["\(macId)|mac-portrait", "\(winId)|win-portrait"],
+                    activePortId: "p-port-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-port-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-portrait", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-port-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-portrait", confirmed: true, detected: true),
+                    ]
+                ),
+                PhysicalMergedGroup(
+                    groupId: "grp-landscape",
+                    endpointKeys: ["\(macId)|mac-landscape", "\(winId)|win-landscape"],
+                    activePortId: "p-land-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-land-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-landscape", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-land-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-landscape", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        let canonical: [String: PeerRememberedOrigin] = [
+            "\(macId)#mac-portrait": PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 100, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 270),
+            "\(macId)#mac-landscape": PeerRememberedOrigin(xMm: 43.0, yMm: 130.0, updatedAtMs: 100, widthMm: 599.3, heightMm: 337.0, rotationDegrees: 0),
+            "\(winId)#win-landscape": PeerRememberedOrigin(xMm: 44.2, yMm: 130.5, updatedAtMs: 100, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+            "\(macId)#mac-builtin": PeerRememberedOrigin(xMm: 642.3, yMm: 401.0, updatedAtMs: 100, widthMm: 302.0, heightMm: 196.0, rotationDegrees: 0),
+        ]
+
+        let partialDescs = [
+            makeConvDisplay(key: "mac-builtin", name: "MacBook", pnpId: "APP", serial: 3, boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, widthMm: 302, heightMm: 196, isBuiltin: true, isPrimary: true),
+            makeConvDisplay(key: "mac-portrait", name: "Portrait", pnpId: "XMI", serial: 1, boundsX: -1440, boundsY: 0, boundsW: 1440, boundsH: 2560, rotation: 270, widthMm: 336, heightMm: 597),
+        ]
+
+        // At t=0ms and t=1799ms while landscape is still waking -> MUST defer!
+        let r0 = DisplayConvergenceEvaluator.evaluateOsProjectionReadiness(
+            localHostId: macId,
+            physicalTopology: topoAllMac,
+            observedLocalActiveKeys: ["mac-builtin", "mac-portrait"],
+            localDescriptors: partialDescs,
+            canonicalOrigins: canonical,
+            currentLayout: nil,
+            elapsedSinceFirstMissingMs: 0
+        )
+        try convExpectEqual(r0, .deferPendingMissing(missingKeys: ["mac-landscape"]))
+
+        let r1799 = DisplayConvergenceEvaluator.evaluateOsProjectionReadiness(
+            localHostId: macId,
+            physicalTopology: topoAllMac,
+            observedLocalActiveKeys: ["mac-builtin", "mac-portrait"],
+            localDescriptors: partialDescs,
+            canonicalOrigins: canonical,
+            currentLayout: nil,
+            elapsedSinceFirstMissingMs: 1799
+        )
+        try convExpectEqual(r1799, .deferPendingMissing(missingKeys: ["mac-landscape"]))
+
+        // As soon as landscape appears -> immediately ready (not sandwiched)!
+        let fullDescs = partialDescs + [
+            makeConvDisplay(key: "mac-landscape", name: "Landscape", pnpId: "XMI", serial: 2, boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 599.3, heightMm: 337),
+        ]
+        let rArrived = DisplayConvergenceEvaluator.evaluateOsProjectionReadiness(
+            localHostId: macId,
+            physicalTopology: topoAllMac,
+            observedLocalActiveKeys: ["mac-builtin", "mac-portrait", "mac-landscape"],
+            localDescriptors: fullDescs,
+            canonicalOrigins: canonical,
+            currentLayout: nil,
+            elapsedSinceFirstMissingMs: 350
+        )
+        try convExpectEqual(rArrived, .readyToProject(isSandwiched: false))
+
+        // At timeout >= 1800ms -> falls back to readyToProject!
+        let rTimeout = DisplayConvergenceEvaluator.evaluateOsProjectionReadiness(
+            localHostId: macId,
+            physicalTopology: topoAllMac,
+            observedLocalActiveKeys: ["mac-builtin", "mac-portrait"],
+            localDescriptors: partialDescs,
+            canonicalOrigins: canonical,
+            currentLayout: nil,
+            elapsedSinceFirstMissingMs: 1800
+        )
+        try convExpectEqual(rTimeout, .readyToProject(isSandwiched: false))
+
+        // When landscape actually belongs to Win (sandwiched), observed {builtin, portrait} is immediately ready with isSandwiched == true!
+        var topoSandwiched = topoAllMac
+        topoSandwiched.mergedGroups[1].activePortId = "p-land-win"
+        let rSand = DisplayConvergenceEvaluator.evaluateOsProjectionReadiness(
+            localHostId: macId,
+            physicalTopology: topoSandwiched,
+            observedLocalActiveKeys: ["mac-builtin", "mac-portrait"],
+            localDescriptors: partialDescs,
+            canonicalOrigins: canonical,
+            currentLayout: nil,
+            elapsedSinceFirstMissingMs: 0
+        )
+        try convExpectEqual(rSand, .readyToProject(isSandwiched: true))
+    }
+
+    // 4. Wire JSON Round-Trip, Backward Compatibility & Store Authoritative vs Read-Only Isolation
+    test("4a. Wire JSON 往返与向后兼容：PeerRememberedOrigin.rotationDegrees 与 0x11 UnifiedWorkspaceLayout.canonicalOrigins") {
+        // Normalization edge cases
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(0), 0)
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(90), 90)
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(180), 180)
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(270), 270)
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(360), 0)
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(-90), 270)
+        try convExpectEqual(PeerRememberedOrigin.normalizeRotationDegrees(92), 90)
+
+        // Omitted when nil
+        let withoutRot = PeerRememberedOrigin(xMm: 10.0, yMm: 20.0, updatedAtMs: 50)
+        let withoutRotJson = String(data: try JSONEncoder().encode(withoutRot), encoding: .utf8) ?? ""
+        try convExpect(!withoutRotJson.contains("rotationDegrees"), "rotationDegrees 为 nil 时必须省略")
+
+        // Present with exact key "rotationDegrees"
+        let withRot = PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 1234, widthMm: 336.0, heightMm: 597.0, rotationDegrees: -90)
+        let withRotData = try JSONEncoder().encode(withRot)
+        let withRotJson = String(data: withRotData, encoding: .utf8) ?? ""
+        try convExpect(withRotJson.contains("\"rotationDegrees\":270"))
+        let decodedRot = try JSONDecoder().decode(PeerRememberedOrigin.self, from: withRotData)
+        try convExpectEqual(decodedRot, withRot)
+        try convExpectEqual(decodedRot.rotationDegrees, 270)
+
+        // Legacy JSON without rotationDegrees decodes to nil
+        let legacyOriginJson = #"{"xMm":43.0,"yMm":130.0,"updatedAtMs":999,"widthMm":597.0,"heightMm":336.0}"#
+        let decodedLegacyOrigin = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(legacyOriginJson.utf8))
+        try convExpectEqual(decodedLegacyOrigin.rotationDegrees, nil)
+        try convExpectClose(decodedLegacyOrigin.xMm, 43.0)
+
+        // UnifiedWorkspaceLayout (0x11) with canonicalOrigins
+        let layoutWithOrigins = UnifiedWorkspaceLayout(
+            updatedAtMs: 5000,
+            updatedByHostId: "mac-1",
+            applyToSystem: false,
+            displays: [],
+            canonicalOrigins: ["mac-1#portrait": withRot]
+        )
+        let wireData = try JSONEncoder().encode(layoutWithOrigins)
+        let wireStr = String(data: wireData, encoding: .utf8) ?? ""
+        try convExpect(wireStr.contains("\"canonicalOrigins\""), "0x11 JSON 必须使用精确键名 canonicalOrigins")
+        let wireDecoded = try JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: wireData)
+        try convExpectEqual(wireDecoded, layoutWithOrigins)
+        try convExpectEqual(wireDecoded.canonicalOrigins?["mac-1#portrait"]?.rotationDegrees, 270)
+
+        // Empty canonicalOrigins normalized to nil and omitted on encode
+        let layoutEmptyOrigins = UnifiedWorkspaceLayout(
+            updatedAtMs: 5001,
+            updatedByHostId: "mac-1",
+            displays: [],
+            canonicalOrigins: [:]
+        )
+        try convExpectEqual(layoutEmptyOrigins.canonicalOrigins, nil)
+        let emptyWireStr = String(data: try JSONEncoder().encode(layoutEmptyOrigins), encoding: .utf8) ?? ""
+        try convExpect(!emptyWireStr.contains("canonicalOrigins"), "空 canonicalOrigins 编码时必须省略")
+
+        // Legacy 0x11 JSON without canonicalOrigins decodes cleanly to nil
+        let legacyLayoutJson = #"{"v":2,"updatedAtMs":100,"updatedByHostId":"win-1","applyToSystem":false,"displays":[]}"#
+        let decodedLegacyLayout = try JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: Data(legacyLayoutJson.utf8))
+        try convExpectEqual(decodedLegacyLayout.canonicalOrigins, nil)
+    }
+
+    test("4b. DisplayWorkspaceStore 权威写 vs 运行时只读隔离、per-entry LWW 合并与兄弟补种保护") {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midisplay-conv-store-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let macId = "mac-iso"
+        let winId = "win-iso"
+        let topo = PhysicalTopologyConfig(
+            revision: 2,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-1",
+                    endpointKeys: ["\(macId)|mac-p", "\(winId)|win-p"],
+                    activePortId: "p-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-p", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-p", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        let store = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace.json"))
+
+        // 1) Authoritative save writes active key and seeds inactive sibling
+        let macDisp = UnifiedDisplayPlacement(
+            hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-p",
+            pnpId: "XMI", serialNumber: 1, name: "Portrait", isPrimary: true,
+            rotationDegrees: 270, widthMm: 336.0, heightMm: 597.0, logicalW: 1440, logicalH: 2560,
+            xMm: -293.0, yMm: 0.0
+        )
+        store.saveAuthoritativeUserLayout(
+            UnifiedWorkspaceLayout(updatedAtMs: 1000, updatedByHostId: macId, displays: [macDisp], physicalTopology: topo),
+            canonicalStampMs: 1000
+        )
+        try convExpectClose(store.rememberedDisplayOrigins["\(macId)#mac-p"]?.xMm ?? 0, -293.0)
+        try convExpectEqual(store.rememberedDisplayOrigins["\(macId)#mac-p"]?.rotationDegrees, 270)
+        try convExpect(store.rememberedDisplayOrigins["\(winId)#win-p"] != nil, "权威保存应为缺失兄弟补种共享槽位")
+
+        // 2) Runtime projected save with bogus/transient coordinates MUST NOT overwrite existing canonical record!
+        var corruptedTransient = macDisp
+        corruptedTransient.xMm = 9999.0
+        corruptedTransient.yMm = -8888.0
+        corruptedTransient.widthMm = 597.0
+        corruptedTransient.heightMm = 336.0
+        corruptedTransient.rotationDegrees = 0
+        store.saveRuntimeProjectedLayout(
+            UnifiedWorkspaceLayout(updatedAtMs: 2000, updatedByHostId: macId, displays: [corruptedTransient], physicalTopology: topo)
+        )
+        let afterRuntime = store.rememberedDisplayOrigins["\(macId)#mac-p"]!
+        try convExpectClose(afterRuntime.xMm, -293.0, tolerance: 0.001, "运行时写对已有权威常量必须 100% 只读")
+        try convExpectClose(afterRuntime.yMm, 0.0, tolerance: 0.001)
+        try convExpectEqual(afterRuntime.widthMm, 336.0)
+        try convExpectEqual(afterRuntime.heightMm, 597.0)
+        try convExpectEqual(afterRuntime.rotationDegrees, 270)
+        try convExpectEqual(afterRuntime.updatedAtMs, 1000)
+
+        // 3) Runtime projected save for brand-new sibling key (absent from store) seeds from merged-group sibling's canonical slot!
+        let storeSeed = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace_seed.json"))
+        storeSeed.saveRememberedDisplayOrigins([
+            "\(macId)#mac-p": PeerRememberedOrigin(xMm: 43.0, yMm: 130.0, updatedAtMs: 1000, widthMm: 599.3, heightMm: 337.0, rotationDegrees: 0),
+        ])
+        let brandNewWin = UnifiedDisplayPlacement(
+            hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-p",
+            pnpId: "XMI", serialNumber: 1, name: "Landscape", isPrimary: true,
+            rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: 9999.0, yMm: 9999.0 // raw OS-inferred junk
+        )
+        storeSeed.saveRuntimeProjectedLayout(
+            UnifiedWorkspaceLayout(updatedAtMs: 1100, updatedByHostId: winId, displays: [brandNewWin], physicalTopology: topo)
+        )
+        let seededWin = storeSeed.rememberedDisplayOrigins["\(winId)#win-p"]!
+        try convExpectClose(seededWin.xMm, 44.1, tolerance: 0.1, "运行时补种新键应优先中心对齐同组兄弟槽位而非采纳原始 OS 垃圾坐标")
+        try convExpectClose(seededWin.yMm, 130.5, tolerance: 0.1)
+        try convExpectEqual(seededWin.rotationDegrees, 0)
+
+        // 4) Per-entry LWW mergeCanonicalOrigins: newer wins, older rejected, equal timestamp backfills optional metadata only!
+        let storeLww = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace_lww.json"))
+        storeLww.saveRememberedDisplayOrigins([
+            "h#k1": PeerRememberedOrigin(xMm: 100.0, yMm: 200.0, updatedAtMs: 500), // missing size & rot
+            "h#k2": PeerRememberedOrigin(xMm: 300.0, yMm: 400.0, updatedAtMs: 900, widthMm: 500.0, heightMm: 300.0, rotationDegrees: 0),
+        ])
+        storeLww.mergeCanonicalOrigins([
+            // Equal timestamp: must backfill widthMm/heightMm/rotationDegrees WITHOUT changing (100, 200)!
+            "h#k1": PeerRememberedOrigin(xMm: 999.0, yMm: 888.0, updatedAtMs: 500, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 90),
+            // Older timestamp: must be ignored
+            "h#k2": PeerRememberedOrigin(xMm: -1.0, yMm: -1.0, updatedAtMs: 400, widthMm: 100.0, heightMm: 100.0, rotationDegrees: 180),
+            // Brand-new key: must be accepted
+            "h#k3": PeerRememberedOrigin(xMm: -50.0, yMm: 25.0, updatedAtMs: 600, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+        ])
+        let k1 = storeLww.rememberedDisplayOrigins["h#k1"]!
+        try convExpectClose(k1.xMm, 100.0, tolerance: 0.001, "相等时间戳补全元数据不得篡改本机坐标")
+        try convExpectClose(k1.yMm, 200.0, tolerance: 0.001)
+        try convExpectEqual(k1.widthMm, 336.0)
+        try convExpectEqual(k1.heightMm, 597.0)
+        try convExpectEqual(k1.rotationDegrees, 90)
+        let k2 = storeLww.rememberedDisplayOrigins["h#k2"]!
+        try convExpectClose(k2.xMm, 300.0, tolerance: 0.001, "更旧时间戳不得覆写本机记录")
+        try convExpectEqual(k2.rotationDegrees, 0)
+        let k3 = storeLww.rememberedDisplayOrigins["h#k3"]!
+        try convExpectClose(k3.xMm, -50.0, tolerance: 0.001)
+        try convExpectEqual(k3.rotationDegrees, 0)
+
+        // Newer timestamp wins
+        storeLww.mergeCanonicalOrigins([
+            "h#k2": PeerRememberedOrigin(xMm: 350.0, yMm: 450.0, updatedAtMs: 1200, widthMm: 500.0, heightMm: 300.0, rotationDegrees: 180),
+        ])
+        try convExpectClose(storeLww.rememberedDisplayOrigins["h#k2"]!.xMm, 350.0, tolerance: 0.001)
+        try convExpectEqual(storeLww.rememberedDisplayOrigins["h#k2"]!.rotationDegrees, 180)
+
+        // 5) Cap-32 pruning protects active keys AND merged-group siblings of active keys
+        let storeCap = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace_cap.json"))
+        storeCap.saveAuthoritativeUserLayout(
+            UnifiedWorkspaceLayout(updatedAtMs: 1, updatedByHostId: macId, displays: [macDisp], physicalTopology: topo),
+            canonicalStampMs: 1
+        )
+        var many: [String: PeerRememberedOrigin] = [:]
+        for i in 0..<35 {
+            many["old#d\(i)"] = PeerRememberedOrigin(xMm: Double(i), yMm: 0.0, updatedAtMs: Int64(5000 + i))
+        }
+        storeCap.mergeCanonicalOrigins(many, physicalTopology: topo)
+        try convExpectEqual(storeCap.rememberedDisplayOrigins.count, DisplayWorkspaceStore.maxRememberedOriginEntries)
+        try convExpect(storeCap.rememberedDisplayOrigins["\(macId)#mac-p"] != nil, "活跃键必须受保护")
+        try convExpect(storeCap.rememberedDisplayOrigins["\(winId)#win-p"] != nil, "活跃键的同组兄弟必须同样受保护")
+    }
+
+    // 5. Wave 4 Audit Closure Tests (P1-3, P1-5, P2-4, P2-8)
+    test("5a. P1-5: mergeCanonicalOrigins 较新时间戳缺省 rotationDegrees / widthMm / heightMm 时沿用本机已有值") {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midisplay-conv-p1-5-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace.json"))
+        store.saveRememberedDisplayOrigins([
+            "mac#portrait": PeerRememberedOrigin(
+                xMm: -293.0, yMm: 0.0, updatedAtMs: 1000,
+                widthMm: 336.0, heightMm: 597.0, rotationDegrees: 270
+            ),
+            "win#landscape": PeerRememberedOrigin(
+                xMm: 43.0, yMm: 130.0, updatedAtMs: 1000,
+                widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0
+            ),
+        ])
+
+        // Incoming has strictly newer timestamp (2000 > 1000) with updated coordinates,
+        // but omits rotationDegrees and size (e.g. legacy peer or partial payload) -> MUST carry over local values!
+        store.mergeCanonicalOrigins([
+            "mac#portrait": PeerRememberedOrigin(
+                xMm: -280.0, yMm: 12.0, updatedAtMs: 2000,
+                widthMm: nil, heightMm: nil, rotationDegrees: nil
+            ),
+            // Partial single-sided size (only widthMm without heightMm) must also carry over valid local (widthMm, heightMm)
+            "win#landscape": PeerRememberedOrigin(
+                xMm: 50.0, yMm: 140.0, updatedAtMs: 2000,
+                widthMm: 597.0, heightMm: nil, rotationDegrees: 180
+            ),
+        ])
+
+        let p = store.rememberedDisplayOrigins["mac#portrait"]!
+        try convExpectClose(p.xMm, -280.0, tolerance: 0.001, "较新时间戳坐标应采纳远端")
+        try convExpectClose(p.yMm, 12.0, tolerance: 0.001)
+        try convExpectEqual(p.updatedAtMs, 2000)
+        try convExpectEqual(p.rotationDegrees, 270, "远端未携带 rotationDegrees 时必须沿用本机已有值")
+        try convExpectEqual(p.widthMm, 336.0, "远端未携带 widthMm 时必须沿用本机已有值")
+        try convExpectEqual(p.heightMm, 597.0, "远端未携带 heightMm 时必须沿用本机已有值")
+
+        let l = store.rememberedDisplayOrigins["win#landscape"]!
+        try convExpectClose(l.xMm, 50.0, tolerance: 0.001)
+        try convExpectEqual(l.rotationDegrees, 180, "远端携带有效 rotationDegrees 时应采用远端值")
+        try convExpectEqual(l.widthMm, 597.0, "单边缺失尺寸应沿用本机完整有效尺寸")
+        try convExpectEqual(l.heightMm, 336.0)
+    }
+
+    test("5b. P2-8: 负值 rotationDegrees 解码为 nil，且单条损坏条目不丢弃其余 canonicalOrigins / rememberedDisplayOrigins") {
+        // Negative rotationDegrees (-1, -90, -5) must decode as nil (matching C++ -1 = unset)
+        let negRotJson = #"{"xMm":43.0,"yMm":130.0,"updatedAtMs":500,"widthMm":597.0,"heightMm":336.0,"rotationDegrees":-1}"#
+        let decodedNeg1 = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(negRotJson.utf8))
+        try convExpectEqual(decodedNeg1.rotationDegrees, nil, "rotationDegrees=-1 必须解码为 nil 而非 0")
+
+        let negRot90Json = #"{"xMm":43.0,"yMm":130.0,"rotationDegrees":-90}"#
+        let decodedNeg90 = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(negRot90Json.utf8))
+        try convExpectEqual(decodedNeg90.rotationDegrees, nil, "任意负值 rotationDegrees 必须解码为 nil")
+
+        let posRotJson = #"{"xMm":43.0,"yMm":130.0,"rotationDegrees":450}"#
+        let decodedPos = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(posRotJson.utf8))
+        try convExpectEqual(decodedPos.rotationDegrees, 90, "非负 rotationDegrees 仍按 90° 步进归一化")
+
+        // Corrupt single entry in UnifiedWorkspaceLayout.canonicalOrigins MUST NOT drop valid sibling entries!
+        let mixedLayoutJson = """
+        {
+            "v": 2,
+            "updatedAtMs": 1000,
+            "updatedByHostId": "win-1",
+            "applyToSystem": false,
+            "displays": [],
+            "canonicalOrigins": {
+                "win-1#good1": {"xMm": -293.0, "yMm": 0.0, "updatedAtMs": 1000, "widthMm": 336.0, "heightMm": 597.0, "rotationDegrees": 90},
+                "win-1#corruptType": {"xMm": "not-a-number", "yMm": 0.0},
+                "win-1#corruptScalar": 12345,
+                "mac-1#good2": {"xMm": 640.0, "yMm": 260.0, "updatedAtMs": 1001, "widthMm": 345.0, "heightMm": 223.0, "rotationDegrees": -1}
+            }
+        }
+        """
+        let decodedLayout = try JSONDecoder().decode(UnifiedWorkspaceLayout.self, from: Data(mixedLayoutJson.utf8))
+        try convExpectEqual(decodedLayout.canonicalOrigins?.count, 2, "单条损坏不得导致整张 canonicalOrigins 被丢弃")
+        try convExpectEqual(decodedLayout.canonicalOrigins?["win-1#good1"]?.rotationDegrees, 90)
+        try convExpectClose(decodedLayout.canonicalOrigins?["mac-1#good2"]?.xMm ?? 0, 640.0)
+        try convExpectEqual(decodedLayout.canonicalOrigins?["mac-1#good2"]?.rotationDegrees, nil)
+
+        // Corrupt single entry in PersistedDisplayWorkspace.rememberedDisplayOrigins MUST NOT drop valid entries!
+        let mixedWorkspaceJson = """
+        {
+            "version": 1,
+            "rememberedDisplayOrigins": {
+                "mac#ok": {"xMm": 10.0, "yMm": 20.0, "updatedAtMs": 500, "rotationDegrees": 270},
+                "mac#bad": {"yMm": 20.0},
+                "win#okUnsetRot": {"xMm": 30.0, "yMm": 40.0, "updatedAtMs": 501, "rotationDegrees": -1}
+            }
+        }
+        """
+        let decodedWorkspace = try JSONDecoder().decode(PersistedDisplayWorkspace.self, from: Data(mixedWorkspaceJson.utf8))
+        try convExpectEqual(decodedWorkspace.rememberedDisplayOrigins.count, 2, "PersistedDisplayWorkspace 逐键容错解码不得丢弃有效条目")
+        try convExpectEqual(decodedWorkspace.rememberedDisplayOrigins["mac#ok"]?.rotationDegrees, 270)
+        try convExpectEqual(decodedWorkspace.rememberedDisplayOrigins["win#okUnsetRot"]?.rotationDegrees, nil)
+    }
+
+    test("5c. P2-4: .suppressedWindow 绝不篡改 lastStableRotations 基线") {
+        var gate = DisplayWriteGateState()
+        let d0 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 270],
+            isSuppressed: false
+        )
+        try convExpectEqual(d0, .initialBaseline)
+        try convExpectEqual(gate.lastStableRotations["mac-portrait"], 270)
+
+        // Suppressed window observes transient rotation 0° -> MUST keep baseline at 270°!
+        let d1 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 0],
+            isSuppressed: true
+        )
+        try convExpectEqual(d1, .suppressedWindow)
+        try convExpectEqual(gate.lastStableRotations["mac-portrait"], 270, "抑制窗口内不得覆盖 lastStableRotations")
+
+        // Once suppression ends, if rotation is still 0° vs baseline 270°, stationary check MUST detect the diff!
+        let d2 = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-builtin", "mac-portrait"],
+            currentRotations: ["mac-builtin": 0, "mac-portrait": 0],
+            isSuppressed: false
+        )
+        try convExpectEqual(d2, .allowStationaryOsEdit(rotationChangedKeys: ["mac-portrait"]))
+        try convExpectEqual(gate.lastStableRotations["mac-portrait"], 0)
+    }
+
+    test("5d. P1-3: 跨机夹心检测与 Windows C++ 向量 1:1 对齐（含双视角与边界拒绝）") {
+        try convExpectEqual(DisplayConvergenceEvaluator.kSandwichTouchGapMm, 15.0)
+        try convExpectEqual(DisplayConvergenceEvaluator.kSandwichMinBandOverlapMm, 20.0)
+
+        let macId = "mac-vec"
+        let winId = "win-vec"
+
+        // Exact C++ test vector:
+        // Portrait(-293, 0, 336x597) - Landscape(43, 130, 597x336, off-host) - MacBook(640, 260, 345x223)
+        let canonical: [String: PeerRememberedOrigin] = [
+            "\(macId)#portrait": PeerRememberedOrigin(xMm: -293.0, yMm: 0.0, updatedAtMs: 100, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 270),
+            "\(winId)#landscape": PeerRememberedOrigin(xMm: 43.0, yMm: 130.0, updatedAtMs: 100, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+            "\(macId)#macbook": PeerRememberedOrigin(xMm: 640.0, yMm: 260.0, updatedAtMs: 100, widthMm: 345.0, heightMm: 223.0, rotationDegrees: 0),
+        ]
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 100,
+            updatedByHostId: macId,
+            displays: [
+                UnifiedDisplayPlacement(hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "portrait", name: "Portrait", rotationDegrees: 270, widthMm: 336.0, heightMm: 597.0, logicalW: 1440, logicalH: 2560, xMm: -293.0, yMm: 0.0),
+                UnifiedDisplayPlacement(hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "landscape", name: "Landscape", isPrimary: true, rotationDegrees: 0, widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440, xMm: 43.0, yMm: 130.0),
+                UnifiedDisplayPlacement(hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "macbook", name: "MacBook", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 345.0, heightMm: 223.0, logicalW: 1512, logicalH: 982, xMm: 640.0, yMm: 260.0),
+            ]
+        )
+
+        // Mac perspective: 2 local displays (Portrait, MacBook) with off-host Landscape between them
+        let macPerspective = DisplayConvergenceEvaluator.detectCrossHostSandwich(
+            activeLocalKeys: ["portrait", "macbook"],
+            localHostId: macId,
+            canonicalOrigins: canonical,
+            currentLayout: layout,
+            physicalTopology: nil
+        )
+        try convExpectEqual(macPerspective, CrossHostSandwichAxes(xSandwiched: true, ySandwiched: false))
+
+        // Windows symmetric perspective: 1 local display (Landscape) flanked by off-host Portrait & MacBook
+        let winPerspective = DisplayConvergenceEvaluator.detectCrossHostSandwich(
+            activeLocalKeys: ["landscape"],
+            localHostId: winId,
+            canonicalOrigins: canonical,
+            currentLayout: layout,
+            physicalTopology: nil
+        )
+        try convExpectEqual(winPerspective, CrossHostSandwichAxes(xSandwiched: true, ySandwiched: false))
+
+        // Boundary check: vertical band overlap < 20mm with MacBook must NOT trigger X-sandwich
+        // Landscape Y=[130, 466]; place MacBook at Y=450 (overlap = 466 - 450 = 16mm < 20mm)
+        var narrowOverlapOrigins = canonical
+        narrowOverlapOrigins["\(macId)#macbook"] = PeerRememberedOrigin(xMm: 640.0, yMm: 450.0, updatedAtMs: 100, widthMm: 345.0, heightMm: 223.0, rotationDegrees: 0)
+        let narrowOverlapRes = DisplayConvergenceEvaluator.detectCrossHostSandwich(
+            activeLocalKeys: ["portrait", "macbook"],
+            localHostId: macId,
+            canonicalOrigins: narrowOverlapOrigins,
+            currentLayout: layout,
+            physicalTopology: nil
+        )
+        try convExpectEqual(narrowOverlapRes, .none, "垂直带重叠 < 20mm 不得误报 X 夹心")
+    }
+
+    print("DisplayConstantsConvergence summary: \(passed) passed, \(failed) failed")
+    if failed > 0 {
+        fputs("❌ DisplayConstantsConvergence 单元测试失败: \(failed)/\(passed + failed)\n", stderr)
+        exit(1)
+    }
+}

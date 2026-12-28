@@ -840,6 +840,54 @@ bool Config::SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& l
     return SavePeerLinkConfig(cfg);
 }
 
+bool Config::SavePeerAuthoritativeLayout(
+    PeerProtocol::UnifiedWorkspaceLayout const& layout,
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const* canonicalOrigins,
+    PeerProtocol::PhysicalTopologyConfig const* topology)
+{
+    auto cfg = LoadPeerLinkConfig();
+    cfg.unifiedLayout = layout;
+    cfg.unifiedLayout.canonicalOrigins.reset();
+    if (canonicalOrigins != nullptr)
+    {
+        cfg.rememberedDisplayOrigins = *canonicalOrigins;
+    }
+    else
+    {
+        PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = topology;
+        if (effectiveTopology == nullptr && cfg.physicalTopology.has_value())
+        {
+            effectiveTopology = &(*cfg.physicalTopology);
+        }
+        PeerProtocol::RecordAuthoritativeDisplayConstants(cfg.rememberedDisplayOrigins, layout, effectiveTopology, 0);
+    }
+    return SavePeerLinkConfig(cfg);
+}
+
+bool Config::SavePeerRuntimeLayout(
+    PeerProtocol::UnifiedWorkspaceLayout const& layout,
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const* canonicalOrigins,
+    PeerProtocol::PhysicalTopologyConfig const* topology)
+{
+    auto cfg = LoadPeerLinkConfig();
+    cfg.unifiedLayout = layout;
+    cfg.unifiedLayout.canonicalOrigins.reset();
+    if (canonicalOrigins != nullptr)
+    {
+        cfg.rememberedDisplayOrigins = *canonicalOrigins;
+    }
+    else
+    {
+        PeerProtocol::PhysicalTopologyConfig const* effectiveTopology = topology;
+        if (effectiveTopology == nullptr && cfg.physicalTopology.has_value())
+        {
+            effectiveTopology = &(*cfg.physicalTopology);
+        }
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(cfg.rememberedDisplayOrigins, layout, effectiveTopology);
+    }
+    return SavePeerLinkConfig(cfg);
+}
+
 std::string Config::LocalComputerNameUtf8()
 {
     wchar_t buf[128]{};

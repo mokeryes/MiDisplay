@@ -931,6 +931,10 @@ void AppState::FinishHardwareInput(std::shared_ptr<HandoffJob> const& job)
     ReconcileOffHostDisconnect();
     if (job->layoutDirty && sameSession)
         SyncLocalOsLayoutChangeToUnified(/*refreshLocalPositionsFromOs=*/false, "hardware_handoff");
+    if (m_pendingOsProjectionAfterConvergence)
+    {
+        ScheduleOrRunConvergedOsProjection("handoff_end");
+    }
     Notify();
 }
 
@@ -970,6 +974,13 @@ AppState::AppState(Dispatch dispatch) : m_dispatch(std::move(dispatch))
         {
             m_cachedDisplayMetaByKey[disp.stableKey] = disp;
         }
+    }
+    if (!m_displays.empty())
+    {
+        (void)DisplayConvergence::EvaluateOsDisplayChange(
+            m_displayWriteGate,
+            BuildObservedActiveRotations(),
+            /*suppressionWindowActive=*/true);
     }
     RefreshDdcDisplayKeyMap();
     RefreshInactiveAvailableDisplays();
@@ -5927,6 +5938,27 @@ void AppState::RefreshPhysicalDisplays()
 
     bool displaysChanged = !(displays == m_displays);
     bool const originOnlyChange = displaysChanged && Calibration::IsOriginOnlyDisplayChange(m_displays, displays);
+    auto hasGeometryOrRotationChange = [](
+        std::vector<SystemDisplay::DisplayInfo> const& prev,
+        std::vector<SystemDisplay::DisplayInfo> const& next) -> bool
+    {
+        if (prev.size() != next.size()) return true;
+        for (size_t i = 0; i < prev.size(); ++i)
+        {
+            if (prev[i].stableKey != next[i].stableKey
+                || prev[i].bounds != next[i].bounds
+                || prev[i].pixelWidth != next[i].pixelWidth
+                || prev[i].pixelHeight != next[i].pixelHeight
+                || PeerProtocol::NormalizeRotationDegrees(prev[i].rotationDegrees)
+                    != PeerProtocol::NormalizeRotationDegrees(next[i].rotationDegrees)
+                || prev[i].isPrimary != next[i].isPrimary)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool const geometryOrRotationChanged = displaysChanged && hasGeometryOrRotationChange(m_displays, displays);
     auto previousMapping = m_displayMapping;
     if (displaysChanged && !originOnlyChange && m_ddcManager)
     {
@@ -5934,12 +5966,46 @@ void AppState::RefreshPhysicalDisplays()
         m_ddcManager->InvalidateTopology();
     }
     m_displays = std::move(displays);
-    for (auto const& disp : m_displays)
     {
-        if (!disp.stableKey.empty())
+        std::string const localHostId = LocalPeerHostId();
+        auto& ccd = SystemDisplay::CcdSoftDisconnectManager::Instance();
+        for (auto const& disp : m_displays)
         {
+            if (disp.stableKey.empty()) continue;
             m_cachedDisplayMetaByKey[disp.stableKey] = disp;
+            // 仅当规范常量尚未记录该屏旋转时，才从 OS 枚举补种已知旋转缓存；
+            // 防止 Windows 唤醒/重连瞬时上报 0° 横屏毛刺覆写权威旋转常量。
+            std::string const keyUtf8 = Util::WideToUtf8(disp.stableKey);
+            if (localHostId.empty()
+                || !DisplayConvergence::LookupExpectedRotation(
+                        m_peerConfig.rememberedDisplayOrigins, localHostId, keyUtf8).has_value())
+            {
+                ccd.SetKnownDisplayRotation(disp.stableKey, disp.rotationDegrees);
+            }
         }
+    }
+    auto const observedActiveRotations = BuildObservedActiveRotations();
+    std::optional<DisplayConvergence::OsDisplayChangeGateResult> gateResult;
+    if (!m_initialized)
+    {
+        (void)DisplayConvergence::EvaluateOsDisplayChange(
+            m_displayWriteGate,
+            observedActiveRotations,
+            /*suppressionWindowActive=*/true);
+    }
+    else if (displaysChanged || !m_displayWriteGate.hasInitialized)
+    {
+        uint64_t const gateNowMs = MonotonicNowMs();
+        bool const suppressionActive = (gateNowMs <= m_suppressOsLayoutCallbackUntilMs)
+            || (gateNowMs <= m_suppressOsLayoutPushUntilMs)
+            || (gateNowMs <= m_wakeUnplugGraceUntilMs)
+            || m_pendingOsProjectionAfterConvergence
+            || m_calibrationActive
+            || static_cast<bool>(m_handoff);
+        gateResult = DisplayConvergence::EvaluateOsDisplayChange(
+            m_displayWriteGate,
+            observedActiveRotations,
+            suppressionActive);
     }
     RefreshDdcDisplayKeyMap();
     if (displaysChanged)
@@ -5977,25 +6043,159 @@ void AppState::RefreshPhysicalDisplays()
                 SyncAudioMixerRoutingAndHardware();
                 SendAudioCatalogSyncToPeer();
             }
-            if (m_displays.size() < 2u)
-            {
-                m_lastSwitchOsOriginRestoreSig.clear();
-            }
             if (m_handoff)
             {
                 // HPD removes a display temporarily. Do not broadcast or persist
                 // the resulting Windows desktop reflow as a user calibration.
                 m_handoff->layoutDirty = true;
             }
-            else if (displaysChanged && MonotonicNowMs() > m_suppressOsLayoutCallbackUntilMs)
+            else if (displaysChanged && gateResult.has_value())
             {
-                bool const suppressPush = (MonotonicNowMs() <= m_suppressOsLayoutPushUntilMs);
-                SyncLocalOsLayoutChangeToUnified(
-                    /*refreshLocalPositionsFromOs=*/!suppressPush,
-                    suppressPush ? "offhost_display_change" : "os_change");
-                if (suppressPush)
+                switch (gateResult->action)
                 {
-                    MaybeRestoreLocalOsOriginsAfterSwitch();
+                case DisplayConvergence::OsDisplayChangeGateAction::InitialBaseline:
+                    SyncLocalOsLayoutChangeToUnified(
+                        /*refreshLocalPositionsFromOs=*/false,
+                        "initial_baseline");
+                    break;
+
+                case DisplayConvergence::OsDisplayChangeGateAction::ActiveSetChanged:
+                {
+                    // 结构性活跃集增减（HPD / 软断开 / 软重连 / 唤醒 / 物理 OSD 切源）：
+                    // 100% 严禁覆写规范物理常量，仅运行期对齐 + 电平触发对账 + 收敛后投影；
+                    // 同步延长回调抑制窗口（> 1800ms 投影等待上限），杜绝重排 WM_DISPLAYCHANGE 溜进稳态写入路径。
+                    uint64_t const activeSetNowMs = MonotonicNowMs();
+                    m_suppressOsLayoutCallbackUntilMs = std::max(
+                        m_suppressOsLayoutCallbackUntilMs, activeSetNowMs + 2300ULL);
+                    SyncLocalOsLayoutChangeToUnified(
+                        /*refreshLocalPositionsFromOs=*/false,
+                        "active_set_changed");
+                    if (!m_calibrationActive && !m_handoff && !m_inLevelTriggeredReconcile)
+                    {
+                        ReconcileLevelTriggeredActiveDisplays("wm_displaychange");
+                        m_pendingOsProjectionAfterConvergence = true;
+                        if (m_osProjectionPendingSinceMs == 0)
+                        {
+                            m_osProjectionPendingSinceMs = MonotonicNowMs();
+                        }
+                        ScheduleOrRunConvergedOsProjection("active_set_changed");
+                    }
+                    break;
+                }
+
+                case DisplayConvergence::OsDisplayChangeGateAction::SuppressedWindow:
+                    if (MonotonicNowMs() > m_suppressOsLayoutCallbackUntilMs)
+                    {
+                        SyncLocalOsLayoutChangeToUnified(
+                            /*refreshLocalPositionsFromOs=*/false,
+                            "suppressed_display_change");
+                        if (!m_calibrationActive && !m_handoff && !m_inLevelTriggeredReconcile)
+                        {
+                            ReconcileLevelTriggeredActiveDisplays("suppressed_wm_displaychange");
+                            if (m_pendingOsProjectionAfterConvergence
+                                || MonotonicNowMs() <= m_suppressOsLayoutPushUntilMs)
+                            {
+                                m_pendingOsProjectionAfterConvergence = true;
+                                if (m_osProjectionPendingSinceMs == 0)
+                                {
+                                    m_osProjectionPendingSinceMs = MonotonicNowMs();
+                                }
+                                ScheduleOrRunConvergedOsProjection("suppressed_display_change");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        SendPeerTopologyIfConnected();
+                    }
+                    break;
+
+                case DisplayConvergence::OsDisplayChangeGateAction::AllowStationaryOsEdit:
+                {
+                    // 二次守卫：若上方 ReconcileOffHostDisconnect 刚刚武装抑制窗口，按抑制处理，绝不写常量
+                    uint64_t const postReconcileNowMs = MonotonicNowMs();
+                    bool const postSuppressed = (postReconcileNowMs <= m_suppressOsLayoutCallbackUntilMs)
+                        || (postReconcileNowMs <= m_suppressOsLayoutPushUntilMs)
+                        || (postReconcileNowMs <= m_wakeUnplugGraceUntilMs)
+                        || m_pendingOsProjectionAfterConvergence
+                        || m_calibrationActive
+                        || static_cast<bool>(m_handoff);
+                    if (postSuppressed)
+                    {
+                        SyncLocalOsLayoutChangeToUnified(
+                            /*refreshLocalPositionsFromOs=*/false,
+                            "post_reconcile_suppressed");
+                    }
+                    else if (geometryOrRotationChanged)
+                    {
+                        auto const localTopo = BuildLocalPeerTopology();
+                        int64_t const stampMs = CanonicalNowMs();
+                        std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingOpt =
+                            m_peerConfig.unifiedLayout.IsEmpty()
+                                ? std::nullopt
+                                : std::optional<PeerProtocol::UnifiedWorkspaceLayout>(m_peerConfig.unifiedLayout);
+                        auto observedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                            existingOpt,
+                            localTopo,
+                            m_peerTopology,
+                            stampMs,
+                            /*refreshLocalPositionsFromOs=*/true,
+                            &m_peerConfig.rememberedDisplayOrigins,
+                            &m_physicalTopology);
+                        std::vector<PeerProtocol::UnifiedDisplayPlacement> observedLocals;
+                        for (auto const& d : observedLayout.displays)
+                        {
+                            if (d.hostId == localTopo.hostId)
+                            {
+                                observedLocals.push_back(d);
+                            }
+                        }
+                        auto const stationaryRes = DisplayConvergence::ApplyStationaryOsChangeWithSandwichGuard(
+                            m_peerConfig.rememberedDisplayOrigins,
+                            localTopo.hostId,
+                            observedLocals,
+                            m_peerConfig.unifiedLayout,
+                            &m_physicalTopology,
+                            stampMs);
+                        // 将夹心保轴冻结后的规范坐标回写到 observedLayout，确保内存/落盘/对端完全一致
+                        for (auto& d : observedLayout.displays)
+                        {
+                            if (d.hostId != localTopo.hostId) continue;
+                            std::string const origKey =
+                                PeerProtocol::MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
+                            if (auto it = m_peerConfig.rememberedDisplayOrigins.find(origKey);
+                                it != m_peerConfig.rememberedDisplayOrigins.end())
+                            {
+                                d.xMm = it->second.xMm;
+                                d.yMm = it->second.yMm;
+                                if (it->second.rotationDegrees >= 0)
+                                {
+                                    d.rotationDegrees =
+                                        PeerProtocol::NormalizeRotationDegrees(it->second.rotationDegrees);
+                                }
+                            }
+                        }
+                        observedLayout.applyToSystem = false;
+                        m_peerConfig.unifiedLayout = std::move(observedLayout);
+                        SeedKnownDisplayRotationsFromCanonicalOrigins();
+                        Config::SavePeerAuthoritativeLayout(
+                            m_peerConfig.unifiedLayout,
+                            &m_peerConfig.rememberedDisplayOrigins,
+                            &m_physicalTopology);
+                        MiDisplay::AppLogger::Shared().Info(
+                            "Stationary OS display edit persisted authoritatively (updatedKeys="
+                                + std::to_string(stationaryRes.updatedKeys.size())
+                                + ", rotationChanged=" + std::to_string(gateResult->rotationChangedKeys.size()) + ")",
+                            MiDisplay::LogCategory::Topology);
+                        SendPeerTopologyIfConnected();
+                        SendPeerLayoutIfConnected(false);
+                    }
+                    else
+                    {
+                        SendPeerTopologyIfConnected();
+                    }
+                    break;
+                }
                 }
             }
             else
@@ -9410,9 +9610,40 @@ void AppState::ReconcileOffHostDisconnect()
                 ? act.displayKey
                 : (!entry->pinnedDisplayKey.empty() ? entry->pinnedDisplayKey : act.displayKey);
             SystemDisplay::CcdOperationDiagnostics ccdDiag{};
+            std::optional<int> expectedRot;
+            std::unordered_set<std::wstring> excludedOffHost;
+            if (std::string const localHostId = LocalPeerHostId(); !localHostId.empty())
+            {
+                expectedRot = DisplayConvergence::LookupExpectedRotation(
+                    m_peerConfig.rememberedDisplayOrigins,
+                    localHostId,
+                    Util::WideToUtf8(key));
+                if (!m_physicalTopology.mergedGroups.empty())
+                {
+                    auto const topoForExcl = BuildLocalPeerTopology();
+                    auto const exclPlan = DisplayConvergence::ComputeLevelTriggeredDesiredDisplays(
+                        m_physicalTopology,
+                        localHostId,
+                        topoForExcl,
+                        m_peerTopology,
+                        m_peerConfig.rememberedDisplayOrigins,
+                        CollectPendingHardwareSwitchGroupIds(),
+                        ConfirmedSwitchedGroupIdsForRevision(m_physicalTopology.revision));
+                    for (auto const& normOff : exclPlan.excludedOffHostKeys)
+                    {
+                        std::wstring offW = Util::Utf8ToWide(normOff);
+                        if (!OffHostDisconnect::Detail::DisplayKeysEqual(offW, key))
+                        {
+                            excludedOffHost.insert(std::move(offW));
+                        }
+                    }
+                }
+            }
             bool const ok = isDetachedTakeover
-                ? SystemDisplay::CcdSoftDisconnectManager::Instance().EnsureTargetActive(key, &ccdDiag)
-                : SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(key, &ccdDiag);
+                ? SystemDisplay::CcdSoftDisconnectManager::Instance().EnsureTargetActive(
+                      key, &ccdDiag, expectedRot, excludedOffHost)
+                : SystemDisplay::CcdSoftDisconnectManager::Instance().SoftReconnect(
+                      key, &ccdDiag, expectedRot, excludedOffHost);
             std::string const logLine = formatOpLog(
                 ok ? "OffHost Reconnect ok" : "OffHost Reconnect deferred",
                 opSeq,
@@ -9488,6 +9719,10 @@ void AppState::ReconcileOffHostDisconnect()
                 if (!liveDisplays.empty())
                 {
                     m_displays = std::move(liveDisplays);
+                    (void)DisplayConvergence::EvaluateOsDisplayChange(
+                        m_displayWriteGate,
+                        BuildObservedActiveRotations(),
+                        /*suppressionWindowActive=*/true);
                     RefreshDdcDisplayKeyMap();
                     ClearCalibrationDragTopologyCache();
                 }
@@ -9552,6 +9787,10 @@ void AppState::ReconcileOffHostDisconnect()
         if (!liveDisplays.empty())
         {
             m_displays = std::move(liveDisplays);
+            (void)DisplayConvergence::EvaluateOsDisplayChange(
+                m_displayWriteGate,
+                BuildObservedActiveRotations(),
+                /*suppressionWindowActive=*/true);
             RefreshDdcDisplayKeyMap();
             ClearCalibrationDragTopologyCache();
         }
@@ -9563,8 +9802,14 @@ void AppState::ReconcileOffHostDisconnect()
         if (m_initialized)
         {
             ReconcileAllPortHosts(false);
+            ReconcileLevelTriggeredActiveDisplays("offhost_reconcile");
             SyncLocalOsLayoutChangeToUnified(/*refreshLocalPositionsFromOs=*/false, "offhost_reconcile");
-            MaybeRestoreLocalOsOriginsAfterSwitch();
+            m_pendingOsProjectionAfterConvergence = true;
+            if (m_osProjectionPendingSinceMs == 0)
+            {
+                m_osProjectionPendingSinceMs = MonotonicNowMs();
+            }
+            ScheduleOrRunConvergedOsProjection("offhost_reconcile");
             SyncSoftKvmContext();
             if (m_calibrationActive)
             {
@@ -9776,6 +10021,9 @@ void AppState::PrepareForShutdown()
 {
     if (m_shutdownPrepared) return;
     m_shutdownPrepared = true;
+    ++m_osProjectionTimerGeneration;
+    m_pendingOsProjectionAfterConvergence = false;
+    m_osProjectionPendingSinceMs = 0;
     if (m_handoff) m_handoff->Cancel();
 
     m_calibrationActive = false;
@@ -10019,12 +10267,17 @@ void AppState::StartPeerLink()
         }
     }
     m_lastReconciledTopologyRevision = m_physicalTopology.revision;
+    SeedKnownDisplayRotationsFromCanonicalOrigins();
     if (m_peerConfig.unifiedLayout.IsEmpty() && !m_displays.empty())
     {
         auto localTopo = BuildLocalPeerTopology();
         m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
             std::nullopt, localTopo, std::nullopt, 0, true, &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
-        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+            m_peerConfig.rememberedDisplayOrigins,
+            m_peerConfig.unifiedLayout,
+            &m_physicalTopology);
+        SeedKnownDisplayRotationsFromCanonicalOrigins();
         needSave = true;
     }
     else if (!m_displays.empty() && SanitizeUnifiedLayoutAgainstLocalTopology())
@@ -10672,45 +10925,495 @@ void AppState::SendPeerTopologyIfConnected(uint64_t clipboardClockRequest, uint6
 void AppState::ArmSwitchOsLayoutSuppression(uint64_t durationMs)
 {
     m_suppressOsLayoutPushUntilMs = std::max(m_suppressOsLayoutPushUntilMs, MonotonicNowMs() + durationMs);
-    m_lastSwitchOsOriginRestoreSig.clear();
 }
 
-void AppState::MaybeRestoreLocalOsOriginsAfterSwitch()
+std::unordered_map<std::string, int> AppState::BuildObservedActiveRotations() const
 {
-    uint64_t const nowMs = MonotonicNowMs();
-    if (m_displays.size() < 2u
-        || m_calibrationActive
-        || m_handoff
-        || m_peerConfig.unifiedLayout.IsEmpty()
-        || nowMs > m_suppressOsLayoutPushUntilMs
-        || nowMs <= m_wakeUnplugGraceUntilMs)
-    {
-        return;
-    }
-    std::vector<std::string> parts;
-    parts.reserve(m_displays.size());
+    std::unordered_map<std::string, int> observed;
+    observed.reserve(m_displays.size());
     for (auto const& d : m_displays)
     {
-        parts.push_back(Util::WideToUtf8(d.stableKey) + ":" + std::to_string(d.bounds.Width()) + "x" + std::to_string(d.bounds.Height()));
+        if (d.stableKey.empty()) continue;
+        observed[Util::WideToUtf8(d.stableKey)] = PeerProtocol::NormalizeRotationDegrees(d.rotationDegrees);
     }
-    std::sort(parts.begin(), parts.end());
-    std::string sig;
-    for (size_t i = 0; i < parts.size(); ++i)
-    {
-        if (i > 0) sig.push_back('|');
-        sig += parts[i];
-    }
-    if (sig == m_lastSwitchOsOriginRestoreSig)
+    return observed;
+}
+
+void AppState::SeedKnownDisplayRotationsFromCanonicalOrigins()
+{
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty() || m_peerConfig.rememberedDisplayOrigins.empty())
     {
         return;
     }
-    m_lastSwitchOsOriginRestoreSig = sig;
-    (void)ApplyUnifiedLayoutToLocalSystem(
+    auto& ccd = SystemDisplay::CcdSoftDisconnectManager::Instance();
+    std::string const prefix = localHostId + "#";
+    for (auto const& [originKey, origin] : m_peerConfig.rememberedDisplayOrigins)
+    {
+        if (origin.rotationDegrees < 0) continue;
+        if (originKey.size() <= prefix.size()) continue;
+        if (originKey.compare(0, prefix.size(), prefix) != 0) continue;
+        std::string const displayKeyUtf8 = originKey.substr(prefix.size());
+        if (displayKeyUtf8.empty()) continue;
+        ccd.SetKnownDisplayRotation(
+            Util::Utf8ToWide(displayKeyUtf8),
+            PeerProtocol::NormalizeRotationDegrees(origin.rotationDegrees));
+    }
+}
+
+void AppState::RecordConfirmedSwitchedGroupId(uint64_t revision, std::string const& groupId)
+{
+    if (groupId.empty()) return;
+    if (m_confirmedSwitchedTopologyRevision != revision)
+    {
+        m_confirmedSwitchedTopologyRevision = revision;
+        m_confirmedSwitchedGroupIds.clear();
+    }
+    m_confirmedSwitchedGroupIds.insert(groupId);
+}
+
+std::unordered_set<std::string> const& AppState::ConfirmedSwitchedGroupIdsForRevision(uint64_t revision) const
+{
+    static std::unordered_set<std::string> const kEmpty;
+    if (m_confirmedSwitchedTopologyRevision != revision)
+    {
+        return kEmpty;
+    }
+    return m_confirmedSwitchedGroupIds;
+}
+
+std::unordered_set<std::string> AppState::CollectPendingHardwareSwitchGroupIds(
+    std::unordered_set<std::string> const& extraDeferredGroupIds) const
+{
+    std::unordered_set<std::string> pending = extraDeferredGroupIds;
+    for (auto const& [token, sw] : m_pendingLocalDdcSwitches)
+    {
+        (void)token;
+        if (!sw.groupId.empty()) pending.insert(sw.groupId);
+    }
+    for (auto const& [reqId, relay] : m_pendingDdcRelays)
+    {
+        (void)reqId;
+        if (!relay.groupId.empty()) pending.insert(relay.groupId);
+    }
+    for (auto const& [reqId, gid] : m_inflightIncomingDdcRelayGroupIdsByReqId)
+    {
+        (void)reqId;
+        if (!gid.empty()) pending.insert(gid);
+    }
+    uint64_t const nowMs = MonotonicNowMs();
+    for (auto it = m_incomingDdcHardGuardDeadlines.begin(); it != m_incomingDdcHardGuardDeadlines.end(); )
+    {
+        if (nowMs >= it->second)
+        {
+            it = m_incomingDdcHardGuardDeadlines.erase(it);
+        }
+        else
+        {
+            if (!it->first.empty()) pending.insert(it->first);
+            ++it;
+        }
+    }
+    if (!m_physicalTopology.mergedGroups.empty())
+    {
+        std::string const localHostId = LocalPeerHostId();
+        auto const& confirmedSwitched = ConfirmedSwitchedGroupIdsForRevision(m_physicalTopology.revision);
+        auto const resolved = BuildResolvedPhysicalTopology();
+        auto isSmartGroup = [&](std::string const& groupId) -> bool {
+            for (auto const& mon : resolved.monitors)
+            {
+                if ((mon.groupId.has_value() && *mon.groupId == groupId)
+                    || mon.stableKey == ("grp:" + groupId))
+                {
+                    return mon.hardwareSwitchKind == PhysicalTopology::HardwareSwitchKind::Smart;
+                }
+            }
+            return false;
+        };
+        for (auto const& g : m_physicalTopology.mergedGroups)
+        {
+            if (pending.contains(g.groupId)) continue;
+            if (confirmedSwitched.contains(g.groupId)) continue;
+            auto const ownerHost = DisplayConvergence::Detail::ActivePortHostId(g);
+            if (!ownerHost.has_value() || *ownerHost == localHostId) continue;
+            if (isSmartGroup(g.groupId)) continue;
+            // 非 Smart 屏（DDC / PeerDdc / None）：若对端尚未上报 isActive == true，
+            // 暂缓电平触发软断开，避免在收到 0x12 DdcRelayRequest 前过早断掉本地 DDC 通道。
+            bool peerConfirms = false;
+            if (m_peerTopology.has_value())
+            {
+                for (auto const& ep : g.endpointKeys)
+                {
+                    auto parsed = PhysicalTopology::ParseEndpointKey(ep);
+                    if (!parsed || parsed->first == localHostId) continue;
+                    auto const* pd = DisplayConvergence::Detail::FindDisplayByKey(
+                        *m_peerTopology, parsed->second);
+                    if (pd != nullptr && pd->isActive)
+                    {
+                        peerConfirms = true;
+                        break;
+                    }
+                }
+            }
+            if (!peerConfirms)
+            {
+                pending.insert(g.groupId);
+            }
+        }
+    }
+    return pending;
+}
+
+bool AppState::IsLocalDesktopSandwiched() const
+{
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty() || m_displays.size() < 2u)
+    {
+        return false;
+    }
+    std::unordered_set<std::string> activeLocalKeys;
+    activeLocalKeys.reserve(m_displays.size());
+    for (auto const& d : m_displays)
+    {
+        if (!d.stableKey.empty()) activeLocalKeys.insert(Util::WideToUtf8(d.stableKey));
+    }
+    auto const axes = DisplayConvergence::DetectCrossHostSandwich(
+        activeLocalKeys,
+        localHostId,
+        m_peerConfig.rememberedDisplayOrigins,
         m_peerConfig.unifiedLayout,
-        /*useCcd=*/true,
-        /*saveToDatabase=*/true,
-        /*suppressMs=*/2500ULL,
-        /*forcePersist=*/false);
+        &m_physicalTopology);
+    return axes.xSandwiched || axes.ySandwiched;
+}
+
+void AppState::ReconcileLevelTriggeredActiveDisplays(
+    char const* reasonTag,
+    std::unordered_set<std::string> const& extraDeferredGroupIds)
+{
+    if (m_inLevelTriggeredReconcile || m_handoff || m_calibrationActive || !m_initialized)
+    {
+        return;
+    }
+    if (m_systemSuspended || MonotonicNowMs() <= m_wakeUnplugGraceUntilMs)
+    {
+        return;
+    }
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty())
+    {
+        return;
+    }
+
+    struct ScopeReset
+    {
+        bool& flag;
+        ~ScopeReset() { flag = false; }
+    };
+    std::string const reason = (reasonTag && *reasonTag) ? std::string(reasonTag) : std::string("reconcile");
+    {
+        m_inLevelTriggeredReconcile = true;
+        m_deferredProjectionDuringReconcile = false;
+        ScopeReset resetGuard{ m_inLevelTriggeredReconcile };
+
+        auto const pendingGroupIds = CollectPendingHardwareSwitchGroupIds(extraDeferredGroupIds);
+        auto const& confirmedSwitched = ConfirmedSwitchedGroupIdsForRevision(m_physicalTopology.revision);
+        auto localTopo = BuildLocalPeerTopology();
+        auto plan = DisplayConvergence::ComputeLevelTriggeredDesiredDisplays(
+            m_physicalTopology,
+            localHostId,
+            localTopo,
+            m_peerTopology,
+            m_peerConfig.rememberedDisplayOrigins,
+            pendingGroupIds,
+            confirmedSwitched);
+
+        // Step A: 对已活跃的本机屏强制对齐规范旋转角（永不写系统数据库）
+        bool anyRotationFixed = false;
+        for (auto const& mismatch : plan.rotationMismatches)
+        {
+            std::wstring const keyW = Util::Utf8ToWide(mismatch.displayKey);
+            for (auto const& disp : m_displays)
+            {
+                if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW)) continue;
+                if (disp.gdiDeviceName.empty()) break;
+                m_suppressOsLayoutCallbackUntilMs = std::max(
+                    m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
+                bool const ok = SystemDisplay::ApplyDisplayRotation(
+                    disp.gdiDeviceName,
+                    disp.stableKey,
+                    mismatch.expectedRotation,
+                    /*saveToDatabase=*/false);
+                MiDisplay::AppLogger::Shared().Info(
+                    "LevelTriggered rotation fix reason=" + reason
+                        + " display=" + ShortDisplayKeyUid(disp.stableKey)
+                        + " " + std::to_string(mismatch.observedRotation)
+                        + "->" + std::to_string(mismatch.expectedRotation)
+                        + " ok=" + (ok ? "1" : "0"),
+                    MiDisplay::LogCategory::Topology);
+                if (ok)
+                {
+                    anyRotationFixed = true;
+                }
+                break;
+            }
+        }
+        if (anyRotationFixed)
+        {
+            RefreshPhysicalDisplays();
+            localTopo = BuildLocalPeerTopology();
+            plan = DisplayConvergence::ComputeLevelTriggeredDesiredDisplays(
+                m_physicalTopology,
+                localHostId,
+                localTopo,
+                m_peerTopology,
+                m_peerConfig.rememberedDisplayOrigins,
+                pendingGroupIds,
+                ConfirmedSwitchedGroupIdsForRevision(m_physicalTopology.revision));
+        }
+
+        // Step B: 电平触发软断开（HPD 幽灵复活抑制 + 0 屏占位屏在单屏切回后立即清退）
+        if (!m_physicalTopology.manualAttributionOnly)
+        {
+            m_hpdDisconnectBackoff.ObserveTopologyRevision(m_physicalTopology.revision);
+            auto const disconnectKeys = DisplayConvergence::ComputePostReconnectDisconnectKeys(
+                plan, static_cast<int>(m_displays.size()));
+            for (auto const& keyUtf8 : disconnectKeys)
+            {
+                if (m_displays.size() < 2u) break; // 严格反无头守卫
+                int64_t const nowMs = static_cast<int64_t>(MonotonicNowMs());
+                if (!m_hpdDisconnectBackoff.ShouldAttempt(keyUtf8, nowMs))
+                {
+                    MiDisplay::AppLogger::Shared().Debug(
+                        "LevelTriggered off-host disconnect throttled by backoff reason=" + reason
+                            + " display=" + ShortDisplayKeyUid(Util::Utf8ToWide(keyUtf8))
+                            + " failures=" + std::to_string(m_hpdDisconnectBackoff.FailureCount(keyUtf8))
+                            + " resurrections=" + std::to_string(m_hpdDisconnectBackoff.ResurrectionCount(keyUtf8)),
+                        MiDisplay::LogCategory::Topology);
+                    continue;
+                }
+                auto const res = SetDisplaySoftDisconnectedByKey(
+                    Util::Utf8ToWide(keyUtf8),
+                    /*disconnect=*/true,
+                    /*syncTopologyActivePort=*/false);
+                bool const succeeded = (res == SoftDisconnectResult::Ok);
+                if (succeeded)
+                {
+                    m_hpdDisconnectBackoff.RecordSuccess(keyUtf8, static_cast<int64_t>(MonotonicNowMs()));
+                }
+                else
+                {
+                    m_hpdDisconnectBackoff.RecordFailure(keyUtf8, static_cast<int64_t>(MonotonicNowMs()));
+                }
+                MiDisplay::AppLogger::Shared().Info(
+                    "LevelTriggered off-host disconnect reason=" + reason
+                        + " display=" + ShortDisplayKeyUid(Util::Utf8ToWide(keyUtf8))
+                        + " result=" + std::to_string(static_cast<int>(res))
+                        + " activeRemaining=" + std::to_string(m_displays.size()),
+                    MiDisplay::LogCategory::Topology);
+            }
+        }
+    }
+    if (m_deferredProjectionDuringReconcile && m_pendingOsProjectionAfterConvergence)
+    {
+        m_deferredProjectionDuringReconcile = false;
+        ScheduleOrRunConvergedOsProjection((reason + "_post_reconcile").c_str());
+    }
+}
+
+void AppState::ScheduleOrRunConvergedOsProjection(char const* reasonTag)
+{
+    uint64_t const nowMs = MonotonicNowMs();
+    if (!m_initialized
+        || m_systemSuspended
+        || m_peerConfig.unifiedLayout.IsEmpty())
+    {
+        return;
+    }
+    if (m_inLevelTriggeredReconcile)
+    {
+        m_pendingOsProjectionAfterConvergence = true;
+        m_deferredProjectionDuringReconcile = true;
+        return;
+    }
+    if (m_calibrationActive || m_handoff || nowMs <= m_wakeUnplugGraceUntilMs)
+    {
+        m_pendingOsProjectionAfterConvergence = true;
+        m_osProjectionPendingSinceMs = 0;
+        if (!m_calibrationActive && !m_handoff && nowMs <= m_wakeUnplugGraceUntilMs)
+        {
+            uint64_t const waitMs = (m_wakeUnplugGraceUntilMs - nowMs) + 50ULL;
+            uint64_t const gen = ++m_osProjectionTimerGeneration;
+            auto weakSelf = weak_from_this();
+            auto dispatch = m_dispatch;
+            std::string const reason = (reasonTag && *reasonTag) ? std::string(reasonTag) : std::string("converge");
+            try
+            {
+                std::thread([weakSelf, dispatch, gen, waitMs, reason]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+                    if (dispatch)
+                    {
+                        dispatch([weakSelf, gen, reason]() {
+                            auto self = weakSelf.lock();
+                            if (!self || self->m_shutdownPrepared) return;
+                            if (self->m_osProjectionTimerGeneration != gen) return;
+                            if (!self->m_pendingOsProjectionAfterConvergence) return;
+                            self->ScheduleOrRunConvergedOsProjection((reason + "_wake_retry").c_str());
+                        });
+                    }
+                }).detach();
+            }
+            catch (...)
+            {
+            }
+        }
+        return;
+    }
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty())
+    {
+        return;
+    }
+    if (m_osProjectionPendingSinceMs == 0)
+    {
+        m_osProjectionPendingSinceMs = nowMs;
+    }
+    int64_t const elapsedMs = (nowMs >= m_osProjectionPendingSinceMs)
+        ? static_cast<int64_t>(nowMs - m_osProjectionPendingSinceMs)
+        : 0;
+
+    auto const localTopo = BuildLocalPeerTopology();
+    auto const pendingGroupIds = CollectPendingHardwareSwitchGroupIds();
+    auto const levelPlan = DisplayConvergence::ComputeLevelTriggeredDesiredDisplays(
+        m_physicalTopology,
+        localHostId,
+        localTopo,
+        m_peerTopology,
+        m_peerConfig.rememberedDisplayOrigins,
+        pendingGroupIds,
+        ConfirmedSwitchedGroupIdsForRevision(m_physicalTopology.revision));
+    auto const desiredLocalActiveKeys =
+        DisplayConvergence::ComputeDesiredLocalActiveKeys(levelPlan, localTopo);
+
+    std::unordered_set<std::string> observedLocalActiveKeys;
+    observedLocalActiveKeys.reserve(m_displays.size());
+    for (auto const& d : m_displays)
+    {
+        if (!d.stableKey.empty())
+        {
+            observedLocalActiveKeys.insert(Util::WideToUtf8(d.stableKey));
+        }
+    }
+
+    bool const isSandwiched = IsLocalDesktopSandwiched();
+    auto const readiness = DisplayConvergence::EvaluateOsProjectionReadiness(
+        desiredLocalActiveKeys,
+        observedLocalActiveKeys,
+        elapsedMs,
+        DisplayConvergence::kOsProjectionMaxWaitMs,
+        isSandwiched);
+
+    std::string const reason = (reasonTag && *reasonTag) ? std::string(reasonTag) : std::string("converge");
+
+    if (readiness.action == DisplayConvergence::OsProjectionReadinessAction::DeferPendingMissing)
+    {
+        m_pendingOsProjectionAfterConvergence = true;
+        uint64_t const gen = ++m_osProjectionTimerGeneration;
+        auto weakSelf = weak_from_this();
+        auto dispatch = m_dispatch;
+        MiDisplay::AppLogger::Shared().Debug(
+            "Converged OS projection deferred reason=" + reason
+                + " missing=" + std::to_string(readiness.missingKeys.size())
+                + " elapsedMs=" + std::to_string(elapsedMs),
+            MiDisplay::LogCategory::Topology);
+        try
+        {
+            std::thread([weakSelf, dispatch, gen, reason]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                if (dispatch)
+                {
+                    dispatch([weakSelf, gen, reason]() {
+                        auto self = weakSelf.lock();
+                        if (!self || self->m_shutdownPrepared) return;
+                        if (self->m_osProjectionTimerGeneration != gen) return;
+                        if (!self->m_pendingOsProjectionAfterConvergence) return;
+                        self->ScheduleOrRunConvergedOsProjection((reason + "_timer").c_str());
+                    });
+                }
+            }).detach();
+        }
+        catch (...)
+        {
+        }
+        return;
+    }
+
+    ++m_osProjectionTimerGeneration;
+    m_pendingOsProjectionAfterConvergence = false;
+    m_osProjectionPendingSinceMs = 0;
+
+    // Step 1: 无论 1 屏还是多屏，先对齐所有活跃屏的规范旋转角（绝不写系统数据库）
+    bool anyRotationFixed = false;
+    for (auto const& mismatch : levelPlan.rotationMismatches)
+    {
+        std::wstring const keyW = Util::Utf8ToWide(mismatch.displayKey);
+        for (auto const& disp : m_displays)
+        {
+            if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW)) continue;
+            if (disp.gdiDeviceName.empty()) break;
+            m_suppressOsLayoutCallbackUntilMs = std::max(
+                m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
+            bool const ok = SystemDisplay::ApplyDisplayRotation(
+                disp.gdiDeviceName,
+                disp.stableKey,
+                mismatch.expectedRotation,
+                /*saveToDatabase=*/false);
+            MiDisplay::AppLogger::Shared().Info(
+                "Converged projection rotation fix reason=" + reason
+                    + " display=" + ShortDisplayKeyUid(disp.stableKey)
+                    + " " + std::to_string(mismatch.observedRotation)
+                    + "->" + std::to_string(mismatch.expectedRotation)
+                    + " ok=" + (ok ? "1" : "0"),
+                MiDisplay::LogCategory::Topology);
+            if (ok)
+            {
+                anyRotationFixed = true;
+            }
+            break;
+        }
+    }
+    if (anyRotationFixed)
+    {
+        RefreshPhysicalDisplays();
+    }
+
+    // Step 2: 活跃屏 >= 2 时按只读规范常量确定性投影到 Windows OS 原点（CRITICAL: saveToDatabase = false!）
+    if (m_displays.size() >= 2u)
+    {
+        auto const freshLocalTopo = BuildLocalPeerTopology();
+        auto projectedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            m_peerConfig.unifiedLayout,
+            freshLocalTopo,
+            m_peerTopology,
+            m_peerConfig.unifiedLayout.updatedAtMs,
+            /*refreshLocalPositionsFromOs=*/false,
+            &m_peerConfig.rememberedDisplayOrigins,
+            &m_physicalTopology);
+        projectedLayout.updatedByHostId = m_peerConfig.unifiedLayout.updatedByHostId;
+        projectedLayout.applyToSystem = false;
+
+        bool const applied = ApplyUnifiedLayoutToLocalSystem(
+            projectedLayout,
+            /*useCcd=*/true,
+            /*saveToDatabase=*/false, // CRITICAL: NEVER pass SDC_SAVE_TO_DATABASE on switch/convergence!
+            /*suppressMs=*/2500ULL,
+            /*forcePersist=*/false);
+        MiDisplay::AppLogger::Shared().Info(
+            "Converged OS projection reason=" + reason
+                + " timedOut=" + (readiness.timedOut ? "1" : "0")
+                + " sandwiched=" + (isSandwiched ? "1" : "0")
+                + " applied=" + (applied ? "1" : "0"),
+            MiDisplay::LogCategory::Topology);
+    }
 }
 
 void AppState::SendPeerLayoutIfConnected(bool applyToSystem)
@@ -10727,6 +11430,14 @@ void AppState::SendPeerLayoutIfConnected(bool applyToSystem)
     else
     {
         wire.physicalTopology.reset();
+    }
+    if (!wire.sharedNamesOnly && !m_peerConfig.rememberedDisplayOrigins.empty())
+    {
+        wire.canonicalOrigins = m_peerConfig.rememberedDisplayOrigins;
+    }
+    else
+    {
+        wire.canonicalOrigins.reset();
     }
     std::string json = PeerProtocol::SerializeUnifiedWorkspaceLayout(wire);
     m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::SharedLayoutSync, json);
@@ -10747,8 +11458,14 @@ bool AppState::SanitizeUnifiedLayoutAgainstLocalTopology()
     if (cleaned.displays == current.displays) return false;
 
     m_peerConfig.unifiedLayout = std::move(cleaned);
-    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+        m_peerConfig.rememberedDisplayOrigins,
+        m_peerConfig.unifiedLayout,
+        &m_physicalTopology);
+    Config::SavePeerRuntimeLayout(
+        m_peerConfig.unifiedLayout,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
     return true;
 }
 
@@ -10791,8 +11508,14 @@ void AppState::SyncLocalOsLayoutChangeToUnified(bool refreshLocalPositionsFromOs
                 + " after=" + FormatLayoutDisplaysBrief(m_peerConfig.unifiedLayout.displays),
             MiDisplay::LogCategory::Topology);
     }
-    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+        m_peerConfig.rememberedDisplayOrigins,
+        m_peerConfig.unifiedLayout,
+        &m_physicalTopology);
+    Config::SavePeerRuntimeLayout(
+        m_peerConfig.unifiedLayout,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
     SendPeerTopologyIfConnected();
     SendPeerLayoutIfConnected(false);
 }
@@ -10894,7 +11617,7 @@ bool AppState::ApplyUnifiedLayoutToLocalSystem(
     m_suppressOsLayoutCallbackUntilMs = MonotonicNowMs() + suppressMs;
     bool applied = useCcd
         ? SystemDisplay::ApplyDisplayOriginsCcd(updates, saveToDatabase)
-        : SystemDisplay::ApplyDisplayOrigins(updates);
+        : SystemDisplay::ApplyDisplayOrigins(updates, saveToDatabase);
     MiDisplay::AppLogger::Shared().Info(
         std::string("ApplyUnifiedLayoutToLocalSystem(") + (useCcd ? (saveToDatabase ? "ccd+save" : "ccd") : "cds") + "): "
             + (applied ? "ok" : "failed")
@@ -11120,6 +11843,10 @@ void AppState::HandlePeerRemoteUnpaired()
     m_lastMergedTopologyGroupId.reset();
     m_pendingDdcRelays.clear();
     m_pendingLocalDdcSwitches.clear();
+    m_inflightIncomingDdcRelayGroupIdsByReqId.clear();
+    m_incomingDdcHardGuardDeadlines.clear();
+    m_confirmedSwitchedGroupIds.clear();
+    m_confirmedSwitchedTopologyRevision = 0;
     m_activeRemoteBrightnessForwardDir = 0;
     m_activePeerSmartRelayTarget.reset();
     m_peerLearnedInputByDisplayKey.clear();
@@ -11147,7 +11874,10 @@ void AppState::HandlePeerRemoteUnpaired()
             auto localTopo = BuildLocalPeerTopology();
             m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
                 std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), false, &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
-            PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                m_peerConfig.rememberedDisplayOrigins,
+                m_peerConfig.unifiedLayout,
+                &m_physicalTopology);
         }
         else
         {
@@ -11229,6 +11959,12 @@ void AppState::HandlePeerControlMessage(
                 ReconcileAllPortHosts(false);
                 // 对端拓扑更新（新增/释放共享屏）后立即重评估被暂缓的离线逃生阀或可见性状态
                 ReconcileOffHostDisconnect();
+                // 对端确认异机屏已激活时，立即通过电平触发对账清退残留幽灵屏/纠正旋转
+                ReconcileLevelTriggeredActiveDisplays("topology_hello");
+                if (m_pendingOsProjectionAfterConvergence)
+                {
+                    ScheduleOrRunConvergedOsProjection("topology_hello");
+                }
             }
             UpdateRuntimeDiagnosticSummary();
 
@@ -11244,8 +11980,14 @@ void AppState::HandlePeerControlMessage(
             if (!(merged.displays == m_peerConfig.unifiedLayout.displays))
             {
                 m_peerConfig.unifiedLayout = std::move(merged);
-                PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-                Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+                PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                    m_peerConfig.rememberedDisplayOrigins,
+                    m_peerConfig.unifiedLayout,
+                    &m_physicalTopology);
+                Config::SavePeerRuntimeLayout(
+                    m_peerConfig.unifiedLayout,
+                    &m_peerConfig.rememberedDisplayOrigins,
+                    &m_physicalTopology);
             }
             SyncSoftKvmContext();
             if (m_calibrationActive)
@@ -11326,9 +12068,27 @@ void AppState::HandlePeerControlMessage(
                 shouldEchoNewerLocalPhysicalTopology = true;
             }
 
+            // 1.5 在任何布局对账前立即 LWW 合并对端随 0x11 附带的权威物理常量（canonicalOrigins），
+            // 确保后续 SynthesizeOrMergeUnifiedLayout 与 CCD 重连立即读到最新槽位与旋转角。
+            bool canonicalOriginsMerged = false;
+            if (!remote->sharedNamesOnly
+                && remote->canonicalOrigins.has_value()
+                && !remote->canonicalOrigins->empty())
+            {
+                if (PeerProtocol::MergeCanonicalDisplayOrigins(
+                        m_peerConfig.rememberedDisplayOrigins,
+                        *remote->canonicalOrigins,
+                        &m_physicalTopology))
+                {
+                    canonicalOriginsMerged = true;
+                    SeedKnownDisplayRotationsFromCanonicalOrigins();
+                }
+                m_peerConfig.unifiedLayout.canonicalOrigins.reset();
+            }
+
             // 2. 执行 UnifiedWorkspaceLayout 坐标 LWW 仲裁与去重
             bool echoedLayout = false;
-            bool needNotify = physicalTopologyAccepted || namesChanged;
+            bool needNotify = physicalTopologyAccepted || namesChanged || canonicalOriginsMerged;
             std::optional<PeerProtocol::UnifiedWorkspaceLayout> localOpt =
                 m_peerConfig.unifiedLayout.IsEmpty()
                     ? std::nullopt
@@ -11336,6 +12096,7 @@ void AppState::HandlePeerControlMessage(
             if (PeerLayout::IsRemoteUnifiedLayoutNewer(localOpt, *remote))
             {
                 bool shouldApplyToSystem = remote->applyToSystem;
+                bool const isAuthoritativeRemote = shouldApplyToSystem;
                 // 严禁原样全盘覆写：以远端坐标为基础，结合真实本机拓扑与对端拓扑裁掉幽灵屏
                 // （含本机 activeDisplayCount == 0 时已切往异机的本机屏、对端已下线的屏），同时保留远端对仍活跃屏的排布。
                 auto localTopo = BuildLocalPeerTopology();
@@ -11357,8 +12118,40 @@ void AppState::HandlePeerControlMessage(
                     }
                 }
                 m_peerConfig.unifiedLayout.applyToSystem = false;
-                PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-                Config::SavePeerLinkConfig(m_peerConfig);
+                m_peerConfig.unifiedLayout.canonicalOrigins.reset();
+                if (isAuthoritativeRemote)
+                {
+                    // 仅对对端 0x11 权威携带的屏幕写入物理常量，避免把本地刚合成的瞬态屏（如 0° 旋转毛刺）误写为权威常量
+                    PeerProtocol::RecordAuthoritativeDisplayConstants(
+                        m_peerConfig.rememberedDisplayOrigins,
+                        *remote,
+                        &m_physicalTopology,
+                        remote->updatedAtMs);
+                    PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                        m_peerConfig.rememberedDisplayOrigins,
+                        m_peerConfig.unifiedLayout,
+                        &m_physicalTopology);
+                    SeedKnownDisplayRotationsFromCanonicalOrigins();
+                    Config::SavePeerLinkConfig(m_peerConfig);
+                }
+                else
+                {
+                    PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                        m_peerConfig.rememberedDisplayOrigins,
+                        m_peerConfig.unifiedLayout,
+                        &m_physicalTopology);
+                    if (physicalTopologyAccepted)
+                    {
+                        Config::SavePeerLinkConfig(m_peerConfig);
+                    }
+                    else
+                    {
+                        Config::SavePeerRuntimeLayout(
+                            m_peerConfig.unifiedLayout,
+                            &m_peerConfig.rememberedDisplayOrigins,
+                            &m_physicalTopology);
+                    }
+                }
                 SyncSoftKvmContext();
                 if (m_calibrationActive)
                 {
@@ -11375,7 +12168,11 @@ void AppState::HandlePeerControlMessage(
                 }
                 else if (shouldApplyToSystem)
                 {
-                    ApplyUnifiedLayoutToLocalSystem(m_peerConfig.unifiedLayout, /*useCcd=*/true, /*saveToDatabase=*/true);
+                    bool const saveDb = !IsLocalDesktopSandwiched();
+                    ApplyUnifiedLayoutToLocalSystem(
+                        m_peerConfig.unifiedLayout,
+                        /*useCcd=*/true,
+                        /*saveToDatabase=*/saveDb);
                 }
                 needNotify = true;
             }
@@ -11383,7 +12180,7 @@ void AppState::HandlePeerControlMessage(
             {
                 if (physicalTopologyAccepted)
                 {
-                    // 即使空间坐标未变更，权威合并组/活跃端口更新也需要立刻重算共享屏去重并持久化
+                    // 即使空间坐标未变更，权威合并组/活跃端口更新也需要立刻重算共享屏去重并持久化（运行期只读）
                     auto localTopo = BuildLocalPeerTopology();
                     if (!localTopo.displays.empty() || m_peerTopology.has_value())
                     {
@@ -11392,6 +12189,10 @@ void AppState::HandlePeerControlMessage(
                             &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
                         remerged.updatedByHostId = m_peerConfig.unifiedLayout.updatedByHostId;
                         m_peerConfig.unifiedLayout = std::move(remerged);
+                        PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                            m_peerConfig.rememberedDisplayOrigins,
+                            m_peerConfig.unifiedLayout,
+                            &m_physicalTopology);
                     }
                     else if (!m_physicalTopology.IsEmpty())
                     {
@@ -11399,6 +12200,13 @@ void AppState::HandlePeerControlMessage(
                     }
                     Config::SavePeerLinkConfig(m_peerConfig);
                     SyncSoftKvmContext();
+                }
+                else if (canonicalOriginsMerged)
+                {
+                    Config::SavePeerRuntimeLayout(
+                        m_peerConfig.unifiedLayout,
+                        &m_peerConfig.rememberedDisplayOrigins,
+                        &m_physicalTopology);
                 }
                 if (localOpt && localOpt->updatedAtMs > remote->updatedAtMs)
                 {
@@ -11426,9 +12234,17 @@ void AppState::HandlePeerControlMessage(
             else if (physicalTopologyAccepted)
             {
                 CaptureMonitorAudioTransferOnConfigChange(prevPhysicalTopology, m_physicalTopology);
+                if (!m_physicalTopology.manualAttributionOnly)
+                {
+                    ReconcileLevelTriggeredActiveDisplays("shared_layout_sync");
+                }
                 ReconcilePhysicalTopologyAudio();
                 SendAudioCatalogSyncToPeer();
                 needNotify = true;
+            }
+            else if (canonicalOriginsMerged && !m_physicalTopology.manualAttributionOnly)
+            {
+                ReconcileLevelTriggeredActiveDisplays("canonical_origins_sync");
             }
             if (shouldEchoNewerLocalPhysicalTopology && !echoedLayout)
             {
@@ -11660,16 +12476,42 @@ void AppState::HandleIncomingDdcRelayRequest(PeerProtocol::DdcRelayRequest const
 
     EnsureDdcManager();
     std::string reqId = req.requestId;
+    std::string targetGroupId;
+    if (std::string const localHostId = LocalPeerHostId(); !localHostId.empty())
+    {
+        if (auto const* grp = DisplayConvergence::Detail::FindMergedGroupForEndpointCaseInsensitive(
+                m_physicalTopology, localHostId, matchedKey))
+        {
+            targetGroupId = grp->groupId;
+        }
+    }
+    std::string const trackingKey = !reqId.empty()
+        ? reqId
+        : ("incoming#" + std::to_string(++m_incomingDdcRelaySeq));
+    if (!targetGroupId.empty())
+    {
+        m_inflightIncomingDdcRelayGroupIdsByReqId[trackingKey] = targetGroupId;
+    }
     auto weakSelf = weak_from_this();
     auto dispatch = m_dispatch;
     m_ddcManager->SetInputSourceAsync(
         targetDisp.stableKey,
         targetDisp.gdiDeviceName,
         req.targetInputCode,
-        [weakSelf, dispatch, reqId, matchedKey](bool ok, uint8_t, uint32_t) {
-            dispatch([weakSelf, reqId, matchedKey, ok]() {
+        [weakSelf, dispatch, reqId, trackingKey, targetGroupId, matchedKey](bool ok, uint8_t, uint32_t) {
+            dispatch([weakSelf, reqId, trackingKey, targetGroupId, matchedKey, ok]() {
                 auto self = weakSelf.lock();
-                if (!self || !self->m_peerLink) return;
+                if (!self) return;
+                self->m_inflightIncomingDdcRelayGroupIdsByReqId.erase(trackingKey);
+                if (!targetGroupId.empty())
+                {
+                    self->m_incomingDdcHardGuardDeadlines.erase(targetGroupId);
+                    if (ok)
+                    {
+                        self->RecordConfirmedSwitchedGroupId(self->m_physicalTopology.revision, targetGroupId);
+                    }
+                }
+                if (!self->m_peerLink) return;
                 PeerProtocol::DdcRelayAck ack{};
                 ack.requestId = reqId;
                 ack.ok = ok;
@@ -11769,6 +12611,7 @@ void AppState::HandleIncomingDdcRelayAck(PeerProtocol::DdcRelayAck const& ack)
 
     if (ack.ok)
     {
+        RecordConfirmedSwitchedGroupId(m_physicalTopology.revision, ctx.groupId);
         m_peerRelayStatus = L"已由协同主机中继切换信号源";
         if (ctx.targetIsLocal && ctx.requestedInputCode > 0u && ctx.requestedInputCode <= 0xFFu)
         {
@@ -11869,6 +12712,7 @@ void AppState::HandlePendingLocalDdcSwitchComplete(uint64_t token, bool ok)
 
     if (ok)
     {
+        RecordConfirmedSwitchedGroupId(m_physicalTopology.revision, pending.groupId);
         if (pending.targetIsLocal
             && pending.requestedInputCode > 0u
             && pending.requestedInputCode <= 0xFFu)
@@ -12014,6 +12858,10 @@ void AppState::UnpairPeer()
     m_lastMergedTopologyGroupId.reset();
     m_pendingDdcRelays.clear();
     m_pendingLocalDdcSwitches.clear();
+    m_inflightIncomingDdcRelayGroupIdsByReqId.clear();
+    m_incomingDdcHardGuardDeadlines.clear();
+    m_confirmedSwitchedGroupIds.clear();
+    m_confirmedSwitchedTopologyRevision = 0;
     m_activeRemoteBrightnessForwardDir = 0;
     m_activePeerSmartRelayTarget.reset();
     m_peerLearnedInputByDisplayKey.clear();
@@ -12042,7 +12890,10 @@ void AppState::UnpairPeer()
             auto localTopo = BuildLocalPeerTopology();
             m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
                 std::nullopt, localTopo, std::nullopt, CanonicalNowMs(), false, &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
-            PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                m_peerConfig.rememberedDisplayOrigins,
+                m_peerConfig.unifiedLayout,
+                &m_physicalTopology);
         }
         else
         {
@@ -12074,8 +12925,16 @@ void AppState::ApplyCanvasUnifiedLayout(
 
     PeerProtocol::UnifiedWorkspaceLayout const prevLayout = m_peerConfig.unifiedLayout;
     m_peerConfig.unifiedLayout = std::move(next);
-    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    PeerProtocol::RecordAuthoritativeDisplayConstants(
+        m_peerConfig.rememberedDisplayOrigins,
+        m_peerConfig.unifiedLayout,
+        &m_physicalTopology,
+        m_peerConfig.unifiedLayout.updatedAtMs);
+    SeedKnownDisplayRotationsFromCanonicalOrigins();
+    Config::SavePeerAuthoritativeLayout(
+        m_peerConfig.unifiedLayout,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
     if (m_calibrationActive)
     {
         TouchCalibrationActivity();
@@ -12097,7 +12956,11 @@ void AppState::ApplyCanvasUnifiedLayout(
         SendPeerLayoutIfConnected(applyToSystem);
         if (applyToSystem)
         {
-            ApplyUnifiedLayoutToLocalSystem(m_peerConfig.unifiedLayout, /*useCcd=*/true, /*saveToDatabase=*/true);
+            bool const saveDb = !IsLocalDesktopSandwiched();
+            ApplyUnifiedLayoutToLocalSystem(
+                m_peerConfig.unifiedLayout,
+                /*useCcd=*/true,
+                /*saveToDatabase=*/saveDb);
         }
         SyncSoftKvmContext();
     }
@@ -12107,6 +12970,16 @@ void AppState::ApplyCanvasUnifiedLayout(
 void AppState::ReloadAndSyncPeerLayout()
 {
     auto fresh = Config::LoadPeerLinkConfig();
+    if (!fresh.rememberedDisplayOrigins.empty())
+    {
+        if (PeerProtocol::MergeCanonicalDisplayOrigins(
+                m_peerConfig.rememberedDisplayOrigins,
+                fresh.rememberedDisplayOrigins,
+                &m_physicalTopology))
+        {
+            SeedKnownDisplayRotationsFromCanonicalOrigins();
+        }
+    }
     std::optional<PeerProtocol::UnifiedWorkspaceLayout> curOpt =
         m_peerConfig.unifiedLayout.IsEmpty()
             ? std::nullopt
@@ -12115,7 +12988,10 @@ void AppState::ReloadAndSyncPeerLayout()
         && PeerLayout::IsRemoteUnifiedLayoutNewer(curOpt, fresh.unifiedLayout))
     {
         m_peerConfig.unifiedLayout = fresh.unifiedLayout;
-        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+            m_peerConfig.rememberedDisplayOrigins,
+            m_peerConfig.unifiedLayout,
+            &m_physicalTopology);
     }
     SendPeerLayoutIfConnected(false);
     Notify();
@@ -14399,8 +15275,14 @@ void AppState::SetScreenCalibration(bool active)
     {
         m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
             std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true, &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
-        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-        Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+            m_peerConfig.rememberedDisplayOrigins,
+            m_peerConfig.unifiedLayout,
+            &m_physicalTopology);
+        Config::SavePeerRuntimeLayout(
+            m_peerConfig.unifiedLayout,
+            &m_peerConfig.rememberedDisplayOrigins,
+            &m_physicalTopology);
     }
 
     // 双机已连接（总活跃屏 >= 2）或单机未连接但本机 >= 2 活跃屏均可进入校准
@@ -14601,17 +15483,26 @@ bool AppState::RestoreCalibrationEntryBaseline(
 
     bool const peerIntraChanged = DidPeerIntraHostOriginsChange(m_peerConfig.unifiedLayout, restored);
     m_peerConfig.unifiedLayout = std::move(restored);
-    PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    PeerProtocol::RecordAuthoritativeDisplayConstants(
+        m_peerConfig.rememberedDisplayOrigins,
+        m_peerConfig.unifiedLayout,
+        &m_physicalTopology,
+        m_peerConfig.unifiedLayout.updatedAtMs);
+    SeedKnownDisplayRotationsFromCanonicalOrigins();
+    Config::SavePeerAuthoritativeLayout(
+        m_peerConfig.unifiedLayout,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
 
     if (m_displays.size() > 1)
     {
+        bool const saveDb = !IsLocalDesktopSandwiched();
         ApplyUnifiedLayoutToLocalSystem(
             m_peerConfig.unifiedLayout,
             /*useCcd=*/true,
-            /*saveToDatabase=*/true,
+            /*saveToDatabase=*/saveDb,
             kCalibrationCcdSuppressMs,
-            /*forcePersist=*/hadIntraHostOriginChanges);
+            /*forcePersist=*/hadIntraHostOriginChanges && saveDb);
     }
     if (notifyPeer)
     {
@@ -14757,14 +15648,24 @@ void AppState::FinishScreenCalibration()
 
     if (m_calibrationHasIntraHostOriginChanges)
     {
+        bool const saveDb = !IsLocalDesktopSandwiched();
         ApplyUnifiedLayoutToLocalSystem(
             m_peerConfig.unifiedLayout,
             /*useCcd=*/true,
-            /*saveToDatabase=*/true,
+            /*saveToDatabase=*/saveDb,
             kCalibrationCcdSuppressMs,
-            /*forcePersist=*/true);
+            /*forcePersist=*/saveDb);
     }
-    Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+    PeerProtocol::RecordAuthoritativeDisplayConstants(
+        m_peerConfig.rememberedDisplayOrigins,
+        m_peerConfig.unifiedLayout,
+        &m_physicalTopology,
+        m_peerConfig.unifiedLayout.updatedAtMs);
+    SeedKnownDisplayRotationsFromCanonicalOrigins();
+    Config::SavePeerAuthoritativeLayout(
+        m_peerConfig.unifiedLayout,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
     SendPeerLayoutIfConnected(/*applyToSystem=*/false);
     SendCalibrationStateSyncIfConnected(false, "user_commit");
     SyncRustCalibrationConfirm();
@@ -14788,6 +15689,10 @@ void AppState::FinishScreenCalibration()
     }
     // 正常提交退出（user_commit）：若 Soft KVM 已开启，无损保留校准前的合体/独立会话状态
     SyncSoftKvmCalibrationSession(/*preserveActiveSession=*/true);
+    if (m_pendingOsProjectionAfterConvergence)
+    {
+        ScheduleOrRunConvergedOsProjection("calibration_commit");
+    }
     Notify();
 }
 
@@ -14848,6 +15753,10 @@ void AppState::AbortScreenCalibration(std::string const& reason, bool notifyPeer
         "Screen calibration exited (#" + std::to_string(finishedId) + ", reason=" + reason + ")",
         MiDisplay::LogCategory::Topology);
 
+    if (m_pendingOsProjectionAfterConvergence)
+    {
+        ScheduleOrRunConvergedOsProjection("calibration_abort");
+    }
     Notify();
 }
 
@@ -14884,7 +15793,10 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
         {
             m_peerConfig.unifiedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
                 std::nullopt, localTopo, m_peerTopology, CanonicalNowMs(), true, &m_peerConfig.rememberedDisplayOrigins, &m_physicalTopology);
-            PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+                m_peerConfig.rememberedDisplayOrigins,
+                m_peerConfig.unifiedLayout,
+                &m_physicalTopology);
         }
 
         m_calibrationActive = true;
@@ -14933,13 +15845,23 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
         bool const isPeerCommit = (pkt.reason == "user_commit" || pkt.reason == "peer_user_commit");
         if (isPeerCommit && m_calibrationHasIntraHostOriginChanges)
         {
+            bool const saveDb = !IsLocalDesktopSandwiched();
             ApplyUnifiedLayoutToLocalSystem(
                 m_peerConfig.unifiedLayout,
                 /*useCcd=*/true,
-                /*saveToDatabase=*/true,
+                /*saveToDatabase=*/saveDb,
                 kCalibrationCcdSuppressMs,
-                /*forcePersist=*/true);
-            Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+                /*forcePersist=*/saveDb);
+            PeerProtocol::RecordAuthoritativeDisplayConstants(
+                m_peerConfig.rememberedDisplayOrigins,
+                m_peerConfig.unifiedLayout,
+                &m_physicalTopology,
+                m_peerConfig.unifiedLayout.updatedAtMs);
+            SeedKnownDisplayRotationsFromCanonicalOrigins();
+            Config::SavePeerAuthoritativeLayout(
+                m_peerConfig.unifiedLayout,
+                &m_peerConfig.rememberedDisplayOrigins,
+                &m_physicalTopology);
         }
         AbortScreenCalibration(
             pkt.reason.empty() ? "peer_end" : pkt.reason,
@@ -15141,8 +16063,16 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
         nextLayout.applyToSystem = false;
 
         m_peerConfig.unifiedLayout = std::move(nextLayout);
-        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
-        Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+        PeerProtocol::RecordAuthoritativeDisplayConstants(
+            m_peerConfig.rememberedDisplayOrigins,
+            m_peerConfig.unifiedLayout,
+            &m_physicalTopology,
+            m_peerConfig.unifiedLayout.updatedAtMs);
+        SeedKnownDisplayRotationsFromCanonicalOrigins();
+        Config::SavePeerAuthoritativeLayout(
+            m_peerConfig.unifiedLayout,
+            &m_peerConfig.rememberedDisplayOrigins,
+            &m_physicalTopology);
         layoutCommitted = true;
 
         // 松手分级提交：
@@ -15493,7 +16423,9 @@ void AppState::SetForceAlphaOverlay(bool enabled)
 AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
     std::wstring const& stableKey,
     bool disconnect,
-    bool syncTopologyActivePort)
+    bool syncTopologyActivePort,
+    std::optional<int> expectedRotationDegrees,
+    std::unordered_set<std::wstring> const& excludedMonitorKeys)
 {
     std::wstring trimmed = Util::Trim(stableKey);
     if (trimmed.empty())
@@ -15550,16 +16482,84 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
     SystemDisplay::CcdOperationDiagnostics diag{};
     if (!disconnect)
     {
+        std::optional<int> effectiveExpectedRotation = expectedRotationDegrees;
+        std::string const localHostId = LocalPeerHostId();
+        if (!effectiveExpectedRotation.has_value() && !localHostId.empty())
+        {
+            effectiveExpectedRotation = DisplayConvergence::LookupExpectedRotation(
+                m_peerConfig.rememberedDisplayOrigins,
+                localHostId,
+                Util::WideToUtf8(targetKey));
+        }
+
+        auto enforceCanonicalRotationIfNeeded = [&]() {
+            if (!effectiveExpectedRotation.has_value()) return;
+            int const expectedRot = PeerProtocol::NormalizeRotationDegrees(*effectiveExpectedRotation);
+            for (auto const& disp : m_displays)
+            {
+                if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, targetKey)) continue;
+                int const observedRot = PeerProtocol::NormalizeRotationDegrees(disp.rotationDegrees);
+                if (observedRot != expectedRot && !disp.gdiDeviceName.empty())
+                {
+                    m_suppressOsLayoutCallbackUntilMs = std::max(
+                        m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
+                    bool const rotOk = SystemDisplay::ApplyDisplayRotation(
+                        disp.gdiDeviceName,
+                        disp.stableKey,
+                        expectedRot,
+                        /*saveToDatabase=*/false);
+                    MiDisplay::AppLogger::Shared().Info(
+                        "Post-reconnect rotation enforcement " + ShortDisplayKeyUid(targetKey)
+                            + " " + std::to_string(observedRot) + "->" + std::to_string(expectedRot)
+                            + " ok=" + (rotOk ? "1" : "0"),
+                        MiDisplay::LogCategory::Topology);
+                    if (rotOk)
+                    {
+                        RefreshPhysicalDisplays();
+                    }
+                }
+                break;
+            }
+        };
+
         if (activeMatch != nullptr && !currentlySoftDisconnected)
         {
+            enforceCanonicalRotationIfNeeded();
             if (syncTopologyActivePort)
             {
                 SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/true);
             }
             return SoftDisconnectResult::Ok;
         }
+
+        std::unordered_set<std::wstring> effectiveExcludedKeys = excludedMonitorKeys;
+        if (!m_physicalTopology.mergedGroups.empty() && !localHostId.empty())
+        {
+            auto const topoForExcl = BuildLocalPeerTopology();
+            auto const exclPlan = DisplayConvergence::ComputeLevelTriggeredDesiredDisplays(
+                m_physicalTopology,
+                localHostId,
+                topoForExcl,
+                m_peerTopology,
+                m_peerConfig.rememberedDisplayOrigins,
+                CollectPendingHardwareSwitchGroupIds(),
+                ConfirmedSwitchedGroupIdsForRevision(m_physicalTopology.revision));
+            for (auto const& normOff : exclPlan.excludedOffHostKeys)
+            {
+                std::wstring offW = Util::Utf8ToWide(normOff);
+                if (!OffHostDisconnect::Detail::DisplayKeysEqual(offW, targetKey))
+                {
+                    effectiveExcludedKeys.insert(std::move(offW));
+                }
+            }
+        }
+
         ArmSwitchOsLayoutSuppression(6000ULL);
-        bool const ok = ccd.EnsureTargetActive(targetKey, &diag);
+        bool const ok = ccd.EnsureTargetActive(
+            targetKey,
+            &diag,
+            effectiveExpectedRotation,
+            effectiveExcludedKeys);
         m_lastSoftReconnectAtMs = MonotonicNowMs();
         if (ok || !ccd.IsSoftDisconnected(targetKey))
         {
@@ -15578,9 +16578,17 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
         }
         MiDisplay::AppLogger::Shared().Info(
             "Manual SoftReconnect " + ShortDisplayKeyUid(targetKey)
-                + " ok=" + (ok ? "1" : "0") + " branch=" + diag.branch,
+                + " ok=" + (ok ? "1" : "0")
+                + " branch=" + diag.branch
+                + (effectiveExpectedRotation.has_value()
+                    ? (" expRot=" + std::to_string(*effectiveExpectedRotation))
+                    : std::string{})
+                + (!effectiveExcludedKeys.empty()
+                    ? (" excluded=" + std::to_string(effectiveExcludedKeys.size()))
+                    : std::string{}),
             MiDisplay::LogCategory::Topology);
         RefreshPhysicalDisplays();
+        enforceCanonicalRotationIfNeeded();
         if (ok && syncTopologyActivePort)
         {
             SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/true);
@@ -15929,7 +16937,10 @@ void AppState::CommitPhysicalTopology(PeerProtocol::PhysicalTopologyConfig next,
             m_peerConfig.unifiedLayout.updatedByHostId = preservedBy;
         }
         m_peerConfig.unifiedLayout.applyToSystem = false;
-        PeerProtocol::RecordRememberedDisplayOrigins(m_peerConfig.rememberedDisplayOrigins, m_peerConfig.unifiedLayout);
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(
+            m_peerConfig.rememberedDisplayOrigins,
+            m_peerConfig.unifiedLayout,
+            &m_physicalTopology);
     }
     else if (!m_physicalTopology.IsEmpty())
     {
@@ -16590,7 +17601,7 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         }
     }
 
-    auto const localTopo = BuildLocalPeerTopology();
+    auto localTopo = BuildLocalPeerTopology();
     auto const actions = PhysicalTopology::ComputeActivePortOsActions(
         prevConfig,
         nextConfig,
@@ -16616,184 +17627,289 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         }
     }
 
+    std::unordered_set<std::string> extraDeferredGroupIds;
+    for (auto const& [gid, _] : pendingRelaysByGroupId) extraDeferredGroupIds.insert(gid);
+    for (auto const& [gid, _] : pendingLocalDdcByGroupId) extraDeferredGroupIds.insert(gid);
+
+    if (m_confirmedSwitchedTopologyRevision != nextConfig.revision)
+    {
+        m_confirmedSwitchedTopologyRevision = nextConfig.revision;
+        m_confirmedSwitchedGroupIds.clear();
+    }
+    for (auto const& gid : switchedGroupIds)
+    {
+        RecordConfirmedSwitchedGroupId(nextConfig.revision, gid);
+    }
+    if (hardwareAlreadySwitched)
+    {
+        for (auto const& group : targetGroups)
+        {
+            RecordConfirmedSwitchedGroupId(nextConfig.revision, group.groupId);
+        }
+    }
+
+    auto const levelPlan = DisplayConvergence::ComputeLevelTriggeredDesiredDisplays(
+        nextConfig,
+        localHostId,
+        localTopo,
+        m_peerTopology,
+        m_peerConfig.rememberedDisplayOrigins,
+        CollectPendingHardwareSwitchGroupIds(extraDeferredGroupIds),
+        ConfirmedSwitchedGroupIdsForRevision(nextConfig.revision));
+    std::unordered_set<std::wstring> excludedWide;
+    excludedWide.reserve(levelPlan.excludedOffHostKeys.size());
+    for (auto const& normOff : levelPlan.excludedOffHostKeys)
+    {
+        excludedWide.insert(Util::Utf8ToWide(normOff));
+    }
+
     if (!isManualAttributionOnly && (!targetGroups.empty() || targetStandaloneEndpointKey.has_value()))
     {
         ArmSwitchOsLayoutSuppression(6000ULL);
     }
 
-    // 1. reconnectDisplayKeys（唤醒切回本机的屏幕）始终允许执行
-    for (auto const& keyUtf8 : actions.reconnectDisplayKeys)
-    {
-        SetDisplaySoftDisconnectedByKey(
-            Util::Utf8ToWide(keyUtf8),
-            /*disconnect=*/false,
-            /*syncTopologyActivePort=*/false);
-    }
-
-    // 2. disconnectDisplayKeys：绝对红线 + 异步本地 DDC/0x13 门控 + 最后 1 屏静默跳过（零报错、零回滚）
-    std::unordered_map<std::string, std::vector<std::string>> deferredDisconnectKeysByGroupId;
-    std::unordered_map<std::string, std::vector<std::string>> deferredLocalDdcDisconnectKeysByGroupId;
     bool blockedByAntiHeadless = false;
-    for (auto const& keyUtf8 : actions.disconnectDisplayKeys)
     {
-        std::string const lowerKey = PhysicalTopology::Detail::ToAsciiLower(keyUtf8);
-        std::string gid;
-        if (auto it = groupIdByLowerLocalKey.find(lowerKey); it != groupIdByLowerLocalKey.end())
+        // RAII 守卫：在 Step 1 重连 / RefreshPhysicalDisplays / Step 2 软断开以及 Step 3a/3b 登记未完成前，
+        // 严禁嵌套 RefreshPhysicalDisplays() 提前触发 ReconcileLevelTriggeredActiveDisplays 误断尚未登记的 DDC 屏！
+        struct ReconcileScopeGuard
         {
-            gid = it->second;
-        }
+            bool& flag;
+            bool prev;
+            ~ReconcileScopeGuard() { flag = prev; }
+        };
+        bool const prevInReconcile = m_inLevelTriggeredReconcile;
+        m_inLevelTriggeredReconcile = true;
+        ReconcileScopeGuard reconcileGuard{ m_inLevelTriggeredReconcile, prevInReconcile };
 
-        // 若该物理组正在等待对端 0x13 DdcRelayAck，暂缓本机软断开，等 ACK ok==true 后补执行
-        if (!gid.empty() && pendingRelaysByGroupId.contains(gid))
-        {
-            deferredDisconnectKeysByGroupId[gid].push_back(keyUtf8);
-            continue;
-        }
-
-        // 若该物理组正在等待本机异步 DDC/CI I2C 写入完成，严禁在同调用栈同步软断开，等 onComplete(ok==true) 后补执行
-        if (!gid.empty() && pendingLocalDdcByGroupId.contains(gid))
-        {
-            deferredLocalDdcDisconnectKeysByGroupId[gid].push_back(keyUtf8);
-            continue;
-        }
-
-        bool const groupHardwareSwitched = hardwareAlreadySwitched
-            || (!gid.empty() ? switchedGroupIds.contains(gid) : hardwareSwitchedAny);
-        PhysicalTopology::HardwareSwitchKind const switchKind = findSwitchKindForGroup(gid, lowerKey);
-
-        // 绝对红线：CanExecuteOsSoftDisconnectForSwitch == false（含 hardwareSwitched == false / 纯手动归属校正 / 非 Smart 远端 0x11）时 100% 跳过 OS 软断开！
-        if (!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(
-                groupHardwareSwitched,
-                isLocalInitiated,
-                switchKind,
-                isManualAttributionOnly))
-        {
-            MiDisplay::AppLogger::Shared().Info(
-                "PhysicalTopology skipped OS soft-disconnect by hard guard (hardwareSwitched="
-                    + std::string(groupHardwareSwitched ? "1" : "0")
-                    + ", localInitiated=" + std::string(isLocalInitiated ? "1" : "0")
-                    + ", switchKind=" + std::string(PhysicalTopology::HardwareSwitchKindToString(switchKind))
-                    + ", manualOnly=" + std::string(isManualAttributionOnly ? "1" : "0") + ")",
-                MiDisplay::LogCategory::Topology);
-            continue;
-        }
-
-        // 切源导致本机活跃物理屏降至 0：底层静默跳过 SoftDisconnect / SetDisplayConfig 0-path，零报错、零回滚
-        PhysicalTopology::ActivePortOsActions singleDisconnect{};
-        singleDisconnect.disconnectDisplayKeys.push_back(keyUtf8);
-        if (m_displays.size() < 2u
-            || PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(localTopo, singleDisconnect))
-        {
-            blockedByAntiHeadless = true;
-            MiDisplay::AppLogger::Shared().Info(
-                "PhysicalTopology switch on sole active Windows display (rev="
-                    + std::to_string(nextConfig.revision)
-                    + "); silently skipping 0-path OS soft-disconnect without rollback",
-                MiDisplay::LogCategory::Topology);
-            continue;
-        }
-
-        (void)SetDisplaySoftDisconnectedByKey(
-            Util::Utf8ToWide(keyUtf8),
-            /*disconnect=*/true,
-            /*syncTopologyActivePort=*/false);
-    }
-
-    // 3a. 登记本机异步 DDC/CI 切源上下文并派发 SwitchDdcInputForEntry(..., onComplete)
-    if (!pendingLocalDdcByGroupId.empty())
-    {
-        for (auto it = m_pendingLocalDdcSwitches.begin(); it != m_pendingLocalDdcSwitches.end(); )
-        {
-            if (it->second.revision < nextConfig.revision)
+        // 1. reconnectDisplayKeys + 电平期望上线集合（唤醒切回本机的屏幕，携带权威旋转角与异机排除集）
+        std::vector<std::string> reconnectKeys;
+        std::unordered_set<std::string> seenReconnectKeys;
+        auto appendReconnect = [&](std::vector<std::string> const& src) {
+            for (auto const& k : src)
             {
-                it = m_pendingLocalDdcSwitches.erase(it);
+                if (k.empty()) continue;
+                if (seenReconnectKeys.insert(DisplayConvergence::NormalizeKey(k)).second)
+                {
+                    reconnectKeys.push_back(k);
+                }
+            }
+        };
+        appendReconnect(actions.reconnectDisplayKeys);
+        appendReconnect(levelPlan.desiredReconnectKeys);
+
+        bool attemptedReconnect = false;
+        for (auto const& keyUtf8 : reconnectKeys)
+        {
+            attemptedReconnect = true;
+            std::optional<int> expRot;
+            if (auto it = levelPlan.expectedRotationByKey.find(keyUtf8);
+                it != levelPlan.expectedRotationByKey.end())
+            {
+                expRot = it->second;
             }
             else
             {
-                ++it;
+                expRot = DisplayConvergence::LookupExpectedRotation(
+                    m_peerConfig.rememberedDisplayOrigins,
+                    localHostId,
+                    keyUtf8);
+            }
+            (void)SetDisplaySoftDisconnectedByKey(
+                Util::Utf8ToWide(keyUtf8),
+                /*disconnect=*/false,
+                /*syncTopologyActivePort=*/false,
+                expRot,
+                excludedWide);
+        }
+
+        // 1.5 若执行过软重连，在 Step 2 软断开前重建 localTopo（确保 m_displays.size() 与反无头判定基于最新活跃集！）
+        if (attemptedReconnect)
+        {
+            localTopo = BuildLocalPeerTopology();
+        }
+
+        // 2. disconnectDisplayKeys：绝对红线 + 异步本地 DDC/0x13 门控 + 最后 1 屏静默跳过（零报错、零回滚）
+        std::unordered_map<std::string, std::vector<std::string>> deferredDisconnectKeysByGroupId;
+        std::unordered_map<std::string, std::vector<std::string>> deferredLocalDdcDisconnectKeysByGroupId;
+        for (auto const& keyUtf8 : actions.disconnectDisplayKeys)
+        {
+            std::string const lowerKey = PhysicalTopology::Detail::ToAsciiLower(keyUtf8);
+            std::string gid;
+            if (auto it = groupIdByLowerLocalKey.find(lowerKey); it != groupIdByLowerLocalKey.end())
+            {
+                gid = it->second;
+            }
+
+            // 若该物理组正在等待对端 0x13 DdcRelayAck，暂缓本机软断开，等 ACK ok==true 后补执行
+            if (!gid.empty() && pendingRelaysByGroupId.contains(gid))
+            {
+                deferredDisconnectKeysByGroupId[gid].push_back(keyUtf8);
+                continue;
+            }
+
+            // 若该物理组正在等待本机异步 DDC/CI I2C 写入完成，严禁在同调用栈同步软断开，等 onComplete(ok==true) 后补执行
+            if (!gid.empty() && pendingLocalDdcByGroupId.contains(gid))
+            {
+                deferredLocalDdcDisconnectKeysByGroupId[gid].push_back(keyUtf8);
+                continue;
+            }
+
+            bool const groupHardwareSwitched = hardwareAlreadySwitched
+                || (!gid.empty() ? switchedGroupIds.contains(gid) : hardwareSwitchedAny);
+            PhysicalTopology::HardwareSwitchKind const switchKind = findSwitchKindForGroup(gid, lowerKey);
+
+            // 绝对红线：CanExecuteOsSoftDisconnectForSwitch == false（含 hardwareSwitched == false / 纯手动归属校正 / 非 Smart 远端 0x11）时 100% 跳过 OS 软断开！
+            if (!PhysicalTopology::CanExecuteOsSoftDisconnectForSwitch(
+                    groupHardwareSwitched,
+                    isLocalInitiated,
+                    switchKind,
+                    isManualAttributionOnly))
+            {
+                if (!gid.empty())
+                {
+                    extraDeferredGroupIds.insert(gid);
+                    // 远端 0x11 非 Smart 组命中硬守卫：武装 3.5s 有界保护窗口（覆盖发起端 3.0s 0x13 超时 + 余量），
+                    // 防止对端 HPD 提前拉高导致本机在收到 0x12 DdcRelayRequest 前过早软断开本地 DDC 通道！
+                    if (!isLocalInitiated && switchKind != PhysicalTopology::HardwareSwitchKind::Smart)
+                    {
+                        m_incomingDdcHardGuardDeadlines[gid] = MonotonicNowMs() + 3500ULL;
+                    }
+                }
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology skipped OS soft-disconnect by hard guard (hardwareSwitched="
+                        + std::string(groupHardwareSwitched ? "1" : "0")
+                        + ", localInitiated=" + std::string(isLocalInitiated ? "1" : "0")
+                        + ", switchKind=" + std::string(PhysicalTopology::HardwareSwitchKindToString(switchKind))
+                        + ", manualOnly=" + std::string(isManualAttributionOnly ? "1" : "0") + ")",
+                    MiDisplay::LogCategory::Topology);
+                continue;
+            }
+
+            // 切源导致本机活跃物理屏降至 0：底层静默跳过 SoftDisconnect / SetDisplayConfig 0-path，零报错、零回滚
+            PhysicalTopology::ActivePortOsActions singleDisconnect{};
+            singleDisconnect.disconnectDisplayKeys.push_back(keyUtf8);
+            if (m_displays.size() < 2u
+                || PhysicalTopology::WillOsSoftDisconnectHitAntiHeadless(localTopo, singleDisconnect))
+            {
+                blockedByAntiHeadless = true;
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology switch on sole active Windows display (rev="
+                        + std::to_string(nextConfig.revision)
+                        + "); silently skipping 0-path OS soft-disconnect without rollback",
+                    MiDisplay::LogCategory::Topology);
+                continue;
+            }
+
+            (void)SetDisplaySoftDisconnectedByKey(
+                Util::Utf8ToWide(keyUtf8),
+                /*disconnect=*/true,
+                /*syncTopologyActivePort=*/false);
+        }
+
+        // 3a. 在释放 m_inLevelTriggeredReconcile 并运行 Step 2.5 前，先登记本机异步 DDC/CI 切源上下文
+        if (!pendingLocalDdcByGroupId.empty())
+        {
+            for (auto it = m_pendingLocalDdcSwitches.begin(); it != m_pendingLocalDdcSwitches.end(); )
+            {
+                if (it->second.revision < nextConfig.revision)
+                {
+                    it = m_pendingLocalDdcSwitches.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            auto weakSelf = weak_from_this();
+            for (auto& [gid, localDdc] : pendingLocalDdcByGroupId)
+            {
+                if (!localDdc.localDdcEntry) continue;
+                uint64_t const token = ++m_localDdcSwitchSeq;
+                PendingLocalDdcSwitch pending{};
+                pending.token = token;
+                pending.revision = nextConfig.revision;
+                pending.groupId = gid;
+                if (auto it = deferredLocalDdcDisconnectKeysByGroupId.find(gid);
+                    it != deferredLocalDdcDisconnectKeysByGroupId.end())
+                {
+                    pending.localDisplayKeysToDisconnect = std::move(it->second);
+                }
+                pending.localDisplayKeysForAnchor = std::move(localDdc.localDisplayKeysForAnchor);
+                pending.targetIsLocal = localDdc.targetIsLocal;
+                pending.requestedInputCode = localDdc.requestedInputCode;
+                pending.prevConfig = prevConfig;
+                pending.displayLabel = std::move(localDdc.displayLabel);
+                size_t const deferredCount = pending.localDisplayKeysToDisconnect.size();
+                m_pendingLocalDdcSwitches[token] = std::move(pending);
+
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology hardware switch Tier2a Local DDC dispatched token=" + std::to_string(token)
+                        + " monitor=" + localDdc.localDdcEntry->profile.id
+                        + " opcode=" + std::to_string(localDdc.localDdcSpec.vcpOpcode)
+                        + " code=" + std::to_string(localDdc.localDdcSpec.value)
+                        + " deferredDisconnects=" + std::to_string(deferredCount),
+                    MiDisplay::LogCategory::Topology);
+                SwitchDdcInputForEntry(
+                    localDdc.localDdcEntry,
+                    localDdc.localDdcSpec,
+                    [weakSelf, token](bool ok, uint8_t, uint32_t) {
+                        if (auto self = weakSelf.lock())
+                        {
+                            self->HandlePendingLocalDdcSwitchComplete(token, ok);
+                        }
+                    });
             }
         }
-        auto weakSelf = weak_from_this();
-        for (auto& [gid, localDdc] : pendingLocalDdcByGroupId)
-        {
-            if (!localDdc.localDdcEntry) continue;
-            uint64_t const token = ++m_localDdcSwitchSeq;
-            PendingLocalDdcSwitch pending{};
-            pending.token = token;
-            pending.revision = nextConfig.revision;
-            pending.groupId = gid;
-            if (auto it = deferredLocalDdcDisconnectKeysByGroupId.find(gid);
-                it != deferredLocalDdcDisconnectKeysByGroupId.end())
-            {
-                pending.localDisplayKeysToDisconnect = std::move(it->second);
-            }
-            pending.localDisplayKeysForAnchor = std::move(localDdc.localDisplayKeysForAnchor);
-            pending.targetIsLocal = localDdc.targetIsLocal;
-            pending.requestedInputCode = localDdc.requestedInputCode;
-            pending.prevConfig = prevConfig;
-            pending.displayLabel = std::move(localDdc.displayLabel);
-            size_t const deferredCount = pending.localDisplayKeysToDisconnect.size();
-            m_pendingLocalDdcSwitches[token] = std::move(pending);
 
-            MiDisplay::AppLogger::Shared().Info(
-                "PhysicalTopology hardware switch Tier2a Local DDC dispatched token=" + std::to_string(token)
-                    + " monitor=" + localDdc.localDdcEntry->profile.id
-                    + " opcode=" + std::to_string(localDdc.localDdcSpec.vcpOpcode)
-                    + " code=" + std::to_string(localDdc.localDdcSpec.value)
-                    + " deferredDisconnects=" + std::to_string(deferredCount),
-                MiDisplay::LogCategory::Topology);
-            SwitchDdcInputForEntry(
-                localDdc.localDdcEntry,
-                localDdc.localDdcSpec,
-                [weakSelf, token](bool ok, uint8_t, uint32_t) {
-                    if (auto self = weakSelf.lock())
+        // 3b. 登记异步 0x13 DdcRelayAck 等待上下文及 3.0s 超时回滚定时器
+        for (auto& [gid, relay] : pendingRelaysByGroupId)
+        {
+            std::string const reqId = relay.relayRequestId;
+            PendingDdcRelayContext ctx{};
+            ctx.requestId = reqId;
+            ctx.revision = nextConfig.revision;
+            ctx.groupId = gid;
+            if (auto it = deferredDisconnectKeysByGroupId.find(gid); it != deferredDisconnectKeysByGroupId.end())
+            {
+                ctx.localDisplayKeysToDisconnect = std::move(it->second);
+            }
+            ctx.localDisplayKeysForAnchor = std::move(relay.localDisplayKeysForAnchor);
+            ctx.targetIsLocal = relay.targetIsLocal;
+            ctx.requestedInputCode = relay.requestedInputCode;
+            ctx.prevConfig = prevConfig;
+            ctx.displayLabel = std::move(relay.displayLabel);
+            ctx.deadlineMs = MonotonicNowMs() + 3000ULL;
+            m_pendingDdcRelays[reqId] = std::move(ctx);
+
+            auto weakSelf = weak_from_this();
+            auto dispatch = m_dispatch;
+            try
+            {
+                std::thread([weakSelf, dispatch, reqId]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+                    if (dispatch)
                     {
-                        self->HandlePendingLocalDdcSwitchComplete(token, ok);
+                        dispatch([weakSelf, reqId]() {
+                            if (auto self = weakSelf.lock())
+                            {
+                                self->HandlePendingDdcRelayTimeout(reqId);
+                            }
+                        });
                     }
-                });
+                }).detach();
+            }
+            catch (...)
+            {
+            }
         }
     }
 
-    // 3b. 登记异步 0x13 DdcRelayAck 等待上下文及 3.0s 超时回滚定时器
-    for (auto& [gid, relay] : pendingRelaysByGroupId)
+    // 2.5 电平触发终局对账（在 Step 3a/3b 已全部登记且释放 m_inLevelTriggeredReconcile 后执行）：
+    // 立即清退此前因 0 屏反无头而滞留的占位屏（如 UID4352）并纠正旋转，且严禁误断正在等待 DDC 的物理组
+    if (!isManualAttributionOnly)
     {
-        std::string const reqId = relay.relayRequestId;
-        PendingDdcRelayContext ctx{};
-        ctx.requestId = reqId;
-        ctx.revision = nextConfig.revision;
-        ctx.groupId = gid;
-        if (auto it = deferredDisconnectKeysByGroupId.find(gid); it != deferredDisconnectKeysByGroupId.end())
-        {
-            ctx.localDisplayKeysToDisconnect = std::move(it->second);
-        }
-        ctx.localDisplayKeysForAnchor = std::move(relay.localDisplayKeysForAnchor);
-        ctx.targetIsLocal = relay.targetIsLocal;
-        ctx.requestedInputCode = relay.requestedInputCode;
-        ctx.prevConfig = prevConfig;
-        ctx.displayLabel = std::move(relay.displayLabel);
-        ctx.deadlineMs = MonotonicNowMs() + 3000ULL;
-        m_pendingDdcRelays[reqId] = std::move(ctx);
-
-        auto weakSelf = weak_from_this();
-        auto dispatch = m_dispatch;
-        try
-        {
-            std::thread([weakSelf, dispatch, reqId]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-                if (dispatch)
-                {
-                    dispatch([weakSelf, reqId]() {
-                        if (auto self = weakSelf.lock())
-                        {
-                            self->HandlePendingDdcRelayTimeout(reqId);
-                        }
-                    });
-                }
-            }).detach();
-        }
-        catch (...)
-        {
-        }
+        ReconcileLevelTriggeredActiveDisplays("post_topology_reconcile", extraDeferredGroupIds);
     }
 
     auto const decision = PhysicalTopology::EvaluateActivatePortGuardAndRollback(
@@ -16807,6 +17923,15 @@ AppState::PhysicalTopologyActivateOutcome AppState::ReconcilePhysicalTopologyAct
         m_lastReconciledTopologyRevision);
     m_lastReconciledTopologyRevision = decision.nextLastReconciledRevision;
     ReconcilePhysicalTopologyAudio();
+    if (!isManualAttributionOnly)
+    {
+        m_pendingOsProjectionAfterConvergence = true;
+        if (m_osProjectionPendingSinceMs == 0)
+        {
+            m_osProjectionPendingSinceMs = MonotonicNowMs();
+        }
+        ScheduleOrRunConvergedOsProjection("topology_reconcile");
+    }
     return PhysicalTopologyActivateOutcome::Applied;
 }
 
@@ -17052,8 +18177,10 @@ void AppState::ReloadManualDisplaySizes()
         }
     }
 
-    // 将更新后的手动物理尺寸同步到 UnifiedWorkspaceLayout 中对应的本机屏幕
+    // 将更新后的手动物理尺寸同步到 UnifiedWorkspaceLayout 中对应的本机屏幕，
+    // 仅更新受影响本机屏在 rememberedDisplayOrigins 中的 widthMm/heightMm（绝不整表覆写对端运行期屏）
     bool layoutUpdated = false;
+    int64_t const stampMs = CanonicalNowMs();
     for (auto& ud : m_peerConfig.unifiedLayout.displays)
     {
         if (ud.hostId != m_peerConfig.localHostId) continue;
@@ -17066,13 +18193,35 @@ void AppState::ReloadManualDisplaySizes()
                 ud.widthMm = owMm;
                 ud.heightMm = ohMm;
                 layoutUpdated = true;
+                std::string const origKey = PeerProtocol::MakeRememberedDisplayOriginKey(ud.hostId, ud.displayKey);
+                auto it = m_peerConfig.rememberedDisplayOrigins.find(origKey);
+                if (it != m_peerConfig.rememberedDisplayOrigins.end())
+                {
+                    it->second.widthMm = owMm;
+                    it->second.heightMm = ohMm;
+                    it->second.updatedAtMs = std::max(it->second.updatedAtMs, stampMs);
+                }
+                else if (std::isfinite(ud.xMm) && std::isfinite(ud.yMm))
+                {
+                    PeerProtocol::UnifiedDisplayOriginMm origin{};
+                    origin.xMm = ud.xMm;
+                    origin.yMm = ud.yMm;
+                    origin.updatedAtMs = stampMs;
+                    origin.widthMm = owMm;
+                    origin.heightMm = ohMm;
+                    origin.rotationDegrees = PeerProtocol::NormalizeRotationDegrees(ud.rotationDegrees);
+                    m_peerConfig.rememberedDisplayOrigins[origKey] = origin;
+                }
             }
         }
     }
     if (layoutUpdated)
     {
-        m_peerConfig.unifiedLayout.updatedAtMs = CanonicalNowMs();
-        Config::SavePeerUnifiedLayout(m_peerConfig.unifiedLayout);
+        m_peerConfig.unifiedLayout.updatedAtMs = stampMs;
+        Config::SavePeerAuthoritativeLayout(
+            m_peerConfig.unifiedLayout,
+            &m_peerConfig.rememberedDisplayOrigins,
+            &m_physicalTopology);
         SendPeerLayoutIfConnected(false);
     }
 

@@ -139,6 +139,18 @@ namespace Config
     bool SavePeerLinkConfig(PeerProtocol::PeerLinkConfig const& config);
     bool SavePeerSharedLayout(PeerProtocol::SharedPeerLayout const& layout);
     bool SavePeerUnifiedLayout(PeerProtocol::UnifiedWorkspaceLayout const& layout);
+    // 权威写入：用户/权威来源确认的布局；upsert 活跃屏物理常量，合并组兄弟共享槽位同步（永不抹除），
+    // 并 LWW 合并 canonicalOrigins。topology 缺省时回退到已持久化的 physicalTopology。
+    bool SavePeerAuthoritativeLayout(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const* canonicalOrigins = nullptr,
+        PeerProtocol::PhysicalTopologyConfig const* topology = nullptr);
+    // 运行期只读写入：仅持久化 unifiedLayout 快照，并仅为从未记录的新 key 播种初始常量，
+    // 绝不覆盖任何已记录 key 的坐标 / 尺寸 / 旋转 / 时间戳。
+    bool SavePeerRuntimeLayout(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const* canonicalOrigins = nullptr,
+        PeerProtocol::PhysicalTopologyConfig const* topology = nullptr);
     std::string LocalComputerNameUtf8();
 
     // 剪贴板与跨机文件粘贴同步偏好（默认开启，默认目录 %USERPROFILE%\Downloads\MiDisplay）

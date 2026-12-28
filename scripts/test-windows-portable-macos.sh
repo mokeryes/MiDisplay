@@ -18,6 +18,16 @@ for suite in RustCoreSmokeTests RustClipboardFileBridgeTests RustSynergyBridgeTe
         -framework Security -framework CoreFoundation -o "$work/$suite"
     "$work/$suite"
 done
+# Pure C++20 display-constants convergence engine + legacy peer protocol suite (no Rust / Win32 dependency).
+# SystemDisplay.cpp is compiled in its non-Win32 stub form so the CCD rotation-memory API shape stays honest.
+clang++ -std=c++20 -Wall -Wextra -Werror -Iwindows \
+    windows/tests/DisplayConstantsConvergenceTests.cpp windows/SystemDisplay.cpp \
+    -o "$work/DisplayConstantsConvergenceTests"
+"$work/DisplayConstantsConvergenceTests"
+clang++ -std=c++20 -Iwindows -Icore-rs/include windows/tests/PeerTests.cpp -o "$work/PeerTests"
+"$work/PeerTests"
+# Legacy SystemDisplay / Config-facing suites must keep compiling against the extended (default-arg compatible) APIs.
+clang++ -std=c++20 -Iwindows -Icore-rs/include -fsyntax-only windows/tests/SystemDisplayTests.cpp
 for test_src in ui-gpui/windows/tests/bridge_protocol_tests.cpp ui-gpui/windows/tests/test_wave*.cpp(N); do
     [[ -f "$test_src" ]] || continue
     test_name="${${test_src:t}:r}"

@@ -85,9 +85,15 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
     var updatedAtMs: Int64?
     var widthMm: Double?
     var heightMm: Double?
+    var rotationDegrees: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case xMm, yMm, updatedAtMs, widthMm, heightMm
+        case xMm, yMm, updatedAtMs, widthMm, heightMm, rotationDegrees
+    }
+
+    static func normalizeRotationDegrees(_ deg: Int) -> Int {
+        let v = ((deg % 360) + 360) % 360
+        return ((v + 45) / 90 % 4) * 90
     }
 
     init(
@@ -95,13 +101,48 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         yMm: Double,
         updatedAtMs: Int64? = nil,
         widthMm: Double? = nil,
-        heightMm: Double? = nil
+        heightMm: Double? = nil,
+        rotationDegrees: Int? = nil
     ) {
         self.xMm = xMm
         self.yMm = yMm
         self.updatedAtMs = updatedAtMs
         self.widthMm = widthMm
         self.heightMm = heightMm
+        self.rotationDegrees = rotationDegrees.map(Self.normalizeRotationDegrees)
+    }
+
+    private struct DynamicStringCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+        }
+
+        init?(intValue: Int) {
+            return nil
+        }
+    }
+
+    /// 逐键容错解码 `[String: PeerRememberedOrigin]`：单条损坏时仅跳过该条，避免整张权威表被 `try?` 静默丢弃。
+    static func decodeLossyDictionary<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [String: PeerRememberedOrigin] {
+        guard let nested = try? container.nestedContainer(keyedBy: DynamicStringCodingKey.self, forKey: key) else {
+            return [:]
+        }
+        var out: [String: PeerRememberedOrigin] = [:]
+        out.reserveCapacity(nested.allKeys.count)
+        for entryKey in nested.allKeys {
+            guard !entryKey.stringValue.isEmpty else { continue }
+            if let value = try? nested.decode(PeerRememberedOrigin.self, forKey: entryKey),
+               value.xMm.isFinite, value.yMm.isFinite {
+                out[entryKey.stringValue] = value
+            }
+        }
+        return out
     }
 
     init(from decoder: Decoder) throws {
@@ -113,6 +154,11 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         let h = try c.decodeIfPresent(Double.self, forKey: .heightMm)
         self.widthMm = (w.map { $0.isFinite && $0 > 0 } == true) ? w : nil
         self.heightMm = (h.map { $0.isFinite && $0 > 0 } == true) ? h : nil
+        if let rawRot = try c.decodeIfPresent(Int.self, forKey: .rotationDegrees), rawRot >= 0 {
+            self.rotationDegrees = Self.normalizeRotationDegrees(rawRot)
+        } else {
+            self.rotationDegrees = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -125,6 +171,9 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         }
         if let h = heightMm, h.isFinite, h > 0 {
             try c.encode(h, forKey: .heightMm)
+        }
+        if let rot = rotationDegrees {
+            try c.encode(Self.normalizeRotationDegrees(rot), forKey: .rotationDegrees)
         }
     }
 }
@@ -165,7 +214,11 @@ struct PeerPersistedConfig: Codable, Equatable, Sendable {
         self.sharedLayout = try? c.decodeIfPresent(SharedPeerLayout.self, forKey: .sharedLayout)
         self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
         self.lastClockBiasMs = try c.decodeIfPresent(Int64.self, forKey: .lastClockBiasMs) ?? 0
-        self.rememberedDisplayOrigins = try? c.decodeIfPresent([String: PeerRememberedOrigin].self, forKey: .rememberedDisplayOrigins)
+        let decodedOrigins = PeerRememberedOrigin.decodeLossyDictionary(
+            from: c,
+            forKey: .rememberedDisplayOrigins
+        )
+        self.rememberedDisplayOrigins = decodedOrigins.isEmpty ? nil : decodedOrigins
     }
 }
 
@@ -333,8 +386,14 @@ final class PeerIdentityStore {
         Self.writeConfig(identitySnapshot, to: storageURL)
     }
 
+    /// 兼容性包装：转发至权威用户布局写入（`saveAuthoritativeUserLayout`）。
+    /// 应用层代码请显式区分 `saveAuthoritativeUserLayout`（权威写）与 `saveRuntimeProjectedLayout`（运行时只读投影写）。
     func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) {
-        let workspaceSaved = workspaceStore.saveUnifiedLayout(layout)
+        saveAuthoritativeUserLayout(layout)
+    }
+
+    func saveAuthoritativeUserLayout(_ layout: UnifiedWorkspaceLayout?, canonicalStampMs: Int64? = nil) {
+        let workspaceSaved = workspaceStore.saveAuthoritativeUserLayout(layout, canonicalStampMs: canonicalStampMs)
         let synced = workspaceStore.currentWorkspace
         lock.lock()
         config.unifiedLayout = synced.unifiedLayout
@@ -346,6 +405,38 @@ final class PeerIdentityStore {
         if let fallbackSnapshot {
             Self.writeConfig(fallbackSnapshot, to: storageURL)
         }
+    }
+
+    func saveRuntimeProjectedLayout(_ layout: UnifiedWorkspaceLayout?) {
+        let workspaceSaved = workspaceStore.saveRuntimeProjectedLayout(layout)
+        let synced = workspaceStore.currentWorkspace
+        lock.lock()
+        config.unifiedLayout = synced.unifiedLayout
+        config.rememberedDisplayOrigins = synced.rememberedDisplayOrigins.isEmpty
+            ? nil
+            : synced.rememberedDisplayOrigins
+        let fallbackSnapshot = workspaceSaved ? nil : config
+        lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
+    }
+
+    @discardableResult
+    func mergeCanonicalOrigins(
+        _ incoming: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig? = nil
+    ) -> Bool {
+        let workspaceSaved = workspaceStore.mergeCanonicalOrigins(incoming, physicalTopology: physicalTopology)
+        let synced = workspaceStore.rememberedDisplayOrigins
+        lock.lock()
+        config.rememberedDisplayOrigins = synced.isEmpty ? nil : synced
+        let fallbackSnapshot = workspaceSaved ? nil : config
+        lock.unlock()
+        if let fallbackSnapshot {
+            Self.writeConfig(fallbackSnapshot, to: storageURL)
+        }
+        return workspaceSaved
     }
 
     func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) {

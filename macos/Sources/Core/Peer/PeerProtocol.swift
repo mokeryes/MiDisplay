@@ -1446,6 +1446,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
     var displays: [UnifiedDisplayPlacement]
     var physicalTopology: PhysicalTopologyConfig?
     var sharedNamesOnly: Bool?
+    var canonicalOrigins: [String: PeerRememberedOrigin]?
 
     enum CodingKeys: String, CodingKey {
         case v
@@ -1455,6 +1456,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         case displays
         case physicalTopology
         case sharedNamesOnly
+        case canonicalOrigins
     }
 
     init(
@@ -1464,7 +1466,8 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         applyToSystem: Bool = false,
         displays: [UnifiedDisplayPlacement],
         physicalTopology: PhysicalTopologyConfig? = nil,
-        sharedNamesOnly: Bool? = nil
+        sharedNamesOnly: Bool? = nil,
+        canonicalOrigins: [String: PeerRememberedOrigin]? = nil
     ) {
         self.v = v
         self.updatedAtMs = updatedAtMs
@@ -1473,6 +1476,7 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         self.displays = displays
         self.physicalTopology = (physicalTopology?.isDefaultEmpty ?? true) ? nil : physicalTopology
         self.sharedNamesOnly = sharedNamesOnly
+        self.canonicalOrigins = (canonicalOrigins?.isEmpty ?? true) ? nil : canonicalOrigins
     }
 
     init(from decoder: Decoder) throws {
@@ -1485,6 +1489,11 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
         self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
         self.sharedNamesOnly = try c.decodeIfPresent(Bool.self, forKey: .sharedNamesOnly)
+        let decodedOrigins = PeerRememberedOrigin.decodeLossyDictionary(
+            from: c,
+            forKey: .canonicalOrigins
+        )
+        self.canonicalOrigins = decodedOrigins.isEmpty ? nil : decodedOrigins
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1497,6 +1506,9 @@ struct UnifiedWorkspaceLayout: Codable, Equatable, Sendable {
         try c.encodeIfPresent(sharedNamesOnly, forKey: .sharedNamesOnly)
         if let physicalTopology, !physicalTopology.isDefaultEmpty {
             try c.encode(physicalTopology, forKey: .physicalTopology)
+        }
+        if let canonicalOrigins, !canonicalOrigins.isEmpty {
+            try c.encode(canonicalOrigins, forKey: .canonicalOrigins)
         }
     }
 }
@@ -2294,23 +2306,29 @@ enum PeerLayoutEngine {
         heightMm: Double,
         existingDisplays: [UnifiedDisplayPlacement],
         physicalTopology: PhysicalTopologyConfig?
-    ) -> CGPoint? {
+    ) -> (origin: CGPoint, sameOrientation: Bool, center: CGPoint)? {
         guard let physicalTopology, !existingDisplays.isEmpty else { return nil }
         let ep = PhysicalTopologyConfig.endpointKey(hostId: hostId, displayKey: displayKey)
         guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { return nil }
         let wantLandscape = widthMm >= heightMm
+        var crossOrientationFallback: (origin: CGPoint, sameOrientation: Bool, center: CGPoint)?
         for candidateEp in group.endpointKeys {
             guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
             if parsed.hostId == hostId && parsed.displayKey == displayKey { continue }
             if let sib = existingDisplays.first(where: { $0.hostId == parsed.hostId && $0.displayKey == parsed.displayKey }) {
                 let sibLandscape = sib.widthMm >= sib.heightMm
-                guard sibLandscape == wantLandscape else { continue }
                 let x = round1(sib.xMm + (sib.widthMm - widthMm) * 0.5)
                 let y = round1(sib.yMm + (sib.heightMm - heightMm) * 0.5)
-                return CGPoint(x: x, y: y)
+                let center = CGPoint(x: sib.xMm + sib.widthMm * 0.5, y: sib.yMm + sib.heightMm * 0.5)
+                if sibLandscape == wantLandscape {
+                    return (origin: CGPoint(x: x, y: y), sameOrientation: true, center: center)
+                }
+                if crossOrientationFallback == nil {
+                    crossOrientationFallback = (origin: CGPoint(x: x, y: y), sameOrientation: false, center: center)
+                }
             }
         }
-        return nil
+        return crossOrientationFallback
     }
 
     private static func findRememberedSiblingOrigin(
@@ -2320,24 +2338,31 @@ enum PeerLayoutEngine {
         itemHeightMm: Double,
         rememberedOriginRecords: [String: PeerRememberedOrigin],
         physicalTopology: PhysicalTopologyConfig?
-    ) -> (origin: CGPoint, updatedAtMs: Int64)? {
+    ) -> (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)? {
         guard let physicalTopology, !rememberedOriginRecords.isEmpty else { return nil }
         let ep = PhysicalTopologyConfig.endpointKey(hostId: hostId, displayKey: displayKey)
         guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { return nil }
         let wantLandscape = itemWidthMm >= itemHeightMm
-        var best: (origin: CGPoint, updatedAtMs: Int64)?
+        var bestSame: (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)?
+        var bestCross: (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)?
+
         for candidateEp in group.endpointKeys {
             guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
             if parsed.hostId == hostId && parsed.displayKey == displayKey { continue }
             guard let rem = rememberedOriginRecords["\(parsed.hostId)#\(parsed.displayKey)"],
                   rem.xMm.isFinite, rem.yMm.isFinite else { continue }
             let hasSize: Bool
+            let isSameOrientation: Bool
+            let center: CGPoint?
             if let w = rem.widthMm, let h = rem.heightMm, w.isFinite, h.isFinite, w > 0, h > 0 {
                 let sibLandscape = w >= h
-                guard sibLandscape == wantLandscape else { continue }
+                isSameOrientation = (sibLandscape == wantLandscape)
                 hasSize = true
+                center = CGPoint(x: rem.xMm + w * 0.5, y: rem.yMm + h * 0.5)
             } else {
+                isSameOrientation = true
                 hasSize = false
+                center = nil
             }
             let stamp = rem.updatedAtMs ?? 0
             let resolvedOrigin: CGPoint
@@ -2351,14 +2376,20 @@ enum PeerLayoutEngine {
             } else {
                 resolvedOrigin = CGPoint(x: rem.xMm, y: rem.yMm)
             }
-            if best == nil || stamp > best!.updatedAtMs {
-                best = (origin: resolvedOrigin, updatedAtMs: stamp)
+            if isSameOrientation {
+                if bestSame == nil || stamp > bestSame!.updatedAtMs {
+                    bestSame = (origin: resolvedOrigin, updatedAtMs: stamp, sameOrientation: true, center: center)
+                }
+            } else {
+                if bestCross == nil || stamp > bestCross!.updatedAtMs {
+                    bestCross = (origin: resolvedOrigin, updatedAtMs: stamp, sameOrientation: false, center: center)
+                }
             }
         }
-        return best
+        return bestSame ?? bestCross
     }
 
-    private static func resolveReturningOrigin(
+    static func resolveReturningOrigin(
         for item: UnifiedDisplayPlacement,
         existingDisplays: [UnifiedDisplayPlacement],
         rememberedOriginRecords: [String: PeerRememberedOrigin],
@@ -2384,34 +2415,65 @@ enum PeerLayoutEngine {
             physicalTopology: physicalTopology
         )
         let wantLandscape = item.widthMm >= item.heightMm
-        let ownOrientationMismatched: Bool = {
+        let ownCenter: CGPoint? = {
             guard let ownRem,
                   let w = ownRem.widthMm, let h = ownRem.heightMm,
-                  w.isFinite, h.isFinite, w > 0, h > 0 else { return false }
-            return (w >= h) != wantLandscape
+                  w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
+            return CGPoint(x: ownRem.xMm + w * 0.5, y: ownRem.yMm + h * 0.5)
         }()
+        let ownOrientationMismatched: Bool = {
+            guard let ownRem else { return false }
+            if let rot = ownRem.rotationDegrees {
+                let normItemRot = PeerRememberedOrigin.normalizeRotationDegrees(item.rotationDegrees)
+                let canonPortrait = (rot == 90 || rot == 270)
+                let itemPortrait = (normItemRot == 90 || normItemRot == 270) || (item.heightMm > item.widthMm)
+                if canonPortrait != itemPortrait { return true }
+            }
+            if let w = ownRem.widthMm, let h = ownRem.heightMm,
+               w.isFinite, h.isFinite, w > 0, h > 0 {
+                return (w >= h) != wantLandscape
+            }
+            return false
+        }()
+
         if let ownRem {
-            if let liveSib,
-               ownOrientationMismatched
-                   || abs(Double(liveSib.x) - ownRem.xMm) > siblingRelocationThresholdMm
-                   || abs(Double(liveSib.y) - ownRem.yMm) > siblingRelocationThresholdMm {
-                return liveSib
+            // 若返回显示器的瞬时 OS 方向/旋转角与自身权威记录冲突（例如唤醒瞬间短暂上报 0° 横屏），
+            // 优先保持锚定在自身权威槽位原点（除非同组同方向或更新兄弟证明物理槽位已迁移 > 15mm）。
+            if let liveSib {
+                let displacedFromOwn: Bool
+                if liveSib.sameOrientation {
+                    displacedFromOwn = abs(Double(liveSib.origin.x) - ownRem.xMm) > siblingRelocationThresholdMm
+                        || abs(Double(liveSib.origin.y) - ownRem.yMm) > siblingRelocationThresholdMm
+                } else if let oc = ownCenter {
+                    displacedFromOwn = abs(Double(liveSib.center.x) - Double(oc.x)) > siblingRelocationThresholdMm
+                        || abs(Double(liveSib.center.y) - Double(oc.y)) > siblingRelocationThresholdMm
+                } else {
+                    displacedFromOwn = false
+                }
+                if (liveSib.sameOrientation && (ownOrientationMismatched || displacedFromOwn)) || displacedFromOwn {
+                    return liveSib.origin
+                }
             }
             if let remSib,
                remSib.updatedAtMs > (ownRem.updatedAtMs ?? 0),
-               remSib.updatedAtMs > 0,
-               ownOrientationMismatched
-                   || abs(Double(remSib.origin.x) - ownRem.xMm) > siblingRelocationThresholdMm
-                   || abs(Double(remSib.origin.y) - ownRem.yMm) > siblingRelocationThresholdMm {
-                return remSib.origin
-            }
-            if ownOrientationMismatched {
-                if let liveSib { return liveSib }
-                if let remSib { return remSib.origin }
+               remSib.updatedAtMs > 0 {
+                let displacedFromOwn: Bool
+                if remSib.sameOrientation {
+                    displacedFromOwn = abs(Double(remSib.origin.x) - ownRem.xMm) > siblingRelocationThresholdMm
+                        || abs(Double(remSib.origin.y) - ownRem.yMm) > siblingRelocationThresholdMm
+                } else if let oc = ownCenter, let sc = remSib.center {
+                    displacedFromOwn = abs(Double(sc.x) - Double(oc.x)) > siblingRelocationThresholdMm
+                        || abs(Double(sc.y) - Double(oc.y)) > siblingRelocationThresholdMm
+                } else {
+                    displacedFromOwn = false
+                }
+                if (remSib.sameOrientation && (ownOrientationMismatched || displacedFromOwn)) || displacedFromOwn {
+                    return remSib.origin
+                }
             }
             return CGPoint(x: ownRem.xMm, y: ownRem.yMm)
         }
-        if let liveSib { return liveSib }
+        if let liveSib { return liveSib.origin }
         return remSib?.origin
     }
 
@@ -2527,22 +2589,13 @@ enum PeerLayoutEngine {
 
         guard preserveExistingCoordinates, aligned.count >= 2 else { return aligned }
 
-        // Resolve internal overlaps without displacing surviving existing displays,
-        // and tolerate <= 8mm cross-OS EDID mm variance for remembered/sibling-restored displays.
+        // Zero-Kick Protection: ONLY truly unrecorded `.osInferred` displays may be pushed outward.
+        // `.existing` and `.calibrated` (canonical-anchored) displays MUST stay fixed at their canonical coordinates!
         var result = aligned
         var fixed: [UnifiedDisplayPlacement] = []
         fixed.reserveCapacity(aligned.count)
-        for idx in result.indices where tiers[idx] == .existing {
+        for idx in result.indices where tiers[idx] == .existing || tiers[idx] == .calibrated {
             fixed.append(result[idx])
-        }
-        for idx in result.indices where tiers[idx] == .calibrated {
-            let pushed = pushSingleDisplayOutward(
-                result[idx],
-                fixed: fixed,
-                marginMm: crossOsEdidOverlapToleranceMm
-            )
-            result[idx] = pushed
-            fixed.append(pushed)
         }
         for idx in result.indices where tiers[idx] == .osInferred {
             let pushed = pushSingleDisplayOutward(
@@ -2640,20 +2693,32 @@ enum PeerLayoutEngine {
             physicalTopology: effectivePhysicalTopology
         )
         let existingPeerIds = Set(existingDisplays.filter { $0.hostId != localTopology.hostId }.map(\.id))
-        let shiftedPeers = pushOverlappingDisplaysOutward(
-            moving: dedup.peers,
-            fixed: dedup.locals,
-            marginProvider: { item in
-                let isCalibrated = existingPeerIds.contains(item.id)
-                    || resolveReturningOrigin(
-                        for: item,
-                        existingDisplays: existingDisplays,
-                        rememberedOriginRecords: rememberedOriginRecords,
-                        physicalTopology: effectivePhysicalTopology
-                    ) != nil
-                return isCalibrated ? crossOsEdidOverlapToleranceMm : 1.0
+        var canonicalPeers: [UnifiedDisplayPlacement] = []
+        var unrecordedPeers: [UnifiedDisplayPlacement] = []
+        canonicalPeers.reserveCapacity(dedup.peers.count)
+        for item in dedup.peers {
+            let isCanonicalAnchored = existingPeerIds.contains(item.id)
+                || resolveReturningOrigin(
+                    for: item,
+                    existingDisplays: existingDisplays,
+                    rememberedOriginRecords: rememberedOriginRecords,
+                    physicalTopology: effectivePhysicalTopology
+                ) != nil
+            if isCanonicalAnchored {
+                canonicalPeers.append(item)
+            } else {
+                unrecordedPeers.append(item)
             }
+        }
+        let pushedUnrecordedPeers = pushOverlappingDisplaysOutward(
+            moving: unrecordedPeers,
+            fixed: dedup.locals + canonicalPeers
         )
+        var peerById: [String: UnifiedDisplayPlacement] = [:]
+        peerById.reserveCapacity(dedup.peers.count)
+        for p in canonicalPeers { peerById[p.id] = p }
+        for p in pushedUnrecordedPeers { peerById[p.id] = p }
+        let shiftedPeers = dedup.peers.map { peerById[$0.id] ?? $0 }
 
         return UnifiedWorkspaceLayout(
             v: PeerWireConstants.protocolVersion,
