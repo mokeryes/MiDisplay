@@ -366,7 +366,16 @@ final class DisplayWorkspaceStore {
     @discardableResult
     func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) -> Bool {
         lock.lock()
-        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(origins)
+        let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
+        let effectiveTopology = Self.effectivePhysicalTopology(
+            stored: workspace.physicalTopology,
+            layout: workspace.unifiedLayout?.physicalTopology
+        )
+        let protected = Self.protectedKeysWithMergedSiblings(
+            activeKeys: activeKeys,
+            physicalTopology: effectiveTopology
+        )
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(origins, protectedKeys: protected)
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
@@ -383,7 +392,19 @@ final class DisplayWorkspaceStore {
         for (key, value) in origins {
             workspace.rememberedDisplayOrigins[key] = value
         }
-        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(workspace.rememberedDisplayOrigins)
+        let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
+        let effectiveTopology = Self.effectivePhysicalTopology(
+            stored: workspace.physicalTopology,
+            layout: workspace.unifiedLayout?.physicalTopology
+        )
+        let protected = Self.protectedKeysWithMergedSiblings(
+            activeKeys: activeKeys,
+            physicalTopology: effectiveTopology
+        )
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(
+            workspace.rememberedDisplayOrigins,
+            protectedKeys: protected
+        )
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
