@@ -11,6 +11,7 @@
 namespace MacHandoff
 {
     enum class Result { Failed, Done, Restored, Uncertain };
+    enum class Step { None, Wake, Pulse, Release, Finish };
 
     inline const char* WireResult(Result result)
     {
@@ -62,6 +63,8 @@ namespace MacHandoff
         int rescue{};
         std::string targetKey; // Mac endpoint, if confirmed
         std::string heldKey;   // Mac endpoint of an independently identified second screen
+        int holderSource{};    // Nonzero only for a Mac-coordinated manual rebuild
+        int catalogSource{};   // Last target source advertised with this proxy handle
     };
 
     inline bool TargetActive(Observation const& sample, Plan const& plan)
@@ -87,7 +90,7 @@ namespace MacHandoff
 
     // A new set of consecutive observations is required after each physical
     // change. An old "DP active" heartbeat cannot complete a new operation.
-    template<class Driver>
+    template<bool Proxy = false, class Driver>
     Result Run(Driver& d, Plan const& plan) noexcept
     {
         bool releaseDue = false, restoreDue = false;
@@ -119,9 +122,16 @@ namespace MacHandoff
 
         try
         {
-            if (!Valid(plan.target) || !d.Ready()) return Result::Failed;
+            if (!Valid(plan.target) || !d.Ready() || Proxy != (plan.holderSource != 0)) return Result::Failed;
+            if constexpr (Proxy)
+            {
+                if (!plan.toMac || !Valid(plan.holderSource) || IsDp(plan.holderSource) == IsDp(plan.target)
+                    || plan.heldKey.empty() || plan.heldKey == plan.targetKey) return Result::Failed;
+            }
             auto const before = d.ReadSource(false);
             if (!before || !Valid(*before) || !d.Ready()) return Result::Failed;
+            if constexpr (Proxy)
+                if (*before != plan.catalogSource) return Result::Failed;
             original = *before;
             if (!plan.toMac)
             {
@@ -148,6 +158,13 @@ namespace MacHandoff
             bool const wantDp = IsDp(plan.target);
             bool const onOtherInput = (wantDp ? first->hdmi : first->dp) != 0;
             bool const onTargetFamily = (wantDp ? first->dp : first->hdmi) != 0;
+            if constexpr (Proxy)
+            {
+                // A rebuild may interrupt only the sole, positively identified
+                // external on a Mac with a working built-in fallback.
+                if (!first->builtin || first->external != 1 || !onOtherInput || onTargetFamily)
+                    return Result::Failed;
+            }
             if (onTargetFamily && (plan.targetKey.empty() || !TargetActive(*first, plan)))
             {
                 // A different live DP must not be mistaken for the requested panel.
@@ -167,7 +184,7 @@ namespace MacHandoff
             // manual selection is still available, but do not release another
             // working screen or pulse the target on a guess.
             if (original == plan.target) return Result::Failed;
-            restoreDue = *before == plan.target && original != plan.target;
+            restoreDue = !Proxy && *before == plan.target && original != plan.target;
             if (onOtherInput && !onTargetFamily)
             {
                 auto const& activeKey = wantDp ? first->hdmiKey : first->dpKey;
@@ -176,32 +193,60 @@ namespace MacHandoff
                 auto const current = d.ReadSource(true);
                 if (!current || !(wantDp ? IsHdmi(*current) : IsDp(*current)) || !d.Ready())
                     return unwind();
+                if constexpr (Proxy)
+                    if (*current != plan.holderSource) return unwind();
                 // The remote may have changed inputs during transport checks.
                 if (d.ReadSource(false) != before) return Result::Failed;
                 if (!d.Ready()) return unwind();
                 held = *current;
+                if constexpr (Proxy) restoreDue = *before == plan.target;
                 // A lost acknowledgement can hide a real hold. Arm cleanup first.
                 releaseDue = true;
-                if (!d.Hold(held, 15000) || !d.Ready() || !d.Delay(600))
-                    return unwind();
+                if (!d.Hold(held, 15000) || !d.Ready()) return unwind();
+                if constexpr (Proxy)
+                {
+                    // All lead/settle delays and pulse decisions belong to
+                    // TopologyRebuildCoordinator.run on the Mac.
+                    if (d.Advance("held") != Step::Wake || !d.Ready()
+                        || d.ReadSource(false) != before) return unwind();
+                }
+                else if (!d.Delay(600)) return unwind();
             }
             if (!d.Ready()) return unwind();
             restoreDue = true;
             if (!d.SwitchVerified(plan.target) || !d.Ready()) return unwind();
-            auto active = [&](Observation const& s) { return TargetActive(s, plan); };
-            auto target = d.Fresh(2200, 2, active);
-            if (!target && d.Ready())
+            std::optional<Observation> target;
+            if constexpr (Proxy)
             {
-                if (!d.Pulse(plan.target, 800)) return unwind();
-                target = d.Fresh(5000, 2, active);
+                auto step = d.Advance("awake");
+                if (step == Step::Pulse)
+                {
+                    if (!d.Ready() || !d.Pulse(plan.target, 800) || !d.Ready()) return unwind();
+                    step = d.Advance("pulsed");
+                }
+                if (step != Step::Release || !d.Ready() || !release()
+                    || d.Advance("released") != Step::Finish || !d.Ready()) return unwind();
+                // Reconfirm both selectors. Mac's finish is permission to
+                // verify, never proof that the panel(s) stayed on that input.
+                if (d.ReadSource(true) != held || !d.Ready()) return unwind();
             }
-            if (!target || !d.Ready() || !release()) return unwind();
-            if (!d.Delay(900)) return unwind();
+            else
+            {
+                auto active = [&](Observation const& s) { return TargetActive(s, plan); };
+                target = d.Fresh(2200, 2, active);
+                if (!target && d.Ready())
+                {
+                    if (!d.Pulse(plan.target, 800)) return unwind();
+                    target = d.Fresh(5000, 2, active);
+                }
+                if (!target || !d.Ready() || !release() || !d.Delay(900)) return unwind();
+            }
             auto converged = [&](Observation const& s) {
-                return Converged(s, *first, plan)
-                    && (wantDp ? s.dpKey == target->dpKey : s.hdmiKey == target->hdmiKey);
+                if (!Converged(s, *first, plan) || (Proxy && s.external != 2)) return false;
+                if (!target) target = s;
+                return wantDp ? s.dpKey == target->dpKey : s.hdmiKey == target->hdmiKey;
             };
-            auto const end = d.Fresh(8000, 3, converged);
+            auto const end = d.Fresh(Proxy ? 2200 : 8000, 3, converged);
             if (!end || !d.Ready() || d.ReadSource(false) != plan.target
                 || !d.Fresh(1200, 1, converged) || !d.Commit())
                 return unwind();

@@ -1137,6 +1137,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     var clipboardClockReply: UInt64? = nil
     var supportsDisplayIdentify: Bool? = nil
     var supportsDisplayHandoff: Bool? = nil
+    var supportsRebuildProxy: Bool? = nil
 
     /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
     static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
@@ -1183,6 +1184,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         case clipboardClock, clipboardClockRequest, clipboardClockReply
         case supportsDisplayIdentify
         case supportsDisplayHandoff
+        case supportsRebuildProxy
     }
 
     init(
@@ -1226,6 +1228,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         clipboardClockReply = clockField(.clipboardClockReply, min: 1)
         supportsDisplayIdentify = try? c.decode(Bool.self, forKey: .supportsDisplayIdentify)
         supportsDisplayHandoff = try? c.decode(Bool.self, forKey: .supportsDisplayHandoff)
+        supportsRebuildProxy = try? c.decode(Bool.self, forKey: .supportsRebuildProxy)
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
@@ -1242,6 +1245,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encodeIfPresent(localLinkLocal, forKey: .localLinkLocal)
         try c.encodeIfPresent(supportsDisplayIdentify, forKey: .supportsDisplayIdentify)
         try c.encodeIfPresent(supportsDisplayHandoff, forKey: .supportsDisplayHandoff)
+        try c.encodeIfPresent(supportsRebuildProxy, forKey: .supportsRebuildProxy)
         if let clipboardClock, clipboardClock <= Self.maxClipboardClock {
             try c.encode(clipboardClock, forKey: .clipboardClock)
         }

@@ -61,6 +61,10 @@ final class PeerLinkController: ObservableObject {
     private var displayIdentifyGeneration: UInt64 = 0
     @Published private(set) var handoff = HandoffSession()
     var localRebuildBusy: () -> Bool = { false }
+    private var handoffHelloGeneration: UInt64 = 0
+    private var handoffCatalogRetry: Task<Void, Never>?
+    private var proxyTask: Task<Void, Never>?
+    private var proxySubmitted = false
     private var handoffPoll: Task<Void, Never>?
     private var handoffTimeout: Task<Void, Never>?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器 ID 集合（用于准确判定 `hardwareSwitchKind`）
@@ -1525,10 +1529,25 @@ final class PeerLinkController: ObservableObject {
               pairedPeer?.peerHostId == peer.hostId,
               connection.isActiveControlSession(generation: generation, peerHostId: peer.hostId)
         else { resetHandoff(); return }
-        guard handoff.generation != generation else { return }
+        guard handoff.generation != generation else {
+            if peer.supportsRebuildProxy != true && handoff.rebuildStep != nil {
+                _ = cancelHardwareInput(handoff.cancelId)
+            }
+            return
+        }
         resetHandoff()
         handoff.reset(to: generation)
         _ = sendHandoff(HandoffFrame(kind: .list))
+        // Windows may still be processing our Hello. Stop even on a valid
+        // empty catalogue; retries never start or resume a hardware operation.
+        handoffCatalogRetry = Task { @MainActor [weak self] in
+            for delay in [500, 1500, 3000] {
+                do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) } catch { return }
+                guard let self, !Task.isCancelled, self.handoff.generation == generation else { return }
+                self.sendLocalTopologyWithCurrentTransport()
+                _ = self.sendHandoff(HandoffFrame(kind: .list))
+            }
+        }
     }
 
     private func resetHandoff() {
@@ -1536,6 +1555,10 @@ final class PeerLinkController: ObservableObject {
             // The Windows watchdog still owns release if the link was lost.
             suppressOsLayoutPush(for: 3.5, deferPartialTopologyBroadcast: true)
         }
+        handoffCatalogRetry?.cancel()
+        handoffCatalogRetry = nil
+        proxyTask?.cancel()
+        proxyTask = nil
         handoffPoll?.cancel()
         handoffPoll = nil
         handoffTimeout?.cancel()
@@ -1556,6 +1579,96 @@ final class PeerLinkController: ObservableObject {
         return HandoffPanel.matching(monitor.endpointKeys, hostId: peer, panels: handoff.panels)
     }
 
+    var rebuildOffer: RebuildProxyOffer {
+        let active = lastSystemDisplaysSnapshot.filter { $0.isActive && $0.isOnline }
+        let outputs = active.filter(\.isSmartMonitor).map {
+            HandoffFrame.Output(key: $0.displayUUID ?? "", transport: $0.transportFamily)
+        }
+        return rebuildOffer(for: .observation(id: "", active: outputs, builtin: active.contains(where: \.isBuiltin)))
+    }
+
+    private func rebuildOffer(for observation: HandoffFrame) -> RebuildProxyOffer {
+        guard isConnected, let peer = pairedPeer?.peerHostId, handoff.generation != 0,
+              handoffHelloGeneration == handoff.generation,
+              connection.isActiveControlSession(generation: handoff.generation, peerHostId: peer)
+        else { return .unavailable("请连接已配置显示器 ADB 的 Windows 设备") }
+        guard peerTopology?.supportsRebuildProxy == true else {
+            return .unavailable("请将 Windows 端 MiDisplay 更新至支持代理重建的版本")
+        }
+        guard handoff.transaction == nil, !localRebuildBusy() else {
+            return .unavailable("请等待当前显示操作完成", supported: true)
+        }
+        return .evaluate(state: observation, panels: handoff.panels, topology: physicalTopology,
+                         mac: localHostId, windows: peer)
+    }
+
+    func requestRebuildViaWindows(key: UInt32, source: UInt32) -> Bool {
+        let cached = rebuildOffer
+        guard cached.ports[key]?.contains(source) == true,
+              let target = handoff.panels.first(where: { $0.key == key }) else { return false }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let generation = handoff.generation
+        let revision = physicalTopology.revision
+        let fresh = rebuildOffer(for: DisplayTransportInspector.observeHandoff(id: id))
+        guard fresh.holder == cached.holder,
+              let proxy = RebuildProxyPlan(id: id, offer: fresh, target: target, source: source,
+                                           snapshot: DisplayTransportInspector.captureSnapshot()),
+              handoff.accept(proxy.request, generation: generation) else { return false }
+        proxySubmitted = false
+        startHandoffTimeout(id: id, generation: generation)
+        proxyTask = Task { @MainActor [weak self] in
+            let driver = proxy.driver { [weak self] command, acknowledgement in
+                guard let self else { return false }
+                return await self.proxyExchange(proxy.request, command, acknowledgement,
+                                                generation: generation, revision: revision)
+            }
+            let result = await TopologyRebuildCoordinator.run(
+                plan: proxy.plan, driver: driver, timing: .init(hdmiLeaseMs: 15_000))
+            guard let self, !Task.isCancelled, self.handoff.generation == generation,
+                  self.handoff.transaction?.id == id else { return }
+            guard case .succeeded = result else {
+                _ = self.cancelHardwareInput(self.handoff.cancelId)
+                return
+            }
+            // Enumeration alone is insufficient. Windows must confirm fresh
+            // telemetry for the expected two outputs, built-in and ADB input.
+            _ = await self.proxyExchange(proxy.request, .finish, .done,
+                                         generation: generation, revision: revision)
+        }
+        return true
+    }
+
+    private func proxyExchange(
+        _ request: HandoffFrame, _ kind: HandoffFrame.Kind, _ ack: HandoffFrame.Kind,
+        generation: UInt64, revision: UInt64
+    ) async -> Bool {
+        guard !Task.isCancelled, generation == handoff.generation,
+              request.id == handoff.transaction?.id, handoff.cancelId != 0 else { return false }
+        let command = kind == .rebuild ? request : HandoffFrame(kind: kind, id: request.id)
+        guard revision == physicalTopology.revision, peerTopology?.supportsRebuildProxy == true,
+              !localRebuildBusy(),
+              (kind == .rebuild ? handoff.rebuildStep == .rebuild : handoff.accept(command, generation: generation)),
+              sendHandoff(command) else {
+            _ = cancelHardwareInput(handoff.cancelId)
+            return false
+        }
+        if kind == .rebuild { proxySubmitted = true }
+        // Final verification includes two bounded ADB reads and two fresh
+        // telemetry windows. Windows also enforces a 34 s overall deadline.
+        let deadline = ContinuousClock.now + .seconds(kind == .rebuild ? 11 : (kind == .finish ? 10 : 7))
+        while !Task.isCancelled, generation == handoff.generation, request.id == handoff.transaction?.id {
+            if handoff.rebuildStep == ack { return true }
+            guard ContinuousClock.now < deadline, revision == physicalTopology.revision else {
+                _ = cancelHardwareInput(handoff.cancelId)
+                return false
+            }
+            do { try await Task.sleep(nanoseconds: 30_000_000) } catch { return false }
+        }
+        // A terminal reply, disconnect or explicit cancellation tears down
+        // this task. Only HandoffSession may publish the terminal result.
+        return false
+    }
+
     func requestHardwareInput(key: UInt32, source: UInt32) -> Bool {
         guard handoff.transaction == nil, !localRebuildBusy(),
               handoff.panels.contains(where: { $0.key == key && $0.online && $0.inputs.contains(source) })
@@ -1569,8 +1682,18 @@ final class PeerLinkController: ObservableObject {
 
     func cancelHardwareInput(_ token: UInt32) -> Bool {
         guard token != 0, token == handoff.cancelId, let active = handoff.transaction else { return false }
+        if handoff.rebuildStep == .rebuild && !proxySubmitted {
+            // No remote lease exists yet, so there will be no rollback reply.
+            receiveHandoff(HandoffFrame(kind: .failed, id: active.id), generation: handoff.generation)
+            return true
+        }
         let cancel = HandoffFrame(kind: .cancel, id: active.id)
-        guard sendHandoff(cancel) else { return false }
+        let sent = sendHandoff(cancel)
+        if handoff.rebuildStep != nil {
+            // The local coordinator must never advance after a failed ACK,
+            // even if the transport cannot deliver cancellation to Windows.
+            proxyTask?.cancel()
+        } else if !sent { return false }
         return handoff.accept(cancel, generation: handoff.generation)
     }
 
@@ -1595,13 +1718,28 @@ final class PeerLinkController: ObservableObject {
         guard handoff.accept(frame, generation: generation) else {
             if frame.kind == .begin && frame.id != handoff.transaction?.id {
                 _ = sendHandoff(HandoffFrame(kind: .cancel, id: frame.id))
+            } else if handoff.rebuildStep != nil && frame.id == handoff.transaction?.id {
+                // An out-of-order acknowledgment for our active lease must
+                // not allow a later operation to continue.
+                _ = cancelHardwareInput(handoff.cancelId)
             }
             return
         }
+        if frame.kind == .catalog {
+            handoffCatalogRetry?.cancel()
+            handoffCatalogRetry = nil
+            return
+        }
         guard let id = frame.id else { return }
+        switch frame.kind {
+        case .held, .awake, .pulsed, .released: return // keep reporting fresh scanouts
+        default: break
+        }
         handoffPoll?.cancel()
         handoffTimeout?.cancel()
         guard frame.kind == .begin else {
+            proxyTask?.cancel()
+            proxyTask = nil
             if wasObserving {
                 // Reuse the wake gate to replay the latest snapshot without
                 // treating mode changes as a user editing the spatial layout.
@@ -1768,6 +1906,7 @@ final class PeerLinkController: ObservableObject {
             guard generation != 0, let topo = try? JSONDecoder().decode(PeerHostTopology.self, from: payload) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, generation == self.connection.activeControlSessionGeneration else { return }
+                self.handoffHelloGeneration = generation
                 self.displayIdentifyGeneration = topo.supportsDisplayIdentify == true ? generation : 0
                 self.handleIncomingTopology(topo)
                 self.bindHandoff(topo, generation: generation)
@@ -1950,6 +2089,11 @@ final class PeerLinkController: ObservableObject {
             recomputeLinkDiagnostics()
         }
         if !isConnected || handoff.generation != currentControlGen { resetHandoff() }
+        // The authenticated Hello may reach the main queue before the
+        // connection status callback. Never reuse a prior socket's Hello.
+        if isConnected, handoffHelloGeneration == currentControlGen, let peer = peerTopology {
+            bindHandoff(peer, generation: currentControlGen)
+        }
         if isConnected != wasConnected || controlSessionReplaced {
             reconcileAutoReconnectTimer(resetBackoff: true)
             syncPeerAndTelemetryToRustBridge()
@@ -2229,6 +2373,7 @@ final class PeerLinkController: ObservableObject {
             var hello = updated
             hello.supportsDisplayIdentify = true
             hello.supportsDisplayHandoff = true
+            hello.supportsRebuildProxy = true
             hello.clipboardClock = clipboardClockProvider?()
             hello.clipboardClockRequest = clipboardClockRequest
             hello.clipboardClockReply = clipboardClockReply

@@ -685,16 +685,26 @@ impl Kit {
             ))
     }
 
+    // Keep recovery reachable even when a missing link leaves no topology rows.
+    fn topology_header(&self, count: usize, live: bool) -> Div {
+        let mut header = row()
+            .h(ui(34.))
+            .gap(ui(10.))
+            .child(bold("连接拓扑", 17.))
+            .child(self.count(count));
+        if cfg!(target_os = "macos")
+            && live
+            && let Some(action) = with(|s| s.rebuild_action(true)).flatten()
+        {
+            header = header.child(self.pill("重建显示拓扑", Device(action), "reset").ml_auto());
+        }
+        header
+    }
+
     pub(super) fn topology_empty(&self) -> Div {
         self.sheet()
             .gap(ui(16.))
-            .child(
-                row()
-                    .h(ui(34.))
-                    .gap(ui(10.))
-                    .child(bold("连接拓扑", 17.))
-                    .child(self.count(0)),
-            )
+            .child(self.topology_header(0, true))
             .child(
                 col()
                     .h(ui(300.))
@@ -728,12 +738,9 @@ impl Kit {
             .filter(|m| !m.builtin && !m.merged)
             .count();
 
-        let head = row()
-            .h(ui(34.))
-            .gap(ui(10.))
+        let head = self
+            .topology_header(topology.monitors.len(), is_live)
             .mb(ui(14.))
-            .child(bold("连接拓扑", 17.))
-            .child(self.count(topology.monitors.len()))
             .when(topology.undo_merge_id > 0, |r| {
                 r.child(
                     act_plain(

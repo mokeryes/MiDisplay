@@ -16,12 +16,19 @@ import Combine
   }
   struct Hardware: Encodable, Equatable {
     struct Panel: Encodable, Equatable {
-      let id: UInt32, name: String, input: UInt32, online: Bool, ports: [UInt32]
+      let id: UInt32, name: String, input: UInt32, online: Bool, ports: [UInt32], rebuildPorts: [UInt32]
     }
     let panels: [Panel], busy: Bool, cancelId: UInt32, status: String
 
-    init(_ state: HandoffSession) {
-      panels = state.panels.map { Panel(id: $0.key, name: $0.name, input: $0.source, online: $0.online, ports: $0.inputs) }
+    let rebuildSupported: Bool, rebuildHint: String
+
+    init(_ state: HandoffSession, offer: RebuildProxyOffer) {
+      rebuildSupported = offer.supported
+      rebuildHint = offer.hint
+      panels = state.panels.map {
+        Panel(id: $0.key, name: $0.name, input: $0.source, online: $0.online,
+              ports: $0.inputs, rebuildPorts: offer.ports[$0.key] ?? [])
+      }
       busy = state.transaction != nil
       cancelId = state.cancelId
       status = state.status
@@ -158,6 +165,9 @@ import Combine
   var lastOverflow = false
   var lastHardware: Hardware?
   var hardwareSession: UInt64 = 0
+  private var hardwareIdentity: [HandoffPanel] = []
+  private var hardwareBusy = false
+  private var rebuildOffer: RebuildProxyOffer?
   private(set) var openWindowRoles: UInt32 = 0
   private var needsPublishOnPresent = false
   private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool)?
@@ -424,8 +434,15 @@ import Combine
       }
     }
     let pref = preferences()
-    let hardware = Hardware(state.peerLink.handoff)
-    let sessionChanged = hardwareSession != state.peerLink.handoff.generation
+    let offer = state.peerLink.rebuildOffer
+    let hardware = Hardware(state.peerLink.handoff, offer: offer)
+    // A catalogue handle may outlive a changed displayKey, pinned input,
+    // or eligible holder. Invalidate commands without exposing those IDs.
+    let busy = hardware.busy || state.peerLink.localRebuildBusy()
+    let targetsChanged = !hardwareBusy && !busy
+      && (hardwareIdentity != state.peerLink.handoff.panels || rebuildOffer?.holder != offer.holder
+        || rebuildOffer?.ports != offer.ports)
+    let sessionChanged = hardwareSession != state.peerLink.handoff.generation || targetsChanged
     guard
       pref != lastPreferences || layout != lastLayout || audio != lastAudio
         || peers != lastCollaboration || force || topology || last != rows || ack != 0
@@ -445,6 +462,9 @@ import Combine
     last = rows
     lastOverflow = overflow
     hardwareSession = state.peerLink.handoff.generation
+    hardwareIdentity = state.peerLink.handoff.panels
+    hardwareBusy = busy
+    rebuildOffer = offer
     lastHardware = hardware
     let snapshot = Snapshot(
       hardware: hardware, session: session, generation: generation, displays: rows, overflow: overflow, ack: ack,
@@ -496,11 +516,19 @@ import Combine
       publish(c.request, "stale")
       return
     }
-    if c.op == "hw.input" || c.op == "hw.cancel" {
+    if c.op == "hw.input" || c.op == "hw.cancel" || c.op == "hw.rebuild" {
       let allowed = !locked && hardwareSession == state.peerLink.handoff.generation
-      let accepted = allowed && (c.op == "hw.input"
-        ? switching.isEmpty && state.peerLink.requestHardwareInput(key: c.key, source: c.value)
-        : c.value == 0 && state.peerLink.cancelHardwareInput(c.key))
+      let accepted: Bool
+      switch c.op {
+      case "hw.input":
+        accepted = allowed && switching.isEmpty && state.peerLink.requestHardwareInput(key: c.key, source: c.value)
+      case "hw.rebuild":
+        accepted = allowed && switching.isEmpty && hardwareIdentity == state.peerLink.handoff.panels
+          && rebuildOffer == state.peerLink.rebuildOffer && rebuildOffer?.ports[c.key]?.contains(c.value) == true
+          && state.peerLink.requestRebuildViaWindows(key: c.key, source: c.value)
+      default:
+        accepted = allowed && c.value == 0 && state.peerLink.cancelHardwareInput(c.key)
+      }
       publish(c.request, accepted ? "ok" : "denied")
       return
     }

@@ -111,19 +111,18 @@ impl Kit {
                 )
             })
             .when_some(
-                live::rebuild_target().filter(|_| self.m.enabled(3)),
-                |d, key| {
+                live::with(|s| s.rebuild_action(false))
+                    .flatten()
+                    .filter(|_| self.m.enabled(3)),
+                |d, op| {
                     d.child(
                         self.panel_tip(
-                            self.btn(
-                                "rebuild-topology",
-                                Device(live::Op::Setting(key, "rebuild", 0)),
-                                "reset",
-                                "",
-                                false,
-                            )
-                            .size(ui(32.))
-                            .p_0(),
+                            self.btn("rebuild-topology", Device(op), "reset", "", false)
+                                .size(ui(32.))
+                                .p_0()
+                                .when(op == live::Op::ProxyRebuild, |b| {
+                                    b.on_click(|_, _, _| dispatch(Action::Window(CENTER)))
+                                }),
                             "重建显示拓扑",
                         ),
                     )

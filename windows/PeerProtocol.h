@@ -1818,6 +1818,7 @@ namespace PeerProtocol
         uint64_t clipboardClockReply{ 0 };
         bool supportsDisplayIdentify{ false };
         bool supportsDisplayHandoff{ false };
+        bool supportsRebuildProxy{ false };
         bool operator==(PeerHostTopology const&) const = default;
     };
 
@@ -2098,6 +2099,7 @@ namespace PeerProtocol
     {
         Json::Object obj;
         if (topo.supportsDisplayHandoff) obj["supportsDisplayHandoff"] = true;
+        if (topo.supportsDisplayHandoff && topo.supportsRebuildProxy) obj["supportsRebuildProxy"] = true;
         if (topo.supportsDisplayIdentify) obj["supportsDisplayIdentify"] = true;
         if ((topo.hasClipboardClock || topo.clipboardClock) && topo.clipboardClock <= kMaxClipboardClock)
             obj["clipboardClock"] = topo.clipboardClock;
@@ -2155,6 +2157,8 @@ namespace PeerProtocol
         PeerHostTopology topo{};
         if (auto const* flag = root->Get("supportsDisplayHandoff"))
             topo.supportsDisplayHandoff = flag->IsBool() && flag->AsBool(false);
+        if (auto const* flag = root->Get("supportsRebuildProxy"))
+            topo.supportsRebuildProxy = topo.supportsDisplayHandoff && flag->IsBool() && flag->AsBool(false);
         if (auto const* flag = root->Get("supportsDisplayIdentify"))
             topo.supportsDisplayIdentify = flag->AsBool(false);
         if (auto clock = ParseClipboardClockValue(root->Get("clipboardClock")))

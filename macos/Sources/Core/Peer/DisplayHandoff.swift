@@ -56,6 +56,7 @@ struct HandoffPanel: Codable, Equatable, Sendable {
 struct HandoffFrame: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
         case list, catalog, request, begin, state, cancel, done, failed, restored, uncertain
+        case rebuild, held, wake, awake, pulse, pulsed, release, released, finish
     }
     var v = 1
     let kind: Kind
@@ -69,6 +70,8 @@ struct HandoffFrame: Codable, Equatable, Sendable {
     var builtin: Bool?
     var hdmiKey: String?
     var dpKey: String?
+    var holderKey: UInt32?
+    var holderSource: UInt32?
 
     static func decodeIncoming(_ data: Data) -> Self? {
         guard (1...16384).contains(data.count),
@@ -84,7 +87,10 @@ struct HandoffFrame: Codable, Equatable, Sendable {
         case .begin:
             guard let key = frame.key, key != 0, let source = frame.source,
                   HandoffPanel.sources.contains(source) else { return nil }
-        case .done, .failed, .restored, .uncertain: break
+        case .held, .awake, .pulsed, .released, .done, .failed, .restored, .uncertain:
+            // Remote acknowledgements are never allowed to redirect the job.
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(object.keys) == ["v", "kind", "id"] else { return nil }
         default: return nil // Windows may observe the Mac. It cannot command a local input write.
         }
         return frame
@@ -113,12 +119,14 @@ struct HandoffSession {
     private(set) var transaction: HandoffFrame?
     private(set) var status = ""
     private(set) var cancelId: UInt32 = 0
+    private(set) var rebuildStep: HandoffFrame.Kind?
     private var serial: UInt32 = 0
     private var recent = [String]()
 
     mutating func reset(to generation: UInt64) {
         guard self.generation != generation else { return }
         self.generation = generation
+        rebuildStep = nil
         panels = []
         recent.removeAll()
         status = transaction == nil ? "" : "连接已中断，请确认原信号源是否已恢复"
@@ -134,28 +142,58 @@ struct HandoffSession {
         }
         guard let id = f.id, !recent.contains(id) else { return false }
         switch f.kind {
-        case .request, .begin:
+        case .request, .begin, .rebuild:
+            if f.kind == .rebuild {
+                guard transaction == nil, let key = f.key, let holder = f.holderKey, key != holder,
+                      key != 0, holder != 0, let source = f.source, let holding = f.holderSource,
+                      HandoffPanel.sources.contains(source), HandoffPanel.sources.contains(holding),
+                      TopologyRolePlanner.isDpSource(Int(source)) != TopologyRolePlanner.isDpSource(Int(holding))
+                else { return false }
+            }
             if let old = transaction {
-                guard old.kind == .request, f.kind == .begin, old.id == id,
+                guard (old.kind == .request || old.kind == .rebuild), f.kind == .begin, old.id == id,
                       old.key == f.key, old.source == f.source, cancelId != 0 else { return false }
             } else {
                 serial = serial == .max ? 1 : serial + 1
                 cancelId = serial
             }
             transaction = f
-            status = f.kind == .request ? "正在请求切换…" : "正在等待 Mac 接管显示器…"
+            if f.kind == .rebuild || rebuildStep == .rebuild {
+                rebuildStep = f.kind
+                status = f.kind == .rebuild ? "正在核对接线和当前输入…" : "正在释放外接屏带宽…"
+            } else {
+                status = f.kind == .request ? "正在请求切换…" : "正在等待 Mac 接管显示器…"
+            }
+        case .held, .wake, .awake, .pulse, .pulsed, .release, .released, .finish:
+            guard transaction?.id == id, cancelId != 0, let step = rebuildStep else { return false }
+            switch (step, f.kind) {
+            case (.begin, .held), (.held, .wake): status = "正在唤醒目标显示器…"
+            case (.wake, .awake), (.pulse, .pulsed): status = "正在等待 Mac 检测目标显示器…"
+            case (.awake, .pulse): status = "正在重新握手…"
+            case (.awake, .release), (.pulsed, .release): status = "正在恢复原有外接屏…"
+            case (.release, .released), (.released, .finish): status = "正在核对内置屏和两台外接屏…"
+            default: return false
+            }
+            rebuildStep = f.kind
         case .cancel:
             guard transaction?.id == id, cancelId != 0 else { return false }
             cancelId = 0
+            // After finish the Windows commit may already have won the race
+            // with cancel. In that case accept its verified terminal result.
+            if rebuildStep != nil && rebuildStep != .finish { rebuildStep = .cancel }
             status = "正在请求回切…"
         case .done, .failed, .restored, .uncertain:
             guard transaction?.id == id else { return false }
             switch f.kind {
-            case .done: status = "切换完成"
+            case .done:
+                guard rebuildStep == nil || rebuildStep == .finish else { return false }
+                status = rebuildStep == nil ? "切换完成" : "双屏显示拓扑已重建"
             case .restored: status = "已回切原信号源"
-            case .failed: status = "未能切换，请检查显示器控制连接和接线"
+            case .failed:
+                status = rebuildStep == nil ? "未能切换，请检查显示器控制连接和接线" : "重建未完成，请检查 Windows 端 ADB 连接和接线"
             default: status = "未能确认回切，请在硬件切源中选择原接口"
             }
+            rebuildStep = nil
             recent.append(id)
             if recent.count > 64 { recent.removeFirst() }
             transaction = nil

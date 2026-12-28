@@ -18,6 +18,14 @@ namespace DisplayHandoff
         std::string displayKey;
         uint32_t localSource{};
         bool operator==(Panel const&) const = default;
+
+        // A delayed rebuild request must not outlive a source or binding
+        // change. A shared display rename alone does not change the role.
+        bool SameInputs(Panel const& other) const
+        {
+            return key == other.key && displayKey == other.displayKey && online == other.online
+                && source == other.source && localSource == other.localSource && inputs == other.inputs;
+        }
     };
 
     struct Frame
@@ -27,6 +35,7 @@ namespace DisplayHandoff
         bool builtin{};
         std::vector<Panel> panels;
         std::string hdmiKey, dpKey;
+        uint32_t holderKey{}, holderSource{};
         bool operator==(Frame const&) const = default;
     };
 
@@ -43,6 +52,16 @@ namespace DisplayHandoff
     inline bool Terminal(std::string_view kind)
     {
         return kind == "done" || kind == "failed" || kind == "restored" || kind == "uncertain";
+    }
+
+    inline bool RebuildCommand(std::string_view kind)
+    {
+        return kind == "wake" || kind == "pulse" || kind == "release" || kind == "finish";
+    }
+
+    inline bool RebuildAck(std::string_view kind)
+    {
+        return kind == "held" || kind == "awake" || kind == "pulsed" || kind == "released";
     }
 
     inline bool ValidKey(std::string_view value)
@@ -108,7 +127,14 @@ namespace DisplayHandoff
             return f;
         }
         if (!text(root->Get("id"), f.id) || !ValidId(f.id)) return std::nullopt;
-        if (count == 3 && (Terminal(f.kind) || f.kind == "cancel")) return f;
+        if (count == 3 && (Terminal(f.kind) || f.kind == "cancel"
+            || RebuildCommand(f.kind) || RebuildAck(f.kind))) return f;
+        if (count == 7 && f.kind == "rebuild"
+            && number(root->Get("key"), f.key) && f.key
+            && number(root->Get("holderKey"), f.holderKey) && f.holderKey && f.key != f.holderKey
+            && number(root->Get("source"), f.source) && ValidSource(f.source)
+            && number(root->Get("holderSource"), f.holderSource) && ValidSource(f.holderSource)
+            && (f.source <= 24) != (f.holderSource <= 24)) return f;
         if (count == 5 && (f.kind == "request" || f.kind == "begin")
             && number(root->Get("key"), f.key) && f.key
             && number(root->Get("source"), f.source) && ValidSource(f.source)) return f;
@@ -148,10 +174,15 @@ namespace DisplayHandoff
         else if (f.kind != "list")
         {
             obj["id"] = f.id;
-            if (f.kind == "request" || f.kind == "begin")
+            if (f.kind == "request" || f.kind == "begin" || f.kind == "rebuild")
             {
                 obj["key"] = int64_t(f.key);
                 obj["source"] = int64_t(f.source);
+                if (f.kind == "rebuild")
+                {
+                    obj["holderKey"] = int64_t(f.holderKey);
+                    obj["holderSource"] = int64_t(f.holderSource);
+                }
             }
             else if (f.kind == "state")
             {

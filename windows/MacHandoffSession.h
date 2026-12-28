@@ -20,6 +20,9 @@ namespace MacHandoff
         std::condition_variable changed;
         Clock::time_point const deadline;
         Clock::time_point heartbeat;
+        Clock::time_point leaseUntil;
+        Step expected{}, pending{};
+        bool optionalPulse{};
         bool cancelled{}, committed{};
         uint64_t sequence{};
         Observation latest;
@@ -27,11 +30,59 @@ namespace MacHandoff
         bool Alive() const
         {
             auto const now = Clock::now();
-            return !cancelled && now < deadline && (!remote || now < heartbeat);
+            return !cancelled && now < leaseUntil && (!remote || now < heartbeat);
         }
     public:
         explicit Watch(bool needsPeer)
-            : deadline(Clock::now() + Millis(34000)), heartbeat(Clock::now() + Millis(4200)), remote(needsPeer) {}
+            : deadline(Clock::now() + Millis(34000)), heartbeat(Clock::now() + Millis(4200)),
+              leaseUntil(deadline), remote(needsPeer) {}
+        bool StartLease(int ms)
+        {
+            std::lock_guard lock(mutex);
+            if (!Alive() || committed || ms <= 0 || ms > 15000) return false;
+            leaseUntil = (std::min)(leaseUntil, Clock::now() + Millis(ms));
+            return true;
+        }
+        // Called on the tray thread immediately before sending an ACK. Do
+        // not queue commands received before a lease or a successful write.
+        bool Arm(std::string_view ack)
+        {
+            std::lock_guard lock(mutex);
+            if (!Alive() || committed || expected != Step::None || pending != Step::None) return false;
+            optionalPulse = ack == "awake";
+            if (ack == "held") expected = Step::Wake;
+            else if (optionalPulse || ack == "pulsed") expected = Step::Release;
+            else if (ack == "released")
+            {
+                leaseUntil = deadline;
+                expected = Step::Finish;
+            }
+            else return false;
+            return true;
+        }
+        bool Submit(std::string_view command)
+        {
+            std::lock_guard lock(mutex);
+            if (!Alive() || committed) return false;
+            if (expected == Step::Wake && command == "wake") pending = Step::Wake;
+            else if (expected == Step::Release && command == "pulse" && optionalPulse) pending = Step::Pulse;
+            else if (expected == Step::Release && command == "release") pending = Step::Release;
+            else if (expected == Step::Finish && command == "finish") pending = Step::Finish;
+            else cancelled = true; // duplicate, premature or skipped step
+            expected = Step::None;
+            changed.notify_all();
+            return !cancelled;
+        }
+        Step WaitCommand()
+        {
+            std::unique_lock lock(mutex);
+            while (Alive() && pending == Step::None)
+            {
+                auto const until = remote ? (std::min)(leaseUntil, heartbeat) : leaseUntil;
+                changed.wait_until(lock, until);
+            }
+            return Alive() ? std::exchange(pending, Step::None) : Step::None;
+        }
         bool Ready()
         {
             std::lock_guard lock(mutex);

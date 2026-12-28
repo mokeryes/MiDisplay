@@ -78,5 +78,122 @@ func runDisplayHandoffTests() {
         .init(key: "first", transport: .dp), .init(key: "other", transport: .dp)
     ], builtin: false)
     check(unknown.dp == 2 && unknown.dpKey == "" && unknown.hdmi == 0, "no ambiguous proof")
+    check(roundTripHello().supportsRebuildProxy == nil, "handoff alone does not enable proxy")
+    hello.supportsRebuildProxy = true
+    check(roundTripHello() == hello, "rebuild negotiation survives Hello")
+    let holder = HandoffPanel(key: 9, name: "同型号", source: 23, inputs: [23, 29], online: true,
+                              displayKey: "screen-1", localSource: 29)
+    let holderGroup = PhysicalMergedGroup(groupId: "held", endpointKeys: ["Mac|horizontal", "mpc|screen-1"], ports: [
+        .init(portId: "hdmi", kind: "hdmi", label: "HDMI", hostId: "Mac", endpointKey: "Mac|horizontal", confirmed: true),
+        .init(portId: "dp", kind: "dp", label: "DP", hostId: "mpc", endpointKey: "mpc|screen-1", confirmed: true)
+    ])
+    let config = PhysicalTopologyConfig(mergedGroups: [holderGroup])
+    let initial = HandoffFrame.observation(id: id, active: [.init(key: "HORIZONTAL", transport: .hdmi)], builtin: true)
+    func evaluate(_ state: HandoffFrame, _ panels: [HandoffPanel], _ wiring: PhysicalTopologyConfig) -> RebuildProxyOffer {
+        .evaluate(state: state, panels: panels, topology: wiring, mac: "Mac", windows: "mpc")
+    }
+    let proposal = evaluate(initial, [panel, holder], config)
+    check(proposal.holder == holder && proposal.ports == [123: [29]], "only offer unmerged target's opposite family")
+    check(evaluate(initial, [holder, panel], config) == proposal, "never depend on panel order")
+    check(evaluate(initial, [holder, panel], .empty).ports.isEmpty, "never infer holder wiring")
+    check(evaluate(observation, [holder, panel], config).hint.contains("无需重建"), "already active")
+    let noBuiltin = HandoffFrame.observation(id: id, active: [.init(key: "horizontal", transport: .hdmi)], builtin: false)
+    check(evaluate(noBuiltin, [holder, panel], config).ports.isEmpty, "no built-in fallback")
+    let wrongIdentity = HandoffFrame.observation(id: id, active: [.init(key: "elsewhere", transport: .hdmi)], builtin: true)
+    check(evaluate(wrongIdentity, [holder, panel], config).ports.isEmpty, "active output must be exact holder")
+    let duplicate = HandoffPanel(key: 8, name: "同型号", source: 23, inputs: [23, 29], online: true, displayKey: "screen-1")
+    check(evaluate(initial, [holder, panel, duplicate], config).ports.isEmpty, "duplicate hardware mapping")
+    var pinned = panel
+    pinned.localSource = 29
+    check(evaluate(initial, [holder, pinned], config).ports.isEmpty, "never offer pinned Windows input")
+    var denied = config
+    denied.mergedGroups[0].ports[0].confirmed = false
+    check(evaluate(initial, [holder, panel], denied).ports.isEmpty, "not a confirmed holder")
+    denied = config
+    denied.mergedGroups[0].ports[0].label = "HDMI 2"
+    check(evaluate(initial, [holder, panel], denied).ports.isEmpty, "different HDMI index")
+    denied = config
+    denied.mergedGroups.append(.init(groupId: "other", endpointKeys: ["Mac|portrait", "mpc|screen-2"], ports: [
+        .init(portId: "c", kind: "usbc", label: "USB-C", hostId: "Mac", endpointKey: "Mac|portrait", confirmed: true)
+    ]))
+    check(evaluate(initial, [holder, panel], denied).ports.isEmpty, "DP and USB-C connectors stay distinct")
+    let starting = MacTopologySnapshot(externalDisplayIds: [9], activeHdmiCount: 1, activeDpCount: 0)
+    let proxy = RebuildProxyPlan(id: id, offer: proposal, target: panel, source: 29, snapshot: starting)!
+    check(proxy.plan == .hdmiAndDp(hdmiMonitorId: proxy.holderId, hdmiSource: 23,
+                                    dpMonitorId: proxy.targetId, dpTargetSource: 29), "main HDMI→DP planner")
+    check(proxy.request.holderSource == 23 && proxy.request.holderKey == 9 && proxy.request.source == 29
+          && proxy.request.key == 123 && proxy.request.id == id, "wire command binds both handles and inputs")
+    check(RebuildProxyPlan(id: id, offer: proposal, target: panel, source: 23, snapshot: starting) == nil,
+          "explicit choice must be eligible")
+    let reversed = MacTopologySnapshot(externalDisplayIds: [9], activeHdmiCount: 0, activeDpCount: 1)
+    check(RebuildProxyPlan(id: id, offer: proposal, target: panel, source: 29, snapshot: reversed) == nil,
+          "reject changed active family")
+    var reverseConfig = config
+    reverseConfig.mergedGroups[0].ports[0].kind = "usbc"
+    reverseConfig.mergedGroups[0].ports[1].kind = "hdmi"
+    let usb = HandoffPanel(key: 9, name: "同型号", source: 30, inputs: [23, 30], online: true, displayKey: "screen-1", localSource: 23)
+    let other = HandoffPanel(key: 8, name: "同型号", source: 29, inputs: [23, 24, 29], online: true, displayKey: "screen-2", localSource: 29)
+    let onlyDp = HandoffFrame.observation(id: id, active: [.init(key: "horizontal", transport: .dp)], builtin: true)
+    let reverseOffer = evaluate(onlyDp, [usb, other], reverseConfig)
+    let reverseProxy = RebuildProxyPlan(id: id, offer: reverseOffer, target: other, source: 24, snapshot: reversed)!
+    check(reverseProxy.plan == .dpAndHdmi(dpMonitorId: reverseProxy.holderId, dpSource: 30,
+                                         hdmiMonitorId: reverseProxy.targetId, hdmiTargetSource: 24), "USB-C→HDMI 2 planner")
+    for k in ["held", "awake", "pulsed", "released", "done"] {
+        let wire = #"{"v":1,"kind":"\#(k)","id":"\#(id)"}"#
+        check(incoming(wire)?.kind.rawValue == k, "ack \(k)")
+        check(incoming(String(wire.dropLast()) + #","source":29}"#) == nil, "ack cannot redirect \(k)")
+    }
+    check(HandoffFrame.decodeIncoming(try! JSONEncoder().encode(proxy.request)) == nil, "peer may never start local rebuild")
+    func step(_ kind: HandoffFrame.Kind) -> HandoffFrame { .init(kind: kind, id: id) }
+    for pulse in [false, true] {
+        let gen: UInt64 = pulse ? 6 : 5
+        session.reset(to: gen)
+        check(session.accept(proxy.request, generation: gen), "reserve")
+        check(!session.accept(step(.held), generation: gen), "no lease before begin")
+        check(session.accept(begin, generation: gen), "telemetry")
+        check(!session.accept(step(.held), generation: gen - 1), "stale session")
+        check(!session.accept(step(.done), generation: gen), "no early completion")
+        let sequence: [HandoffFrame.Kind] = [.held, .wake, .awake] + (pulse ? [.pulse, .pulsed] : []) + [.release, .released, .finish]
+        for k in sequence {
+            check(session.accept(step(k), generation: gen), "step \(k)")
+            check(!session.accept(step(k), generation: gen), "no duplicate step \(k)")
+        }
+        if pulse { check(session.accept(cancel, generation: gen), "cancel during final verification") }
+        check(session.accept(step(.done), generation: gen) && session.transaction == nil, "verified commit wins final race")
+    }
+    session.reset(to: 7)
+    check(session.accept(proxy.request, generation: 7) && session.accept(begin, generation: 7)
+          && session.accept(step(.held), generation: 7) && session.accept(cancel, generation: 7),
+          "abort with holder leased")
+    check(!session.accept(step(.wake), generation: 7) && !session.accept(step(.done), generation: 7)
+          && session.accept(restored, generation: 7), "abort blocks writes and awaits rollback")
+    checkSyntheticRebuild(proxy)
     print("DisplayHandoff: \(passed) checks passed")
+}
+
+/// Exercise the exact production coordinator and proxy callbacks, with
+/// synthetic scanouts and no access to displays, networking or saved wiring.
+private func checkSyntheticRebuild(_ proxy: RebuildProxyPlan) {
+    let done = DispatchSemaphore(value: 0)
+    Task.detached {
+        defer { done.signal() }
+        actor Recorder {
+            var trace: [String] = []
+            func append(_ kind: HandoffFrame.Kind, _ ack: HandoffFrame.Kind) -> Bool {
+                trace.append(kind.rawValue + "/" + ack.rawValue)
+                return true
+            }
+        }
+        let recorder = Recorder()
+        let bridge = proxy.driver { await recorder.append($0, $1) }
+        let driver = TopologyRebuildDriver(
+            captureTopology: { .init(externalDisplayIds: [9, 10], activeHdmiCount: 1, activeDpCount: 1) },
+            holdHpd: bridge.holdHpd, releaseHpd: bridge.releaseHpd, switchSource: bridge.switchSource,
+            pulseHpd: bridge.pulseHpd, sleepMs: { _ in })
+        let outcome = await TopologyRebuildCoordinator.run(
+            plan: proxy.plan, driver: driver, timing: .init(hdmiLeaseMs: 15_000))
+        let trace = await recorder.trace
+        precondition(outcome == .succeeded && trace == ["rebuild/held", "wake/awake", "release/released"])
+    }
+    precondition(done.wait(timeout: .now() + 5) == .success)
 }

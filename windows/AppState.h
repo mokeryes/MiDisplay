@@ -614,7 +614,7 @@ private:
     void PublishHardwareInputs(bool force = false);
     void ReceiveHandoff(DisplayHandoff::Frame const& frame);
     bool StartHardwareInput(uint32_t key, uint32_t source, std::string const& requestId,
-                            bool confirmedMac = false);
+                            bool confirmedMac = false, DisplayHandoff::Frame const* rebuild = nullptr);
     void FinishHardwareInput(std::shared_ptr<HandoffJob> const& job);
     bool RoutesToMac(MonitorEntry const& entry, int source) const;
     bool InterceptMacInput(int source);

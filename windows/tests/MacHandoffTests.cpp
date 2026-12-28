@@ -1,6 +1,7 @@
 // clang++ -std=c++20 -pthread windows/tests/MacHandoffTests.cpp -o /tmp/mac-handoff-test
 // No device, user profile, PeerLink or shell dependencies.
 #include "../MacHandoffSession.h"
+#include "../MacHandoffBinding.h"
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -90,6 +91,20 @@ namespace
         }
         bool Commit() { return commit; }
     };
+
+    struct ProxyDriver : Driver
+    {
+        std::vector<Step> commands{ Step::Wake, Step::Release, Step::Finish };
+        size_t next{};
+        bool loseHolder{};
+        bool Delay(int) { Check(false, "no independent Windows rebuild timing"); return false; }
+        Step Advance(std::string_view ack)
+        {
+            events.emplace_back(ack);
+            if (ack == "released" && loseHolder) ++second;
+            return next < commands.size() ? commands[next++] : Step::None;
+        }
+    };
 }
 
 int main()
@@ -101,6 +116,164 @@ int main()
     Check(SourceForPort("hdmi", "HDMI", true, false) == 23, "unique HDMI index");
     Check(SourceForPort("dp", "DP", true, true) == 29, "DP");
     Check(SourceForPort("usbc", "USB-C", true, true) == 30, "USB-C");
+    Plan const proxy{ 29, true, 0, "", "landscape", 23, 24 };
+    {
+        PeerProtocol::PhysicalTopologyConfig config;
+        auto resolve = [&](bool target) {
+            return MacEndpoint(config, "win", target ? "portrait-win" : "landscape-win", "mac",
+                BleProtocol::kDefaultSupportedInputsMask, proxy, target);
+        };
+        Check(!resolve(false) && resolve(true) == "", "unmerged target allowed, unmerged holder rejected");
+        PeerProtocol::PhysicalMergedGroup group;
+        group.endpointKeys = { "win|LANDSCAPE-WIN", "mac|Landscape" };
+        group.ports = { { "a", "hdmi", "HDMI", "mac", "mac|Landscape", true, true },
+                        { "b", "dp", "DP", "win", "win|landscape-win", true, true } };
+        config.mergedGroups = {group};
+        Check(resolve(false) == "landscape", "confirmed generic HDMI with exact requested index");
+        config.mergedGroups.front().ports.front().label = "HDMI 2";
+        Check(!resolve(false), "explicit HDMI index mismatch");
+        config.mergedGroups = {group, group};
+        Check(!resolve(false), "ambiguous group");
+        config.mergedGroups = {group};
+        config.mergedGroups.front().ports.front().confirmed = false;
+        Check(!resolve(false), "unconfirmed endpoint");
+        config.mergedGroups = {group};
+        config.mergedGroups.front().ports.back().confirmed = false;
+        Check(!resolve(false), "unconfirmed Windows endpoint");
+        config.mergedGroups = {group};
+        config.mergedGroups.front().ports.front().endpointKey = "mac|Unrelated";
+        Check(!resolve(false), "endpoint must belong to confirmed group");
+        config.mergedGroups = {group};
+        config.mergedGroups.front().ports.front().hostId = "different-peer";
+        Check(!resolve(false), "holder on another host");
+        config.mergedGroups = {group};
+        config.mergedGroups.front().ports.push_back(group.ports.front());
+        Check(!resolve(false), "duplicate Mac endpoint");
+        group.endpointKeys[0] = "win|portrait-win";
+        config.mergedGroups = {group};
+        Check(!resolve(true), "known target on a conflicting input is not unmerged");
+    }
+    {
+        ProxyDriver d;
+        Check(Run<true>(d, proxy) == Result::Done && d.saved == 24, "unmerged target via manual proxy");
+        Check(d.events == std::vector<std::string>{"hold","held","switch29","awake","release","released"},
+              "no target write before wake; no unsolicited pulse");
+    }
+    {
+        ProxyDriver d;
+        d.commands = { Step::Wake, Step::Pulse, Step::Release, Step::Finish };
+        Check(Run<true>(d, proxy) == Result::Done, "Mac explicitly requests one pulse");
+        Check(d.events == std::vector<std::string>{"hold","held","switch29","awake","pulse","pulsed","release","released"},
+              "ACK each operation after success");
+    }
+    {
+        ProxyDriver d;
+        d.samples = {dp, dp, both, both, both, both};
+        d.now = 29;
+        d.second = 29;
+        Check(Run<true>(d, Plan{ 23, true, 0, "landscape", "portrait", 29, 29 }) == Result::Done,
+              "reverse family");
+    }
+    for (int test = 0; test < 13; ++test)
+    {
+        ProxyDriver d;
+        auto p = proxy;
+        switch (test)
+        {
+        case 0: d.second = 24; break;
+        case 1: p.heldKey = "not-the-holder"; break;
+        case 2: p.heldKey.clear(); break;
+        case 3: p.targetKey = p.heldKey; break;
+        case 4: d.samples = {both, both}; break;
+        case 5: d.samples = {dp, dp}; break;
+        case 6: d.samples = {Observation{}, Observation{}}; break;
+        case 7: d.samples[0].builtin = d.samples[1].builtin = false; d.samples.resize(2); break;
+        case 8: d.now = p.catalogSource = 29; break;
+        case 9: p.holderSource = 30; break;
+        case 10: p.toMac = false; break;
+        case 11: d.changedBeforeHold = true; break;
+        case 12: d.now = 23; break; // input changed after the user selected the panel
+        }
+        Check(Run<true>(d, p) == Result::Failed && d.events.empty(), "unsafe preflight issues no hardware writes");
+    }
+    {
+        ProxyDriver d;
+        d.commands.clear();
+        Check(Run<true>(d, proxy) == Result::Failed && d.events == std::vector<std::string>{"hold","held","release"},
+              "lost wake releases without target write");
+    }
+    {
+        ProxyDriver d;
+        d.now = 29;
+        auto p = proxy;
+        p.rescue = 24;
+        p.catalogSource = 29;
+        d.commands.clear();
+        Check(Run<true>(d, p) == Result::Restored && d.now == 24 && d.releaseCalls == 1,
+              "cancelled retry on black input restores previous verified source");
+    }
+    for (int test = 0; test < 13; ++test)
+    {
+        ProxyDriver d;
+        auto p = proxy;
+        switch (test)
+        {
+        case 0: d.commands = {Step::Wake}; break;
+        case 1: d.commands.pop_back(); break;
+        case 2: d.commands = {Step::Wake, Step::Pulse, Step::Pulse}; break;
+        case 3: d.releaseFails = 1; break;
+        case 4: d.ack = false; break;
+        case 5: d.loseHolder = true; break;
+        case 6: d.samples[4].hdmiKey = "unexpected"; break;
+        case 7: d.samples[4].builtin = false; break;
+        case 8: d.samples[4].dpKey = "other"; break;
+        case 9: d.samples.pop_back(); break;
+        case 10: p.targetKey = "different-target"; break;
+        case 11: d.stale = true; break;
+        case 12: d.commit = false; break;
+        }
+        Check(Run<true>(d, p) == Result::Restored && d.now == 24 && d.releaseCalls && d.events.back() == "switch24",
+              "proxy requires release, verified fresh stable scanouts and exact selectors");
+    }
+    {
+        ProxyDriver d;
+        d.commands = {Step::Wake};
+        d.restoreFails = 2;
+        Check(Run<true>(d, proxy) == Result::Uncertain, "failed proxy rollback cannot report success");
+    }
+    {
+        Watch w(true);
+        Check(!w.Submit("wake") && !w.Ready(), "premature command aborts a transfer");
+    }
+    {
+        Watch w(true);
+        Check(w.Arm("held") && w.Submit("wake") && !w.Submit("wake")
+              && w.WaitCommand() == Step::None, "duplicate command cannot issue two writes");
+    }
+    {
+        Watch w(true);
+        Check(w.StartLease(15000) && w.Arm("held") && w.Submit("wake") && w.WaitCommand() == Step::Wake,
+              "one wake authorized by a hold ACK");
+        Check(w.Arm("awake") && w.Submit("pulse") && w.WaitCommand() == Step::Pulse,
+              "optional pulse authorized after verified wake");
+        Check(w.Arm("pulsed") && !w.Submit("pulse") && !w.Ready(), "no second pulse");
+    }
+    {
+        Watch w(true);
+        Check(w.StartLease(5) && w.Arm("held") && w.WaitCommand() == Step::None
+              && !w.Ready() && !w.Submit("wake"), "lease expires even on a live link");
+    }
+    {
+        Watch w(true);
+        Check(w.Arm("released") && w.Submit("finish") && w.WaitCommand() == Step::Finish
+              && w.Commit() && !w.Submit("finish"), "terminal command is single-use");
+    }
+    {
+        Watch w(true);
+        std::thread stop([&] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); w.Cancel(); });
+        Check(w.WaitCommand() == Step::None, "link loss interrupts a pending command");
+        stop.join();
+    }
     {
         Driver d;
         Check(Run(d, plan) == Result::Done, "three screens verified");

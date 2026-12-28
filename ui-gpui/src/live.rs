@@ -80,7 +80,8 @@ pub enum Op {
     DeskHover(u32, bool),
     DeskOutputs(bool),
     Hardware,
-    HardwareCommit(u32, u32),
+    ProxyRebuild,
+    HardwareCommit(u32, &'static str, u32),
     Select(u32),
     SelectTopo(u32),
     Options(u32, Option<u32>),
@@ -137,6 +138,12 @@ impl Request {
         )
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareDialog {
+    Input,
+    Rebuild,
+}
+
 #[derive(Default)]
 pub struct State {
     pub(crate) snapshot: Snapshot,
@@ -145,7 +152,7 @@ pub struct State {
     selected_topo: u32,
     desk_hover: Option<u32>,
     desk_outputs: bool,
-    hardware_open: bool,
+    hardware_dialog: Option<HardwareDialog>,
     hardware_feedback: bool,
     remote: bool,
     hud: u32,
@@ -184,7 +191,7 @@ pub(crate) fn has_overlay() -> bool {
             || s.tools.is_some()
             || s.confirm.is_some()
             || s.desk_outputs
-            || s.hardware_open
+            || s.hardware_dialog.is_some()
     })
     .unwrap_or(false)
 }
@@ -548,13 +555,16 @@ impl State {
             self.hardware_feedback = false;
         }
         let confirmed = matches!(op, Op::Confirm | Op::HardwareCommit(..));
-        let op = if let Op::HardwareCommit(id, port) = op {
-            let Some(next) = self.take_hardware_confirmation(id, port) else {
+        let op = if let Op::HardwareCommit(id, kind, port) = op {
+            let Some(next) = self.take_hardware_confirmation(id, kind, port) else {
                 return;
             };
             next
         } else if confirmed {
-            if matches!(self.confirm, Some(Op::Setting(_, "hw.input", _))) {
+            if matches!(
+                self.confirm,
+                Some(Op::Setting(_, "hw.input" | "hw.rebuild", _))
+            ) {
                 return;
             }
             let Some(next) = self.confirm.take() else {
@@ -575,8 +585,15 @@ impl State {
                 self.desk_outputs = show;
                 return;
             }
-            Op::Hardware => {
-                self.hardware_open = self.hardware_available();
+            Op::Hardware | Op::ProxyRebuild => {
+                self.hardware_dialog = if op == Op::ProxyRebuild {
+                    self.snapshot
+                        .hardware
+                        .as_ref()
+                        .map(|_| HardwareDialog::Rebuild)
+                } else {
+                    self.hardware_available().then_some(HardwareDialog::Input)
+                };
                 self.confirm = None;
                 self.desk_outputs = false;
                 self.options = None;
@@ -588,7 +605,7 @@ impl State {
                 v
             }
             Op::Setting(k, "tools", _) => {
-                self.hardware_open = false;
+                self.hardware_dialog = None;
                 self.options = None;
                 self.confirm = None;
                 self.tools = Some(self.editor_target(k).unwrap_or(0));
@@ -596,7 +613,7 @@ impl State {
                 return;
             }
             Op::Options(k, port) => {
-                self.hardware_open = false;
+                self.hardware_dialog = None;
                 self.confirm = None;
                 self.tools = None;
                 let id = if k == 0 { self.selected } else { k };
@@ -655,7 +672,7 @@ impl State {
                 return;
             }
             Op::Cancel => {
-                self.hardware_open = false;
+                self.hardware_dialog = None;
                 self.desk_outputs = false;
                 self.options = None;
                 self.confirm = None;
@@ -783,7 +800,9 @@ impl State {
         if let Some(status) = self.hardware_status() {
             return status;
         }
-        if self.pending.values().any(|r| {
+        if self.pending.values().any(|r| r.op == "hw.rebuild") {
+            "正在请求 Windows 重建显示拓扑…"
+        } else if self.pending.values().any(|r| {
             matches!(
                 r.op,
                 "input" | "layout.topo.activate" | "hw.input" | "hw.cancel"
@@ -804,9 +823,6 @@ impl State {
             .max_by_key(|d| (d.key == self.selected, !d.builtin))
             .map(|d| d.key)
     }
-}
-pub fn rebuild_target() -> Option<u32> {
-    with(State::rebuild_target).flatten()
 }
 pub fn selected_name() -> Option<(String, u32)> {
     with(State::rename_target).flatten()
