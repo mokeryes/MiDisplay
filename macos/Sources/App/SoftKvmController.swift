@@ -167,7 +167,6 @@ final class SoftKvmController: ObservableObject {
     private var lastOutboundCrossingEpochMs: Int64 = 0
     private var lastSyntheticHidPostNowMs: Int64 = 0
     private var lastRemoteFocusInboundBatchWarnMs: Int64 = 0
-    private var canonicalWallEpochOffsetMs: Int64 = PeerLayoutEngine.currentEpochMs() - Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
     private var lastStateMachineNowMs: Int64 = 0
     private var autoPoolBackoffUntilMs: Int64 = 0
     private var calibrationAbortCooldownUntilMs: Int64 = 0
@@ -1264,7 +1263,11 @@ final class SoftKvmController: ObservableObject {
         abortActiveOutboundDragIfNeeded(fromEventTap: false, synchronous: false)
         abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
         abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: false)
-        let effects = stateMachine.performEmergencyReclaim(nowMs: nowMs, reason: "manual_reclaim")
+        let effects = stateMachine.performEmergencyReclaim(
+            nowMs: nowMs,
+            reason: "manual_reclaim",
+            epochNowMs: currentCanonicalEpochNowMs()
+        )
         applyEffects(effects, fromEventTap: false)
     }
 
@@ -1301,7 +1304,11 @@ final class SoftKvmController: ObservableObject {
     private func executeToggleCursorLock(nowMs: Int64, fromEventTap: Bool) {
         let wasCrossed = stateMachine.state.isCrossedToPeer
         let wasSessionId = stateMachine.activeSessionId
-        var effects = stateMachine.toggleCursorLock(context: buildContext(), nowMs: nowMs)
+        var effects = stateMachine.toggleCursorLock(
+            context: buildContext(),
+            nowMs: nowMs,
+            epochNowMs: currentCanonicalEpochNowMs()
+        )
         if wasCrossed, let sid = wasSessionId {
             forwardedRemoteKeyCodes.removeAll()
             effects.insert(
@@ -1340,7 +1347,8 @@ final class SoftKvmController: ObservableObject {
         let effects = stateMachine.toggleCrossingMode(
             context: buildContext(),
             cursor: cursor,
-            nowMs: nowMs
+            nowMs: nowMs,
+            epochNowMs: currentCanonicalEpochNowMs()
         )
 
         if !effects.isEmpty {
@@ -1488,6 +1496,11 @@ final class SoftKvmController: ObservableObject {
             }
         }
         setCalibrationFreeCrossActive(false)
+        if !plan.shouldPreserveSession && plan.autoPoolBackoffMs > 0 {
+            stateMachine.armRecentLocalFocusGuard(
+                untilMs: nowMs + plan.autoPoolBackoffMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs
+            )
+        }
         if wasActive {
             overlay.hideAll()
         }
@@ -1495,7 +1508,7 @@ final class SoftKvmController: ObservableObject {
         calibrationAbortReevalWorkItem = nil
         if plan.shouldEvaluateAutoPoolImmediately {
             evaluateAutoPoolIfNeeded(trigger: "calibration_end")
-        } else if plan.autoPoolBackoffMs > 0 {
+        } else if plan.shouldAutoReevaluateAfterBackoff && plan.autoPoolBackoffMs > 0 {
             AppLogger.shared.info(
                 "Soft KVM 实屏校准异常退出(\(reason))，已禁止立即重入自动合池并设置 \(plan.autoPoolBackoffMs)ms 冷却窗口",
                 category: .peer
@@ -1508,6 +1521,11 @@ final class SoftKvmController: ObservableObject {
             }
             calibrationAbortReevalWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: work)
+        } else if plan.autoPoolBackoffMs > 0 {
+            AppLogger.shared.info(
+                "Soft KVM 实屏校准异常退出(\(reason))，已保持 .locked 不再冷却后自动重入，并武装 \(plan.autoPoolBackoffMs)ms 冷却与 \(plan.autoPoolBackoffMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs)ms 本地焦点保护窗",
+                category: .peer
+            )
         }
     }
 
@@ -1682,7 +1700,6 @@ final class SoftKvmController: ObservableObject {
                 if case .connected = status {
                     let newlyConnected = !self.wasPeerConnected
                     self.wasPeerConnected = true
-                    self.refreshCanonicalWallEpochOffset()
                     self.reconcileEventTap()
                     if newlyConnected {
                         self.stateMachine.clearEmergencyReclaimPause()
@@ -2134,7 +2151,8 @@ final class SoftKvmController: ObservableObject {
         let effects = stateMachine.reconcileTopology(
             context: ctx,
             preferredReturnPoint: preferredReturnPoint,
-            nowMs: nowMs
+            nowMs: nowMs,
+            epochNowMs: currentCanonicalEpochNowMs()
         )
         if !effects.isEmpty {
             let newState = stateMachine.state
@@ -2338,12 +2356,14 @@ final class SoftKvmController: ObservableObject {
         }
         let nowMs = currentStateMachineNowMs()
         guard nowMs >= autoPoolBackoffUntilMs else { return }
+        probeLocalHidPhysicalInputIfNeeded(nowMs: nowMs)
         let effects = stateMachine.reconcileAutoPool(
             context: buildContext(),
             cursor: currentCursorCGPoint(),
             nowMs: nowMs,
             isCalibrating: isCalibrationSessionActive,
-            axTrusted: true
+            axTrusted: true,
+            epochNowMs: currentCanonicalEpochNowMs()
         )
         guard !effects.isEmpty else { return }
         AppLogger.shared.info("Soft KVM 自动入池(\(trigger))", category: .peer)
@@ -2763,7 +2783,8 @@ final class SoftKvmController: ObservableObject {
                         nowMs: currentStateMachineNowMs(),
                         initiatorHostId: localHostId,
                         initiatorOs: "macos",
-                        hasActiveDrag: hadActiveDrag
+                        hasActiveDrag: hadActiveDrag,
+                        epochNowMs: currentCanonicalEpochNowMs()
                     )
                     if !reclaimEffects.isEmpty {
                         abortActiveOutboundDragIfNeeded(fromEventTap: true, synchronous: false)
@@ -3131,7 +3152,8 @@ final class SoftKvmController: ObservableObject {
                     isLocalDragging: isLocalDragging,
                     unifiedTsUs: crossUnifiedTsUs,
                     leaseOwnerHostId: localHostId,
-                    heldButtonsMask: buttonsMask(from: localHeldMouseButtons)
+                    heldButtonsMask: buttonsMask(from: localHeldMouseButtons),
+                    epochNowMs: currentCanonicalEpochNowMs()
                 )
                 if !effects.isEmpty {
                     applyEffects(effects, fromEventTap: true)
@@ -3682,23 +3704,33 @@ final class SoftKvmController: ObservableObject {
         )
     }
 
-    private func refreshCanonicalWallEpochOffset() {
-        let uptimeMs = currentUptimeMs()
-        let canonical = peerLink.canonicalNowMs()
-        canonicalWallEpochOffsetMs = canonical - uptimeMs
-    }
-
+    /// 单调本地状态机时钟（纯 `systemUptime` ms），彻底与跨机墙钟偏移解耦，绝不因负向校准而冻结。
     private func currentStateMachineNowMs() -> Int64 {
         let uptimeMs = currentUptimeMs()
-        if stateMachine.state == .locked {
-            let canonical = peerLink.canonicalNowMs()
-            canonicalWallEpochOffsetMs = canonical - uptimeMs
-        }
-        let candidate = uptimeMs + canonicalWallEpochOffsetMs
-        if candidate > lastStateMachineNowMs {
-            lastStateMachineNowMs = candidate
+        if uptimeMs > lastStateMachineNowMs {
+            lastStateMachineNowMs = uptimeMs
         }
         return lastStateMachineNowMs
+    }
+
+    /// 跨机对齐的权威 epoch 时钟（与 Windows 侧 `CanonicalNowMs()` 同轴），仅用于线上传输 `0x34.epochMs` 与 LWW 水位。
+    private func currentCanonicalEpochNowMs() -> Int64 {
+        peerLink.canonicalNowMs()
+    }
+
+    /// 零轮询开销读取系统 HID 最近物理输入空闲时间，过滤本应用合成事件回声后刷新状态机物理输入时间戳。
+    private func probeLocalHidPhysicalInputIfNeeded(nowMs: Int64) {
+        let anyInputType = CGEventType(rawValue: ~0) ?? .mouseMoved
+        let idleSec = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInputType)
+        guard idleSec >= 0 && idleSec.isFinite else { return }
+        let idleMsDouble = (idleSec * 1000.0).rounded()
+        guard idleMsDouble.isFinite && idleMsDouble >= 0 && idleMsDouble < Double(Int64.max / 2) else { return }
+        let idleMs = Int64(idleMsDouble)
+        guard nowMs > idleMs else { return }
+        let candidateMs = nowMs - idleMs
+        if lastSyntheticHidPostNowMs == 0 || candidateMs > lastSyntheticHidPostNowMs + 50 {
+            stateMachine.recordLocalPhysicalInput(nowMs: candidateMs)
+        }
     }
 
     private func buttonsMask(from set: Set<KvmMouseButton>) -> UInt8 {
@@ -3802,7 +3834,7 @@ final class SoftKvmController: ObservableObject {
                 sessionId: sid,
                 action: KvmControlSyncPayload.actionMotionLeaseSync,
                 targetDisplayKey: "",
-                epochMs: currentStateMachineNowMs(),
+                epochMs: currentCanonicalEpochNowMs(),
                 kvmSymVer: 2,
                 writerHostId: localHostId,
                 leaseOwnerHostId: ownerHostId,
@@ -3909,9 +3941,9 @@ final class SoftKvmController: ObservableObject {
                 dissociateLocalMouseForPeerLeaseIfNeeded()
                 return nil
             }
-            // 空闲非有效动作（如静止零位移或无持锁孤立 ButtonUp）直接放行
-            if isLocalCursorDissociatedForPeerLease {
-                return nil
+            // 对端租约已超时释放但本地仍滞留解耦态时，立即无跳变恢复耦合并放行，杜绝永久滞留解耦态
+            if isLocalCursorDissociatedForPeerLease || isMouseDissociated {
+                reassociateLocalMouseZeroJumpIfNeeded(fromEventLocation: event.location)
             }
             return eventUnifiedTsUs
 
@@ -4749,6 +4781,7 @@ final class SoftKvmController: ObservableObject {
         // Fix 1：入站 crossing_mode_sync(active=true) 开关与辅助功能权限门控
         // 严禁在 !AXIsProcessTrusted() 时调用 stateMachine.handleIncomingControlSync 进入 .pooledRemoteFocus；
         // 线上传输 reason 必须为 "peer_disabled"（兼容 Windows 端防重试风暴门控），本地日志记录 ax_untrusted。
+        var axTrustedForStateMachine = isAccessibilityTrusted
         if payload.action == KvmControlSyncPayload.actionCrossingModeSync,
            payload.crossingActive == true {
             let axTrusted = isAccessibilityTrusted
@@ -4760,6 +4793,7 @@ final class SoftKvmController: ObservableObject {
                     self.evaluateAutoPoolIfNeeded(trigger: "ax_granted")
                 }
             }
+            axTrustedForStateMachine = axTrusted
             if case .reject(let wireReason, let diagnosticReason) = SoftKvmCursorCaptureGate.evaluateIncomingCrossingModeSync(
                 crossingActive: true,
                 effectiveEnabled: effectiveEnabled,
@@ -4854,20 +4888,15 @@ final class SoftKvmController: ObservableObject {
                 return
             }
 
-            // `.locked` 态下 eventTap 仅监听热键（不监听鼠标），收到对端 `auto_pool` 时补充一次零轮询开销的硬件空闲时间探查
-            if stateMachine.state == .locked,
-               (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto_pool" {
-                let anyInputType = CGEventType(rawValue: ~0) ?? .mouseMoved
-                let idleSec = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInputType)
-                if idleSec >= 0 && idleSec.isFinite && idleSec * 1000.0 <= Double(SoftKvmWireConstants.autoPoolLocalFocusGuardMs) {
-                    let idleMs = Int64((idleSec * 1000.0).rounded())
-                    let candidateMs = max(1, nowMs - idleMs)
-                    if candidateMs > lastSyntheticHidPostNowMs + 50 {
-                        stateMachine.recordLocalPhysicalInput(nowMs: candidateMs)
-                    }
-                }
+            // 收到对端 `auto_pool` / `auto_pool_keep_focus` 时（无论 `.locked` 还是 `.pooledLocalFocus`），补充一次零轮询开销的硬件空闲时间探查
+            let normalizedIncomingReason = (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if (stateMachine.state == .locked || stateMachine.state.isPooledLocalFocus),
+               (normalizedIncomingReason == "auto_pool" || normalizedIncomingReason == "auto_pool_keep_focus") {
+                probeLocalHidPhysicalInputIfNeeded(nowMs: nowMs)
             }
         }
+        let prevState = stateMachine.state
+        let prevEpochWatermark = max(stateMachine.ledger.poolEpochMs, stateMachine.lastCrossingSyncEpochMs)
         let prevArmedOnRemote = stateMachine.isCrossingArmedOnRemote
         if payload.action == KvmControlSyncPayload.actionCrossingModeSync {
             probeSecureEventInputBoundaryAsync(minIntervalSec: 0.25)
@@ -4889,17 +4918,45 @@ final class SoftKvmController: ObservableObject {
             abortActiveReverseInboundDragIfNeeded(fromEventTap: false)
             abortSuspendedReverseSourceDragIfNeeded(fromEventTap: false, synchronous: false)
         }
+        let controlSyncNowMs = currentStateMachineNowMs()
+        let localIdleBefore = stateMachine.currentLocalInputIdleMs(nowMs: controlSyncNowMs)
         if payload.action == KvmControlSyncPayload.actionCrossingModeReject {
-            autoPoolBackoffUntilMs = currentStateMachineNowMs() + 10_000
+            autoPoolBackoffUntilMs = controlSyncNowMs + 10_000
         }
         let effects = stateMachine.handleIncomingControlSync(
             payload,
             context: ctx,
-            nowMs: currentStateMachineNowMs(),
+            nowMs: controlSyncNowMs,
             preferredReturnPoint: preferredReturnPoint,
             localCursor: currentCursorCGPoint(),
-            hasActiveDrag: hadActiveDrag
+            hasActiveDrag: hadActiveDrag,
+            axTrusted: axTrustedForStateMachine,
+            epochNowMs: currentCanonicalEpochNowMs()
         )
+        if payload.action == KvmControlSyncPayload.actionCrossingModeSync {
+            if !prevState.isPooledRemoteFocus && stateMachine.state.isPooledRemoteFocus {
+                AppLogger.shared.info(
+                    "Soft KVM 入站 0x34 切入 PooledRemoteFocus: reason=\(payload.reason ?? "<nil>"), epochMs=\(payload.epochMs.map(String.init) ?? "nil"), localEpochMs=\(prevEpochWatermark), activeFocusHostId=\(payload.activeFocusHostId ?? "<nil>"), senderIdleMs=\(payload.senderIdleMs.map(String.init) ?? "nil"), localIdleMs=\(localIdleBefore.map(String.init) ?? "nil"), prevState=\(prevState.logLabel), poolMode=\(stateMachine.ledger.poolMode.rawValue)",
+                    category: .peer
+                )
+            }
+            for fx in effects {
+                if case .sendControlSync(let outPayload) = fx {
+                    if outPayload.action == KvmControlSyncPayload.actionCrossingModeSync,
+                       outPayload.reason == "auto_pool_keep_focus" {
+                        AppLogger.shared.info(
+                            "Soft KVM 入站 0x34 触发防抢焦点 (auto_pool_keep_focus): incomingReason=\(payload.reason ?? "<nil>"), incomingEpochMs=\(payload.epochMs.map(String.init) ?? "nil"), replyEpochMs=\(outPayload.epochMs.map(String.init) ?? "nil"), senderIdleMs=\(payload.senderIdleMs.map(String.init) ?? "nil"), localIdleMs=\(localIdleBefore.map(String.init) ?? "nil"), prevState=\(prevState.logLabel)",
+                            category: .peer
+                        )
+                    } else if outPayload.action == KvmControlSyncPayload.actionCrossingModeReject {
+                        AppLogger.shared.info(
+                            "Soft KVM 入站 0x34 触发门禁拒收 (crossing_mode_reject): rejectReason=\(outPayload.reason ?? "<nil>"), incomingReason=\(payload.reason ?? "<nil>"), incomingEpochMs=\(payload.epochMs.map(String.init) ?? "nil"), localEpochMs=\(prevEpochWatermark), prevState=\(prevState.logLabel)",
+                            category: .peer
+                        )
+                    }
+                }
+            }
+        }
         if stateMachine.lastCrossingSyncEpochMs > lastOutboundCrossingEpochMs {
             lastOutboundCrossingEpochMs = stateMachine.lastCrossingSyncEpochMs
         }
@@ -5579,7 +5636,7 @@ final class SoftKvmController: ObservableObject {
                 if payload.action == KvmControlSyncPayload.actionCrossingModeSync
                     || payload.action == KvmControlSyncPayload.actionCrossingModeReject
                 {
-                    let baseEpoch = payload.epochMs ?? currentStateMachineNowMs()
+                    let baseEpoch = payload.epochMs ?? currentCanonicalEpochNowMs()
                     let monotonicWall = max(baseEpoch, lastOutboundCrossingEpochMs + 1)
                     lastOutboundCrossingEpochMs = monotonicWall
                     stateMachine.advancePoolEpochWatermark(monotonicWall)
@@ -5603,7 +5660,10 @@ final class SoftKvmController: ObservableObject {
                         activeFocusHostId: payload.activeFocusHostId,
                         leaseOwnerHostId: payload.leaseOwnerHostId ?? activeLease,
                         leaseStartUnifiedTsUs: payload.leaseStartUnifiedTsUs
-                            ?? (activeLease != nil ? motionLease.leaseStartUnifiedTsUs : nil)
+                            ?? (activeLease != nil ? motionLease.leaseStartUnifiedTsUs : nil),
+                        initiatorOs: payload.initiatorOs,
+                        cancelledItems: payload.cancelledItems,
+                        senderIdleMs: payload.senderIdleMs
                     )
                 } else {
                     wirePayload = payload
@@ -6602,6 +6662,28 @@ final class SoftKvmController: ObservableObject {
                 }
             }
         }
+        if stateMachine.state.isPooledLocalFocus {
+            let pId = peerHostId
+            if isLocalCursorDissociatedForPeerLease
+                && (pId.isEmpty || !motionLease.isHeldByPeer(pId, atMonoUs: PeerClockSync.monotonicNowUs())) {
+                reassociateLocalMouseZeroJumpIfNeeded(fromEventLocation: currentCursorCGPoint())
+                AppLogger.shared.info(
+                    "Soft KVM 看门狗自愈：对端 MotionLease 已释放，已自动恢复本机鼠标耦合",
+                    category: .peer
+                )
+            }
+            if cursorHideBalanceCount > 0 {
+                let staleCount = cursorHideBalanceCount
+                while cursorHideBalanceCount > 0 {
+                    CGDisplayShowCursor(CGMainDisplayID())
+                    cursorHideBalanceCount -= 1
+                }
+                AppLogger.shared.warning(
+                    "Soft KVM 看门狗自愈：PooledLocalFocus 态检测到残留 cursorHideBalanceCount=\(staleCount)，已强制恢复光标可见",
+                    category: .peer
+                )
+            }
+        }
         let prevState = stateMachine.state
         let isArmedWatchdog = stateMachine.state.isPooledLocalFocus && stateMachine.remoteSessionWatchdogArmed
         let transportFresh: Bool
@@ -6622,7 +6704,8 @@ final class SoftKvmController: ObservableObject {
             nowMs: nowMs,
             context: buildContext(),
             transportFreshForActiveSession: transportFresh,
-            mainThreadStallRecovered: stallRecovered
+            mainThreadStallRecovered: stallRecovered,
+            epochNowMs: currentCanonicalEpochNowMs()
         )
         if !effects.isEmpty {
             let newState = stateMachine.state
@@ -6676,48 +6759,22 @@ final class SoftKvmController: ObservableObject {
         guard !isCalibrationSessionActive else { return }
         switch effect {
         case .notifyCrossingModeChanged(let active, let cursorLockedOnPeer, let reason):
-            let normalizedReason = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if active && cursorLockedOnPeer {
-                InputSwitchHUD.shared.showKvmCrossingStatus(
-                    title: "共享光标已锁定",
-                    subtitle: "已固定在 \(activeFocusHostDisplayName)",
-                    active: true,
-                    isWarning: false
-                )
-            } else if active && normalizedReason == "cursor_unlock" {
-                InputSwitchHUD.shared.showKvmCrossingStatus(
-                    title: "跨屏接缝已解锁",
-                    subtitle: "可自由推过屏幕边缘",
-                    active: true,
-                    isWarning: false
-                )
-            } else if active && (normalizedReason == "auto_pool" || normalizedReason == "auto_pool_keep_focus") {
+            guard let decision = SoftKvmHudPolicy.resolveCrossingModeHud(
+                active: active,
+                cursorLockedOnPeer: cursorLockedOnPeer,
+                reason: reason,
+                isLocalInRemoteFocus: stateMachine.state.isPooledRemoteFocus,
+                peerDisplayName: lockedPeerDisplayName,
+                activeFocusHostDisplayName: activeFocusHostDisplayName
+            ) else {
                 return
-            } else if active {
-                InputSwitchHUD.shared.showKvmCrossingStatus(
-                    title: "MiDisplay 跨屏已激活",
-                    subtitle: "双端键鼠已汇入共享光标",
-                    active: true,
-                    isWarning: false
-                )
-            } else {
-                let subtitle: String
-                if reason == "peer_disconnected" {
-                    subtitle = "对端已断开连接"
-                } else if reason == "no_active_peer_display" {
-                    subtitle = "对端无活跃屏幕"
-                } else if reason == "no_overlapping_seam" {
-                    subtitle = "未配置相邻重叠边"
-                } else {
-                    subtitle = "双端已恢复独立光标控制"
-                }
-                InputSwitchHUD.shared.showKvmCrossingStatus(
-                    title: "MiDisplay 跨屏已关闭",
-                    subtitle: subtitle,
-                    active: false,
-                    isWarning: false
-                )
             }
+            InputSwitchHUD.shared.showKvmCrossingStatus(
+                title: decision.title,
+                subtitle: decision.subtitle,
+                active: decision.active,
+                isWarning: decision.isWarning
+            )
 
         case .notifyToggleRejected(let reason):
             let subtitle: String
@@ -6880,7 +6937,7 @@ final class SoftKvmController: ObservableObject {
             }
             if shouldBroadcast {
                 self.lastBroadcastControllerPollingHz = localHz
-                let monotonicWall = max(self.currentStateMachineNowMs(), self.lastOutboundCrossingEpochMs + 1)
+                let monotonicWall = max(self.currentCanonicalEpochNowMs(), self.lastOutboundCrossingEpochMs + 1)
                 self.lastOutboundCrossingEpochMs = monotonicWall
                 self.enqueueOutboundControlJSON(
                     msgType: .kvmControlSync,
