@@ -12560,6 +12560,16 @@ void AppState::StartSoftKvm()
         }
         return decltype(std::declval<PeerLink::Manager&>().ClockSyncSnapshot()){};
     };
+    cbs.canonicalNowMs = [weakSelf]() -> int64_t {
+        if (auto self = weakSelf.lock())
+        {
+            if (self->m_peerLink)
+            {
+                return self->m_peerLink->CanonicalNowMs();
+            }
+        }
+        return 0;
+    };
     cbs.getPeerSupportsSymmetricV2 = [weakSelf]() -> bool {
         if (auto self = weakSelf.lock())
         {

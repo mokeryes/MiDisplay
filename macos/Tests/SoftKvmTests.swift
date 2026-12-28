@@ -7914,6 +7914,640 @@ func runSoftKvmTests() {
         )
     }
 
+    // MARK: - Anti-Hijack: auto_pool 3ms 竞态、时钟偏移解耦、拓扑/接缝门禁、非静默 HUD、abort_safety 与 3xEsc 脱困
+
+    test("Anti-Hijack 1: 双端并发 auto_pool + auto_pool_keep_focus 3ms 竞态、时钟偏移解耦与 0 乒乓收敛") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, localOs: "macos", peerOs: "windows")
+        let winCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "WIN-HOST", peerHostName: "Mac", localTopology: winTopo, peerTopology: macTopo, localOs: "windows", peerOs: "macos")
+
+        // 1a) 3ms 并发竞态 + 对端墙钟更快：Mac 刚进入 .pooledLocalFocus (localIdleMs=200)，收到 Win auto_pool (senderIdleMs=3000, epoch 领先 3ms)
+        var macSM = SoftKvmStateMachine()
+        var winSM = SoftKvmStateMachine()
+        macSM.recordLocalPhysicalInput(nowMs: 10_000) // mono uptime
+        winSM.recordLocalPhysicalInput(nowMs: 7_200)  // win idle = 3000ms at t=10_200
+
+        let macAutoFx = macSM.reconcileAutoPool(
+            context: macCtx,
+            cursor: CGPoint(x: 800, y: 500),
+            nowMs: 10_200,
+            epochNowMs: 1_767_000_000_000
+        )
+        let winAutoFx = winSM.reconcileAutoPool(
+            context: winCtx,
+            cursor: CGPoint(x: 400, y: 400),
+            nowMs: 10_200,
+            epochNowMs: 1_767_000_000_003 // 对端墙钟快 3ms
+        )
+        try kvmExpectEqual(macSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(winSM.state, .pooledLocalFocus)
+        guard let macAutoSync = macAutoFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first,
+              let winAutoSync = winAutoFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected both hosts to emit auto_pool crossing_mode_sync")
+        }
+        try kvmExpectEqual(macAutoSync.senderIdleMs, 200)
+        try kvmExpectEqual(winAutoSync.senderIdleMs, 3_000)
+        try kvmExpectEqual(macAutoSync.epochMs, 1_767_000_000_000)
+        try kvmExpectEqual(winAutoSync.epochMs, 1_767_000_000_003)
+
+        // Win 先收到较旧 epoch 的 Mac auto_pool -> 被 LWW 忽略，暂保持 .pooledLocalFocus
+        let winOnMacAuto = winSM.handleIncomingControlSync(macAutoSync, context: winCtx, nowMs: 10_203, epochNowMs: 1_767_000_000_006)
+        try kvmExpect(winOnMacAuto.isEmpty && winSM.state == .pooledLocalFocus)
+
+        // Mac 已在 .pooledLocalFocus 收到更高 epoch 的 Win auto_pool (senderIdleMs=3000 > localIdleMs=200) -> 保持 .pooledLocalFocus 并回发 auto_pool_keep_focus(senderIdleMs=200)
+        let macReplyFx = macSM.handleIncomingControlSync(winAutoSync, context: macCtx, nowMs: 10_200, epochNowMs: 1_767_000_000_001)
+        try kvmExpectEqual(macSM.state, .pooledLocalFocus)
+        try kvmExpectEqual(macSM.ledger.activeFocusHostId, "MAC-HOST")
+        try kvmExpect(!macReplyFx.contains {
+            if case .captureLocalInput = $0 { return true }
+            return false
+        }, "active Mac in .pooledLocalFocus must NOT be hijacked into .pooledRemoteFocus")
+        guard let keepFocusReply = macReplyFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected Mac auto_pool_keep_focus reply")
+        }
+        try kvmExpectEqual(keepFocusReply.reason, "auto_pool_keep_focus")
+        try kvmExpectEqual(keepFocusReply.senderIdleMs, 200)
+        try kvmExpect((keepFocusReply.epochMs ?? 0) >= 1_767_000_000_004)
+
+        // Win 收到 Mac 的 auto_pool_keep_focus(senderIdleMs=200) -> Win localIdle=3006 > 200 -> 收敛为 .pooledRemoteFocus 且 0 乒乓
+        let winConvergeFx = winSM.handleIncomingControlSync(keepFocusReply, context: winCtx, nowMs: 10_206, epochNowMs: 1_767_000_000_009)
+        try kvmExpect(winSM.state.isPooledRemoteFocus, "Windows must converge to .pooledRemoteFocus")
+        try kvmExpect(!winConvergeFx.contains {
+            if case .sendControlSync(let p) = $0 { return p.action == KvmControlSyncPayload.actionCrossingModeSync }
+            return false
+        }, "0 ping-pong after auto_pool_keep_focus convergence")
+
+        // 1b) 反向用例：Mac 闲置 3000ms、Windows 刚活跃 50ms -> Mac 平滑让出焦点进入 .pooledRemoteFocus 且 0 乒乓
+        var idleMacSM = SoftKvmStateMachine()
+        idleMacSM.recordLocalPhysicalInput(nowMs: 20_000)
+        _ = idleMacSM.reconcileAutoPool(context: macCtx, nowMs: 23_000, epochNowMs: 2_000_000)
+        let activeWinAuto = KvmControlSyncPayload(
+            sessionId: 88,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "auto_pool",
+            epochMs: 2_000_005,
+            kvmSymVer: 2,
+            writerHostId: "WIN-HOST",
+            initiatorHostId: "WIN-HOST",
+            activeFocusHostId: "WIN-HOST",
+            senderIdleMs: 50
+        )
+        let idleMacFx = idleMacSM.handleIncomingControlSync(activeWinAuto, context: macCtx, nowMs: 23_000, epochNowMs: 2_000_001)
+        try kvmExpect(idleMacSM.state.isPooledRemoteFocus, "idle Mac (3000ms) must smoothly yield to active Windows (50ms)")
+        try kvmExpect(!idleMacFx.contains {
+            if case .sendControlSync(let p) = $0 { return p.action == KvmControlSyncPayload.actionCrossingModeSync }
+            return false
+        }, "yielding Mac must emit 0 ping-pong")
+
+        // 1c) 双方相同 senderIdleMs 平局 -> 按 UnifiedEventPrecedence（Mac > Win）确定性收敛且 0 乒乓
+        var tieMacSM = SoftKvmStateMachine()
+        var tieWinSM = SoftKvmStateMachine()
+        tieMacSM.recordLocalPhysicalInput(nowMs: 30_000)
+        tieWinSM.recordLocalPhysicalInput(nowMs: 30_000)
+        _ = tieMacSM.reconcileAutoPool(context: macCtx, nowMs: 30_100, epochNowMs: 3_000_000)
+        let tieWinAutoFx = tieWinSM.reconcileAutoPool(context: winCtx, nowMs: 30_100, epochNowMs: 3_000_005)
+        guard let tieWinSync = tieWinAutoFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.action == KvmControlSyncPayload.actionCrossingModeSync { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected tieWinSync")
+        }
+        try kvmExpectEqual(tieWinSync.senderIdleMs, 100)
+        // Mac (localIdle=100 == peerIdle=100) 靠 UnifiedEventPrecedence 胜出并回发 auto_pool_keep_focus(senderIdleMs=100)
+        let tieMacReplyFx = tieMacSM.handleIncomingControlSync(tieWinSync, context: macCtx, nowMs: 30_100, epochNowMs: 3_000_001)
+        try kvmExpectEqual(tieMacSM.state, .pooledLocalFocus)
+        guard let tieKeepFocus = tieMacReplyFx.compactMap({ fx -> KvmControlSyncPayload? in
+            if case .sendControlSync(let p) = fx, p.reason == "auto_pool_keep_focus" { return p }
+            return nil
+        }).first else {
+            throw SoftKvmTestError(description: "expected Mac to win equal-idle tie-break")
+        }
+        // Win (localIdle=100 == peerIdle=100) 收到 auto_pool_keep_focus 严格不反推 -> 收敛为 .pooledRemoteFocus 且 0 乒乓
+        let tieWinEndFx = tieWinSM.handleIncomingControlSync(tieKeepFocus, context: winCtx, nowMs: 30_100, epochNowMs: 3_000_006)
+        try kvmExpect(tieWinSM.state.isPooledRemoteFocus)
+        try kvmExpect(!tieWinEndFx.contains {
+            if case .sendControlSync(let p) = $0 { return p.action == KvmControlSyncPayload.actionCrossingModeSync }
+            return false
+        })
+
+        // 1d) 3×Esc 暂停后收到对端 auto_pool / auto_pool_keep_focus -> 被 emergency_reclaim_paused 拒收、保持 .locked 且不污染 poolEpochMs
+        var pausedSM = SoftKvmStateMachine()
+        _ = pausedSM.reconcileAutoPool(context: macCtx, nowMs: 40_000, epochNowMs: 4_000_000)
+        _ = pausedSM.performEmergencyReclaim(nowMs: 40_100, reason: "emergency_reclaim", initiatorHostId: "MAC-HOST", initiatorOs: "macos", epochNowMs: 4_000_100)
+        try kvmExpectEqual(pausedSM.state, .locked)
+        try kvmExpectEqual(pausedSM.emergencyReclaimPausedAutoPool, true)
+        let watermarkBeforeReject = pausedSM.ledger.poolEpochMs
+
+        for reason in ["auto_pool", "auto_pool_keep_focus"] {
+            let incoming = KvmControlSyncPayload(
+                sessionId: 99,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: false,
+                reason: reason,
+                epochMs: 9_999_999,
+                kvmSymVer: 2,
+                writerHostId: "WIN-HOST",
+                initiatorHostId: "WIN-HOST",
+                activeFocusHostId: "WIN-HOST",
+                senderIdleMs: 10
+            )
+            let rejectFx = pausedSM.handleIncomingControlSync(incoming, context: macCtx, nowMs: 40_200, epochNowMs: 4_000_200)
+            try kvmExpectEqual(pausedSM.state, .locked, "paused host must stay .locked on \(reason)")
+            try kvmExpectEqual(pausedSM.emergencyReclaimPausedAutoPool, true, "emergencyReclaimPausedAutoPool must stay true on \(reason)")
+            try kvmExpectEqual(pausedSM.ledger.poolEpochMs, watermarkBeforeReject, "rejected \(reason) must NOT pollute ledger.poolEpochMs")
+            try kvmExpect(rejectFx.contains {
+                if case .sendControlSync(let p) = $0 {
+                    return p.action == KvmControlSyncPayload.actionCrossingModeReject
+                        && p.reason == "emergency_reclaim_paused"
+                }
+                return false
+            }, "must emit crossing_mode_reject(emergency_reclaim_paused) for \(reason)")
+        }
+    }
+
+    test("Anti-Hijack 2: abort_safety 校准异常退出冷却后不自动重入也不被对端 auto_pool 劫持") {
+        let abortPlan = SoftKvmCalibrationPolicy.resolveCalibrationExitPoolPlan(
+            preserveRequested: false,
+            isKvmEnabled: true
+        )
+        try kvmExpectEqual(abortPlan.shouldPreserveSession, false)
+        try kvmExpectEqual(abortPlan.shouldEvaluateAutoPoolImmediately, false)
+        try kvmExpectEqual(abortPlan.autoPoolBackoffMs, 2_000)
+        try kvmExpectEqual(abortPlan.suppressIncomingPoolSyncMs, 2_000)
+        try kvmExpectEqual(abortPlan.shouldAutoReevaluateAfterBackoff, false, "abort_safety must NOT auto-reevaluate after backoff")
+
+        let commitPlan = SoftKvmCalibrationPolicy.resolveCalibrationExitPoolPlan(
+            preserveRequested: true,
+            isKvmEnabled: true
+        )
+        try kvmExpectEqual(commitPlan.shouldAutoReevaluateAfterBackoff, false)
+
+        // 模拟 abort_safety 在 t=10_000 退出，武装 2000 + 5000 = 7000ms 本地焦点保护窗
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let macCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, localOs: "macos", peerOs: "windows")
+
+        var sm = SoftKvmStateMachine()
+        let abortNowMs: Int64 = 10_000
+        sm.armRecentLocalFocusGuard(untilMs: abortNowMs + abortPlan.autoPoolBackoffMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs)
+        try kvmExpectEqual(sm.currentLocalInputIdleMs(nowMs: 12_050), 0)
+
+        // 冷却期结束（t = 12_050 = abortNowMs + 2050ms）收到对端 auto_pool(focus=WIN, senderIdleMs=50) -> 本机因保护窗返回 idle=0 < 50，保持 .pooledLocalFocus
+        let peerAutoAfterCooldown = KvmControlSyncPayload(
+            sessionId: 77,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "auto_pool",
+            epochMs: 5_000_000,
+            kvmSymVer: 2,
+            writerHostId: "WIN-HOST",
+            initiatorHostId: "WIN-HOST",
+            activeFocusHostId: "WIN-HOST",
+            senderIdleMs: 50
+        )
+        let fx = sm.handleIncomingControlSync(peerAutoAfterCooldown, context: macCtx, nowMs: 12_050, epochNowMs: 5_000_000)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus, "guarded host after abort_safety cooldown must keep local focus")
+        try kvmExpect(!fx.contains {
+            if case .captureLocalInput = $0 { return true }
+            return false
+        })
+        try kvmExpect(fx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeSync
+                    && p.reason == "auto_pool_keep_focus"
+                    && p.senderIdleMs == 0
+            }
+            return false
+        })
+    }
+
+    test("Anti-Hijack 3: SoftKvmHudPolicy 严禁进入 PooledRemoteFocus 时静默吞 HUD 且保持 PooledLocalFocus 自动入池静默") {
+        // 1) auto_pool / auto_pool_keep_focus / toggle_on / cursor_unlock 进入 PooledRemoteFocus -> 绝不返回 nil
+        for reason in ["auto_pool", "auto_pool_keep_focus", "toggle_on", "cursor_unlock", nil] as [String?] {
+            let decision = SoftKvmHudPolicy.resolveCrossingModeHud(
+                active: true,
+                cursorLockedOnPeer: false,
+                reason: reason,
+                isLocalInRemoteFocus: true,
+                peerDisplayName: "WinPC",
+                activeFocusHostDisplayName: "WinPC"
+            )
+            guard let decision else {
+                throw SoftKvmTestError(description: "HUD must NEVER be nil in PooledRemoteFocus for reason=\(reason ?? "nil")")
+            }
+            try kvmExpect(decision.title.contains("WinPC"), "title must include peer name")
+            try kvmExpect(decision.subtitle.contains("3 次 Esc"), "subtitle must include 3xEsc escape hint")
+            try kvmExpectEqual(decision.active, true)
+            try kvmExpectEqual(decision.isWarning, true)
+        }
+
+        // 2) auto_pool / auto_pool_keep_focus 停留在 PooledLocalFocus -> 静默返回 nil
+        for reason in ["auto_pool", "auto_pool_keep_focus"] {
+            let decision = SoftKvmHudPolicy.resolveCrossingModeHud(
+                active: true,
+                cursorLockedOnPeer: false,
+                reason: reason,
+                isLocalInRemoteFocus: false,
+                peerDisplayName: "WinPC",
+                activeFocusHostDisplayName: "Mac"
+            )
+            try kvmExpect(decision == nil, "PooledLocalFocus \(reason) must stay silent")
+        }
+
+        // 3) PooledCursorLocked + PooledRemoteFocus -> 警告态且含对端名、解锁与 3 次 Esc 提示
+        let lockedRemote = SoftKvmHudPolicy.resolveCrossingModeHud(
+            active: true,
+            cursorLockedOnPeer: true,
+            reason: "cursor_lock",
+            isLocalInRemoteFocus: true,
+            peerDisplayName: "WinPC",
+            activeFocusHostDisplayName: "WinPC"
+        )
+        try kvmExpectEqual(
+            lockedRemote,
+            SoftKvmHudDecision(
+                title: "光标已锁定在 WinPC",
+                subtitle: "再按快捷键解锁 / 连按 3 次 Esc 收回本机",
+                active: true,
+                isWarning: true
+            )
+        )
+
+        // 4) PooledCursorLocked + PooledLocalFocus -> 非警告态锁定在本机提示
+        let lockedLocal = SoftKvmHudPolicy.resolveCrossingModeHud(
+            active: true,
+            cursorLockedOnPeer: true,
+            reason: "cursor_lock",
+            isLocalInRemoteFocus: false,
+            peerDisplayName: "WinPC",
+            activeFocusHostDisplayName: "MacBook"
+        )
+        try kvmExpectEqual(
+            lockedLocal,
+            SoftKvmHudDecision(
+                title: "共享光标已锁定",
+                subtitle: "已固定在 MacBook · 再按快捷键解锁",
+                active: true,
+                isWarning: false
+            )
+        )
+
+        // 5) cursor_unlock 在 PooledLocalFocus -> 解锁提示
+        let unlockedLocal = SoftKvmHudPolicy.resolveCrossingModeHud(
+            active: true,
+            cursorLockedOnPeer: false,
+            reason: "cursor_unlock",
+            isLocalInRemoteFocus: false,
+            peerDisplayName: "WinPC",
+            activeFocusHostDisplayName: "MacBook"
+        )
+        try kvmExpectEqual(unlockedLocal?.title, "跨屏接缝已解锁")
+        try kvmExpectEqual(unlockedLocal?.isWarning, false)
+
+        // 6) 关闭态文案保持一致
+        let deactivated = SoftKvmHudPolicy.resolveCrossingModeHud(
+            active: false,
+            cursorLockedOnPeer: false,
+            reason: "no_overlapping_seam",
+            isLocalInRemoteFocus: false,
+            peerDisplayName: "WinPC",
+            activeFocusHostDisplayName: "MacBook"
+        )
+        try kvmExpectEqual(deactivated?.title, "MiDisplay 跨屏已关闭")
+        try kvmExpectEqual(deactivated?.subtitle, "未配置相邻重叠边")
+    }
+
+    test("Anti-Hijack 4: 入站 0x34 进入 PooledRemoteFocus 前的拓扑与接缝门禁（含合法无头模式豁免）") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let headlessMacTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 0, displays: [])
+        let winZeroTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [])
+        let winActiveTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+
+        let incomingToWin = KvmControlSyncPayload(
+            sessionId: 51,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "toggle_on",
+            epochMs: 8_000_000,
+            kvmSymVer: 2,
+            writerHostId: "WIN-HOST",
+            initiatorHostId: "WIN-HOST",
+            activeFocusHostId: "WIN-HOST"
+        )
+
+        // 4a) 对端 0 活跃屏 -> 拒收 no_active_peer_display，不进入 .pooledRemoteFocus，不发 .captureLocalInput，不污染 poolEpochMs
+        let zeroPeerCtx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "MAC-HOST",
+            peerHostName: "Win",
+            localTopology: macTopo,
+            peerTopology: winZeroTopo,
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        var smZeroPeer = SoftKvmStateMachine()
+        let zeroPeerFx = smZeroPeer.handleIncomingControlSync(incomingToWin, context: zeroPeerCtx, nowMs: 1_000, epochNowMs: 7_000_000)
+        try kvmExpectEqual(smZeroPeer.state, .locked)
+        try kvmExpectEqual(smZeroPeer.ledger.poolEpochMs, 0, "rejected sync must not pollute poolEpochMs")
+        try kvmExpect(!zeroPeerFx.contains {
+            if case .captureLocalInput = $0 { return true }
+            return false
+        })
+        try kvmExpect(zeroPeerFx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeReject
+                    && p.reason == SoftKvmToggleRejectReason.noActivePeerDisplay.rawValue
+            }
+            return false
+        })
+
+        // 4b) 本机有活跃屏但双端 unifiedLayout 相距 500mm 无重叠接缝 -> 拒收 no_overlapping_seam，不进入 .pooledRemoteFocus
+        let disjointUnified = UnifiedWorkspaceLayout(
+            updatedAtMs: 1_000,
+            updatedByHostId: "MAC-HOST",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "MAC-HOST",
+                    hostOs: "macos",
+                    hostName: "Mac",
+                    displayKey: "mac-1",
+                    name: "Mac",
+                    isBuiltin: false,
+                    isPrimary: true,
+                    rotationDegrees: 0,
+                    widthMm: 597,
+                    heightMm: 336,
+                    logicalW: 2560,
+                    logicalH: 1440,
+                    xMm: 0,
+                    yMm: 0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "WIN-HOST",
+                    hostOs: "windows",
+                    hostName: "Win",
+                    displayKey: "win-1",
+                    name: "Win",
+                    isBuiltin: false,
+                    isPrimary: true,
+                    rotationDegrees: 0,
+                    widthMm: 597,
+                    heightMm: 336,
+                    logicalW: 2560,
+                    logicalH: 1440,
+                    xMm: 1_200, // gap = 603mm > 15mm，无任何有效接缝
+                    yMm: 0
+                ),
+            ]
+        )
+        let noSeamCtx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "MAC-HOST",
+            peerHostName: "Win",
+            localTopology: macTopo,
+            peerTopology: winActiveTopo,
+            unifiedLayout: disjointUnified,
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        var smNoSeam = SoftKvmStateMachine()
+        let noSeamFx = smNoSeam.handleIncomingControlSync(incomingToWin, context: noSeamCtx, nowMs: 1_000, epochNowMs: 7_000_000)
+        try kvmExpectEqual(smNoSeam.state, .locked)
+        try kvmExpectEqual(smNoSeam.ledger.poolEpochMs, 0, "no_overlapping_seam reject must not pollute poolEpochMs")
+        try kvmExpect(!noSeamFx.contains {
+            if case .captureLocalInput = $0 { return true }
+            return false
+        })
+        try kvmExpect(noSeamFx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeReject
+                    && p.reason == SoftKvmToggleRejectReason.noOverlappingSeam.rawValue
+            }
+            return false
+        })
+
+        // 4c) 本机 0 活跃屏（合法无头模式）+ 对端有活跃屏 -> 豁免接缝检查，正常进入 .pooledRemoteFocus
+        let headlessCtx = SoftKvmContext(
+            isEnabled: true,
+            isPeerConnected: true,
+            localHostId: "MAC-HOST",
+            peerHostName: "Win",
+            localTopology: headlessMacTopo,
+            peerTopology: winActiveTopo,
+            unifiedLayout: disjointUnified,
+            localOs: "macos",
+            peerOs: "windows"
+        )
+        var smHeadless = SoftKvmStateMachine()
+        let headlessFx = smHeadless.handleIncomingControlSync(incomingToWin, context: headlessCtx, nowMs: 1_000, epochNowMs: 7_000_000)
+        try kvmExpect(smHeadless.state.isPooledRemoteFocus, "headless 0-display host with active peer must be allowed into .pooledRemoteFocus")
+        try kvmExpect(headlessFx.contains {
+            if case .captureLocalInput = $0 { return true }
+            return false
+        })
+    }
+
+    test("Anti-Hijack 5: PooledRemoteFocus + PooledCursorLocked 下 3×Esc 100% 穿透脱困") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let ctx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, localOs: "macos", peerOs: "windows")
+
+        var sm = SoftKvmStateMachine()
+        // 进入 PooledRemoteFocus
+        _ = sm.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: 61,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: false,
+                reason: "toggle_on",
+                epochMs: 6_000_000,
+                kvmSymVer: 2,
+                writerHostId: "WIN-HOST",
+                initiatorHostId: "WIN-HOST",
+                activeFocusHostId: "WIN-HOST"
+            ),
+            context: ctx,
+            nowMs: 1_000,
+            epochNowMs: 6_000_000
+        )
+        try kvmExpect(sm.state.isPooledRemoteFocus)
+
+        // 切换至 PooledCursorLocked
+        _ = sm.toggleCursorLock(context: ctx, nowMs: 1_100, epochNowMs: 6_000_100)
+        try kvmExpect(sm.state.isPooledRemoteFocus)
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledCursorLocked)
+        try kvmExpectEqual(sm.isCursorLockedOnPeer, true)
+
+        // 800ms 内连按 3 次非 repeat Esc（中间夹带一次 repeat Esc 不应计数）
+        try kvmExpect(sm.handleLocalEscapePress(isRepeat: false, nowMs: 1_200, initiatorHostId: "MAC-HOST", initiatorOs: "macos", epochNowMs: 6_000_200).isEmpty)
+        try kvmExpect(sm.handleLocalEscapePress(isRepeat: true, nowMs: 1_250, initiatorHostId: "MAC-HOST", initiatorOs: "macos", epochNowMs: 6_000_250).isEmpty)
+        try kvmExpect(sm.handleLocalEscapePress(isRepeat: false, nowMs: 1_350, initiatorHostId: "MAC-HOST", initiatorOs: "macos", epochNowMs: 6_000_350).isEmpty)
+        let esc3Fx = sm.handleLocalEscapePress(isRepeat: false, nowMs: 1_500, initiatorHostId: "MAC-HOST", initiatorOs: "macos", epochNowMs: 6_000_500)
+
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.ledger.poolMode, .locked)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, true)
+        try kvmExpect(esc3Fx.contains {
+            if case .releaseLocalInput = $0 { return true }
+            return false
+        }, "3xEsc in PooledCursorLocked must emit .releaseLocalInput")
+        try kvmExpect(esc3Fx.contains {
+            if case .notifyEmergencyReclaim(let reason, _, _, let items) = $0 {
+                return reason == "emergency_reclaim"
+                    && (items?.contains(KvmControlSyncPayload.cancelledCrossing) == true)
+                    && (items?.contains(KvmControlSyncPayload.cancelledCursorLock) == true)
+            }
+            return false
+        }, "3xEsc notification must report cancelled crossing and cursor_lock")
+    }
+
+    test("Anti-Hijack 6: KvmControlSyncPayload.senderIdleMs JSON 编解码与旧版向后兼容") {
+        let withIdle = KvmControlSyncPayload(
+            sessionId: 12,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "auto_pool",
+            epochMs: 1_767_000_123_456,
+            kvmSymVer: 2,
+            writerHostId: "MAC-HOST",
+            initiatorHostId: "MAC-HOST",
+            activeFocusHostId: "MAC-HOST",
+            senderIdleMs: 245
+        )
+        let encodedWithIdle = try JSONEncoder().encode(withIdle)
+        let jsonStrWithIdle = String(data: encodedWithIdle, encoding: .utf8) ?? ""
+        try kvmExpect(jsonStrWithIdle.contains("\"senderIdleMs\":245"), "encoded JSON must contain senderIdleMs")
+        let decodedWithIdle = try JSONDecoder().decode(KvmControlSyncPayload.self, from: encodedWithIdle)
+        try kvmExpectEqual(decodedWithIdle.senderIdleMs, 245)
+        try kvmExpectEqual(decodedWithIdle, withIdle)
+
+        let withoutIdle = KvmControlSyncPayload(
+            sessionId: 13,
+            action: KvmControlSyncPayload.actionCrossingModeSync,
+            targetDisplayKey: "",
+            crossingActive: true,
+            cursorLockedOnPeer: false,
+            reason: "auto_pool",
+            epochMs: 1_767_000_123_457,
+            kvmSymVer: 2,
+            writerHostId: "MAC-HOST"
+        )
+        let encodedWithoutIdle = try JSONEncoder().encode(withoutIdle)
+        let jsonStrWithoutIdle = String(data: encodedWithoutIdle, encoding: .utf8) ?? ""
+        try kvmExpect(!jsonStrWithoutIdle.contains("senderIdleMs"), "nil senderIdleMs must be omitted from JSON")
+        let decodedWithoutIdle = try JSONDecoder().decode(KvmControlSyncPayload.self, from: encodedWithoutIdle)
+        try kvmExpect(decodedWithoutIdle.senderIdleMs == nil)
+
+        // 旧版对端发来的不含 senderIdleMs 字段的 JSON 100% 兼容解析
+        let legacyJson = Data(#"{"sessionId":14,"action":"crossing_mode_sync","targetDisplayKey":"","crossingActive":true,"cursorLockedOnPeer":false,"reason":"auto_pool","epochMs":1767000123458,"kvmSymVer":2,"writerHostId":"WIN-OLD","activeFocusHostId":"WIN-OLD"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(KvmControlSyncPayload.self, from: legacyJson)
+        try kvmExpectEqual(decodedLegacy.action, KvmControlSyncPayload.actionCrossingModeSync)
+        try kvmExpectEqual(decodedLegacy.writerHostId, "WIN-OLD")
+        try kvmExpect(decodedLegacy.senderIdleMs == nil)
+    }
+
+    test("Anti-Hijack 7: 对称审计回归（emergency_reclaim_paused 拒收静默同步暂停 + 拓扑/接缝铁闸先于防抢焦点）") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let emptyWinTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [])
+
+        // 1) 收到对端 crossing_mode_reject(reason: "emergency_reclaim_paused")：退回 .locked、置位暂停且不误弹 .peerDisabled HUD
+        let normalCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, localOs: "macos", peerOs: "windows")
+        var sm = SoftKvmStateMachine()
+        _ = sm.reconcileAutoPool(context: normalCtx, nowMs: 1_000, epochNowMs: 7_000_000)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+        let rejectFx = sm.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: sm.activeSessionId ?? 1,
+                action: KvmControlSyncPayload.actionCrossingModeReject,
+                targetDisplayKey: "",
+                crossingActive: false,
+                cursorLockedOnPeer: false,
+                reason: "emergency_reclaim_paused",
+                epochMs: 7_000_005,
+                kvmSymVer: 2,
+                writerHostId: "WIN-HOST"
+            ),
+            context: normalCtx,
+            nowMs: 1_005,
+            epochNowMs: 7_000_005
+        )
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, true)
+        try kvmExpect(!rejectFx.contains {
+            if case .notifyToggleRejected = $0 { return true }
+            return false
+        }, "emergency_reclaim_paused reject must NOT emit spurious notifyToggleRejected HUD")
+
+        // 2) 铁闸 3 先于铁闸 2：即使本机处于 5s 本地物理活跃保护窗内，对端 0 活跃屏发来 auto_pool 必须直接拒收而非发 auto_pool_keep_focus
+        let deadPeerCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: emptyWinTopo, localOs: "macos", peerOs: "windows")
+        var gateOrderSM = SoftKvmStateMachine()
+        gateOrderSM.recordLocalPhysicalInput(nowMs: 2_000)
+        let gateOrderFx = gateOrderSM.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: 88,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: false,
+                reason: "auto_pool",
+                epochMs: 7_001_000,
+                kvmSymVer: 2,
+                writerHostId: "WIN-HOST",
+                initiatorHostId: "WIN-HOST",
+                activeFocusHostId: "WIN-HOST",
+                senderIdleMs: 3_000
+            ),
+            context: deadPeerCtx,
+            nowMs: 2_050,
+            epochNowMs: 7_001_000
+        )
+        try kvmExpectEqual(gateOrderSM.state, .locked, "invalid peer topology must reject before keep_focus")
+        try kvmExpectEqual(gateOrderSM.ledger.poolEpochMs, 0, "rejected sync must not pollute epoch watermark")
+        try kvmExpect(gateOrderFx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeReject
+                    && p.reason == SoftKvmToggleRejectReason.noActivePeerDisplay.rawValue
+            }
+            return false
+        })
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
