@@ -2745,6 +2745,95 @@ namespace PeerProtocol
         bool operator==(UnifiedDisplayPlacement const&) const = default;
     };
 
+    // —— 显示器物理常量记录（权威坐标槽位）——
+    // rotationDegrees: -1 = 未设置；有效值归一化为 0 / 90 / 180 / 270。
+    struct UnifiedDisplayOriginMm
+    {
+        double xMm{ 0.0 };
+        double yMm{ 0.0 };
+        int64_t updatedAtMs{ 0 };
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
+        int rotationDegrees{ -1 };
+
+        bool operator==(UnifiedDisplayOriginMm const&) const = default;
+    };
+
+    inline constexpr size_t kMaxRememberedDisplayOrigins = 32;
+    inline constexpr double kSiblingRelocationThresholdMm = 15.0;
+
+    inline std::string MakeRememberedDisplayOriginKey(std::string_view hostId, std::string_view displayKey)
+    {
+        std::string key;
+        key.reserve(hostId.size() + 1 + displayKey.size());
+        key.append(hostId);
+        key.push_back('#');
+        key.append(displayKey);
+        return key;
+    }
+
+    // 已知旋转角：((deg % 360) + 360) % 360 后就近吸附到 0 / 90 / 180 / 270。
+    inline int NormalizeRotationDegrees(int deg) noexcept
+    {
+        int const wrapped = ((deg % 360) + 360) % 360;
+        int const snapped = ((wrapped + 45) / 90) * 90;
+        return snapped % 360;
+    }
+
+    // 可选旋转角：< 0 视为未设置（-1），否则归一化到 0 / 90 / 180 / 270。
+    inline int NormalizeOptionalRotationDegrees(int raw) noexcept
+    {
+        return raw < 0 ? -1 : NormalizeRotationDegrees(raw);
+    }
+
+    inline Json::Value ToJson(UnifiedDisplayOriginMm const& v)
+    {
+        Json::Object pt;
+        pt["xMm"] = v.xMm;
+        pt["yMm"] = v.yMm;
+        if (v.updatedAtMs > 0) pt["updatedAtMs"] = v.updatedAtMs;
+        if (std::isfinite(v.widthMm) && v.widthMm > 0.0) pt["widthMm"] = v.widthMm;
+        if (std::isfinite(v.heightMm) && v.heightMm > 0.0) pt["heightMm"] = v.heightMm;
+        if (v.rotationDegrees >= 0) pt["rotationDegrees"] = NormalizeRotationDegrees(v.rotationDegrees);
+        return Json::Value(std::move(pt));
+    }
+
+    inline std::optional<UnifiedDisplayOriginMm> ParseUnifiedDisplayOriginMm(Json::Value const& val)
+    {
+        if (!val.IsObject()) return std::nullopt;
+        auto const* xVal = val.Get("xMm");
+        auto const* yVal = val.Get("yMm");
+        if (!xVal || !yVal || !xVal->IsNumber() || !yVal->IsNumber()) return std::nullopt;
+        double const x = xVal->AsDouble(0.0);
+        double const y = yVal->AsDouble(0.0);
+        if (!std::isfinite(x) || !std::isfinite(y)) return std::nullopt;
+        UnifiedDisplayOriginMm entry{ x, y };
+        if (auto const* tsVal = val.Get("updatedAtMs"); tsVal && tsVal->IsNumber())
+        {
+            int64_t const ts = tsVal->AsInt64(0);
+            if (ts > 0) entry.updatedAtMs = ts;
+        }
+        if (auto const* wVal = val.Get("widthMm"); wVal && wVal->IsNumber())
+        {
+            double const w = wVal->AsDouble(0.0);
+            if (std::isfinite(w) && w > 0.0) entry.widthMm = w;
+        }
+        if (auto const* hVal = val.Get("heightMm"); hVal && hVal->IsNumber())
+        {
+            double const h = hVal->AsDouble(0.0);
+            if (std::isfinite(h) && h > 0.0) entry.heightMm = h;
+        }
+        if (auto const* rVal = val.Get("rotationDegrees"); rVal && rVal->IsNumber())
+        {
+            double const r = rVal->AsDouble(-1.0);
+            if (std::isfinite(r) && r >= 0.0 && r <= 1.0e9)
+            {
+                entry.rotationDegrees = NormalizeRotationDegrees(static_cast<int>(std::llround(r)));
+            }
+        }
+        return entry;
+    }
+
     struct UnifiedWorkspaceLayout
     {
         int v{ kProtocolVersion };
@@ -2754,6 +2843,8 @@ namespace PeerProtocol
         std::vector<UnifiedDisplayPlacement> displays;
         std::optional<PhysicalTopologyConfig> physicalTopology;
         bool sharedNamesOnly{ false };
+        // 0x11 可选扩展：key = "hostId#displayKey" 的权威物理常量（xMm/yMm/尺寸/旋转），缺失 = 旧版对端
+        std::optional<std::unordered_map<std::string, UnifiedDisplayOriginMm>> canonicalOrigins;
 
         bool IsEmpty() const noexcept { return displays.empty(); }
 
@@ -2830,6 +2921,19 @@ namespace PeerProtocol
         {
             obj["physicalTopology"] = ToJson(*layout.physicalTopology);
         }
+        if (layout.canonicalOrigins.has_value() && !layout.canonicalOrigins->empty())
+        {
+            Json::Object origins;
+            for (auto const& [k, v] : *layout.canonicalOrigins)
+            {
+                if (k.empty() || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
+                origins[k] = ToJson(v);
+            }
+            if (!origins.empty())
+            {
+                obj["canonicalOrigins"] = std::move(origins);
+            }
+        }
         return Json::Value(std::move(obj));
     }
 
@@ -2861,6 +2965,25 @@ namespace PeerProtocol
             if (auto parsedPt = ParsePhysicalTopologyConfigValue(*pt); parsedPt && !parsedPt->IsEmpty())
             {
                 out.physicalTopology = std::move(*parsedPt);
+            }
+        }
+        if (auto const* co = v.Get("canonicalOrigins"); co && co->IsObject())
+        {
+            if (auto const* mapObj = co->AsObject())
+            {
+                std::unordered_map<std::string, UnifiedDisplayOriginMm> parsed;
+                for (auto const& [k, val] : *mapObj)
+                {
+                    if (k.empty()) continue;
+                    if (auto entry = ParseUnifiedDisplayOriginMm(val))
+                    {
+                        parsed[k] = *entry;
+                    }
+                }
+                if (!parsed.empty())
+                {
+                    out.canonicalOrigins = std::move(parsed);
+                }
             }
         }
         return out;
@@ -3768,167 +3891,71 @@ namespace PeerProtocol
         bool operator==(TrustedPeerRecord const&) const = default;
     };
 
-    struct UnifiedDisplayOriginMm
+    namespace DisplayConstantsDetail
     {
-        double xMm{ 0.0 };
-        double yMm{ 0.0 };
-        int64_t updatedAtMs{ 0 };
-        double widthMm{ 0.0 };
-        double heightMm{ 0.0 };
-
-        bool operator==(UnifiedDisplayOriginMm const&) const = default;
-    };
-
-    inline constexpr size_t kMaxRememberedDisplayOrigins = 32;
-    inline constexpr double kSiblingRelocationThresholdMm = 15.0;
-
-    inline std::string MakeRememberedDisplayOriginKey(std::string_view hostId, std::string_view displayKey)
-    {
-        std::string key;
-        key.reserve(hostId.size() + 1 + displayKey.size());
-        key.append(hostId);
-        key.push_back('#');
-        key.append(displayKey);
-        return key;
-    }
-
-    inline void RecordRememberedDisplayOrigins(
-        std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
-        UnifiedWorkspaceLayout const& layout,
-        PhysicalTopologyConfig const* fallbackTopology = nullptr)
-    {
-        PhysicalTopologyConfig const* effectiveTopology = nullptr;
-        if (layout.physicalTopology.has_value() && !layout.physicalTopology->IsEmpty())
+        inline double Round1(double v) noexcept
         {
-            effectiveTopology = &(*layout.physicalTopology);
-        }
-        else if (fallbackTopology != nullptr && !fallbackTopology->IsEmpty())
-        {
-            effectiveTopology = fallbackTopology;
+            double const r = std::round(v * 10.0) / 10.0;
+            return (r == 0.0) ? 0.0 : r;
         }
 
-        int64_t const incomingStamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : 0;
-        std::unordered_set<std::string> activeKeys;
-        activeKeys.reserve(layout.displays.size());
-        struct RecordedDisplay
+        inline bool HasValidSize(double w, double h) noexcept
         {
-            UnifiedDisplayPlacement const* disp;
-            bool ownMoved;
-        };
-        std::vector<RecordedDisplay> recorded;
-        recorded.reserve(layout.displays.size());
+            return std::isfinite(w) && std::isfinite(h) && w > 0.0 && h > 0.0;
+        }
 
-        for (auto const& d : layout.displays)
+        inline PhysicalMergedGroup const* FindGroupContainingEndpoint(
+            PhysicalTopologyConfig const* topology,
+            std::string_view hostId,
+            std::string_view displayKey)
         {
-            if (d.hostId.empty() || d.displayKey.empty()) continue;
-            if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
-            std::string const key = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
-            activeKeys.insert(key);
-            bool ownMoved = false;
-            int64_t effectiveStamp = incomingStamp;
-            if (auto it = origins.find(key); it != origins.end())
+            if (topology == nullptr || topology->mergedGroups.empty()) return nullptr;
+            std::string ep;
+            ep.reserve(hostId.size() + 1 + displayKey.size());
+            ep.append(hostId);
+            ep.push_back('|');
+            ep.append(displayKey);
+            for (auto const& g : topology->mergedGroups)
             {
-                if (std::isfinite(it->second.xMm) && std::isfinite(it->second.yMm))
+                if (std::find(g.endpointKeys.begin(), g.endpointKeys.end(), ep) != g.endpointKeys.end())
                 {
-                    ownMoved = (std::fabs(d.xMm - it->second.xMm) > 1.0)
-                        || (std::fabs(d.yMm - it->second.yMm) > 1.0);
-                }
-                else
-                {
-                    ownMoved = true;
-                }
-                if (effectiveStamp <= 0 && !ownMoved)
-                {
-                    effectiveStamp = it->second.updatedAtMs > 0 ? it->second.updatedAtMs : 0;
+                    return &g;
                 }
             }
-            double const w = (std::isfinite(d.widthMm) && d.widthMm > 0.0) ? d.widthMm : 0.0;
-            double const h = (std::isfinite(d.heightMm) && d.heightMm > 0.0) ? d.heightMm : 0.0;
-            origins[key] = UnifiedDisplayOriginMm{ d.xMm, d.yMm, effectiveStamp, w, h };
-            recorded.push_back(RecordedDisplay{ &d, ownMoved });
+            return nullptr;
         }
 
-        if (effectiveTopology != nullptr && !effectiveTopology->mergedGroups.empty())
+        // 拆分 "hostId|displayKey" 端点键并转换为 "hostId#displayKey" 记忆键；非法端点返回空串。
+        inline std::string EndpointToOriginKey(std::string const& endpoint)
         {
-            for (auto const& rec : recorded)
+            size_t const sep = endpoint.find('|');
+            if (sep == std::string::npos || sep == 0 || sep + 1 >= endpoint.size()) return {};
+            return MakeRememberedDisplayOriginKey(
+                std::string_view(endpoint.data(), sep),
+                std::string_view(endpoint.data() + sep + 1, endpoint.size() - sep - 1));
+        }
+
+        inline PhysicalTopologyConfig const* PickTopology(
+            UnifiedWorkspaceLayout const& layout,
+            PhysicalTopologyConfig const* fallbackTopology) noexcept
+        {
+            if (layout.physicalTopology.has_value() && !layout.physicalTopology->IsEmpty())
             {
-                auto const& d = *rec.disp;
-                std::string ep;
-                ep.reserve(d.hostId.size() + 1 + d.displayKey.size());
-                ep.append(d.hostId);
-                ep.push_back('|');
-                ep.append(d.displayKey);
-
-                PhysicalMergedGroup const* group = nullptr;
-                for (auto const& g : effectiveTopology->mergedGroups)
-                {
-                    if (std::find(g.endpointKeys.begin(), g.endpointKeys.end(), ep) != g.endpointKeys.end())
-                    {
-                        group = &g;
-                        break;
-                    }
-                }
-                if (group == nullptr) continue;
-
-                bool const dispHasSize = std::isfinite(d.widthMm) && std::isfinite(d.heightMm)
-                    && d.widthMm > 0.0 && d.heightMm > 0.0;
-                for (auto const& candidateEp : group->endpointKeys)
-                {
-                    size_t const sep = candidateEp.find('|');
-                    if (sep == std::string::npos || sep == 0 || sep + 1 >= candidateEp.size()) continue;
-                    std::string_view const sibHost(candidateEp.data(), sep);
-                    std::string_view const sibDisplay(candidateEp.data() + sep + 1, candidateEp.size() - sep - 1);
-                    if (sibHost == d.hostId && sibDisplay == d.displayKey) continue;
-                    std::string const sibKey = MakeRememberedDisplayOriginKey(sibHost, sibDisplay);
-                    if (activeKeys.find(sibKey) != activeKeys.end()) continue;
-                    auto sibIt = origins.find(sibKey);
-                    if (sibIt == origins.end()) continue;
-
-                    bool shouldEvict = rec.ownMoved
-                        || !std::isfinite(sibIt->second.xMm)
-                        || !std::isfinite(sibIt->second.yMm);
-                    if (!shouldEvict)
-                    {
-                        double const sibW = sibIt->second.widthMm;
-                        double const sibH = sibIt->second.heightMm;
-                        bool const sibHasSize = std::isfinite(sibW) && std::isfinite(sibH)
-                            && sibW > 0.0 && sibH > 0.0;
-                        if (dispHasSize && sibHasSize)
-                        {
-                            bool const sameOrientation = ((sibW >= sibH) == (d.widthMm >= d.heightMm));
-                            if (sameOrientation)
-                            {
-                                double const expectedX = d.xMm + (d.widthMm - sibW) * 0.5;
-                                double const expectedY = d.yMm + (d.heightMm - sibH) * 0.5;
-                                shouldEvict = (std::fabs(sibIt->second.xMm - expectedX) > kSiblingRelocationThresholdMm)
-                                    || (std::fabs(sibIt->second.yMm - expectedY) > kSiblingRelocationThresholdMm);
-                            }
-                            else
-                            {
-                                double const dispCx = d.xMm + d.widthMm * 0.5;
-                                double const dispCy = d.yMm + d.heightMm * 0.5;
-                                double const sibCx = sibIt->second.xMm + sibW * 0.5;
-                                double const sibCy = sibIt->second.yMm + sibH * 0.5;
-                                shouldEvict = (std::fabs(sibCx - dispCx) > kSiblingRelocationThresholdMm)
-                                    || (std::fabs(sibCy - dispCy) > kSiblingRelocationThresholdMm);
-                            }
-                        }
-                        else
-                        {
-                            shouldEvict = (std::fabs(sibIt->second.xMm - d.xMm) > kSiblingRelocationThresholdMm)
-                                || (std::fabs(sibIt->second.yMm - d.yMm) > kSiblingRelocationThresholdMm);
-                        }
-                    }
-                    if (shouldEvict)
-                    {
-                        origins.erase(sibIt);
-                    }
-                }
+                return &(*layout.physicalTopology);
             }
+            if (fallbackTopology != nullptr && !fallbackTopology->IsEmpty())
+            {
+                return fallbackTopology;
+            }
+            return nullptr;
         }
 
-        if (origins.size() > kMaxRememberedDisplayOrigins)
+        // LRU 淘汰：保护 protectedKeys（活跃屏及其合并组兄弟），其余按 updatedAtMs 新→旧保留。
+        inline void CapRememberedOrigins(
+            std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
+            std::unordered_set<std::string> const& protectedKeys)
         {
+            if (origins.size() <= kMaxRememberedDisplayOrigins) return;
             std::vector<std::pair<std::string, int64_t>> ranked;
             ranked.reserve(origins.size());
             for (auto const& [k, v] : origins)
@@ -3936,9 +3963,9 @@ namespace PeerProtocol
                 ranked.emplace_back(k, v.updatedAtMs > 0 ? v.updatedAtMs : 0);
             }
             std::sort(ranked.begin(), ranked.end(), [&](auto const& a, auto const& b) {
-                bool const aActive = activeKeys.find(a.first) != activeKeys.end();
-                bool const bActive = activeKeys.find(b.first) != activeKeys.end();
-                if (aActive != bActive) return aActive;
+                bool const aProt = protectedKeys.find(a.first) != protectedKeys.end();
+                bool const bProt = protectedKeys.find(b.first) != protectedKeys.end();
+                if (aProt != bProt) return aProt;
                 if (a.second != b.second) return a.second > b.second;
                 return a.first < b.first;
             });
@@ -3947,6 +3974,268 @@ namespace PeerProtocol
                 origins.erase(ranked[i].first);
             }
         }
+    } // namespace DisplayConstantsDetail
+
+    // 按 key 逐条 LWW 合并权威物理常量（对端 / 持久化 canonicalOrigins）。
+    // - 本地缺失该 key 或 incoming.updatedAtMs 更新：接受 incoming（incoming 未提供的可选尺寸/旋转沿用本地）。
+    // - 时间戳相等：仅回填本地缺失的 rotationDegrees / widthMm / heightMm，绝不移动本地 (xMm, yMm)。
+    // 返回是否发生任何修改。physicalTopology 预留给后续按合并组联动校验，当前不影响结果。
+    inline bool MergeCanonicalDisplayOrigins(
+        std::unordered_map<std::string, UnifiedDisplayOriginMm>& localOrigins,
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> const& incoming,
+        PhysicalTopologyConfig const* physicalTopology = nullptr)
+    {
+        (void)physicalTopology;
+        bool changed = false;
+        for (auto const& [key, inc] : incoming)
+        {
+            if (key.empty() || !std::isfinite(inc.xMm) || !std::isfinite(inc.yMm)) continue;
+            UnifiedDisplayOriginMm cand = inc;
+            cand.rotationDegrees = NormalizeOptionalRotationDegrees(inc.rotationDegrees);
+            if (!DisplayConstantsDetail::HasValidSize(cand.widthMm, cand.heightMm))
+            {
+                // 单边无效视为未提供尺寸
+                if (!(std::isfinite(cand.widthMm) && cand.widthMm > 0.0)) cand.widthMm = 0.0;
+                if (!(std::isfinite(cand.heightMm) && cand.heightMm > 0.0)) cand.heightMm = 0.0;
+            }
+            auto it = localOrigins.find(key);
+            if (it == localOrigins.end())
+            {
+                localOrigins[key] = cand;
+                changed = true;
+                continue;
+            }
+            auto& local = it->second;
+            if (cand.updatedAtMs > local.updatedAtMs)
+            {
+                UnifiedDisplayOriginMm next = cand;
+                if (!DisplayConstantsDetail::HasValidSize(next.widthMm, next.heightMm)
+                    && DisplayConstantsDetail::HasValidSize(local.widthMm, local.heightMm))
+                {
+                    next.widthMm = local.widthMm;
+                    next.heightMm = local.heightMm;
+                }
+                if (next.rotationDegrees < 0 && local.rotationDegrees >= 0)
+                {
+                    next.rotationDegrees = NormalizeRotationDegrees(local.rotationDegrees);
+                }
+                if (!(next == local))
+                {
+                    local = next;
+                    changed = true;
+                }
+                continue;
+            }
+            if (cand.updatedAtMs == local.updatedAtMs)
+            {
+                if (local.rotationDegrees < 0 && cand.rotationDegrees >= 0)
+                {
+                    local.rotationDegrees = cand.rotationDegrees;
+                    changed = true;
+                }
+                if (!DisplayConstantsDetail::HasValidSize(local.widthMm, local.heightMm)
+                    && DisplayConstantsDetail::HasValidSize(cand.widthMm, cand.heightMm))
+                {
+                    local.widthMm = cand.widthMm;
+                    local.heightMm = cand.heightMm;
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    // 【权威写入路径】用户 / 权威来源确认过的布局 → 落盘为“物理常量”。
+    // - 每个有限坐标的活跃屏 upsert 自己的 hostId#displayKey 槽位（含归一化旋转）。
+    // - 同一合并组内未活跃的兄弟端点永不抹除：按物理中心对齐跟随移动，并保留兄弟自己的尺寸 / 旋转。
+    // - 合并 layout.canonicalOrigins（LWW），最终 LRU 封顶，保护活跃键及其合并组兄弟键。
+    inline void RecordAuthoritativeDisplayConstants(
+        std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
+        UnifiedWorkspaceLayout const& layout,
+        PhysicalTopologyConfig const* fallbackTopology = nullptr,
+        int64_t authoritativeStampMs = 0)
+    {
+        PhysicalTopologyConfig const* effectiveTopology =
+            DisplayConstantsDetail::PickTopology(layout, fallbackTopology);
+
+        int64_t const incomingStamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : 0;
+        int64_t const baseStamp = authoritativeStampMs > 0 ? authoritativeStampMs : incomingStamp;
+        std::unordered_set<std::string> activeKeys;
+        activeKeys.reserve(layout.displays.size());
+        struct Recorded
+        {
+            UnifiedDisplayPlacement const* disp;
+            int64_t stamp;
+        };
+        std::vector<Recorded> recorded;
+        recorded.reserve(layout.displays.size());
+
+        for (auto const& d : layout.displays)
+        {
+            if (d.hostId.empty() || d.displayKey.empty()) continue;
+            if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
+            std::string const key = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
+            activeKeys.insert(key);
+            int64_t effectiveStamp = baseStamp;
+            double w = (std::isfinite(d.widthMm) && d.widthMm > 0.0) ? d.widthMm : 0.0;
+            double h = (std::isfinite(d.heightMm) && d.heightMm > 0.0) ? d.heightMm : 0.0;
+            if (auto it = origins.find(key); it != origins.end())
+            {
+                bool ownMoved = true;
+                if (std::isfinite(it->second.xMm) && std::isfinite(it->second.yMm))
+                {
+                    ownMoved = (std::fabs(d.xMm - it->second.xMm) > 1.0)
+                        || (std::fabs(d.yMm - it->second.yMm) > 1.0);
+                }
+                if (effectiveStamp <= 0 && !ownMoved)
+                {
+                    effectiveStamp = it->second.updatedAtMs > 0 ? it->second.updatedAtMs : 0;
+                }
+                if (!DisplayConstantsDetail::HasValidSize(w, h)
+                    && DisplayConstantsDetail::HasValidSize(it->second.widthMm, it->second.heightMm))
+                {
+                    w = it->second.widthMm;
+                    h = it->second.heightMm;
+                }
+            }
+            origins[key] = UnifiedDisplayOriginMm{
+                d.xMm, d.yMm, effectiveStamp, w, h, NormalizeRotationDegrees(d.rotationDegrees) };
+            recorded.push_back(Recorded{ &d, effectiveStamp });
+        }
+
+        std::unordered_set<std::string> protectedKeys = activeKeys;
+        if (effectiveTopology != nullptr && !effectiveTopology->mergedGroups.empty())
+        {
+            for (auto const& rec : recorded)
+            {
+                auto const& d = *rec.disp;
+                auto const* group = DisplayConstantsDetail::FindGroupContainingEndpoint(
+                    effectiveTopology, d.hostId, d.displayKey);
+                if (group == nullptr) continue;
+                std::string const selfKey = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
+                bool const dispHasSize = DisplayConstantsDetail::HasValidSize(d.widthMm, d.heightMm);
+                for (auto const& candidateEp : group->endpointKeys)
+                {
+                    std::string const sibKey = DisplayConstantsDetail::EndpointToOriginKey(candidateEp);
+                    if (sibKey.empty() || sibKey == selfKey) continue;
+                    protectedKeys.insert(sibKey);
+                    if (activeKeys.find(sibKey) != activeKeys.end()) continue;
+
+                    auto sibIt = origins.find(sibKey);
+                    if (sibIt != origins.end()
+                        && std::isfinite(sibIt->second.xMm) && std::isfinite(sibIt->second.yMm)
+                        && dispHasSize
+                        && DisplayConstantsDetail::HasValidSize(sibIt->second.widthMm, sibIt->second.heightMm))
+                    {
+                        auto& sib = sibIt->second;
+                        sib.xMm = DisplayConstantsDetail::Round1(d.xMm + (d.widthMm - sib.widthMm) * 0.5);
+                        sib.yMm = DisplayConstantsDetail::Round1(d.yMm + (d.heightMm - sib.heightMm) * 0.5);
+                        if (rec.stamp > 0) sib.updatedAtMs = rec.stamp;
+                        continue;
+                    }
+                    UnifiedDisplayOriginMm seeded{};
+                    if (sibIt != origins.end()) seeded = sibIt->second;
+                    seeded.xMm = d.xMm;
+                    seeded.yMm = d.yMm;
+                    if (rec.stamp > 0) seeded.updatedAtMs = rec.stamp;
+                    origins[sibKey] = seeded;
+                }
+            }
+        }
+
+        if (layout.canonicalOrigins.has_value() && !layout.canonicalOrigins->empty())
+        {
+            MergeCanonicalDisplayOrigins(origins, *layout.canonicalOrigins, effectiveTopology);
+        }
+
+        DisplayConstantsDetail::CapRememberedOrigins(origins, protectedKeys);
+    }
+
+    // 【运行期只读路径】OS / 对端上报的运行时布局只允许为“从未记录过”的新 key 播种初始常量：
+    // 已存在 key 的坐标 / 尺寸 / 旋转 / 时间戳一律不覆盖。新 key 若有合并组兄弟已记录，
+    // 则按兄弟物理中心对齐播种；否则用该屏的初始摆放。layout.canonicalOrigins 经 LWW 合并。
+    inline void RecordInitialDisplayConstantsIfMissing(
+        std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
+        UnifiedWorkspaceLayout const& layout,
+        PhysicalTopologyConfig const* fallbackTopology = nullptr)
+    {
+        PhysicalTopologyConfig const* effectiveTopology =
+            DisplayConstantsDetail::PickTopology(layout, fallbackTopology);
+        int64_t const incomingStamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : 0;
+        std::unordered_set<std::string> protectedKeys;
+
+        for (auto const& d : layout.displays)
+        {
+            if (d.hostId.empty() || d.displayKey.empty()) continue;
+            if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
+            std::string const key = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
+            protectedKeys.insert(key);
+
+            auto const* group = DisplayConstantsDetail::FindGroupContainingEndpoint(
+                effectiveTopology, d.hostId, d.displayKey);
+            if (group != nullptr)
+            {
+                for (auto const& ep : group->endpointKeys)
+                {
+                    std::string const sibKey = DisplayConstantsDetail::EndpointToOriginKey(ep);
+                    if (!sibKey.empty() && sibKey != key) protectedKeys.insert(sibKey);
+                }
+            }
+            if (origins.find(key) != origins.end()) continue;
+
+            double const w = (std::isfinite(d.widthMm) && d.widthMm > 0.0) ? d.widthMm : 0.0;
+            double const h = (std::isfinite(d.heightMm) && d.heightMm > 0.0) ? d.heightMm : 0.0;
+            UnifiedDisplayOriginMm seed{
+                d.xMm, d.yMm, incomingStamp, w, h, NormalizeRotationDegrees(d.rotationDegrees) };
+
+            if (group != nullptr)
+            {
+                UnifiedDisplayOriginMm const* bestSib = nullptr;
+                for (auto const& ep : group->endpointKeys)
+                {
+                    std::string const sibKey = DisplayConstantsDetail::EndpointToOriginKey(ep);
+                    if (sibKey.empty() || sibKey == key) continue;
+                    auto sibIt = origins.find(sibKey);
+                    if (sibIt == origins.end()) continue;
+                    if (!std::isfinite(sibIt->second.xMm) || !std::isfinite(sibIt->second.yMm)) continue;
+                    if (bestSib == nullptr || sibIt->second.updatedAtMs > bestSib->updatedAtMs)
+                    {
+                        bestSib = &sibIt->second;
+                    }
+                }
+                if (bestSib != nullptr)
+                {
+                    seed.updatedAtMs = bestSib->updatedAtMs;
+                    if (DisplayConstantsDetail::HasValidSize(bestSib->widthMm, bestSib->heightMm)
+                        && DisplayConstantsDetail::HasValidSize(w, h))
+                    {
+                        seed.xMm = DisplayConstantsDetail::Round1(bestSib->xMm + (bestSib->widthMm - w) * 0.5);
+                        seed.yMm = DisplayConstantsDetail::Round1(bestSib->yMm + (bestSib->heightMm - h) * 0.5);
+                    }
+                    else
+                    {
+                        seed.xMm = bestSib->xMm;
+                        seed.yMm = bestSib->yMm;
+                    }
+                }
+            }
+            origins[key] = seed;
+        }
+
+        if (layout.canonicalOrigins.has_value() && !layout.canonicalOrigins->empty())
+        {
+            MergeCanonicalDisplayOrigins(origins, *layout.canonicalOrigins, effectiveTopology);
+        }
+        DisplayConstantsDetail::CapRememberedOrigins(origins, protectedKeys);
+    }
+
+    // 兼容包装：历史调用点（AppState / Config）沿用“记录”语义，现改为共享槽位永不抹除兄弟的权威写入。
+    inline void RecordRememberedDisplayOrigins(
+        std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
+        UnifiedWorkspaceLayout const& layout,
+        PhysicalTopologyConfig const* fallbackTopology = nullptr)
+    {
+        RecordAuthoritativeDisplayConstants(origins, layout, fallbackTopology, 0);
     }
 
     struct PeerLinkConfig
@@ -4002,13 +4291,7 @@ namespace PeerProtocol
             {
                 if (k.empty() || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
                 if (count >= kMaxRememberedDisplayOrigins) break;
-                Json::Object pt;
-                pt["xMm"] = v.xMm;
-                pt["yMm"] = v.yMm;
-                if (v.updatedAtMs > 0) pt["updatedAtMs"] = v.updatedAtMs;
-                if (std::isfinite(v.widthMm) && v.widthMm > 0.0) pt["widthMm"] = v.widthMm;
-                if (std::isfinite(v.heightMm) && v.heightMm > 0.0) pt["heightMm"] = v.heightMm;
-                origins[k] = std::move(pt);
+                origins[k] = ToJson(v);
                 ++count;
             }
             if (!origins.empty())
@@ -4067,28 +4350,9 @@ namespace PeerProtocol
                 {
                     if (count >= kMaxRememberedDisplayOrigins) break;
                     if (k.empty() || !val.IsObject()) continue;
-                    auto const* xVal = val.Get("xMm");
-                    auto const* yVal = val.Get("yMm");
-                    if (!xVal || !yVal || !xVal->IsNumber() || !yVal->IsNumber()) continue;
-                    double x = xVal->AsDouble(0.0);
-                    double y = yVal->AsDouble(0.0);
-                    if (!std::isfinite(x) || !std::isfinite(y)) continue;
-                    UnifiedDisplayOriginMm entry{ x, y };
-                    if (auto const* tsVal = val.Get("updatedAtMs"); tsVal && tsVal->IsNumber())
-                    {
-                        int64_t const ts = tsVal->AsInt64(0);
-                        if (ts > 0) entry.updatedAtMs = ts;
-                    }
-                    if (auto const* wVal = val.Get("widthMm"); wVal && wVal->IsNumber())
-                    {
-                        double const w = wVal->AsDouble(0.0);
-                        if (std::isfinite(w) && w > 0.0) entry.widthMm = w;
-                    }
-                    if (auto const* hVal = val.Get("heightMm"); hVal && hVal->IsNumber())
-                    {
-                        double const h = hVal->AsDouble(0.0);
-                        if (std::isfinite(h) && h > 0.0) entry.heightMm = h;
-                    }
+                    auto parsedEntry = ParseUnifiedDisplayOriginMm(val);
+                    if (!parsedEntry) continue;
+                    UnifiedDisplayOriginMm const entry = *parsedEntry;
                     cfg.rememberedDisplayOrigins[k] = entry;
                     ++count;
                 }

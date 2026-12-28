@@ -1347,7 +1347,6 @@ namespace PeerLayout
             return &it->second;
         };
 
-        constexpr double kCrossOsEdidOverlapToleranceMm = 8.0;
         constexpr double kSiblingRelocationThresholdMm = PeerProtocol::kSiblingRelocationThresholdMm;
 
         auto findLiveSiblingOrigin = [&](std::string const& hostId, std::string const& displayKey,
@@ -1358,6 +1357,9 @@ namespace PeerLayout
             auto const* group = PhysicalTopology::FindMergedGroupContaining(*effectivePhysicalTopology, epKey);
             if (group == nullptr) return std::nullopt;
             bool const wantLandscape = (widthMm >= heightMm);
+            // 同朝向兄弟优先；仅存在异朝向兄弟（如 Windows 唤醒后瞬时上报错误旋转）时，
+            // 仍按兄弟规范槽位的物理中心对齐，避免退化为 .osInferred。
+            std::optional<PeerProtocol::UnifiedDisplayOriginMm> fallback;
             for (auto const& ep : group->endpointKeys)
             {
                 auto parsed = PhysicalTopology::ParseEndpointKey(ep);
@@ -1366,14 +1368,15 @@ namespace PeerLayout
                 if (auto const* sib = findExisting(parsed->first, parsed->second))
                 {
                     bool const sibLandscape = (sib->widthMm >= sib->heightMm);
-                    if (sibLandscape != wantLandscape) continue;
-                    return PeerProtocol::UnifiedDisplayOriginMm{
+                    PeerProtocol::UnifiedDisplayOriginMm const aligned{
                         UnifiedDetail::Round1(sib->xMm + (sib->widthMm - widthMm) * 0.5),
                         UnifiedDetail::Round1(sib->yMm + (sib->heightMm - heightMm) * 0.5)
                     };
+                    if (sibLandscape == wantLandscape) return aligned;
+                    if (!fallback.has_value()) fallback = aligned;
                 }
             }
-            return std::nullopt;
+            return fallback;
         };
 
         struct RememberedSiblingCandidate
@@ -1392,6 +1395,7 @@ namespace PeerLayout
             if (group == nullptr) return std::nullopt;
             bool const wantLandscape = (itemWidthMm >= itemHeightMm);
             std::optional<RememberedSiblingCandidate> best;
+            std::optional<RememberedSiblingCandidate> bestOtherOrientation;
             for (auto const& ep : group->endpointKeys)
             {
                 auto parsed = PhysicalTopology::ParseEndpointKey(ep);
@@ -1402,10 +1406,11 @@ namespace PeerLayout
 
                 bool const hasSize = std::isfinite(rem->widthMm) && std::isfinite(rem->heightMm)
                     && rem->widthMm > 0.0 && rem->heightMm > 0.0;
+                bool otherOrientation = false;
                 if (hasSize)
                 {
                     bool const sibLandscape = (rem->widthMm >= rem->heightMm);
-                    if (sibLandscape != wantLandscape) continue;
+                    otherOrientation = (sibLandscape != wantLandscape);
                 }
                 int64_t const stamp = rem->updatedAtMs > 0 ? rem->updatedAtMs : 0;
                 PeerProtocol::UnifiedDisplayOriginMm resolved = *rem;
@@ -1415,12 +1420,15 @@ namespace PeerLayout
                     resolved.xMm = UnifiedDetail::Round1(rem->xMm + (rem->widthMm - itemWidthMm) * 0.5);
                     resolved.yMm = UnifiedDetail::Round1(rem->yMm + (rem->heightMm - itemHeightMm) * 0.5);
                 }
-                if (!best.has_value() || stamp > best->updatedAtMs)
+                auto& slot = otherOrientation ? bestOtherOrientation : best;
+                if (!slot.has_value() || stamp > slot->updatedAtMs)
                 {
-                    best = RememberedSiblingCandidate{ resolved, stamp };
+                    slot = RememberedSiblingCandidate{ resolved, stamp };
                 }
             }
-            return best;
+            // 同朝向兄弟优先；仅有异朝向兄弟时按其规范槽位中心对齐（瞬时错误旋转不降级为 .osInferred）。
+            if (best.has_value()) return best;
+            return bestOtherOrientation;
         };
 
         auto resolveReturningOrigin = [&](PeerProtocol::UnifiedDisplayPlacement const& p)
@@ -1456,6 +1464,14 @@ namespace PeerLayout
                 {
                     if (liveSib.has_value()) return *liveSib;
                     if (remSib.has_value()) return remSib->origin;
+                    if (std::isfinite(p.widthMm) && std::isfinite(p.heightMm) && p.widthMm > 0.0 && p.heightMm > 0.0)
+                    {
+                        // 瞬时错误朝向：锚定在自身规范槽位的物理中心，而非左上角。
+                        PeerProtocol::UnifiedDisplayOriginMm centered = *ownRem;
+                        centered.xMm = UnifiedDetail::Round1(ownRem->xMm + (ownRem->widthMm - p.widthMm) * 0.5);
+                        centered.yMm = UnifiedDetail::Round1(ownRem->yMm + (ownRem->heightMm - p.heightMm) * 0.5);
+                        return centered;
+                    }
                 }
                 return *ownRem;
             }
@@ -1468,6 +1484,22 @@ namespace PeerLayout
                 return remSib->origin;
             }
             return std::nullopt;
+        };
+
+        // 存活屏沿用既有坐标；若本次上报朝向与既有记录相反（如 Windows 唤醒瞬时错误旋转 / 回归正确旋转），
+        // 以既有槽位的物理中心对齐，保证瞬时旋转抖动不移动规范槽位中心，也不产生累积漂移。
+        auto anchorToExisting = [](PeerProtocol::UnifiedDisplayPlacement& p,
+                                   PeerProtocol::UnifiedDisplayPlacement const& prev) {
+            p.xMm = prev.xMm;
+            p.yMm = prev.yMm;
+            bool const sizesValid = std::isfinite(prev.widthMm) && std::isfinite(prev.heightMm)
+                && std::isfinite(p.widthMm) && std::isfinite(p.heightMm)
+                && prev.widthMm > 0.0 && prev.heightMm > 0.0 && p.widthMm > 0.0 && p.heightMm > 0.0;
+            if (sizesValid && ((prev.widthMm >= prev.heightMm) != (p.widthMm >= p.heightMm)))
+            {
+                p.xMm = prev.xMm + (prev.widthMm - p.widthMm) * 0.5;
+                p.yMm = prev.yMm + (prev.heightMm - p.heightMm) * 0.5;
+            }
         };
 
         auto computeRememberedShift = [&](std::vector<PeerProtocol::UnifiedDisplayPlacement> const& rawPlacements)
@@ -1570,8 +1602,7 @@ namespace PeerLayout
                 auto p = std::move(rawLocals[i]);
                 if (auto const* prev = findExisting(p.hostId, p.displayKey))
                 {
-                    p.xMm = prev->xMm;
-                    p.yMm = prev->yMm;
+                    anchorToExisting(p, *prev);
                     calibratedLocalDisplayKeys.insert(p.displayKey);
                 }
                 else
@@ -1588,15 +1619,14 @@ namespace PeerLayout
                 localPlacements.push_back(std::move(p));
             }
 
-            // 若新增/回归本地屏与既有存活屏或先前已落位的新增屏发生内部重叠，仅推离新增/回归屏；
-            // 已校准/记忆恢复屏容忍 <= 8mm 的跨系统 EDID 尺寸差异，防止三屏夹心被踢飞。
+            // 若新增/回归本地屏与既有存活屏或先前已落位的新增屏发生内部重叠，仅推离“真正全新、从未记录”的屏；
+            // 已锚定到规范槽位（记忆 / 合并组兄弟）的屏永不被踢出（含 EDID 偏差与瞬时错误旋转）。
             for (size_t i = 0; i < localPlacements.size(); ++i)
             {
                 if (!isNewLocal[i]) continue;
                 auto& cand = localPlacements[i];
-                double const margin = calibratedLocalDisplayKeys.contains(cand.displayKey)
-                    ? kCrossOsEdidOverlapToleranceMm
-                    : 1.0;
+                if (calibratedLocalDisplayKeys.contains(cand.displayKey)) continue;
+                double const margin = 1.0;
                 for (int iter = 0; iter < 16; ++iter)
                 {
                     bool overlapped = false;
@@ -1639,8 +1669,7 @@ namespace PeerLayout
                     auto p = std::move(rawPeers[i]);
                     if (auto const* prev = findExisting(p.hostId, p.displayKey))
                     {
-                        p.xMm = prev->xMm;
-                        p.yMm = prev->yMm;
+                        anchorToExisting(p, *prev);
                         peerFromCalibrated[i] = true;
                     }
                     else
@@ -1660,8 +1689,9 @@ namespace PeerLayout
                 for (size_t i = 0; i < peerPlacements.size(); ++i)
                 {
                     if (!isNewPeer[i]) continue;
+                    if (peerFromCalibrated[i]) continue; // 规范槽位锚定屏永不外推
                     auto& cand = peerPlacements[i];
-                    double const margin = peerFromCalibrated[i] ? kCrossOsEdidOverlapToleranceMm : 1.0;
+                    double const margin = 1.0;
                     for (int iter = 0; iter < 16; ++iter)
                     {
                         bool overlapped = false;
@@ -1711,8 +1741,9 @@ namespace PeerLayout
                     }
                     for (size_t i = 0; i < peerPlacements.size(); ++i)
                     {
+                        if (peerFromCalibrated[i]) continue; // 规范槽位锚定屏永不外推
                         auto& cand = peerPlacements[i];
-                        double const margin = peerFromCalibrated[i] ? kCrossOsEdidOverlapToleranceMm : 1.0;
+                        double const margin = 1.0;
                         for (int iter = 0; iter < 16; ++iter)
                         {
                             bool overlapped = false;
@@ -1803,9 +1834,8 @@ namespace PeerLayout
         {
             for (auto& lr : localPlacements)
             {
-                double const margin = calibratedLocalDisplayKeys.contains(lr.displayKey)
-                    ? kCrossOsEdidOverlapToleranceMm
-                    : 1.0;
+                if (calibratedLocalDisplayKeys.contains(lr.displayKey)) continue; // 规范槽位锚定屏永不外推
+                double const margin = 1.0;
                 for (int iter = 0; iter < 16; ++iter)
                 {
                     bool overlapped = false;
@@ -1829,10 +1859,9 @@ namespace PeerLayout
             for (size_t i = 0; i < localPlacements.size(); ++i)
             {
                 if (!newLocalDisplayKeys.contains(localPlacements[i].displayKey)) continue;
+                if (calibratedLocalDisplayKeys.contains(localPlacements[i].displayKey)) continue; // 规范槽位锚定屏永不外推
                 auto& cand = localPlacements[i];
-                double const margin = calibratedLocalDisplayKeys.contains(cand.displayKey)
-                    ? kCrossOsEdidOverlapToleranceMm
-                    : 1.0;
+                double const margin = 1.0;
                 for (int iter = 0; iter < 16; ++iter)
                 {
                     bool overlapped = false;
@@ -1866,6 +1895,8 @@ namespace PeerLayout
         {
             for (auto& pr : peerPlacements)
             {
+                // 已有规范常量记录的对端屏（自身记录或合并组兄弟）永不外推。
+                if (resolveReturningOrigin(pr).has_value()) continue;
                 for (int iter = 0; iter < 16; ++iter)
                 {
                     bool overlapped = false;

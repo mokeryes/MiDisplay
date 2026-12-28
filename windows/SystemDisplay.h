@@ -1586,8 +1586,20 @@ namespace SystemDisplay
         int osY{ 0 };
     };
 
-    // 使用 Win32 ChangeDisplaySettingsExW (CDS_UPDATEREGISTRY | CDS_NORESET + 最终原子提交) 批量写入本机多屏坐标
-    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates);
+    // 使用 Win32 ChangeDisplaySettingsExW (CDS_NORESET [+ CDS_UPDATEREGISTRY] + 最终原子提交) 批量写入本机多屏坐标。
+    // saveToDatabase == false 时仅会话生效（仅 CDS_NORESET，绝不写注册表 / 系统多屏数据库）；缺省 true 保持历史行为。
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates, bool saveToDatabase = true);
+
+    // 将指定活跃显示器旋转到 rotationDegrees（0/90/180/270，其余值就近归一化）。
+    // 优先走 CCD（按 stableKey 规范化匹配活跃路径，回退 gdiDeviceName）：已是目标旋转直接返回 true；
+    // 朝向奇偶翻转时同步交换 sourceMode 宽高。saveToDatabase == false 时严禁附加 SDC_SAVE_TO_DATABASE。
+    // CCD 失败再回退 ChangeDisplaySettingsExW（saveToDatabase ? CDS_UPDATEREGISTRY : 0）。
+    // 非 Win32 平台为桩实现：返回 true，并更新已知旋转缓存，便于可移植测试。
+    bool ApplyDisplayRotation(
+        std::wstring const& gdiDeviceName,
+        std::wstring const& stableKey,
+        int rotationDegrees,
+        bool saveToDatabase = false);
 
     // 使用 Win32 CCD (QueryDisplayConfig + SetDisplayConfig) 仅修改源模式原点，避免 ChangeDisplaySettingsExW 长黑屏；
     // saveToDatabase == false 时仅会话生效，true 时附加 SDC_SAVE_TO_DATABASE；CCD 失败时自动回退 ApplyDisplayOrigins。
@@ -1653,10 +1665,25 @@ namespace SystemDisplay
 
         // 临时软断开指定显示器（至少保留 1 块活跃物理屏，自动守护 (0,0) 主屏原点，不写系统数据库）
         bool SoftDisconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
-        // 恢复已软断开的显示器（完整还原位置、分辨率、刷新率及横/竖屏旋转方向）
-        bool SoftReconnect(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
+        // 恢复已软断开的显示器（完整还原位置、分辨率、刷新率及横/竖屏旋转方向）。
+        // expectedRotationDegrees：权威期望旋转角（优先级：显式值 > 已知旋转缓存 > 软断开账本保存值）；
+        // excludedMonitorKeys：必须保持异机/断开的其他显示器稳定键（与软断开账本中其余键取并集），
+        //   存在排除集时绝不应用未过滤基线，也绝不走 SDC_USE_DATABASE_CURRENT。
+        bool SoftReconnect(
+            std::wstring const& stableKey,
+            CcdOperationDiagnostics* outDiag = nullptr,
+            std::optional<int> expectedRotationDegrees = std::nullopt,
+            std::unordered_set<std::wstring> const& excludedMonitorKeys = {});
         // 确保目标显示器处于活跃状态（已活跃返回 true；在软断开账本中走 SoftReconnect；否则定向激活孤儿非活动物理屏）
-        bool EnsureTargetActive(std::wstring const& stableKey, CcdOperationDiagnostics* outDiag = nullptr);
+        bool EnsureTargetActive(
+            std::wstring const& stableKey,
+            CcdOperationDiagnostics* outDiag = nullptr,
+            std::optional<int> expectedRotationDegrees = std::nullopt,
+            std::unordered_set<std::wstring> const& excludedMonitorKeys = {});
+        // 已知旋转缓存（规范化稳定键 → 0/90/180/270）：由 CCD 元数据枚举 / SoftDisconnect / 此接口维护，
+        // 供重连时在调用方未显式给出期望旋转时回退使用。
+        void SetKnownDisplayRotation(std::wstring const& stableKey, int rotationDegrees);
+        std::optional<int> GetKnownDisplayRotation(std::wstring const& stableKey) const;
         // 软断开期间确认物理线缆已拔除时清理内部记录
         void ForgetDisconnected(std::wstring const& stableKey) noexcept;
         // 退出进程或关闭功能开关时无损恢复全部软断开显示器

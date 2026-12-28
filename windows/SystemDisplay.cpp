@@ -451,6 +451,87 @@ namespace SystemDisplay
         std::vector<DISPLAYCONFIG_PATH_INFO> g_baselineActivePaths;
         std::vector<DISPLAYCONFIG_MODE_INFO> g_baselineActiveModes;
         std::unordered_map<std::wstring, SavedTargetTopology> g_disconnectedTargets;
+        // 已知旋转缓存：规范化稳定键 → 0/90/180/270；受 g_ccdMutex 保护。
+        std::unordered_map<std::wstring, int> g_knownRotationsByNormKey;
+
+        DISPLAYCONFIG_ROTATION CcdRotationFromDegrees(int deg) noexcept
+        {
+            int const wrapped = ((deg % 360) + 360) % 360;
+            switch (((wrapped + 45) / 90) % 4)
+            {
+            case 1: return DISPLAYCONFIG_ROTATION_ROTATE90;
+            case 2: return DISPLAYCONFIG_ROTATION_ROTATE180;
+            case 3: return DISPLAYCONFIG_ROTATION_ROTATE270;
+            default: return DISPLAYCONFIG_ROTATION_IDENTITY;
+            }
+        }
+
+        int CcdRotationToDegrees(DISPLAYCONFIG_ROTATION rot) noexcept
+        {
+            switch (rot)
+            {
+            case DISPLAYCONFIG_ROTATION_ROTATE90: return 90;
+            case DISPLAYCONFIG_ROTATION_ROTATE180: return 180;
+            case DISPLAYCONFIG_ROTATION_ROTATE270: return 270;
+            default: return 0;
+            }
+        }
+
+        int NormalizeKnownRotationDegrees(int deg) noexcept
+        {
+            return CcdRotationToDegrees(CcdRotationFromDegrees(deg));
+        }
+
+        bool IsPortraitCcdRot(DISPLAYCONFIG_ROTATION rot) noexcept
+        {
+            return rot == DISPLAYCONFIG_ROTATION_ROTATE90 || rot == DISPLAYCONFIG_ROTATION_ROTATE270;
+        }
+
+        // 机会式记录（QueryCcdMetadata 路径）：拿不到 g_ccdMutex 就跳过，绝不阻塞显示枚举。
+        void RecordKnownRotationOpportunistic(std::wstring const& normKey, int rotationDegrees) noexcept
+        {
+            if (normKey.empty()) return;
+            try
+            {
+                std::unique_lock<std::mutex> lock(g_ccdMutex, std::try_to_lock);
+                if (lock.owns_lock())
+                {
+                    g_knownRotationsByNormKey[normKey] = NormalizeKnownRotationDegrees(rotationDegrees);
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+
+        // 将 paths 中匹配 normTargetKey 的活跃路径旋转修正为 desiredRot；朝向奇偶翻转时同步交换其源模式宽高，
+        // 让 CCD 干净地求解横/竖屏分辨率。返回是否发生修改。
+        bool PatchPathRotationForTarget(
+            std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+            std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+            std::wstring const& normTargetKey,
+            DISPLAYCONFIG_ROTATION desiredRot)
+        {
+            bool patched = false;
+            for (auto& path : paths)
+            {
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                if (NormalizeDevicePathKey(ResolvePathMonitorKey(path)) != normTargetKey) continue;
+                if (path.targetInfo.rotation == desiredRot) continue;
+                bool const parityFlipped = IsPortraitCcdRot(path.targetInfo.rotation) != IsPortraitCcdRot(desiredRot);
+                path.targetInfo.rotation = desiredRot;
+                if (parityFlipped)
+                {
+                    if (auto srcIdx = GetPathSourceModeIdx(path, modes.size());
+                        srcIdx.has_value() && modes[*srcIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                    {
+                        std::swap(modes[*srcIdx].sourceMode.width, modes[*srcIdx].sourceMode.height);
+                    }
+                }
+                patched = true;
+            }
+            return patched;
+        }
 
         TargetAvailabilityProbe ProbeTargetAvailabilityUnlocked(std::wstring const& normTargetKey)
         {
@@ -534,14 +615,57 @@ namespace SystemDisplay
             return found;
         }
 
-        // 调用方须持有 g_ccdMutex；全程严禁 SDC_SAVE_TO_DATABASE，保留全部当前活跃屏并定向激活目标非活动物理屏
+        // 期望旋转解析（调用方须持有 g_ccdMutex）：显式期望值 > 已知旋转缓存 > 软断开账本保存值。
+        std::optional<DISPLAYCONFIG_ROTATION> ResolveDesiredRotationUnlocked(
+            std::wstring const& normTargetKey,
+            std::optional<int> expectedRotationDegrees)
+        {
+            if (expectedRotationDegrees.has_value())
+            {
+                return CcdRotationFromDegrees(*expectedRotationDegrees);
+            }
+            if (auto known = g_knownRotationsByNormKey.find(normTargetKey); known != g_knownRotationsByNormKey.end())
+            {
+                return CcdRotationFromDegrees(known->second);
+            }
+            if (auto saved = g_disconnectedTargets.find(normTargetKey); saved != g_disconnectedTargets.end())
+            {
+                return saved->second.savedPath.targetInfo.rotation;
+            }
+            return std::nullopt;
+        }
+
+        // 查询 CCD 数据库中目标屏的旋转是否与期望一致（无期望 / 数据库无该屏 / 查询失败视为一致，不额外否决）。
+        bool DatabaseRotationAgreesUnlocked(
+            std::wstring const& normTargetKey,
+            std::optional<DISPLAYCONFIG_ROTATION> desiredRot)
+        {
+            if (!desiredRot.has_value()) return true;
+            std::vector<DISPLAYCONFIG_PATH_INFO> dbPaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> dbModes;
+            if (!QueryCcdPathsAndModes(QDC_DATABASE_CURRENT, dbPaths, dbModes)) return true;
+            for (auto const& p : dbPaths)
+            {
+                if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                if (NormalizeDevicePathKey(ResolvePathMonitorKey(p)) != normTargetKey) continue;
+                return p.targetInfo.rotation == *desiredRot;
+            }
+            return true;
+        }
+
+        // 调用方须持有 g_ccdMutex；全程严禁 SDC_SAVE_TO_DATABASE，保留全部当前活跃屏并定向激活目标非活动物理屏。
+        // expectedRotationDegrees：期望旋转（显式 > 已知缓存 > 账本保存值），三条分支均强制落实，避免 CCD 回落到错误朝向；
+        // excludedNormKeys：必须保持异机的其他显示器（规范化），db_current_exact_set 遇到它们或旋转不一致时拒绝。
         bool ActivateDetachedTargetUnlocked(
             std::wstring const& normTargetKey,
             std::string& outBranch,
             int32_t& outLastStatus,
-            int32_t& outQueryStatus)
+            int32_t& outQueryStatus,
+            std::optional<int> expectedRotationDegrees = std::nullopt,
+            std::unordered_set<std::wstring> const& excludedNormKeys = {})
         {
             outBranch = "activate_query_failed";
+            auto const desiredRot = ResolveDesiredRotationUnlocked(normTargetKey, expectedRotationDegrees);
             outLastStatus = static_cast<int32_t>(ERROR_SUCCESS);
             outQueryStatus = static_cast<int32_t>(ERROR_SUCCESS);
 
@@ -649,12 +773,25 @@ namespace SystemDisplay
                         auto nextPaths = curActivePaths;
                         auto nextModes = curActiveModes;
 
+                        // 旋转强制落实：数据库路径旋转与期望不一致时改写；朝向奇偶翻转需同步交换源模式宽高
+                        bool rotationParityFlipped = false;
+                        if (desiredRot.has_value() && mergedPath.targetInfo.rotation != *desiredRot)
+                        {
+                            rotationParityFlipped =
+                                IsPortraitCcdRot(mergedPath.targetInfo.rotation) != IsPortraitCcdRot(*desiredRot);
+                            mergedPath.targetInfo.rotation = *desiredRot;
+                        }
+
                         std::optional<UINT32> newSrcIdx;
                         if (auto dbSrcIdx = GetPathSourceModeIdx(*matchedDbPath, dbModes.size()))
                         {
                             DISPLAYCONFIG_MODE_INFO sm = dbModes[*dbSrcIdx];
                             sm.id = mergedPath.sourceInfo.id;
                             sm.adapterId = mergedPath.sourceInfo.adapterId;
+                            if (rotationParityFlipped && sm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                            {
+                                std::swap(sm.sourceMode.width, sm.sourceMode.height);
+                            }
                             if (sm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
                                 && hasZeroOrigin
                                 && sm.sourceMode.position.x == 0
@@ -729,6 +866,11 @@ namespace SystemDisplay
                 auto nextModes = curActiveModes;
                 DISPLAYCONFIG_PATH_INFO autoPath = *autoCandidate;
                 autoPath.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+                if (desiredRot.has_value())
+                {
+                    // QDC_ALL_PATHS 候选路径携带的是任意历史旋转，必须显式落实期望朝向
+                    autoPath.targetInfo.rotation = *desiredRot;
+                }
                 SetPathSourceModeIdx(autoPath, std::nullopt);
                 SetPathTargetModeIdx(autoPath, std::nullopt, std::nullopt);
                 nextPaths.push_back(autoPath);
@@ -771,7 +913,34 @@ namespace SystemDisplay
                 std::unordered_set<std::wstring> expectedKeys = curActiveKeys;
                 expectedKeys.insert(normTargetKey);
 
-                if (dbKeysComplete && !dbActiveKeys.empty() && dbActiveKeys == expectedKeys)
+                // SDC_USE_DATABASE_CURRENT 会整体回放数据库：若其中含必须保持异机的屏，或目标旋转与期望不一致，一律拒绝
+                bool dbHitsExcluded = false;
+                for (auto const& k : dbActiveKeys)
+                {
+                    if (excludedNormKeys.contains(k))
+                    {
+                        dbHitsExcluded = true;
+                        break;
+                    }
+                }
+                bool dbRotationDisagrees = false;
+                if (desiredRot.has_value())
+                {
+                    for (auto const& p : dbPaths)
+                    {
+                        if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                        if (NormalizeDevicePathKey(ResolvePathMonitorKey(p)) != normTargetKey) continue;
+                        if (p.targetInfo.rotation != *desiredRot) dbRotationDisagrees = true;
+                        break;
+                    }
+                }
+                if ((dbHitsExcluded || dbRotationDisagrees) && outBranch == "activate_query_failed")
+                {
+                    outBranch = dbHitsExcluded ? "db_current_refused_excluded" : "db_current_refused_rotation";
+                }
+
+                if (dbKeysComplete && !dbActiveKeys.empty() && dbActiveKeys == expectedKeys
+                    && !dbHitsExcluded && !dbRotationDisagrees)
                 {
                     outBranch = "db_current_exact_set";
                     LONG dbStatus = ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
@@ -789,7 +958,7 @@ namespace SystemDisplay
                 }
             }
 
-            if (outBranch == "activate_query_failed")
+            if (outBranch == "activate_query_failed" || outBranch.rfind("db_current_refused", 0) == 0)
             {
                 outBranch = "no_available_candidate";
                 outLastStatus = static_cast<int32_t>(ERROR_NOT_FOUND);
@@ -801,7 +970,9 @@ namespace SystemDisplay
         bool SoftReconnectUnlocked(
             std::wstring const& normTargetKey,
             std::chrono::steady_clock::time_point startTime,
-            CcdOperationDiagnostics* outDiag)
+            CcdOperationDiagnostics* outDiag,
+            std::optional<int> expectedRotationDegrees = std::nullopt,
+            std::unordered_set<std::wstring> const& excludedMonitorKeys = {})
         {
             auto finalizeDiag = [&](
                 std::string const& branch,
@@ -821,6 +992,21 @@ namespace SystemDisplay
                 outDiag->targetActiveAfter = targetActiveAfter;
                 outDiag->queryStatus = queryStatus;
             };
+
+            // 期望旋转（显式 > 已知缓存 > 账本保存值）与有效排除集（其余软断开屏 ∪ 调用方异机屏，不含目标自身）
+            auto const desiredRot = ResolveDesiredRotationUnlocked(normTargetKey, expectedRotationDegrees);
+            std::optional<int> const desiredRotDeg = desiredRot.has_value()
+                ? std::optional<int>(CcdRotationToDegrees(*desiredRot))
+                : std::nullopt;
+            std::unordered_set<std::wstring> effectiveExcluded;
+            for (auto const& [k, _] : g_disconnectedTargets)
+            {
+                if (k != normTargetKey) effectiveExcluded.insert(k);
+            }
+            for (auto const& k : excludedMonitorKeys)
+            {
+                if (!k.empty() && k != normTargetKey) effectiveExcluded.insert(k);
+            }
 
             auto it = g_disconnectedTargets.find(normTargetKey);
             if (it == g_disconnectedTargets.end())
@@ -847,7 +1033,8 @@ namespace SystemDisplay
                 std::string actBranch;
                 int32_t actLastStatus = static_cast<int32_t>(ERROR_SUCCESS);
                 int32_t actQueryStatus = static_cast<int32_t>(ERROR_SUCCESS);
-                if (ActivateDetachedTargetUnlocked(normTargetKey, actBranch, actLastStatus, actQueryStatus))
+                if (ActivateDetachedTargetUnlocked(
+                        normTargetKey, actBranch, actLastStatus, actQueryStatus, desiredRotDeg, effectiveExcluded))
                 {
                     finalizeDiag(actBranch, actLastStatus, activeBefore, true, actQueryStatus);
                     return true;
@@ -893,17 +1080,27 @@ namespace SystemDisplay
                 return IsTargetCurrentlyActiveUnlocked(normTargetKey, nullptr, &verifyQueryStatus);
             };
 
-            // 情形 1：当前仅这一台屏幕处于软断开态（重连后 0 台软断开）
-            if (g_disconnectedTargets.size() == 1)
+            // 情形 1：当前仅这一台屏幕处于软断开态（重连后 0 台软断开），且没有任何必须保持异机的其他屏。
+            // 一旦存在排除集（例如另一块已归属对端的占位屏仍在本机活跃），严禁回放未过滤基线 / SDC_USE_DATABASE_CURRENT，
+            // 必须落入下方过滤路径。
+            if (g_disconnectedTargets.size() == 1 && effectiveExcluded.empty())
             {
                 bool actuallyActive = false;
                 if (!g_baselineActivePaths.empty())
                 {
                     branch = "baseline_exact_or_flex";
-                    bool const setOk = ApplySuppliedDisplayConfig(g_baselineActivePaths, g_baselineActiveModes, /*tryExactFirst=*/true, &lastStatus);
+                    auto baselinePaths = g_baselineActivePaths;
+                    auto baselineModes = g_baselineActiveModes;
+                    if (desiredRot.has_value()
+                        && PatchPathRotationForTarget(baselinePaths, baselineModes, normTargetKey, *desiredRot))
+                    {
+                        // 基线记录的旋转与期望不一致（例如断开瞬间处于临时错误朝向）：先修正再应用
+                        branch = "baseline_rotation_patched";
+                    }
+                    bool const setOk = ApplySuppliedDisplayConfig(baselinePaths, baselineModes, /*tryExactFirst=*/true, &lastStatus);
                     actuallyActive = verifyActiveAfterApply(setOk);
                 }
-                if (!actuallyActive)
+                if (!actuallyActive && DatabaseRotationAgreesUnlocked(normTargetKey, desiredRot))
                 {
                     branch = "db_current";
                     LONG dbStatus = ::SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
@@ -915,7 +1112,8 @@ namespace SystemDisplay
                     std::string actBranch;
                     int32_t actLastStatus = static_cast<int32_t>(ERROR_SUCCESS);
                     int32_t actQueryStatus = static_cast<int32_t>(ERROR_SUCCESS);
-                    actuallyActive = ActivateDetachedTargetUnlocked(normTargetKey, actBranch, actLastStatus, actQueryStatus);
+                    actuallyActive = ActivateDetachedTargetUnlocked(
+                        normTargetKey, actBranch, actLastStatus, actQueryStatus, desiredRotDeg, effectiveExcluded);
                     branch = actBranch;
                     lastStatus = actLastStatus;
                     if (actQueryStatus != static_cast<int32_t>(ERROR_SUCCESS))
@@ -938,14 +1136,12 @@ namespace SystemDisplay
                 return true;
             }
 
-            // 情形 2：3+ 屏场景下仍有其他显示器保持软断开 -> 仅精确激活目标屏幕，绝不误唤醒仍处于异机的其他软断开屏
+            // 情形 2：仍有其他显示器保持软断开 / 必须保持异机（含仅剩目标一台但另有占位屏归属对端的 Bug 4 场景）
+            // -> 仅精确激活目标屏幕：过滤基线 → targeted_saved → targeted_auto → ActivateDetached，
+            // 绝不误唤醒仍处于异机的其他屏，也绝不回放未过滤基线或数据库。
             bool actuallyActive = false;
             {
-                std::unordered_set<std::wstring> remainingExcluded;
-                for (auto const& [k, _] : g_disconnectedTargets)
-                {
-                    if (k != normTargetKey) remainingExcluded.insert(k);
-                }
+                auto const& remainingExcluded = effectiveExcluded;
                 std::vector<DISPLAYCONFIG_PATH_INFO> filteredPaths;
                 std::vector<DISPLAYCONFIG_MODE_INFO> filteredModes;
                 if (!g_baselineActivePaths.empty()
@@ -963,6 +1159,11 @@ namespace SystemDisplay
                     if (containsTarget)
                     {
                         branch = "baseline_exact_or_flex";
+                        if (desiredRot.has_value()
+                            && PatchPathRotationForTarget(filteredPaths, filteredModes, normTargetKey, *desiredRot))
+                        {
+                            branch = "baseline_rotation_patched";
+                        }
                         bool const setOk = ApplySuppliedDisplayConfig(filteredPaths, filteredModes, /*tryExactFirst=*/true, &lastStatus);
                         actuallyActive = verifyActiveAfterApply(setOk);
                     }
@@ -1042,7 +1243,10 @@ namespace SystemDisplay
                             auto nextModes = curActiveModes;
                             DISPLAYCONFIG_PATH_INFO newPath = *chosen;
                             newPath.flags = (saved.savedPath.flags | DISPLAYCONFIG_PATH_ACTIVE);
-                            newPath.targetInfo.rotation = saved.savedPath.targetInfo.rotation;
+                            DISPLAYCONFIG_ROTATION const savedRot = saved.savedPath.targetInfo.rotation;
+                            DISPLAYCONFIG_ROTATION const useRot = desiredRot.value_or(savedRot);
+                            bool const rotParityFlipped = IsPortraitCcdRot(savedRot) != IsPortraitCcdRot(useRot);
+                            newPath.targetInfo.rotation = useRot;
                             newPath.targetInfo.scaling = saved.savedPath.targetInfo.scaling;
                             newPath.targetInfo.refreshRate = saved.savedPath.targetInfo.refreshRate;
                             newPath.targetInfo.scanLineOrdering = saved.savedPath.targetInfo.scanLineOrdering;
@@ -1053,6 +1257,10 @@ namespace SystemDisplay
                                 DISPLAYCONFIG_MODE_INFO sm = saved.sourceMode;
                                 sm.id = newPath.sourceInfo.id;
                                 sm.adapterId = newPath.sourceInfo.adapterId;
+                                if (rotParityFlipped && sm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                                {
+                                    std::swap(sm.sourceMode.width, sm.sourceMode.height);
+                                }
                                 if (hasZeroOrigin && sm.sourceMode.position.x == 0 && sm.sourceMode.position.y == 0)
                                 {
                                     sm.sourceMode.position.x = (maxActiveRight > 0) ? maxActiveRight : 1920;
@@ -1094,7 +1302,7 @@ namespace SystemDisplay
                             auto nextModes = curActiveModes;
                             DISPLAYCONFIG_PATH_INFO autoPath = *chosen;
                             autoPath.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-                            autoPath.targetInfo.rotation = saved.savedPath.targetInfo.rotation;
+                            autoPath.targetInfo.rotation = desiredRot.value_or(saved.savedPath.targetInfo.rotation);
                             SetPathSourceModeIdx(autoPath, std::nullopt);
                             SetPathTargetModeIdx(autoPath, std::nullopt, std::nullopt);
                             nextPaths.push_back(autoPath);
@@ -1113,12 +1321,33 @@ namespace SystemDisplay
 
             if (!actuallyActive)
             {
+                // 最后一级：定向激活孤儿路径（同样携带期望旋转与排除集，禁止数据库整体回放）
+                std::string actBranch;
+                int32_t actLastStatus = static_cast<int32_t>(ERROR_SUCCESS);
+                int32_t actQueryStatus = static_cast<int32_t>(ERROR_SUCCESS);
+                actuallyActive = ActivateDetachedTargetUnlocked(
+                    normTargetKey, actBranch, actLastStatus, actQueryStatus, desiredRotDeg, effectiveExcluded);
+                branch = actBranch;
+                lastStatus = actLastStatus;
+                if (actQueryStatus != static_cast<int32_t>(ERROR_SUCCESS))
+                {
+                    verifyQueryStatus = actQueryStatus;
+                }
+            }
+
+            if (!actuallyActive)
+            {
                 // 严禁清理 g_disconnectedTargets，交由上层阶梯重试
                 finalizeDiag(branch + "_not_active", lastStatus, activeBefore, false, verifyQueryStatus);
                 return false;
             }
 
             g_disconnectedTargets.erase(it);
+            if (g_disconnectedTargets.empty())
+            {
+                g_baselineActivePaths.clear();
+                g_baselineActiveModes.clear();
+            }
             g_hasSoftDisconnectedDisplays.store(!g_disconnectedTargets.empty(), std::memory_order_release);
             finalizeDiag(branch, lastStatus, activeBefore, true, verifyQueryStatus);
             return true;
@@ -1253,6 +1482,9 @@ namespace SystemDisplay
                     if (targetName.monitorDevicePath[0] != L'\0')
                     {
                         meta.monitorDevicePath = targetName.monitorDevicePath;
+                        // 机会式更新已知旋转缓存（SoftReconnect 未显式给出期望旋转时的回退依据）
+                        RecordKnownRotationOpportunistic(
+                            NormalizeDevicePathKey(meta.monitorDevicePath), meta.rotationDegrees);
                     }
                     if (!meta.isBuiltin && IsBuiltinOutputTechnology(targetName.outputTechnology))
                     {
@@ -2220,6 +2452,7 @@ namespace SystemDisplay
         SavedTargetTopology saved;
         saved.originalStableKey = stableKey;
         saved.savedPath = targetPath;
+        g_knownRotationsByNormKey[normTargetKey] = CcdRotationToDegrees(targetPath.targetInfo.rotation);
         if (auto srcIdx = GetPathSourceModeIdx(targetPath, activeModes.size()))
         {
             saved.hasSourceMode = true;
@@ -2297,7 +2530,9 @@ namespace SystemDisplay
 
     bool CcdSoftDisconnectManager::SoftReconnect(
         std::wstring const& stableKey,
-        CcdOperationDiagnostics* outDiag)
+        CcdOperationDiagnostics* outDiag,
+        std::optional<int> expectedRotationDegrees,
+        std::unordered_set<std::wstring> const& excludedMonitorKeys)
     {
         auto const startTime = std::chrono::steady_clock::now();
         if (outDiag)
@@ -2318,13 +2553,40 @@ namespace SystemDisplay
             return false;
         }
 
+        std::unordered_set<std::wstring> normExcluded;
+        for (auto const& k : excludedMonitorKeys)
+        {
+            std::wstring n = NormalizeDevicePathKey(k);
+            if (!n.empty()) normExcluded.insert(std::move(n));
+        }
+
         std::lock_guard<std::mutex> lock(g_ccdMutex);
-        return SoftReconnectUnlocked(normTargetKey, startTime, outDiag);
+        return SoftReconnectUnlocked(normTargetKey, startTime, outDiag, expectedRotationDegrees, normExcluded);
+    }
+
+    void CcdSoftDisconnectManager::SetKnownDisplayRotation(std::wstring const& stableKey, int rotationDegrees)
+    {
+        std::wstring const normKey = NormalizeDevicePathKey(stableKey);
+        if (normKey.empty()) return;
+        std::lock_guard<std::mutex> lock(g_ccdMutex);
+        g_knownRotationsByNormKey[normKey] = NormalizeKnownRotationDegrees(rotationDegrees);
+    }
+
+    std::optional<int> CcdSoftDisconnectManager::GetKnownDisplayRotation(std::wstring const& stableKey) const
+    {
+        std::wstring const normKey = NormalizeDevicePathKey(stableKey);
+        if (normKey.empty()) return std::nullopt;
+        std::lock_guard<std::mutex> lock(g_ccdMutex);
+        auto it = g_knownRotationsByNormKey.find(normKey);
+        if (it == g_knownRotationsByNormKey.end()) return std::nullopt;
+        return it->second;
     }
 
     bool CcdSoftDisconnectManager::EnsureTargetActive(
         std::wstring const& stableKey,
-        CcdOperationDiagnostics* outDiag)
+        CcdOperationDiagnostics* outDiag,
+        std::optional<int> expectedRotationDegrees,
+        std::unordered_set<std::wstring> const& excludedMonitorKeys)
     {
         auto const startTime = std::chrono::steady_clock::now();
         if (outDiag)
@@ -2358,6 +2620,13 @@ namespace SystemDisplay
             return false;
         }
 
+        std::unordered_set<std::wstring> normExcluded;
+        for (auto const& k : excludedMonitorKeys)
+        {
+            std::wstring n = NormalizeDevicePathKey(k);
+            if (!n.empty() && n != normTargetKey) normExcluded.insert(std::move(n));
+        }
+
         std::lock_guard<std::mutex> lock(g_ccdMutex);
         size_t activeBefore = 0;
         if (IsTargetCurrentlyActiveUnlocked(normTargetKey, &activeBefore))
@@ -2379,7 +2648,7 @@ namespace SystemDisplay
 
         if (g_disconnectedTargets.contains(normTargetKey))
         {
-            return SoftReconnectUnlocked(normTargetKey, startTime, outDiag);
+            return SoftReconnectUnlocked(normTargetKey, startTime, outDiag, expectedRotationDegrees, normExcluded);
         }
 
         auto const probe = ProbeTargetAvailabilityUnlocked(normTargetKey);
@@ -2397,7 +2666,13 @@ namespace SystemDisplay
         std::string actBranch;
         int32_t actLastStatus = static_cast<int32_t>(ERROR_SUCCESS);
         int32_t actQueryStatus = static_cast<int32_t>(ERROR_SUCCESS);
-        if (ActivateDetachedTargetUnlocked(normTargetKey, actBranch, actLastStatus, actQueryStatus))
+        std::unordered_set<std::wstring> effectiveExcluded = normExcluded;
+        for (auto const& [k, _] : g_disconnectedTargets)
+        {
+            if (k != normTargetKey) effectiveExcluded.insert(k);
+        }
+        if (ActivateDetachedTargetUnlocked(
+                normTargetKey, actBranch, actLastStatus, actQueryStatus, expectedRotationDegrees, effectiveExcluded))
         {
             finalizeDiag(actBranch, actLastStatus, activeBefore, true, actQueryStatus);
             return true;
@@ -2458,12 +2733,14 @@ namespace SystemDisplay
         }
     }
 
-    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates)
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& updates, bool saveToDatabase)
     {
         if (updates.size() <= 1)
         {
             return true;
         }
+        // saveToDatabase == false：仅 CDS_NORESET（会话生效），绝不附加 CDS_UPDATEREGISTRY 写入注册表 / 系统多屏数据库
+        DWORD const stageFlags = CDS_NORESET | (saveToDatabase ? CDS_UPDATEREGISTRY : 0u);
         bool anyStaged = false;
         for (auto const& u : updates)
         {
@@ -2481,7 +2758,7 @@ namespace SystemDisplay
                 u.gdiDeviceName.c_str(),
                 &dm,
                 nullptr,
-                CDS_UPDATEREGISTRY | CDS_NORESET,
+                stageFlags,
                 nullptr);
             if (rc != DISP_CHANGE_SUCCESSFUL)
             {
@@ -2523,7 +2800,7 @@ namespace SystemDisplay
         std::vector<DISPLAYCONFIG_MODE_INFO> modes;
         if (!QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, paths, modes) || paths.empty() || modes.empty())
         {
-            return ApplyDisplayOrigins(updates);
+            return ApplyDisplayOrigins(updates, saveToDatabase);
         }
 
         size_t matchedSources = 0;
@@ -2571,7 +2848,7 @@ namespace SystemDisplay
 
         if (matchedSources == 0)
         {
-            return ApplyDisplayOrigins(updates);
+            return ApplyDisplayOrigins(updates, saveToDatabase);
         }
 
         EnsurePrimaryZeroOrigin(paths, modes);
@@ -2590,11 +2867,152 @@ namespace SystemDisplay
         {
             return true;
         }
-        return ApplyDisplayOrigins(updates);
+        return ApplyDisplayOrigins(updates, saveToDatabase);
+    }
+
+    bool ApplyDisplayRotation(
+        std::wstring const& gdiDeviceName,
+        std::wstring const& stableKey,
+        int rotationDegrees,
+        bool saveToDatabase)
+    {
+        int const deg = NormalizeKnownRotationDegrees(rotationDegrees);
+        DISPLAYCONFIG_ROTATION const targetCcdRot = CcdRotationFromDegrees(deg);
+        std::wstring const normKey = NormalizeDevicePathKey(stableKey);
+        std::wstring const normDev = NormalizeDevicePathKey(gdiDeviceName);
+
+        // 1) CCD：仅会话生效（saveToDatabase == false 时绝不附加 SDC_SAVE_TO_DATABASE）
+        {
+            std::lock_guard<std::mutex> lock(g_ccdMutex);
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+            if (QueryCcdPathsAndModes(QDC_ONLY_ACTIVE_PATHS, paths, modes) && !paths.empty())
+            {
+                DISPLAYCONFIG_PATH_INFO* match = nullptr;
+                if (!normKey.empty())
+                {
+                    for (auto& path : paths)
+                    {
+                        if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                        if (NormalizeDevicePathKey(ResolvePathMonitorKey(path)) == normKey)
+                        {
+                            match = &path;
+                            break;
+                        }
+                    }
+                }
+                if (match == nullptr && !normDev.empty())
+                {
+                    for (auto& path : paths)
+                    {
+                        if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                        DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+                        sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                        sourceName.header.size = sizeof(sourceName);
+                        sourceName.header.adapterId = path.sourceInfo.adapterId;
+                        sourceName.header.id = path.sourceInfo.id;
+                        if (::DisplayConfigGetDeviceInfo(&sourceName.header) == ERROR_SUCCESS
+                            && NormalizeDevicePathKey(sourceName.viewGdiDeviceName) == normDev)
+                        {
+                            match = &path;
+                            break;
+                        }
+                    }
+                }
+
+                if (match != nullptr)
+                {
+                    if (!normKey.empty())
+                    {
+                        g_knownRotationsByNormKey[normKey] = deg;
+                    }
+                    if (match->targetInfo.rotation == targetCcdRot)
+                    {
+                        return true;
+                    }
+
+                    bool const parityFlipped =
+                        IsPortraitCcdRot(match->targetInfo.rotation) != IsPortraitCcdRot(targetCcdRot);
+                    match->targetInfo.rotation = targetCcdRot;
+                    if (parityFlipped)
+                    {
+                        if (auto srcIdx = GetPathSourceModeIdx(*match, modes.size());
+                            srcIdx.has_value() && modes[*srcIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                        {
+                            std::swap(modes[*srcIdx].sourceMode.width, modes[*srcIdx].sourceMode.height);
+                        }
+                    }
+
+                    UINT32 const flags = SDC_APPLY
+                        | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                        | SDC_ALLOW_CHANGES
+                        | (saveToDatabase ? SDC_SAVE_TO_DATABASE : 0u);
+                    LONG const status = ::SetDisplayConfig(
+                        static_cast<UINT32>(paths.size()),
+                        paths.data(),
+                        static_cast<UINT32>(modes.size()),
+                        modes.empty() ? nullptr : modes.data(),
+                        flags);
+                    if (status == ERROR_SUCCESS)
+                    {
+                        // 软断开账本基线若仍记着旧旋转，同步修正，避免后续重连回放过期朝向
+                        if (!normKey.empty() && !g_baselineActivePaths.empty())
+                        {
+                            PatchPathRotationForTarget(g_baselineActivePaths, g_baselineActiveModes, normKey, targetCcdRot);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2) 回退 GDI：ChangeDisplaySettingsExW
+        if (gdiDeviceName.empty())
+        {
+            return false;
+        }
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!::EnumDisplaySettingsExW(gdiDeviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0))
+        {
+            return false;
+        }
+        DWORD const curOrientation = (dm.dmFields & DM_DISPLAYORIENTATION) != 0 ? dm.dmDisplayOrientation : DMDO_DEFAULT;
+        DWORD newOrientation = DMDO_DEFAULT;
+        switch (deg)
+        {
+        case 90: newOrientation = DMDO_90; break;
+        case 180: newOrientation = DMDO_180; break;
+        case 270: newOrientation = DMDO_270; break;
+        default: newOrientation = DMDO_DEFAULT; break;
+        }
+        if (curOrientation == newOrientation)
+        {
+            return true;
+        }
+        bool const curPortrait = (curOrientation == DMDO_90 || curOrientation == DMDO_270);
+        bool const newPortrait = (newOrientation == DMDO_90 || newOrientation == DMDO_270);
+        if (curPortrait != newPortrait)
+        {
+            std::swap(dm.dmPelsWidth, dm.dmPelsHeight);
+        }
+        dm.dmDisplayOrientation = newOrientation;
+        dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        LONG const rc = ::ChangeDisplaySettingsExW(
+            gdiDeviceName.c_str(),
+            &dm,
+            nullptr,
+            saveToDatabase ? CDS_UPDATEREGISTRY : 0u,
+            nullptr);
+        return rc == DISP_CHANGE_SUCCESSFUL;
     }
 } // namespace SystemDisplay
 
 #else
+
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace SystemDisplay
 {
@@ -2622,9 +3040,41 @@ namespace SystemDisplay
         return std::nullopt;
     }
 
-    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& /*updates*/)
+    bool ApplyDisplayOrigins(std::vector<DisplayOriginUpdate> const& /*updates*/, bool /*saveToDatabase*/)
     {
         return false;
+    }
+
+    namespace
+    {
+        // 非 Win32 桩：可移植的已知旋转缓存（便于 macOS 上回归旋转记忆行为）
+        std::mutex g_stubRotationMutex;
+        std::unordered_map<std::wstring, int> g_stubKnownRotations;
+
+        std::wstring StubNormalizeKey(std::wstring const& raw)
+        {
+            auto trimmed = Detail::TrimWide(raw);
+            std::wstring out;
+            out.reserve(trimmed.size());
+            for (wchar_t ch : trimmed) out.push_back(Detail::ToAsciiUpper(ch));
+            return out;
+        }
+
+        int StubNormalizeRotation(int deg) noexcept
+        {
+            int const wrapped = ((deg % 360) + 360) % 360;
+            return (((wrapped + 45) / 90) % 4) * 90;
+        }
+    } // namespace
+
+    bool ApplyDisplayRotation(
+        std::wstring const& /*gdiDeviceName*/,
+        std::wstring const& stableKey,
+        int rotationDegrees,
+        bool /*saveToDatabase*/)
+    {
+        CcdSoftDisconnectManager::Instance().SetKnownDisplayRotation(stableKey, rotationDegrees);
+        return true;
     }
 
     bool ApplyDisplayOriginsCcd(std::vector<DisplayOriginUpdate> const& /*updates*/, bool /*saveToDatabase*/)
@@ -2750,7 +3200,9 @@ namespace SystemDisplay
 
     bool CcdSoftDisconnectManager::SoftReconnect(
         std::wstring const& /*stableKey*/,
-        CcdOperationDiagnostics* outDiag)
+        CcdOperationDiagnostics* outDiag,
+        std::optional<int> /*expectedRotationDegrees*/,
+        std::unordered_set<std::wstring> const& /*excludedMonitorKeys*/)
     {
         if (outDiag)
         {
@@ -2763,7 +3215,9 @@ namespace SystemDisplay
 
     bool CcdSoftDisconnectManager::EnsureTargetActive(
         std::wstring const& /*stableKey*/,
-        CcdOperationDiagnostics* outDiag)
+        CcdOperationDiagnostics* outDiag,
+        std::optional<int> /*expectedRotationDegrees*/,
+        std::unordered_set<std::wstring> const& /*excludedMonitorKeys*/)
     {
         if (outDiag)
         {
@@ -2772,6 +3226,24 @@ namespace SystemDisplay
             outDiag->targetActiveAfter = false;
         }
         return false;
+    }
+
+    void CcdSoftDisconnectManager::SetKnownDisplayRotation(std::wstring const& stableKey, int rotationDegrees)
+    {
+        std::wstring const norm = StubNormalizeKey(stableKey);
+        if (norm.empty()) return;
+        std::lock_guard<std::mutex> lock(g_stubRotationMutex);
+        g_stubKnownRotations[norm] = StubNormalizeRotation(rotationDegrees);
+    }
+
+    std::optional<int> CcdSoftDisconnectManager::GetKnownDisplayRotation(std::wstring const& stableKey) const
+    {
+        std::wstring const norm = StubNormalizeKey(stableKey);
+        if (norm.empty()) return std::nullopt;
+        std::lock_guard<std::mutex> lock(g_stubRotationMutex);
+        auto it = g_stubKnownRotations.find(norm);
+        if (it == g_stubKnownRotations.end()) return std::nullopt;
+        return it->second;
     }
 
     void CcdSoftDisconnectManager::ForgetDisconnected(std::wstring const& /*stableKey*/) noexcept

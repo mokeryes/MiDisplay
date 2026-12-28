@@ -1,0 +1,938 @@
+// DisplayConstantsConvergenceTests — 显示器物理常量收敛：协议 / 引擎 / 对账 回归（纯 C++20，macOS 可直接运行）。
+//
+// 覆盖：
+//   1. 0x11 线格式：UnifiedDisplayOriginMm.rotationDegrees / UnifiedWorkspaceLayout.canonicalOrigins 往返与向后兼容
+//   2. RecordAuthoritativeDisplayConstants（共享槽位、永不抹除兄弟）vs RecordInitialDisplayConstantsIfMissing（运行期只读）
+//   3. MergeCanonicalDisplayOrigins 逐 key LWW + 同时间戳回填
+//   4. 三屏全排列 / 瞬时错误旋转 / 跨 OS EDID 差异：规范槽位 0 漂移、不被踢出、投影 100% 一致
+//   5. 结构性活跃集写入闸门 + 跨主机夹心保轴稳态更新
+//   6. 0 屏占位 → 单屏切回 → HPD 幽灵复活的电平触发对账闭环 + 退避器 + 反无头
+//   7. OS 投影就绪判定
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "../DisplayConvergence.h"
+#include "../PeerLayout.h"
+#include "../PeerProtocol.h"
+#include "../PhysicalTopology.h"
+#include "../SystemDisplay.h"
+
+namespace
+{
+    int g_failures = 0;
+    int g_checks = 0;
+
+#define CHECK(cond)                                                                                  \
+    do                                                                                               \
+    {                                                                                                \
+        ++g_checks;                                                                                  \
+        if (!(cond))                                                                                 \
+        {                                                                                            \
+            ++g_failures;                                                                            \
+            std::fprintf(stderr, "  CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+        }                                                                                            \
+    } while (0)
+
+    bool Near(double a, double b, double tol = 0.05)
+    {
+        return std::fabs(a - b) <= tol;
+    }
+
+    using PeerProtocol::MakeRememberedDisplayOriginKey;
+    using PeerProtocol::UnifiedDisplayOriginMm;
+    using OriginMap = std::unordered_map<std::string, UnifiedDisplayOriginMm>;
+
+    std::string const kWin = "win-host";
+    std::string const kMac = "mac-host";
+
+    PeerProtocol::PeerDisplayDescriptor MakeDesc(
+        std::string key, double bx, double by, double bw, double bh, double mmW, double mmH,
+        int rot, bool primary, bool builtin = false, bool active = true)
+    {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = key;
+        d.name = key;
+        d.pnpId = builtin ? "APPA04E" : "RTK2A33";
+        d.serialNumber = builtin ? 1u : (key.find("4354") != std::string::npos ? 4354u : 4352u);
+        d.boundsX = bx;
+        d.boundsY = by;
+        d.boundsW = bw;
+        d.boundsH = bh;
+        d.pixelWidth = static_cast<int>(bw);
+        d.pixelHeight = static_cast<int>(bh);
+        d.scaleFactor = 1.0;
+        d.rotationDegrees = rot;
+        d.orientedWidthMm = mmW;
+        d.orientedHeightMm = mmH;
+        d.isActive = active;
+        d.isPrimary = primary;
+        d.isBuiltin = builtin;
+        return d;
+    }
+
+    PeerProtocol::UnifiedDisplayPlacement const* FindDisp(
+        PeerProtocol::UnifiedWorkspaceLayout const& l, std::string const& host, std::string const& key)
+    {
+        for (auto const& d : l.displays)
+            if (d.hostId == host && d.displayKey == key) return &d;
+        return nullptr;
+    }
+
+    PeerProtocol::PhysicalPortEntry Port(std::string id, std::string host, std::string ep, bool confirmed = true)
+    {
+        PeerProtocol::PhysicalPortEntry p{};
+        p.portId = std::move(id);
+        p.kind = "dp";
+        p.label = "DP";
+        p.hostId = host;
+        p.endpointKey = std::move(ep);
+        p.confirmed = confirmed;
+        p.detected = true;
+        return p;
+    }
+
+    // 两块共享 RedMi：竖屏 (win UID4354 / mac MAC4354) 与横屏 (win UID4352 / mac MAC4352)；MacBook 内屏仅 mac。
+    PeerProtocol::PhysicalTopologyConfig MakeTopology(std::string const& portOwner, std::string const& landOwner,
+                                                      uint64_t revision = 5)
+    {
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        cfg.revision = revision;
+        cfg.updatedAtMs = 1000;
+        cfg.originHostId = kWin;
+        PeerProtocol::PhysicalMergedGroup port{};
+        port.groupId = "g-port";
+        port.endpointKeys = { kWin + "|UID4354", kMac + "|MAC4354" };
+        port.ports = { Port("p-win-port", kWin, kWin + "|UID4354"), Port("p-mac-port", kMac, kMac + "|MAC4354") };
+        port.activePortId = portOwner == kWin ? "p-win-port" : "p-mac-port";
+        PeerProtocol::PhysicalMergedGroup land{};
+        land.groupId = "g-land";
+        land.endpointKeys = { kWin + "|UID4352", kMac + "|MAC4352" };
+        land.ports = { Port("p-win-land", kWin, kWin + "|UID4352"), Port("p-mac-land", kMac, kMac + "|MAC4352") };
+        land.activePortId = landOwner == kWin ? "p-win-land" : "p-mac-land";
+        cfg.mergedGroups = { port, land };
+        return cfg;
+    }
+
+    // 规范常量（已含两端 EDID 尺寸差异，中心一致）：Portrait(-293) - Landscape(43) - MacBook(642)
+    OriginMap MakeCanonicalOrigins()
+    {
+        OriginMap o;
+        o[MakeRememberedDisplayOriginKey(kWin, "UID4354")] = { -293.0, -130.0, 1000, 336.0, 597.0, 90 };
+        o[MakeRememberedDisplayOriginKey(kMac, "MAC4354")] = { -293.5, -131.2, 1000, 337.0, 599.3, 90 };
+        o[MakeRememberedDisplayOriginKey(kWin, "UID4352")] = { 43.0, 0.0, 1000, 597.0, 336.0, 0 };
+        o[MakeRememberedDisplayOriginKey(kMac, "MAC4352")] = { 41.9, -0.5, 1000, 599.3, 337.0, 0 };
+        o[MakeRememberedDisplayOriginKey(kMac, "mac-builtin")] = { 642.0, 100.0, 1000, 301.2, 195.6, 0 };
+        return o;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 1. Wire JSON
+    // ---------------------------------------------------------------------------------------------
+    void TestWireRotationAndCanonicalOrigins()
+    {
+        std::puts("[1] wire: rotationDegrees / canonicalOrigins round-trip + legacy compat");
+        CHECK(PeerProtocol::NormalizeRotationDegrees(0) == 0);
+        CHECK(PeerProtocol::NormalizeRotationDegrees(90) == 90);
+        CHECK(PeerProtocol::NormalizeRotationDegrees(-90) == 270);
+        CHECK(PeerProtocol::NormalizeRotationDegrees(450) == 90);
+        CHECK(PeerProtocol::NormalizeRotationDegrees(44) == 0);
+        CHECK(PeerProtocol::NormalizeRotationDegrees(46) == 90);
+        CHECK(PeerProtocol::NormalizeRotationDegrees(359) == 0);
+        CHECK(PeerProtocol::NormalizeOptionalRotationDegrees(-1) == -1);
+        CHECK(PeerProtocol::NormalizeOptionalRotationDegrees(270) == 270);
+
+        // UnifiedDisplayOriginMm 保持 5 字段聚合初始化兼容，rotationDegrees 缺省 -1
+        UnifiedDisplayOriginMm legacy{ 1.0, 2.0, 3, 4.0, 5.0 };
+        CHECK(legacy.rotationDegrees == -1);
+
+        // PeerLinkConfig.rememberedDisplayOrigins 序列化：rotation 仅在 >= 0 时出现
+        PeerProtocol::PeerLinkConfig cfg{};
+        cfg.localHostId = kWin;
+        cfg.rememberedDisplayOrigins["a#x"] = { 1.0, 2.0, 10, 336.0, 597.0, 270 };
+        cfg.rememberedDisplayOrigins["a#y"] = { 3.0, 4.0, 11, 597.0, 336.0, -1 };
+        std::string const json = PeerProtocol::SerializePeerLinkConfig(cfg);
+        auto parsed = PeerProtocol::ParsePeerLinkConfig(json);
+        CHECK(parsed.has_value());
+        if (parsed)
+        {
+            CHECK(parsed->rememberedDisplayOrigins.at("a#x").rotationDegrees == 270);
+            CHECK(parsed->rememberedDisplayOrigins.at("a#y").rotationDegrees == -1);
+            CHECK(parsed->rememberedDisplayOrigins.at("a#x") == cfg.rememberedDisplayOrigins.at("a#x"));
+        }
+        CHECK(json.find("\"rotationDegrees\":270") != std::string::npos);
+        // 恰好只有一个 rotationDegrees（a#y 未设置不得输出；unifiedLayout 里没有显示器）
+        CHECK(json.find("\"rotationDegrees\"") == json.rfind("\"rotationDegrees\""));
+
+        // 旧版（无 rotationDegrees）JSON 解析为 -1；越界/负值不当作有效旋转
+        auto legacyParsed = PeerProtocol::ParsePeerLinkConfig(
+            R"({"v":2,"localHostId":"w","rememberedDisplayOrigins":{"k#1":{"xMm":1,"yMm":2,"widthMm":3,"heightMm":4},"k#2":{"xMm":1,"yMm":2,"rotationDegrees":450},"k#3":{"xMm":1,"yMm":2,"rotationDegrees":-5}}})");
+        CHECK(legacyParsed.has_value());
+        if (legacyParsed)
+        {
+            CHECK(legacyParsed->rememberedDisplayOrigins.at("k#1").rotationDegrees == -1);
+            CHECK(legacyParsed->rememberedDisplayOrigins.at("k#2").rotationDegrees == 90);
+            CHECK(legacyParsed->rememberedDisplayOrigins.at("k#3").rotationDegrees == -1);
+        }
+
+        // UnifiedWorkspaceLayout (0x11) canonicalOrigins
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 777;
+        layout.updatedByHostId = kWin;
+        PeerProtocol::UnifiedDisplayPlacement d{};
+        d.hostId = kWin;
+        d.displayKey = "UID4354";
+        layout.displays.push_back(d);
+        std::string const bare = PeerProtocol::SerializeUnifiedWorkspaceLayout(layout);
+        CHECK(bare.find("canonicalOrigins") == std::string::npos);
+        auto bareParsed = PeerProtocol::ParseUnifiedWorkspaceLayout(bare);
+        CHECK(bareParsed.has_value() && !bareParsed->canonicalOrigins.has_value());
+
+        layout.canonicalOrigins = OriginMap{};
+        CHECK(PeerProtocol::SerializeUnifiedWorkspaceLayout(layout).find("canonicalOrigins") == std::string::npos);
+
+        layout.canonicalOrigins = MakeCanonicalOrigins();
+        std::string const withCo = PeerProtocol::SerializeUnifiedWorkspaceLayout(layout);
+        CHECK(withCo.find("\"canonicalOrigins\"") != std::string::npos);
+        CHECK(withCo.find("\"win-host#UID4354\"") != std::string::npos);
+        auto coParsed = PeerProtocol::ParseUnifiedWorkspaceLayout(withCo);
+        CHECK(coParsed.has_value() && coParsed->canonicalOrigins.has_value());
+        if (coParsed && coParsed->canonicalOrigins)
+        {
+            CHECK(*coParsed->canonicalOrigins == MakeCanonicalOrigins());
+            CHECK(coParsed->canonicalOrigins->at("win-host#UID4354").rotationDegrees == 90);
+        }
+        CHECK(*coParsed == layout);
+        // 空对象 / 非对象 → nullopt
+        auto emptyCo = PeerProtocol::ParseUnifiedWorkspaceLayout(R"({"displays":[],"canonicalOrigins":{}})");
+        CHECK(emptyCo.has_value() && !emptyCo->canonicalOrigins.has_value());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 2. Authoritative vs Initial-if-missing
+    // ---------------------------------------------------------------------------------------------
+    PeerProtocol::UnifiedDisplayPlacement Placement(
+        std::string host, std::string key, double x, double y, double w, double h, int rot = 0)
+    {
+        PeerProtocol::UnifiedDisplayPlacement p{};
+        p.hostId = std::move(host);
+        p.displayKey = std::move(key);
+        p.xMm = x;
+        p.yMm = y;
+        p.widthMm = w;
+        p.heightMm = h;
+        p.rotationDegrees = rot;
+        return p;
+    }
+
+    void TestAuthoritativeVsInitialIsolation()
+    {
+        std::puts("[2] RecordAuthoritative (shared slot, never erase) vs RecordInitialIfMissing (read-only)");
+        auto topo = MakeTopology(kWin, kWin);
+        std::string const winPort = MakeRememberedDisplayOriginKey(kWin, "UID4354");
+        std::string const macPort = MakeRememberedDisplayOriginKey(kMac, "MAC4354");
+
+        OriginMap origins;
+        origins[winPort] = { -293.0, -130.0, 100, 336.0, 597.0, 90 };
+        origins[macPort] = { -294.0, -131.0, 100, 338.0, 599.0, 270 };
+
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 200;
+        layout.displays = { Placement(kWin, "UID4354", -250.0, -100.0, 336.0, 597.0, 90) };
+
+        // —— 运行期只读路径：已存在 key 一律不覆盖 ——
+        OriginMap const before = origins;
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(origins, layout, &topo);
+        CHECK(origins == before);
+
+        // 运行期新 key：合并组兄弟已存在 → 以兄弟规范槽位中心对齐播种
+        layout.displays = { Placement(kWin, "UID4354", -250.0, -100.0, 336.0, 597.0, 90) };
+        OriginMap onlyMac;
+        onlyMac[macPort] = { -294.0, -131.0, 100, 338.0, 599.0, 270 };
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(onlyMac, layout, &topo);
+        CHECK(onlyMac.size() == 2u);
+        CHECK(Near(onlyMac.at(winPort).xMm, -294.0 + (338.0 - 336.0) * 0.5)); // -293
+        CHECK(Near(onlyMac.at(winPort).yMm, -131.0 + (599.0 - 597.0) * 0.5)); // -130
+        CHECK(onlyMac.at(winPort).rotationDegrees == 90);
+        CHECK(onlyMac.at(macPort).xMm == -294.0 && onlyMac.at(macPort).rotationDegrees == 270);
+
+        // 运行期新 key：无兄弟 → 按自身初始摆放播种
+        OriginMap fresh;
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(fresh, layout, nullptr);
+        CHECK(fresh.size() == 1u && Near(fresh.at(winPort).xMm, -250.0) && fresh.at(winPort).rotationDegrees == 90);
+
+        // —— 权威路径：覆盖自身槽位，兄弟共享槽位中心对齐跟随，保留兄弟自己的尺寸 / 旋转，永不抹除 ——
+        PeerProtocol::RecordAuthoritativeDisplayConstants(origins, layout, &topo, 300);
+        CHECK(origins.at(winPort).xMm == -250.0 && origins.at(winPort).yMm == -100.0);
+        CHECK(origins.at(winPort).updatedAtMs == 300);
+        CHECK(origins.count(macPort) == 1u);
+        CHECK(Near(origins.at(macPort).xMm, -251.0)); // -250 + (336-338)/2
+        CHECK(Near(origins.at(macPort).yMm, -101.0)); // -100 + (597-599)/2
+        CHECK(origins.at(macPort).widthMm == 338.0 && origins.at(macPort).heightMm == 599.0);
+        CHECK(origins.at(macPort).rotationDegrees == 270); // 兄弟自己的旋转不被覆盖
+        CHECK(origins.at(macPort).updatedAtMs == 300);
+
+        // 旧 API 兼容包装：同样永不抹除兄弟（旧实现会 erase）
+        OriginMap legacyOrigins = before;
+        layout.displays[0].xMm = -100.0; // 位移 > 15mm
+        PeerProtocol::RecordRememberedDisplayOrigins(legacyOrigins, layout, &topo);
+        CHECK(legacyOrigins.count(macPort) == 1u);
+        CHECK(Near(legacyOrigins.at(macPort).xMm, -101.0));
+
+        // 兄弟缺尺寸（旧数据）→ 以活跃屏坐标播种、保留既有旋转
+        OriginMap noSize;
+        noSize[macPort] = { 999.0, 999.0, 50, 0.0, 0.0, 270 };
+        PeerProtocol::RecordAuthoritativeDisplayConstants(noSize, layout, &topo, 300);
+        CHECK(Near(noSize.at(macPort).xMm, -100.0) && noSize.at(macPort).rotationDegrees == 270);
+
+        // layout.canonicalOrigins 被 LWW 合并（权威 & 运行期都合并）
+        PeerProtocol::UnifiedWorkspaceLayout withCo{};
+        withCo.updatedAtMs = 400;
+        withCo.canonicalOrigins = OriginMap{};
+        (*withCo.canonicalOrigins)["x#1"] = { 5.0, 6.0, 450, 100.0, 200.0, 180 };
+        OriginMap target;
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(target, withCo, nullptr);
+        CHECK(target.count("x#1") == 1u && target.at("x#1").rotationDegrees == 180);
+        OriginMap target2;
+        PeerProtocol::RecordAuthoritativeDisplayConstants(target2, withCo, nullptr, 0);
+        CHECK(target2.count("x#1") == 1u);
+
+        // LRU 封顶：保护活跃键及其合并组兄弟键，其余按 updatedAtMs 新→旧
+        OriginMap big;
+        for (int i = 0; i < 40; ++i)
+        {
+            big["old#d" + std::to_string(i)] = { static_cast<double>(i), 0.0, 2000 + i, 0.0, 0.0, -1 };
+        }
+        big[macPort] = { 1.0, 1.0, 1, 338.0, 599.0, 270 }; // 极旧，但是活跃屏的合并组兄弟 → 受保护
+        layout.displays = { Placement(kWin, "UID4354", -250.0, -100.0, 336.0, 597.0, 90) };
+        PeerProtocol::RecordAuthoritativeDisplayConstants(big, layout, &topo, 3000);
+        CHECK(big.size() == PeerProtocol::kMaxRememberedDisplayOrigins);
+        CHECK(big.count(winPort) == 1u && big.count(macPort) == 1u);
+        CHECK(big.count("old#d0") == 0u && big.count("old#d39") == 1u);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 3. Merge LWW
+    // ---------------------------------------------------------------------------------------------
+    void TestMergeCanonicalLww()
+    {
+        std::puts("[3] MergeCanonicalDisplayOrigins per-entry LWW + equal-stamp backfill");
+        OriginMap local;
+        local["a#1"] = { 10.0, 20.0, 100, 0.0, 0.0, -1 };
+        local["a#2"] = { 30.0, 40.0, 100, 336.0, 597.0, 90 };
+        OriginMap incoming;
+        incoming["a#1"] = { 99.0, 99.0, 100, 336.0, 597.0, 270 }; // 同时间戳：只回填
+        incoming["a#2"] = { 55.0, 66.0, 90, 1.0, 1.0, 0 };        // 更旧：忽略
+        incoming["a#3"] = { 7.0, 8.0, 5, 0.0, 0.0, -1 };          // 缺失：接受
+        CHECK(PeerProtocol::MergeCanonicalDisplayOrigins(local, incoming));
+        CHECK(local.at("a#1").xMm == 10.0 && local.at("a#1").yMm == 20.0);
+        CHECK(local.at("a#1").rotationDegrees == 270 && local.at("a#1").widthMm == 336.0);
+        CHECK(local.at("a#2").xMm == 30.0 && local.at("a#2").rotationDegrees == 90);
+        CHECK(local.count("a#3") == 1u);
+
+        OriginMap newer;
+        newer["a#2"] = { 55.0, 66.0, 200, 0.0, 0.0, -1 }; // 更新但未带尺寸/旋转 → 沿用本地可选字段
+        CHECK(PeerProtocol::MergeCanonicalDisplayOrigins(local, newer));
+        CHECK(local.at("a#2").xMm == 55.0 && local.at("a#2").yMm == 66.0 && local.at("a#2").updatedAtMs == 200);
+        CHECK(local.at("a#2").rotationDegrees == 90 && local.at("a#2").widthMm == 336.0);
+        CHECK(!PeerProtocol::MergeCanonicalDisplayOrigins(local, newer)); // 幂等
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 4. 三屏全排列零漂移
+    // ---------------------------------------------------------------------------------------------
+    struct Combo
+    {
+        std::string portOwner;
+        std::string landOwner;
+        bool transientPortRotation; // Windows 唤醒后瞬时上报 597×336 @0°
+        int portRotation;           // 90 / 270
+        bool macCrossEdid;          // mac 端上报 599.3×337 (EDID 差异)；否则按 win 同尺寸
+    };
+
+    struct StepResult
+    {
+        PeerProtocol::UnifiedWorkspaceLayout layout;
+        std::vector<PeerLayout::ProjectedOsOrigin> winProjection;
+    };
+
+    void TestThreeScreenPermutationZeroDrift()
+    {
+        std::puts("[4] 3-screen permutations: zero drift, never kicked, identical OS projection");
+        OriginMap origins = MakeCanonicalOrigins();
+        OriginMap const initialOrigins = origins;
+
+        // 规范中心（统一毫米系）
+        struct Center
+        {
+            double x, y;
+        };
+        Center const portC{ -293.0 + 336.0 * 0.5, -130.0 + 597.0 * 0.5 };
+        Center const landC{ 43.0 + 597.0 * 0.5, 0.0 + 336.0 * 0.5 };
+        Center const builtC{ 642.0 + 301.2 * 0.5, 100.0 + 195.6 * 0.5 };
+        constexpr double kCenterTol = 0.7; // 跨 OS EDID (597 vs 599.3) 的半差上限 ≈ 1.15 → 相对各自规范记录 <= 0.7
+
+        std::vector<Combo> const seq = {
+            { kWin, kWin, false, 90, false },  // 1 初始
+            { kMac, kWin, false, 90, true },   // 2 竖屏切 Mac
+            { kMac, kMac, false, 90, true },   // 3 双屏全切 Mac（Windows 0 活跃）
+            { kWin, kMac, false, 90, true },   // 4 竖屏回 Windows
+            { kWin, kWin, true, 90, false },   // 5 横屏回 Windows + 竖屏瞬时错误旋转
+            { kWin, kMac, false, 270, true },  // 6 横屏切 Mac，竖屏 270°
+            { kMac, kMac, false, 90, true },   // 7
+            { kMac, kWin, false, 90, true },   // 8
+            { kWin, kWin, true, 270, false },  // 9 瞬时错误旋转 + 270°
+            { kMac, kWin, false, 90, true },   // 10
+            { kWin, kMac, false, 90, true },   // 11
+            { kWin, kWin, false, 90, false },  // 12 回到与 1 相同组合
+            { kMac, kMac, false, 90, true },   // 13
+            { kWin, kWin, true, 90, false },   // 14 瞬时错误旋转收尾
+        };
+
+        // 持久化的初始 unifiedLayout（用户校准过的规范摆放）
+        std::optional<PeerProtocol::UnifiedWorkspaceLayout> prev;
+        {
+            PeerProtocol::UnifiedWorkspaceLayout seed{};
+            seed.updatedAtMs = 1000;
+            seed.updatedByHostId = kWin;
+            seed.displays = {
+                Placement(kWin, "UID4354", -293.0, -130.0, 336.0, 597.0, 90),
+                Placement(kWin, "UID4352", 43.0, 0.0, 597.0, 336.0, 0),
+                Placement(kMac, "mac-builtin", 642.0, 100.0, 301.2, 195.6, 0),
+            };
+            seed.displays[0].isPrimary = true;
+            prev = seed;
+        }
+        std::unordered_map<std::string, std::vector<PeerLayout::ProjectedOsOrigin>> projectionByCombo;
+        int64_t now = 2000;
+
+        for (size_t step = 0; step < seq.size(); ++step)
+        {
+            auto const& c = seq[step];
+            auto topo = MakeTopology(c.portOwner, c.landOwner, 5);
+
+            PeerProtocol::PeerHostTopology win{};
+            win.hostId = kWin;
+            win.hostName = "PC";
+            win.os = "windows";
+            PeerProtocol::PeerHostTopology mac{};
+            mac.hostId = kMac;
+            mac.hostName = "Mac";
+            mac.os = "macos";
+            mac.displays.push_back(MakeDesc("mac-builtin", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true));
+
+            std::vector<PeerLayout::OsDisplayTarget> winTargets;
+            // Windows OS 坐标刻意乱序：横屏在左、竖屏在右（规范槽位才是唯一真相）
+            if (c.portOwner == kWin)
+            {
+                auto d = c.transientPortRotation
+                    ? MakeDesc("UID4354", 3840, 0, 3840, 2160, 597.0, 336.0, 0, false)
+                    : MakeDesc("UID4354", 3840, 0, 2160, 3840, 336.0, 597.0, c.portRotation, false);
+                win.displays.push_back(d);
+                winTargets.push_back({ "UID4354", "RTK2A33", 4354u,
+                                       static_cast<int>(d.boundsW), static_cast<int>(d.boundsH), false });
+            }
+            else
+            {
+                double const w = c.macCrossEdid ? 337.0 : 336.0;
+                double const h = c.macCrossEdid ? 599.3 : 597.0;
+                mac.displays.push_back(MakeDesc("MAC4354", -1440, -300, 1440, 2560, w, h, c.portRotation, false));
+            }
+            if (c.landOwner == kWin)
+            {
+                auto d = MakeDesc("UID4352", 0, 0, 3840, 2160, 597.0, 336.0, 0, win.displays.empty());
+                win.displays.push_back(d);
+                winTargets.push_back({ "UID4352", "RTK2A33", 4352u, 3840, 2160, win.displays.size() == 1u });
+            }
+            else
+            {
+                double const w = c.macCrossEdid ? 599.3 : 597.0;
+                double const h = c.macCrossEdid ? 337.0 : 336.0;
+                mac.displays.push_back(MakeDesc("MAC4352", 1512, 0, 1920, 1080, w, h, 0, false));
+            }
+            win.activeDisplayCount = static_cast<int>(win.displays.size());
+            mac.activeDisplayCount = static_cast<int>(mac.displays.size());
+            if (!win.displays.empty() && !winTargets.empty())
+            {
+                // 保证有主屏
+                bool anyPrimary = false;
+                for (auto const& t : winTargets) anyPrimary = anyPrimary || t.isPrimary;
+                if (!anyPrimary) winTargets.front().isPrimary = true;
+                bool anyDescPrimary = false;
+                for (auto const& d : win.displays) anyDescPrimary = anyDescPrimary || d.isPrimary;
+                if (!anyDescPrimary) win.displays.front().isPrimary = true;
+            }
+
+            now += 10;
+            auto layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                prev, win, mac, now, false, &origins, &topo);
+            // 运行期只读：绝不改写既有常量
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(origins, layout, &topo);
+
+            auto check = [&](std::string const& host, std::string const& key, Center const& cc) {
+                auto const* p = FindDisp(layout, host, key);
+                if (!p) std::fprintf(stderr, "    step %zu missing %s#%s\n", step + 1, host.c_str(), key.c_str());
+                CHECK(p != nullptr);
+                if (!p) return;
+                double const cx = p->xMm + p->widthMm * 0.5;
+                double const cy = p->yMm + p->heightMm * 0.5;
+                bool const ok = Near(cx, cc.x, kCenterTol) && Near(cy, cc.y, kCenterTol);
+                if (!ok)
+                {
+                    std::fprintf(stderr, "    step %zu %s#%s center (%.2f, %.2f) expected (%.2f, %.2f)\n",
+                                 step + 1, host.c_str(), key.c_str(), cx, cy, cc.x, cc.y);
+                }
+                CHECK(ok);
+                // 绝不被踢到 MacBook 上方 / 画布外
+                CHECK(p->yMm > -200.0 && p->yMm < 300.0);
+            };
+            check(kMac, "mac-builtin", builtC);
+            check(c.portOwner, c.portOwner == kWin ? "UID4354" : "MAC4354", portC);
+            check(c.landOwner, c.landOwner == kWin ? "UID4352" : "MAC4352", landC);
+
+            // 镜像视角：Mac 作为本地 / Windows 作为对端，规范槽位同样 0 漂移
+            {
+                auto mirrored = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                    prev, mac, win, now, false, &origins, &topo);
+                for (auto const& d : mirrored.displays)
+                {
+                    Center const* cc = nullptr;
+                    if (d.displayKey == "mac-builtin") cc = &builtC;
+                    else if (d.displayKey == "UID4354" || d.displayKey == "MAC4354") cc = &portC;
+                    else if (d.displayKey == "UID4352" || d.displayKey == "MAC4352") cc = &landC;
+                    if (!cc) continue;
+                    double const cx = d.xMm + d.widthMm * 0.5;
+                    double const cy = d.yMm + d.heightMm * 0.5;
+                    bool const ok = Near(cx, cc->x, kCenterTol) && Near(cy, cc->y, kCenterTol);
+                    if (!ok)
+                    {
+                        std::fprintf(stderr, "    mirror step %zu %s center (%.2f, %.2f) expected (%.2f, %.2f)\n",
+                                     step + 1, d.displayKey.c_str(), cx, cy, cc->x, cc->y);
+                    }
+                    CHECK(ok);
+                }
+            }
+
+            // 投影：相同（非瞬时）主机组合 → 100% 相同 OS 原点
+            if (!winTargets.empty())
+            {
+                auto proj = PeerLayout::ProjectHostDisplaysToOsOrigins(layout, kWin, winTargets);
+                std::string const comboKey = c.portOwner + "/" + c.landOwner + (c.transientPortRotation ? "/T" : "");
+                if (!c.transientPortRotation)
+                {
+                    auto it = projectionByCombo.find(comboKey);
+                    if (it == projectionByCombo.end()) projectionByCombo[comboKey] = proj;
+                    else CHECK(it->second == proj);
+                }
+            }
+            prev = std::move(layout);
+        }
+
+        // 14 次切换后规范常量 0 漂移 / 0 丢失 / 旋转保持
+        CHECK(origins == initialOrigins);
+        CHECK(origins.at(MakeRememberedDisplayOriginKey(kWin, "UID4354")).rotationDegrees == 90);
+        CHECK(origins.at(MakeRememberedDisplayOriginKey(kMac, "MAC4354")).rotationDegrees == 90);
+        CHECK(origins.at(MakeRememberedDisplayOriginKey(kWin, "UID4352")).rotationDegrees == 0);
+        CHECK(origins.size() == 5u);
+    }
+
+    // 单独覆盖：存活屏瞬时朝向翻转后再恢复，中心保持（无累积漂移）
+    void TestTransientRotationRoundTripNoAccumulatedDrift()
+    {
+        std::puts("[4b] transient rotation flip + restore keeps canonical center");
+        auto topo = MakeTopology(kWin, kWin);
+        OriginMap origins = MakeCanonicalOrigins();
+
+        PeerProtocol::PeerHostTopology mac{};
+        mac.hostId = kMac;
+        mac.os = "macos";
+        mac.displays.push_back(MakeDesc("mac-builtin", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true));
+        mac.activeDisplayCount = 1;
+
+        auto makeWin = [&](bool transient) {
+            PeerProtocol::PeerHostTopology win{};
+            win.hostId = kWin;
+            win.os = "windows";
+            win.displays.push_back(transient
+                ? MakeDesc("UID4354", 0, 0, 3840, 2160, 597.0, 336.0, 0, true)
+                : MakeDesc("UID4354", 0, 0, 2160, 3840, 336.0, 597.0, 90, true));
+            win.displays.push_back(MakeDesc("UID4352", 2160, 0, 3840, 2160, 597.0, 336.0, 0, false));
+            win.activeDisplayCount = 2;
+            return win;
+        };
+
+        auto layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(std::nullopt, makeWin(false), mac, 100, false, &origins, &topo);
+        auto const* p0 = FindDisp(layout, kWin, "UID4354");
+        CHECK(p0 && Near(p0->xMm, -293.0) && Near(p0->yMm, -130.0));
+        for (int i = 0; i < 6; ++i)
+        {
+            layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(layout, makeWin(true), mac, 200 + i, false, &origins, &topo);
+            auto const* t = FindDisp(layout, kWin, "UID4354");
+            CHECK(t && Near(t->xMm + t->widthMm * 0.5, -125.0, 0.01) && Near(t->yMm + t->heightMm * 0.5, 168.5, 0.01));
+            layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(layout, makeWin(false), mac, 300 + i, false, &origins, &topo);
+            auto const* r = FindDisp(layout, kWin, "UID4354");
+            CHECK(r && Near(r->xMm, -293.0, 0.01) && Near(r->yMm, -130.0, 0.01));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 5. Write gate + sandwich
+    // ---------------------------------------------------------------------------------------------
+    void TestStructuralWriteGate()
+    {
+        std::puts("[5a] structural active-set write gate");
+        using namespace DisplayConvergence;
+        DisplayWriteGateState st;
+        auto r0 = EvaluateOsDisplayChange(st, { { "UID4352", 0 } }, false);
+        CHECK(r0.action == OsDisplayChangeGateAction::InitialBaseline && st.hasInitialized);
+
+        // 活跃集增加：即使抑制计时器早已过期，也必须 ActiveSetChanged 且不放行写入
+        auto r1 = EvaluateOsDisplayChange(st, { { "UID4352", 0 }, { "UID4354", 90 } }, false);
+        CHECK(r1.action == OsDisplayChangeGateAction::ActiveSetChanged);
+        CHECK(!r1.AllowsConstantWrite());
+        CHECK(r1.addedKeys == std::vector<std::string>{ "uid4354" });
+
+        // 活跃集减少
+        auto r2 = EvaluateOsDisplayChange(st, { { "UID4354", 90 } }, false);
+        CHECK(r2.action == OsDisplayChangeGateAction::ActiveSetChanged);
+        CHECK(r2.removedKeys == std::vector<std::string>{ "uid4352" });
+
+        // 同一集合 + 抑制窗口内 → Suppressed
+        auto r3 = EvaluateOsDisplayChange(st, { { "UID4354", 90 } }, true);
+        CHECK(r3.action == OsDisplayChangeGateAction::SuppressedWindow && !r3.AllowsConstantWrite());
+
+        // 窗口外同集合：稳态编辑；key 大小写不敏感；旋转变化被检出
+        auto r4 = EvaluateOsDisplayChange(st, { { "uid4354", 270 } }, false);
+        CHECK(r4.action == OsDisplayChangeGateAction::AllowStationaryOsEdit && r4.AllowsConstantWrite());
+        CHECK(r4.rotationChangedKeys == std::vector<std::string>{ "uid4354" });
+        CHECK(st.lastStableRotations.at("uid4354") == 270);
+        auto r5 = EvaluateOsDisplayChange(st, { { "UID4354", 270 } }, false);
+        CHECK(r5.action == OsDisplayChangeGateAction::AllowStationaryOsEdit && r5.rotationChangedKeys.empty());
+    }
+
+    void TestStationaryEditAndSandwich()
+    {
+        std::puts("[5b] stationary OS edit: sibling sync, rotation, cross-host sandwich axis freeze");
+        using namespace DisplayConvergence;
+        auto topo = MakeTopology(kWin, kWin);
+        std::string const winLand = MakeRememberedDisplayOriginKey(kWin, "UID4352");
+        std::string const macLand = MakeRememberedDisplayOriginKey(kMac, "MAC4352");
+        std::string const winPort = MakeRememberedDisplayOriginKey(kWin, "UID4354");
+        std::string const macPort = MakeRememberedDisplayOriginKey(kMac, "MAC4354");
+
+        // —— 非夹心：两块屏都在 Windows，仅 Windows 邻居 ——
+        {
+            OriginMap origins = MakeCanonicalOrigins();
+            PeerProtocol::UnifiedWorkspaceLayout layout{};
+            layout.displays = {
+                Placement(kWin, "UID4354", -293.0, -130.0, 336.0, 597.0, 90),
+                Placement(kWin, "UID4352", 43.0, 0.0, 597.0, 336.0, 0),
+            };
+            auto sandwich = DetectCrossHostSandwich({ "UID4354", "UID4352" }, kWin, origins, layout, &topo);
+            CHECK(!sandwich.xSandwiched && !sandwich.ySandwiched);
+
+            // 用户把横屏下移 40mm
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> observed = {
+                Placement(kWin, "UID4354", -293.0, -130.0, 336.0, 597.0, 90),
+                Placement(kWin, "UID4352", 43.0, 40.0, 597.0, 336.0, 0),
+            };
+            auto res = ApplyStationaryOsChangeWithSandwichGuard(origins, kWin, observed, layout, &topo, 5000);
+            CHECK(res.changed);
+            CHECK(Near(origins.at(winLand).yMm, 40.0) && Near(origins.at(winLand).xMm, 43.0));
+            CHECK(origins.at(winLand).updatedAtMs == 5000);
+            // Mac 兄弟中心对齐跟随（未抹除，保留自身 599.3×337 / 旋转）
+            CHECK(origins.count(macLand) == 1u);
+            CHECK(Near(origins.at(macLand).xMm, 43.0 + (597.0 - 599.3) * 0.5, 0.06));
+            CHECK(Near(origins.at(macLand).yMm, 40.0 + (336.0 - 337.0) * 0.5, 0.06));
+            CHECK(origins.at(macLand).widthMm == 599.3 && origins.at(macLand).heightMm == 337.0);
+            // 另一块未动的屏及其兄弟保持
+            CHECK(Near(origins.at(winPort).xMm, -293.0) && origins.count(macPort) == 1u);
+
+            // 稳态旋转编辑：竖屏 90 → 270
+            observed[0] = Placement(kWin, "UID4354", -293.0, -130.0, 336.0, 597.0, 270);
+            auto rot = ApplyStationaryOsChangeWithSandwichGuard(origins, kWin, observed, layout, &topo, 6000);
+            CHECK(rot.changed);
+            CHECK(origins.at(winPort).rotationDegrees == 270);
+            CHECK(origins.at(macPort).rotationDegrees == 90); // 兄弟旋转由其自身权威路径维护
+        }
+
+        // —— 夹心：Portrait(-293, Mac) - Landscape(43, Win) - MacBook(642, Mac) ——
+        {
+            OriginMap origins = MakeCanonicalOrigins();
+            PeerProtocol::UnifiedWorkspaceLayout layout{};
+            layout.displays = {
+                Placement(kMac, "MAC4354", -293.0, -130.0, 336.0, 597.0, 90),
+                Placement(kWin, "UID4352", 43.0, 0.0, 597.0, 336.0, 0),
+                Placement(kMac, "mac-builtin", 642.0, 100.0, 301.2, 195.6, 0),
+            };
+            auto axes = DetectCrossHostSandwich({ "UID4352" }, kWin, origins, layout, &topo);
+            CHECK(axes.xSandwiched && !axes.ySandwiched);
+
+            // Windows 稳态编辑报告：横屏被推到 x=47、y=40（OS 视角 ΔY=+40，水平位移不可信）
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> observed = {
+                Placement(kWin, "UID4352", 47.0, 40.0, 597.0, 336.0, 0),
+            };
+            auto res = ApplyStationaryOsChangeWithSandwichGuard(origins, kWin, observed, layout, &topo, 7000);
+            CHECK(res.changed);
+            CHECK(Near(origins.at(winLand).xMm, 43.0));   // x 冻结
+            CHECK(Near(origins.at(winLand).yMm, 40.0));   // 仅应用 ΔY
+            CHECK(res.frozenAxesByKey.at("uid4352").xSandwiched);
+            // 其余规范槽位纹丝不动
+            CHECK(Near(origins.at(winPort).xMm, -293.0) && Near(origins.at(MakeRememberedDisplayOriginKey(kMac, "mac-builtin")).xMm, 642.0));
+
+            // 夹心下的旋转更新依然生效（尺寸朝向随旋转更新，x 仍冻结）
+            observed = { Placement(kWin, "UID4352", 47.0, 40.0, 336.0, 597.0, 90) };
+            ApplyStationaryOsChangeWithSandwichGuard(origins, kWin, observed, layout, &topo, 8000);
+            CHECK(origins.at(winLand).rotationDegrees == 90 && Near(origins.at(winLand).xMm, 43.0));
+            CHECK(origins.at(winLand).widthMm == 336.0 && origins.at(winLand).heightMm == 597.0);
+        }
+
+        // —— y 夹心：上下各有异主机屏 ——
+        {
+            OriginMap origins;
+            origins[MakeRememberedDisplayOriginKey(kWin, "MID")] = { 0.0, 340.0, 10, 500.0, 300.0, 0 };
+            PeerProtocol::UnifiedWorkspaceLayout layout{};
+            layout.displays = {
+                Placement(kMac, "TOP", 0.0, 0.0, 500.0, 340.0, 0),
+                Placement(kWin, "MID", 0.0, 340.0, 500.0, 300.0, 0),
+                Placement(kMac, "BOT", 0.0, 640.0, 500.0, 300.0, 0),
+            };
+            auto axes = DetectCrossHostSandwich({ "MID" }, kWin, origins, layout, nullptr);
+            CHECK(axes.ySandwiched && !axes.xSandwiched);
+            std::vector<PeerProtocol::UnifiedDisplayPlacement> observed = { Placement(kWin, "MID", 25.0, 355.0, 500.0, 300.0, 0) };
+            ApplyStationaryOsChangeWithSandwichGuard(origins, kWin, observed, layout, nullptr, 20);
+            auto const& m = origins.at(MakeRememberedDisplayOriginKey(kWin, "MID"));
+            CHECK(Near(m.xMm, 25.0) && Near(m.yMm, 340.0));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 6. Level-triggered reconcile
+    // ---------------------------------------------------------------------------------------------
+    PeerProtocol::PeerHostTopology WinTopo(bool landActive, bool portActive, int portRot, int landRot = 0)
+    {
+        PeerProtocol::PeerHostTopology t{};
+        t.hostId = kWin;
+        t.hostName = "PC";
+        t.os = "windows";
+        t.displays.push_back(MakeDesc("UID4352", 0, 0, 3840, 2160, 597.0, 336.0, landRot, true, false, landActive));
+        t.displays.push_back(MakeDesc("UID4354", 3840, 0,
+            portRot == 0 ? 3840 : 2160, portRot == 0 ? 2160 : 3840,
+            portRot == 0 ? 597.0 : 336.0, portRot == 0 ? 336.0 : 597.0, portRot, false, false, portActive));
+        for (auto const& d : t.displays) if (d.isActive) ++t.activeDisplayCount;
+        return t;
+    }
+
+    PeerProtocol::PeerHostTopology MacTopo(bool landActive, bool portActive)
+    {
+        PeerProtocol::PeerHostTopology t{};
+        t.hostId = kMac;
+        t.hostName = "Mac";
+        t.os = "macos";
+        t.displays.push_back(MakeDesc("mac-builtin", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true));
+        t.displays.push_back(MakeDesc("MAC4352", 1512, 0, 1920, 1080, 599.3, 337.0, 0, false, false, landActive));
+        t.displays.push_back(MakeDesc("MAC4354", -1440, 0, 1440, 2560, 337.0, 599.3, 90, false, false, portActive));
+        for (auto const& d : t.displays) if (d.isActive) ++t.activeDisplayCount;
+        return t;
+    }
+
+    void TestPlaceholderSwitchBackAndHpdGhost()
+    {
+        std::puts("[6] 0-screen placeholder -> single-screen switch-back + HPD ghost resurrection");
+        using namespace DisplayConvergence;
+        OriginMap origins = MakeCanonicalOrigins();
+
+        // 双外接屏都移交 Mac；Windows 被迫保留 UID4352 横屏为唯一占位屏。随后用户只把 UID4354 竖屏切回 Windows。
+        auto topo = MakeTopology(/*portOwner=*/kWin, /*landOwner=*/kMac, 9);
+        auto winTopo = WinTopo(/*landActive=*/true, /*portActive=*/false, 90);
+        auto macTopo = std::optional<PeerProtocol::PeerHostTopology>(MacTopo(true, false));
+
+        auto plan = ComputeLevelTriggeredDesiredDisplays(topo, kWin, winTopo, macTopo, origins);
+        CHECK(plan.desiredReconnectKeys == std::vector<std::string>{ "UID4354" });
+        CHECK(plan.excludedOffHostKeys == std::unordered_set<std::string>{ "uid4352" });
+        CHECK(plan.expectedRotationByKey.at("UID4354") == 90);
+        CHECK(plan.expectedRotationByKey.at("UID4352") == 0);
+        CHECK(plan.nonDesiredOffHostKeys == std::vector<std::string>{ "UID4352" });
+        CHECK(plan.rotationMismatches.empty());
+        CHECK(plan.topologyRevision == 9u);
+        // 此刻仅 1 个活跃屏：反无头保护 → 不得断开唯一占位屏
+        CHECK(ComputePostReconnectDisconnectKeys(plan, 1).empty());
+
+        // 完整多步：重连后 OS 瞬时上报 0°（横屏）→ 旋转纠正；刷新后 2 屏 → 立即断开占位屏
+        {
+            auto sim = winTopo;
+            auto trace = SimulateReconcilePass(topo, kWin, sim, macTopo, origins, /*transientRotation=*/0);
+            CHECK(trace.reconnected == std::vector<std::string>{ "UID4354" });
+            CHECK(trace.refreshedActiveLocalCount == 2);
+            CHECK(trace.correctedRotations.size() == 1u);
+            if (!trace.correctedRotations.empty())
+            {
+                CHECK(trace.correctedRotations[0].displayKey == "UID4354");
+                CHECK(trace.correctedRotations[0].observedRotation == 0);
+                CHECK(trace.correctedRotations[0].expectedRotation == 90);
+            }
+            CHECK(trace.postDisconnected == std::vector<std::string>{ "UID4352" });
+            // 终态：仅 UID4354 活跃且为竖屏 90°
+            int active = 0;
+            for (auto const& d : sim.displays)
+            {
+                if (!d.isActive) continue;
+                ++active;
+                CHECK(d.displayKey == "UID4354" && d.rotationDegrees == 90);
+            }
+            CHECK(active == 1 && sim.activeDisplayCount == 1);
+        }
+
+        // 电平触发直接用例：刷新后 {UID4352, UID4354} 且 UID4354 瞬时 0°
+        {
+            auto refreshedTopo = WinTopo(true, true, 0);
+            auto refreshed = ComputeLevelTriggeredDesiredDisplays(topo, kWin, refreshedTopo, macTopo, origins);
+            CHECK(refreshed.rotationMismatches.size() == 1u);
+            if (!refreshed.rotationMismatches.empty())
+            {
+                CHECK(refreshed.rotationMismatches[0] == (RotationMismatch{ "UID4354", 0, 90 }));
+            }
+            CHECK(ComputePostReconnectDisconnectKeys(refreshed, 2) == std::vector<std::string>{ "UID4352" });
+            // 期望活跃集仅 UID4354
+            auto desired = ComputeDesiredLocalActiveKeys(refreshed, refreshedTopo);
+            CHECK(desired == std::unordered_set<std::string>{ "uid4354" });
+            // 投影就绪：UID4354 尚未出现 → 推迟；超时 → 放行
+            auto early = EvaluateOsProjectionReadiness(desired, { "uid4352" }, 300);
+            CHECK(early.action == OsProjectionReadinessAction::DeferPendingMissing);
+            CHECK(early.missingKeys == std::vector<std::string>{ "uid4354" });
+            auto late = EvaluateOsProjectionReadiness(desired, { "uid4352" }, 1800);
+            CHECK(late.action == OsProjectionReadinessAction::ReadyToProject && late.timedOut);
+            auto ok = EvaluateOsProjectionReadiness(desired, { "UID4354" }, 10, kOsProjectionMaxWaitMs, true);
+            CHECK(ok.action == OsProjectionReadinessAction::ReadyToProject && ok.missingKeys.empty() && ok.isSandwiched);
+        }
+
+        // —— HPD 幽灵复活：UID4352 属于 Mac（Mac 端活跃），DP HPD 毛刺把它复活在 Windows ——
+        {
+            auto ghostTopo = WinTopo(true, true, 90);
+            auto ghostPlan = ComputeLevelTriggeredDesiredDisplays(topo, kWin, ghostTopo, macTopo, origins);
+            CHECK(ghostPlan.nonDesiredOffHostKeys == std::vector<std::string>{ "UID4352" });
+            CHECK(ghostPlan.desiredReconnectKeys.empty());
+            CHECK(ghostPlan.excludedOffHostKeys.count("uid4352") == 1u);
+            CHECK(ComputePostReconnectDisconnectKeys(ghostPlan, 2) == std::vector<std::string>{ "UID4352" });
+
+            // 对端未确认活跃 + 手动归属模式 → 不抢断开
+            auto macQuiet = std::optional<PeerProtocol::PeerHostTopology>(MacTopo(false, false));
+            auto manualTopo = topo;
+            manualTopo.manualAttributionOnly = true;
+            auto quietPlan = ComputeLevelTriggeredDesiredDisplays(manualTopo, kWin, ghostTopo, macQuiet, origins);
+            CHECK(quietPlan.nonDesiredOffHostKeys.empty());
+            CHECK(quietPlan.excludedOffHostKeys.count("uid4352") == 1u);
+            // 非手动模式且硬件切换已提交（端口 confirmed）→ 即使对端暂未上报也断开
+            auto hwPlan = ComputeLevelTriggeredDesiredDisplays(topo, kWin, ghostTopo, macQuiet, origins);
+            CHECK(hwPlan.nonDesiredOffHostKeys == std::vector<std::string>{ "UID4352" });
+            // 待提交硬件切换组 / 显式拆分对 → 不判为 nonDesired
+            auto pendingPlan = ComputeLevelTriggeredDesiredDisplays(topo, kWin, ghostTopo, macTopo, origins, { "g-land" });
+            CHECK(pendingPlan.nonDesiredOffHostKeys.empty());
+            auto splitTopo = topo;
+            splitTopo.splitPairs = { PhysicalTopology::CanonicalSplitPairKey(kWin + "|UID4352", kMac + "|MAC4352") };
+            auto splitPlan = ComputeLevelTriggeredDesiredDisplays(splitTopo, kWin, ghostTopo, macTopo, origins);
+            CHECK(splitPlan.nonDesiredOffHostKeys.empty());
+
+            // 退避器：CCD 软断开反复失败时不得无限忙循环
+            HpdReconnectBackoffTracker tracker(4);
+            tracker.ObserveTopologyRevision(topo.revision);
+            int64_t t = 0;
+            int attempts = 0;
+            for (int guard = 0; guard < 200; ++guard, t += 500)
+            {
+                auto keys = tracker.FilterAttemptable(ghostPlan.nonDesiredOffHostKeys, t);
+                for (auto const& k : keys)
+                {
+                    ++attempts;
+                    tracker.RecordFailure(k, t); // CCD 持续失败
+                }
+            }
+            CHECK(attempts == 4);                   // 单拓扑版本内最多 4 次
+            CHECK(tracker.IsExhausted("uid4352"));
+            CHECK(!tracker.ShouldAttempt("UID4352", t + 1'000'000));
+            // 拓扑版本变化 → 清零重新允许
+            CHECK(tracker.ObserveTopologyRevision(topo.revision + 1));
+            CHECK(tracker.ShouldAttempt("UID4352", t));
+            // 成功清零
+            tracker.RecordFailure("UID4352", 0);
+            CHECK(!tracker.ShouldAttempt("UID4352", 100));
+            tracker.RecordSuccess("uid4352");
+            CHECK(tracker.ShouldAttempt("UID4352", 100) && tracker.FailureCount("UID4352") == 0);
+        }
+
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(1) == 1500);
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(2) == 3000);
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(3) == 6000);
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(4) == 12000);
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(5) == 15000);
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(30) == 15000);
+        CHECK(HpdReconnectBackoffTracker::BackoffMsForFailures(0) == 0);
+
+        // 反无头：绝不断开最后一个活跃屏
+        LevelTriggeredReconcilePlan both;
+        both.nonDesiredOffHostKeys = { "A", "B" };
+        CHECK(ComputePostReconnectDisconnectKeys(both, 0).empty());
+        CHECK(ComputePostReconnectDisconnectKeys(both, 1).empty());
+        CHECK(ComputePostReconnectDisconnectKeys(both, 2).size() == 1u);
+        CHECK(ComputePostReconnectDisconnectKeys(both, 3).size() == 2u);
+    }
+    // ---------------------------------------------------------------------------------------------
+    // 7. CCD 旋转记忆 API（非 Win32 桩：验证 API 形状 / 默认参数源码兼容 / 缓存语义）
+    // ---------------------------------------------------------------------------------------------
+    void TestKnownRotationCacheAndApiCompat()
+    {
+        std::puts("[7] SystemDisplay known-rotation cache + extended API source compatibility");
+        auto& mgr = SystemDisplay::CcdSoftDisconnectManager::Instance();
+        std::wstring const keyA = L"\\\\?\\DISPLAY#RTK2A33#ABC#{e6f07b5f}";
+        CHECK(!mgr.GetKnownDisplayRotation(keyA).has_value());
+        mgr.SetKnownDisplayRotation(keyA, 90);
+        CHECK(mgr.GetKnownDisplayRotation(keyA) == std::optional<int>(90));
+        // 稳定键大小写不敏感；旋转归一化
+        std::wstring lower = keyA;
+        for (auto& ch : lower) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        CHECK(mgr.GetKnownDisplayRotation(lower) == std::optional<int>(90));
+        mgr.SetKnownDisplayRotation(keyA, -90);
+        CHECK(mgr.GetKnownDisplayRotation(keyA) == std::optional<int>(270));
+        mgr.SetKnownDisplayRotation(keyA, 450);
+        CHECK(mgr.GetKnownDisplayRotation(keyA) == std::optional<int>(90));
+        mgr.SetKnownDisplayRotation(L"", 90);
+        CHECK(!mgr.GetKnownDisplayRotation(L"").has_value());
+
+        // ApplyDisplayRotation（桩）返回 true 并记忆旋转；ApplyDisplayOrigins 保持缺省 saveToDatabase 兼容
+        std::wstring const keyB = L"\\\\?\\DISPLAY#RTK2A33#DEF#{e6f07b5f}";
+        CHECK(SystemDisplay::ApplyDisplayRotation(L"\\\\.\\DISPLAY2", keyB, 270));
+        CHECK(mgr.GetKnownDisplayRotation(keyB) == std::optional<int>(270));
+        CHECK(SystemDisplay::ApplyDisplayRotation(L"\\\\.\\DISPLAY2", keyB, 0, true));
+        CHECK(mgr.GetKnownDisplayRotation(keyB) == std::optional<int>(0));
+        std::vector<SystemDisplay::DisplayOriginUpdate> const noUpdates;
+        (void)SystemDisplay::ApplyDisplayOrigins(noUpdates);
+        (void)SystemDisplay::ApplyDisplayOrigins(noUpdates, false);
+
+        // 旧调用形态（仅 stableKey / diag）依旧可编译；新形态携带期望旋转 + 排除集
+        SystemDisplay::CcdOperationDiagnostics diag;
+        CHECK(!mgr.SoftReconnect(keyA));
+        CHECK(!mgr.SoftReconnect(keyA, &diag));
+        CHECK(!mgr.EnsureTargetActive(keyA, &diag));
+        CHECK(!mgr.SoftReconnect(keyA, &diag, 90, { keyB }));
+        CHECK(!mgr.EnsureTargetActive(keyA, &diag, std::optional<int>(270), { keyB }));
+    }
+} // namespace
+
+int main()
+{
+    TestWireRotationAndCanonicalOrigins();
+    TestAuthoritativeVsInitialIsolation();
+    TestMergeCanonicalLww();
+    TestThreeScreenPermutationZeroDrift();
+    TestTransientRotationRoundTripNoAccumulatedDrift();
+    TestStructuralWriteGate();
+    TestStationaryEditAndSandwich();
+    TestPlaceholderSwitchBackAndHpdGhost();
+    TestKnownRotationCacheAndApiCompat();
+    std::printf("DisplayConstantsConvergenceTests: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
