@@ -116,6 +116,7 @@ void TestRestartAndConfirmation()
     assert(rows.suspectCount == 2 && rows.monitors.size() == 2);
     auto const& a = Find(rows, "ep:mac|a");
     auto const& b = Find(rows, "ep:win|b");
+    assert(!MergeEndpoints(a.stableKey, b.stableKey, cfg, rows, "win", 35));
     assert(a.suspectGroup == 0x61a967deu && b.suspectGroup == 0x60a9664bu);
     assert(a.suspectHint == "上次连接 · win · DP 1（当前未上报）");
     assert(!DisplayIdentify::Participates(a, "win") && !DisplayIdentify::Participates(b, "mac"));
@@ -159,6 +160,20 @@ void TestEndpointIdentity()
     assert(remerged.mergedGroups.front().sharedName == "RedMi a");
     assert(!remerged.mergedGroups.front().activePortId);
     assert(ChangedActivePortGroups(cfg, remerged).empty());
+    auto const& dp = Find(full, "ep:win|a");
+    auto const& id = dp.ports.front().portId;
+    auto const renamed = SetPortLabel(dp.stableKey, id, "DP-A", cfg, full, "win", 61).value();
+    auto const partial = Resolve(renamed);
+    assert(Find(partial, "ep:mac|a").suspectHint.find("DP-A") != std::string::npos);
+    auto const restored = MergeSuspectGroup(row.suspectGroup, renamed, partial, "win", 62).value();
+    auto const& ports = restored.mergedGroups.front().ports;
+    assert(std::any_of(ports.begin(), ports.end(), [&](auto const& p) { return p.portId == id && p.label == "DP-A"; }));
+    for (auto const host : {1u, kUnwireHostValue})
+    {
+        auto const edited = WirePort(dp.stableKey, id, host, cfg, full, "win", 63).value();
+        assert(edited.pendingSplitGroups.size() == 1 && edited.pendingSplitGroups.front().groupId == "grp-b");
+        assert(Resolve(edited).suspectCount == 1);
+    }
 
     // A new, equally plausible DP endpoint cannot inherit the old label.
     auto const other = Resolve(cfg, Host("win", {Panel("new", "dp")}), mac);

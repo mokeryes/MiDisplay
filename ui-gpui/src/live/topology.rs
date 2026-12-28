@@ -551,6 +551,13 @@ fn merge_candidates<'a>(monitors: &'a [TopoMonitor], target: &TopoMonitor) -> Ve
         if other.id == target.id || other.builtin || other.merged {
             continue;
         }
+        // Two different pending pairs must be resolved before rewiring them.
+        if is_split_prompt(target)
+            && is_split_prompt(other)
+            && target.suspect_group != other.suspect_group
+        {
+            continue;
+        }
         if !target.pnp.is_empty() && other.pnp == target.pnp {
             same_pnp.push(other);
         } else {
@@ -1542,6 +1549,7 @@ mod tests {
         let (groups, rest) = partition_monitors(&t.monitors);
         assert_eq!(groups.len(), 2);
         assert_eq!(rest.len(), 2);
+        assert!(merge_candidates(&t.monitors[..2], &t.monitors[0]).is_empty());
         for (_, members) in groups {
             assert_eq!(members.len(), 1);
             assert_eq!(suspect_evidence_text(members[0]), members[0].suspect_hint);

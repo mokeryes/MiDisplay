@@ -2001,6 +2001,9 @@ func runPhysicalTopologyTests() {
         let a = try topoUnwrap(rows.monitors.first { $0.endpointKeys == ["mac|a"] })
         let b = try topoUnwrap(rows.monitors.first { $0.endpointKeys == ["win|b"] })
         try topoExpect(a.suspectGroup != b.suspectGroup)
+        try topoExpect(PhysicalTopologyEngine.mergeMonitors(
+            monitorKeyA: a.stableKey, monitorKeyB: b.stableKey, in: config, resolved: rows,
+            localHostId: "mac", nowMs: 35) == nil)
         try topoExpect(!DisplayIdentifyRouting.participates(b, hostId: "mac"))
         let old = try topoUnwrap(config.pendingSplitGroups.first { $0.endpointKeys.contains("mac|a") })
         let merged = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
@@ -2063,6 +2066,29 @@ func runPhysicalTopologyTests() {
         duplicate.groupId += "-duplicate"
         conflict.pendingSplitGroups.append(duplicate)
         try topoExpectEqual(identifyTopology(macHDMI, winHDMI, config: conflict).suspectCount, 1)
+    }
+
+    test("拆分后接口改名可跨离线保留，改接或解绑仅取消对应的旧配对") {
+        let cfg = try splitPanels()
+        let full = identifyTopology(macBoth, winBoth, config: cfg)
+        let dp = try topoUnwrap(full.monitors.first { $0.endpointKeys == ["win|a"] })
+        let id = try topoUnwrap(dp.ports.first?.portId)
+        let renamed = try topoUnwrap(PhysicalTopologyEngine.setPortLabel(
+            monitorKey: dp.stableKey, portId: id, label: "DP-A", in: cfg, resolved: full,
+            localHostId: "mac", nowMs: 60))
+        let partial = identifyTopology(macHDMI, winHDMI, config: renamed)
+        let row = try topoUnwrap(partial.monitors.first { $0.endpointKeys == ["mac|a"] })
+        try topoExpect(row.suspectHint.contains("DP-A"))
+        let merged = try topoUnwrap(PhysicalTopologyEngine.mergeSuspectGroup(
+            suspectGroupId: row.suspectGroup, in: renamed, resolved: partial, localHostId: "mac", nowMs: 61))
+        try topoExpect(merged.mergedGroups[0].ports.contains { $0.portId == id && $0.label == "DP-A" })
+        for host in [UInt32(1), PhysicalTopologyEngine.unwireHostValue] {
+            let edited = try topoUnwrap(PhysicalTopologyEngine.wirePort(
+                monitorKey: dp.stableKey, portId: id, targetHostUiId: host, in: cfg,
+                resolved: full, localHostId: "mac", nowMs: 62))
+            try topoExpectEqual(edited.pendingSplitGroups.map(\.groupId), ["grp-b"])
+            try topoExpectEqual(identifyTopology(macHDMI, winHDMI, config: edited).suspectCount, 1)
+        }
     }
 
     test("拆分历史不生成新标识、不携带活跃输入、不把缺席内置屏当作外接屏") {

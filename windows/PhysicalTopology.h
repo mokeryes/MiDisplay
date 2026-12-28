@@ -732,6 +732,21 @@ namespace PhysicalTopology
                 auto activePortId = cfg.standaloneOverrides[ovIdx].activePortId;
                 if (!body(ports, activePortId)) return false;
                 if (ports.size() > kMaxPortsPerMonitor) ports.resize(kMaxPortsPerMonitor);
+                // Carry label edits forward, but never restore a removed or
+                // reassigned input from the original split.
+                for (auto it = cfg.pendingSplitGroups.begin(); it != cfg.pendingSplitGroups.end();)
+                {
+                    auto saved = std::find_if(it->ports.begin(), it->ports.end(),
+                        [&](auto const& p) { return p.endpointKey == epKey; });
+                    if (saved == it->ports.end()) { ++it; continue; }
+                    auto const live = std::find_if(ports.begin(), ports.end(), [&](auto const& p) {
+                        return p.endpointKey == epKey && p.portId == saved->portId
+                            && p.detected && p.hostId == saved->hostId;
+                    });
+                    if (live == ports.end()) { it = cfg.pendingSplitGroups.erase(it); continue; }
+                    *saved = *live;
+                    ++it;
+                }
                 cfg.standaloneOverrides[ovIdx].ports = std::move(ports);
                 cfg.standaloneOverrides[ovIdx].activePortId = PeerProtocol::NormalizeOptionalTrimmedString(activePortId);
                 return true;
@@ -2043,6 +2058,8 @@ namespace PhysicalTopology
         {
             return std::nullopt;
         }
+        if ((monA->suspectGroup & monB->suspectGroup & 0x40000000u)
+            && monA->suspectGroup != monB->suspectGroup) return std::nullopt;
 
         std::set<std::string> epSet;
         for (auto const& ep : monA->endpointKeys) epSet.insert(ep);

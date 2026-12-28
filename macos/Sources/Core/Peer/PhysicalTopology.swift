@@ -1722,6 +1722,10 @@ enum PhysicalTopologyEngine {
               !monA.builtin, !monB.builtin else {
             return nil
         }
+        // A manual merge from the name menu must not consume two unrelated
+        // pending pairs. Resolve one of the two prompts first.
+        if monA.suspectGroup & monB.suspectGroup & 0x4000_0000 != 0,
+           monA.suspectGroup != monB.suspectGroup { return nil }
 
         let endpointKeys = Array(Set(monA.endpointKeys + monB.endpointKeys))
             .sorted(by: PhysicalTopologyConfig.asciiLessThan)
@@ -2422,6 +2426,19 @@ enum PhysicalTopologyEngine {
             guard body(&ports, &activePortId) else { return false }
             config.standaloneOverrides[overrideIdx].ports = Array(ports.prefix(maxPortsPerMonitor))
             config.standaloneOverrides[overrideIdx].activePortId = activePortId
+            // A label edit survives even if the input later disappears.
+            // Rewiring or removing the input invalidates its previous pairing.
+            for i in config.pendingSplitGroups.indices.reversed() {
+                guard let j = config.pendingSplitGroups[i].ports.firstIndex(where: { $0.endpointKey == epKey })
+                else { continue }
+                let saved = config.pendingSplitGroups[i].ports[j]
+                if let port = ports.first(where: { $0.endpointKey == epKey && $0.portId == saved.portId }),
+                   port.detected, port.hostId == saved.hostId {
+                    config.pendingSplitGroups[i].ports[j] = port
+                } else {
+                    config.pendingSplitGroups.remove(at: i)
+                }
+            }
             return true
         }
     }
