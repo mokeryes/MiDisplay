@@ -2276,7 +2276,16 @@ enum PeerLayoutEngine {
     }
 
     private static let crossOsEdidOverlapToleranceMm: Double = 8.0
-    private static let siblingRelocationThresholdMm: Double = 15.0
+    static let siblingRelocationThresholdMm: Double = 15.0
+
+    private static func originRecords(from points: [String: CGPoint]) -> [String: PeerRememberedOrigin] {
+        var out: [String: PeerRememberedOrigin] = [:]
+        out.reserveCapacity(points.count)
+        for (key, pt) in points {
+            out[key] = PeerRememberedOrigin(xMm: Double(pt.x), yMm: Double(pt.y))
+        }
+        return out
+    }
 
     private static func findLiveSiblingOrigin(
         hostId: String,
@@ -2307,29 +2316,57 @@ enum PeerLayoutEngine {
     private static func findRememberedSiblingOrigin(
         hostId: String,
         displayKey: String,
-        rememberedOrigins: [String: CGPoint],
+        itemWidthMm: Double,
+        itemHeightMm: Double,
+        rememberedOriginRecords: [String: PeerRememberedOrigin],
         physicalTopology: PhysicalTopologyConfig?
-    ) -> CGPoint? {
-        guard let physicalTopology, !rememberedOrigins.isEmpty else { return nil }
+    ) -> (origin: CGPoint, updatedAtMs: Int64)? {
+        guard let physicalTopology, !rememberedOriginRecords.isEmpty else { return nil }
         let ep = PhysicalTopologyConfig.endpointKey(hostId: hostId, displayKey: displayKey)
         guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { return nil }
+        let wantLandscape = itemWidthMm >= itemHeightMm
+        var best: (origin: CGPoint, updatedAtMs: Int64)?
         for candidateEp in group.endpointKeys {
             guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
             if parsed.hostId == hostId && parsed.displayKey == displayKey { continue }
-            if let rem = rememberedOrigins["\(parsed.hostId)#\(parsed.displayKey)"] {
-                return rem
+            guard let rem = rememberedOriginRecords["\(parsed.hostId)#\(parsed.displayKey)"],
+                  rem.xMm.isFinite, rem.yMm.isFinite else { continue }
+            let hasSize: Bool
+            if let w = rem.widthMm, let h = rem.heightMm, w.isFinite, h.isFinite, w > 0, h > 0 {
+                let sibLandscape = w >= h
+                guard sibLandscape == wantLandscape else { continue }
+                hasSize = true
+            } else {
+                hasSize = false
+            }
+            let stamp = rem.updatedAtMs ?? 0
+            let resolvedOrigin: CGPoint
+            if hasSize,
+               let w = rem.widthMm, let h = rem.heightMm,
+               itemWidthMm.isFinite, itemHeightMm.isFinite, itemWidthMm > 0, itemHeightMm > 0 {
+                resolvedOrigin = CGPoint(
+                    x: round1(rem.xMm + (w - itemWidthMm) * 0.5),
+                    y: round1(rem.yMm + (h - itemHeightMm) * 0.5)
+                )
+            } else {
+                resolvedOrigin = CGPoint(x: rem.xMm, y: rem.yMm)
+            }
+            if best == nil || stamp > best!.updatedAtMs {
+                best = (origin: resolvedOrigin, updatedAtMs: stamp)
             }
         }
-        return nil
+        return best
     }
 
     private static func resolveReturningOrigin(
         for item: UnifiedDisplayPlacement,
         existingDisplays: [UnifiedDisplayPlacement],
-        rememberedOrigins: [String: CGPoint],
+        rememberedOriginRecords: [String: PeerRememberedOrigin],
         physicalTopology: PhysicalTopologyConfig?
     ) -> CGPoint? {
-        let ownRem = rememberedOrigins["\(item.hostId)#\(item.displayKey)"]
+        let ownRem = rememberedOriginRecords["\(item.hostId)#\(item.displayKey)"].flatMap {
+            ($0.xMm.isFinite && $0.yMm.isFinite) ? $0 : nil
+        }
         let liveSib = findLiveSiblingOrigin(
             hostId: item.hostId,
             displayKey: item.displayKey,
@@ -2338,21 +2375,44 @@ enum PeerLayoutEngine {
             existingDisplays: existingDisplays,
             physicalTopology: physicalTopology
         )
-        if let ownRem {
-            if let liveSib,
-               abs(Double(liveSib.x) - Double(ownRem.x)) > siblingRelocationThresholdMm
-                   || abs(Double(liveSib.y) - Double(ownRem.y)) > siblingRelocationThresholdMm {
-                return liveSib
-            }
-            return ownRem
-        }
-        if let liveSib { return liveSib }
-        return findRememberedSiblingOrigin(
+        let remSib = findRememberedSiblingOrigin(
             hostId: item.hostId,
             displayKey: item.displayKey,
-            rememberedOrigins: rememberedOrigins,
+            itemWidthMm: item.widthMm,
+            itemHeightMm: item.heightMm,
+            rememberedOriginRecords: rememberedOriginRecords,
             physicalTopology: physicalTopology
         )
+        let wantLandscape = item.widthMm >= item.heightMm
+        let ownOrientationMismatched: Bool = {
+            guard let ownRem,
+                  let w = ownRem.widthMm, let h = ownRem.heightMm,
+                  w.isFinite, h.isFinite, w > 0, h > 0 else { return false }
+            return (w >= h) != wantLandscape
+        }()
+        if let ownRem {
+            if let liveSib,
+               ownOrientationMismatched
+                   || abs(Double(liveSib.x) - ownRem.xMm) > siblingRelocationThresholdMm
+                   || abs(Double(liveSib.y) - ownRem.yMm) > siblingRelocationThresholdMm {
+                return liveSib
+            }
+            if let remSib,
+               remSib.updatedAtMs > (ownRem.updatedAtMs ?? 0),
+               remSib.updatedAtMs > 0,
+               ownOrientationMismatched
+                   || abs(Double(remSib.origin.x) - ownRem.xMm) > siblingRelocationThresholdMm
+                   || abs(Double(remSib.origin.y) - ownRem.yMm) > siblingRelocationThresholdMm {
+                return remSib.origin
+            }
+            if ownOrientationMismatched {
+                if let liveSib { return liveSib }
+                if let remSib { return remSib.origin }
+            }
+            return CGPoint(x: ownRem.xMm, y: ownRem.yMm)
+        }
+        if let liveSib { return liveSib }
+        return remSib?.origin
     }
 
     static func alignClusterToExistingReference(
@@ -2364,6 +2424,26 @@ enum PeerLayoutEngine {
         existingDisplays: [UnifiedDisplayPlacement] = [],
         physicalTopology: PhysicalTopologyConfig? = nil
     ) -> [UnifiedDisplayPlacement] {
+        alignClusterToExistingReference(
+            topology: topology,
+            existingByKey: existingByKey,
+            fallbackAnchor: fallbackAnchor,
+            preserveExistingCoordinates: preserveExistingCoordinates,
+            rememberedOriginRecords: originRecords(from: rememberedOrigins),
+            existingDisplays: existingDisplays,
+            physicalTopology: physicalTopology
+        )
+    }
+
+    static func alignClusterToExistingReference(
+        topology: PeerHostTopology,
+        existingByKey: [String: UnifiedDisplayPlacement],
+        fallbackAnchor: CGPoint? = nil,
+        preserveExistingCoordinates: Bool,
+        rememberedOriginRecords: [String: PeerRememberedOrigin],
+        existingDisplays: [UnifiedDisplayPlacement] = [],
+        physicalTopology: PhysicalTopologyConfig? = nil
+    ) -> [UnifiedDisplayPlacement] {
         let raw = convertHostTopologyToMmPlacements(topology: topology, anchorOriginMm: .zero)
         guard !raw.isEmpty else { return [] }
 
@@ -2371,7 +2451,7 @@ enum PeerLayoutEngine {
             resolveReturningOrigin(
                 for: item,
                 existingDisplays: existingDisplays,
-                rememberedOrigins: rememberedOrigins,
+                rememberedOriginRecords: rememberedOriginRecords,
                 physicalTopology: physicalTopology
             )
         }
@@ -2489,6 +2569,26 @@ enum PeerLayoutEngine {
         rememberedOrigins: [String: CGPoint] = [:],
         physicalTopology: PhysicalTopologyConfig? = nil
     ) -> UnifiedWorkspaceLayout {
+        reconcileUnifiedLayout(
+            existingLayout: existingLayout,
+            localTopology: localTopology,
+            peerTopology: peerTopology,
+            updatedByHostId: updatedByHostId,
+            updatedAtMs: updatedAtMs,
+            rememberedOriginRecords: originRecords(from: rememberedOrigins),
+            physicalTopology: physicalTopology
+        )
+    }
+
+    static func reconcileUnifiedLayout(
+        existingLayout: UnifiedWorkspaceLayout?,
+        localTopology: PeerHostTopology,
+        peerTopology: PeerHostTopology?,
+        updatedByHostId: String,
+        updatedAtMs: Int64,
+        rememberedOriginRecords: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig? = nil
+    ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
         let effectivePhysicalTopology = physicalTopology ?? existingLayout?.physicalTopology
 
@@ -2516,7 +2616,7 @@ enum PeerLayoutEngine {
                     existingByKey: existingLocalByKey,
                     fallbackAnchor: fallbackAnchor,
                     preserveExistingCoordinates: true,
-                    rememberedOrigins: rememberedOrigins,
+                    rememberedOriginRecords: rememberedOriginRecords,
                     existingDisplays: existingDisplays,
                     physicalTopology: effectivePhysicalTopology
                 )
@@ -2529,7 +2629,7 @@ enum PeerLayoutEngine {
             localHostId: localTopology.hostId,
             localPlacements: localPlacements,
             peerTopology: peerTopology,
-            rememberedOrigins: rememberedOrigins,
+            rememberedOriginRecords: rememberedOriginRecords,
             physicalTopology: effectivePhysicalTopology
         )
 
@@ -2548,7 +2648,7 @@ enum PeerLayoutEngine {
                     || resolveReturningOrigin(
                         for: item,
                         existingDisplays: existingDisplays,
-                        rememberedOrigins: rememberedOrigins,
+                        rememberedOriginRecords: rememberedOriginRecords,
                         physicalTopology: effectivePhysicalTopology
                     ) != nil
                 return isCalibrated ? crossOsEdidOverlapToleranceMm : 1.0
@@ -2575,6 +2675,24 @@ enum PeerLayoutEngine {
         rememberedOrigins: [String: CGPoint] = [:],
         physicalTopology: PhysicalTopologyConfig? = nil
     ) -> UnifiedWorkspaceLayout {
+        updateLocalClusterFromOsChange(
+            existingLayout: existingLayout,
+            localTopology: localTopology,
+            peerTopology: peerTopology,
+            updatedAtMs: updatedAtMs,
+            rememberedOriginRecords: originRecords(from: rememberedOrigins),
+            physicalTopology: physicalTopology
+        )
+    }
+
+    static func updateLocalClusterFromOsChange(
+        existingLayout: UnifiedWorkspaceLayout?,
+        localTopology: PeerHostTopology,
+        peerTopology: PeerHostTopology? = nil,
+        updatedAtMs: Int64,
+        rememberedOriginRecords: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig? = nil
+    ) -> UnifiedWorkspaceLayout {
         let existingDisplays = existingLayout?.displays ?? []
         let effectivePhysicalTopology = physicalTopology ?? existingLayout?.physicalTopology
         let existingLocalByKey = Dictionary(
@@ -2590,7 +2708,9 @@ enum PeerLayoutEngine {
             existingByKey: existingLocalByKey,
             fallbackAnchor: fallbackAnchor,
             preserveExistingCoordinates: false,
-            rememberedOrigins: rememberedOrigins
+            rememberedOriginRecords: rememberedOriginRecords,
+            existingDisplays: existingDisplays,
+            physicalTopology: effectivePhysicalTopology
         )
 
         let peerPlacements = reconcilePeerCluster(
@@ -2598,7 +2718,7 @@ enum PeerLayoutEngine {
             localHostId: localTopology.hostId,
             localPlacements: updatedLocals,
             peerTopology: peerTopology,
-            rememberedOrigins: rememberedOrigins,
+            rememberedOriginRecords: rememberedOriginRecords,
             physicalTopology: effectivePhysicalTopology
         )
 
@@ -2654,7 +2774,7 @@ enum PeerLayoutEngine {
         localHostId: String,
         localPlacements: [UnifiedDisplayPlacement],
         peerTopology: PeerHostTopology?,
-        rememberedOrigins: [String: CGPoint] = [:],
+        rememberedOriginRecords: [String: PeerRememberedOrigin] = [:],
         physicalTopology: PhysicalTopologyConfig? = nil
     ) -> [UnifiedDisplayPlacement] {
         guard let peerTopo = peerTopology else {
@@ -2674,7 +2794,7 @@ enum PeerLayoutEngine {
             resolveReturningOrigin(
                 for: item,
                 existingDisplays: existingDisplays,
-                rememberedOrigins: rememberedOrigins,
+                rememberedOriginRecords: rememberedOriginRecords,
                 physicalTopology: physicalTopology
             ) != nil
         }
@@ -2691,7 +2811,7 @@ enum PeerLayoutEngine {
                 existingByKey: existingPeerByKey,
                 fallbackAnchor: nil,
                 preserveExistingCoordinates: true,
-                rememberedOrigins: rememberedOrigins,
+                rememberedOriginRecords: rememberedOriginRecords,
                 existingDisplays: existingDisplays,
                 physicalTopology: physicalTopology
             )

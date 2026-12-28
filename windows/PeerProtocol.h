@@ -3772,11 +3772,15 @@ namespace PeerProtocol
     {
         double xMm{ 0.0 };
         double yMm{ 0.0 };
+        int64_t updatedAtMs{ 0 };
+        double widthMm{ 0.0 };
+        double heightMm{ 0.0 };
 
         bool operator==(UnifiedDisplayOriginMm const&) const = default;
     };
 
     inline constexpr size_t kMaxRememberedDisplayOrigins = 32;
+    inline constexpr double kSiblingRelocationThresholdMm = 15.0;
 
     inline std::string MakeRememberedDisplayOriginKey(std::string_view hostId, std::string_view displayKey)
     {
@@ -3790,39 +3794,157 @@ namespace PeerProtocol
 
     inline void RecordRememberedDisplayOrigins(
         std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
-        UnifiedWorkspaceLayout const& layout)
+        UnifiedWorkspaceLayout const& layout,
+        PhysicalTopologyConfig const* fallbackTopology = nullptr)
     {
+        PhysicalTopologyConfig const* effectiveTopology = nullptr;
+        if (layout.physicalTopology.has_value() && !layout.physicalTopology->IsEmpty())
+        {
+            effectiveTopology = &(*layout.physicalTopology);
+        }
+        else if (fallbackTopology != nullptr && !fallbackTopology->IsEmpty())
+        {
+            effectiveTopology = fallbackTopology;
+        }
+
+        int64_t const incomingStamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : 0;
+        std::unordered_set<std::string> activeKeys;
+        activeKeys.reserve(layout.displays.size());
+        struct RecordedDisplay
+        {
+            UnifiedDisplayPlacement const* disp;
+            bool ownMoved;
+        };
+        std::vector<RecordedDisplay> recorded;
+        recorded.reserve(layout.displays.size());
+
         for (auto const& d : layout.displays)
         {
             if (d.hostId.empty() || d.displayKey.empty()) continue;
             if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
-            origins[MakeRememberedDisplayOriginKey(d.hostId, d.displayKey)] = UnifiedDisplayOriginMm{ d.xMm, d.yMm };
-        }
-        if (origins.size() > kMaxRememberedDisplayOrigins)
-        {
-            std::unordered_set<std::string> activeKeys;
-            activeKeys.reserve(layout.displays.size());
-            for (auto const& d : layout.displays)
+            std::string const key = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
+            activeKeys.insert(key);
+            bool ownMoved = false;
+            int64_t effectiveStamp = incomingStamp;
+            if (auto it = origins.find(key); it != origins.end())
             {
-                if (!d.hostId.empty() && !d.displayKey.empty())
+                if (std::isfinite(it->second.xMm) && std::isfinite(it->second.yMm))
                 {
-                    activeKeys.insert(MakeRememberedDisplayOriginKey(d.hostId, d.displayKey));
-                }
-            }
-            for (auto it = origins.begin(); it != origins.end() && origins.size() > kMaxRememberedDisplayOrigins;)
-            {
-                if (activeKeys.find(it->first) == activeKeys.end())
-                {
-                    it = origins.erase(it);
+                    ownMoved = (std::fabs(d.xMm - it->second.xMm) > 1.0)
+                        || (std::fabs(d.yMm - it->second.yMm) > 1.0);
                 }
                 else
                 {
-                    ++it;
+                    ownMoved = true;
+                }
+                if (effectiveStamp <= 0 && !ownMoved)
+                {
+                    effectiveStamp = it->second.updatedAtMs > 0 ? it->second.updatedAtMs : 0;
                 }
             }
-            while (origins.size() > kMaxRememberedDisplayOrigins)
+            double const w = (std::isfinite(d.widthMm) && d.widthMm > 0.0) ? d.widthMm : 0.0;
+            double const h = (std::isfinite(d.heightMm) && d.heightMm > 0.0) ? d.heightMm : 0.0;
+            origins[key] = UnifiedDisplayOriginMm{ d.xMm, d.yMm, effectiveStamp, w, h };
+            recorded.push_back(RecordedDisplay{ &d, ownMoved });
+        }
+
+        if (effectiveTopology != nullptr && !effectiveTopology->mergedGroups.empty())
+        {
+            for (auto const& rec : recorded)
             {
-                origins.erase(origins.begin());
+                auto const& d = *rec.disp;
+                std::string ep;
+                ep.reserve(d.hostId.size() + 1 + d.displayKey.size());
+                ep.append(d.hostId);
+                ep.push_back('|');
+                ep.append(d.displayKey);
+
+                PhysicalMergedGroup const* group = nullptr;
+                for (auto const& g : effectiveTopology->mergedGroups)
+                {
+                    if (std::find(g.endpointKeys.begin(), g.endpointKeys.end(), ep) != g.endpointKeys.end())
+                    {
+                        group = &g;
+                        break;
+                    }
+                }
+                if (group == nullptr) continue;
+
+                bool const dispHasSize = std::isfinite(d.widthMm) && std::isfinite(d.heightMm)
+                    && d.widthMm > 0.0 && d.heightMm > 0.0;
+                for (auto const& candidateEp : group->endpointKeys)
+                {
+                    size_t const sep = candidateEp.find('|');
+                    if (sep == std::string::npos || sep == 0 || sep + 1 >= candidateEp.size()) continue;
+                    std::string_view const sibHost(candidateEp.data(), sep);
+                    std::string_view const sibDisplay(candidateEp.data() + sep + 1, candidateEp.size() - sep - 1);
+                    if (sibHost == d.hostId && sibDisplay == d.displayKey) continue;
+                    std::string const sibKey = MakeRememberedDisplayOriginKey(sibHost, sibDisplay);
+                    if (activeKeys.find(sibKey) != activeKeys.end()) continue;
+                    auto sibIt = origins.find(sibKey);
+                    if (sibIt == origins.end()) continue;
+
+                    bool shouldEvict = rec.ownMoved
+                        || !std::isfinite(sibIt->second.xMm)
+                        || !std::isfinite(sibIt->second.yMm);
+                    if (!shouldEvict)
+                    {
+                        double const sibW = sibIt->second.widthMm;
+                        double const sibH = sibIt->second.heightMm;
+                        bool const sibHasSize = std::isfinite(sibW) && std::isfinite(sibH)
+                            && sibW > 0.0 && sibH > 0.0;
+                        if (dispHasSize && sibHasSize)
+                        {
+                            bool const sameOrientation = ((sibW >= sibH) == (d.widthMm >= d.heightMm));
+                            if (sameOrientation)
+                            {
+                                double const expectedX = d.xMm + (d.widthMm - sibW) * 0.5;
+                                double const expectedY = d.yMm + (d.heightMm - sibH) * 0.5;
+                                shouldEvict = (std::fabs(sibIt->second.xMm - expectedX) > kSiblingRelocationThresholdMm)
+                                    || (std::fabs(sibIt->second.yMm - expectedY) > kSiblingRelocationThresholdMm);
+                            }
+                            else
+                            {
+                                double const dispCx = d.xMm + d.widthMm * 0.5;
+                                double const dispCy = d.yMm + d.heightMm * 0.5;
+                                double const sibCx = sibIt->second.xMm + sibW * 0.5;
+                                double const sibCy = sibIt->second.yMm + sibH * 0.5;
+                                shouldEvict = (std::fabs(sibCx - dispCx) > kSiblingRelocationThresholdMm)
+                                    || (std::fabs(sibCy - dispCy) > kSiblingRelocationThresholdMm);
+                            }
+                        }
+                        else
+                        {
+                            shouldEvict = (std::fabs(sibIt->second.xMm - d.xMm) > kSiblingRelocationThresholdMm)
+                                || (std::fabs(sibIt->second.yMm - d.yMm) > kSiblingRelocationThresholdMm);
+                        }
+                    }
+                    if (shouldEvict)
+                    {
+                        origins.erase(sibIt);
+                    }
+                }
+            }
+        }
+
+        if (origins.size() > kMaxRememberedDisplayOrigins)
+        {
+            std::vector<std::pair<std::string, int64_t>> ranked;
+            ranked.reserve(origins.size());
+            for (auto const& [k, v] : origins)
+            {
+                ranked.emplace_back(k, v.updatedAtMs > 0 ? v.updatedAtMs : 0);
+            }
+            std::sort(ranked.begin(), ranked.end(), [&](auto const& a, auto const& b) {
+                bool const aActive = activeKeys.find(a.first) != activeKeys.end();
+                bool const bActive = activeKeys.find(b.first) != activeKeys.end();
+                if (aActive != bActive) return aActive;
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
+            for (size_t i = kMaxRememberedDisplayOrigins; i < ranked.size(); ++i)
+            {
+                origins.erase(ranked[i].first);
             }
         }
     }
@@ -3883,6 +4005,9 @@ namespace PeerProtocol
                 Json::Object pt;
                 pt["xMm"] = v.xMm;
                 pt["yMm"] = v.yMm;
+                if (v.updatedAtMs > 0) pt["updatedAtMs"] = v.updatedAtMs;
+                if (std::isfinite(v.widthMm) && v.widthMm > 0.0) pt["widthMm"] = v.widthMm;
+                if (std::isfinite(v.heightMm) && v.heightMm > 0.0) pt["heightMm"] = v.heightMm;
                 origins[k] = std::move(pt);
                 ++count;
             }
@@ -3948,7 +4073,23 @@ namespace PeerProtocol
                     double x = xVal->AsDouble(0.0);
                     double y = yVal->AsDouble(0.0);
                     if (!std::isfinite(x) || !std::isfinite(y)) continue;
-                    cfg.rememberedDisplayOrigins[k] = UnifiedDisplayOriginMm{ x, y };
+                    UnifiedDisplayOriginMm entry{ x, y };
+                    if (auto const* tsVal = val.Get("updatedAtMs"); tsVal && tsVal->IsNumber())
+                    {
+                        int64_t const ts = tsVal->AsInt64(0);
+                        if (ts > 0) entry.updatedAtMs = ts;
+                    }
+                    if (auto const* wVal = val.Get("widthMm"); wVal && wVal->IsNumber())
+                    {
+                        double const w = wVal->AsDouble(0.0);
+                        if (std::isfinite(w) && w > 0.0) entry.widthMm = w;
+                    }
+                    if (auto const* hVal = val.Get("heightMm"); hVal && hVal->IsNumber())
+                    {
+                        double const h = hVal->AsDouble(0.0);
+                        if (std::isfinite(h) && h > 0.0) entry.heightMm = h;
+                    }
+                    cfg.rememberedDisplayOrigins[k] = entry;
                     ++count;
                 }
             }

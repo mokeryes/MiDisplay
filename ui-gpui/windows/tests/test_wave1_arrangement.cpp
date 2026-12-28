@@ -2603,6 +2603,155 @@ void TestConsecutiveSwitchesPreserveCalibratedLayoutWithoutEdidKick()
     assert(portX == 0 && landX == 2160);
 }
 
+void TestRememberedOriginsSyncTwoStepSwitchAndOrientationGuard()
+{
+    std::string const macId = "mac-2s";
+    std::string const winId = "win-2s";
+    PeerProtocol::PhysicalTopologyConfig topo{};
+    topo.revision = 8;
+    PeerProtocol::PhysicalMergedGroup grp{};
+    grp.groupId = "grp-shared";
+    grp.endpointKeys = { macId + "|mac-shared", winId + "|win-shared" };
+    grp.activePortId = "p-win";
+    grp.ports = {
+        PeerProtocol::PhysicalPortEntry{ "p-mac", "dp", "DP", macId, macId + "|mac-shared", true, true },
+        PeerProtocol::PhysicalPortEntry{ "p-win", "hdmi", "HDMI", winId, winId + "|win-shared", true, true },
+    };
+    topo.mergedGroups.push_back(grp);
+
+    auto makeDesc = [](std::string const& key, double w, double h, double mmW, double mmH, int rot, bool primary) {
+        PeerProtocol::PeerDisplayDescriptor d{};
+        d.displayKey = key;
+        d.name = key;
+        d.pnpId = "XMI27B3";
+        d.serialNumber = 0;
+        d.boundsX = 0;
+        d.boundsY = 0;
+        d.boundsW = w;
+        d.boundsH = h;
+        d.pixelWidth = static_cast<int>(w);
+        d.pixelHeight = static_cast<int>(h);
+        d.scaleFactor = 1.5;
+        d.rotationDegrees = rot;
+        d.orientedWidthMm = mmW;
+        d.orientedHeightMm = mmH;
+        d.isActive = true;
+        d.isPrimary = primary;
+        d.isSmartMonitor = true;
+        return d;
+    };
+
+    std::string const macKey = PeerProtocol::MakeRememberedDisplayOriginKey(macId, "mac-shared");
+    std::string const winKey = PeerProtocol::MakeRememberedDisplayOriginKey(winId, "win-shared");
+
+    // 1) RecordRememberedDisplayOrigins: <=15mm && !ownMoved preserves calibrated sibling
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> origins{
+        { winKey, { -594.3, 495.2, 100, 336.0, 597.0 } },
+        { macKey, { -598.5, 494.1, 90, 340.8, 598.4 } },
+    };
+    PeerProtocol::PeerHostTopology winPortTopo{};
+    winPortTopo.hostId = winId;
+    winPortTopo.hostName = "PC";
+    winPortTopo.os = "windows";
+    winPortTopo.activeDisplayCount = 1;
+    winPortTopo.displays = { makeDesc("win-shared", 2160, 3840, 336.0, 597.0, 90, true) };
+
+    PeerProtocol::UnifiedWorkspaceLayout fineLayout{};
+    fineLayout.v = PeerProtocol::kProtocolVersion;
+    fineLayout.updatedAtMs = 150;
+    fineLayout.updatedByHostId = winId;
+    fineLayout.displays = {
+        PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winPortTopo, winPortTopo.displays[0], -594.3, 495.2)
+    };
+    PeerProtocol::RecordRememberedDisplayOrigins(origins, fineLayout, &topo);
+    assert(origins.find(macKey) != origins.end());
+    assert(origins.at(winKey).updatedAtMs == 150);
+
+    // 2) updatedAtMs <= 0 and unchanged coordinates preserves previous updatedAtMs
+    fineLayout.updatedAtMs = 0;
+    PeerProtocol::RecordRememberedDisplayOrigins(origins, fineLayout, &topo);
+    assert(origins.at(winKey).updatedAtMs == 150);
+
+    // 3) ownMoved > 1mm evicts sibling even if sibling stays <= 15mm away
+    fineLayout.updatedAtMs = 200;
+    fineLayout.displays[0].xMm = -584.3;
+    PeerProtocol::RecordRememberedDisplayOrigins(origins, fineLayout, &topo);
+    assert(origins.find(macKey) == origins.end());
+
+    // 4) Stale sibling > 15mm is evicted
+    origins[winKey] = { -594.3, 495.2, 100, 336.0, 597.0 };
+    origins[macKey] = { -855.3, 494.1, 90, 340.8, 598.4 };
+    fineLayout.updatedAtMs = 250;
+    fineLayout.displays[0].xMm = -594.3;
+    PeerProtocol::RecordRememberedDisplayOrigins(origins, fineLayout, &topo);
+    assert(origins.find(macKey) == origins.end());
+
+    // 5) Different-orientation sibling uses center comparison
+    PeerProtocol::PeerHostTopology winLandTopo = winPortTopo;
+    winLandTopo.displays = { makeDesc("win-shared", 3840, 2160, 600.0, 340.0, 0, true) };
+    PeerProtocol::UnifiedWorkspaceLayout landLayout{};
+    landLayout.v = PeerProtocol::kProtocolVersion;
+    landLayout.updatedAtMs = 260;
+    landLayout.updatedByHostId = winId;
+    landLayout.displays = {
+        PeerLayout::UnifiedDetail::MakePlacementFromDescriptor(winLandTopo, winLandTopo.displays[0], 0.0, 0.0)
+    };
+    origins = {
+        { winKey, { 0.0, 0.0, 100, 600.0, 340.0 } },
+        { macKey, { 130.0, -130.0, 90, 340.0, 600.0 } }, // same center (300, 170)
+    };
+    PeerProtocol::RecordRememberedDisplayOrigins(origins, landLayout, &topo);
+    assert(origins.find(macKey) != origins.end());
+
+    // 6) Pruning > 32 entries protects active keys and evicts oldest inactive entries
+    origins.clear();
+    for (int i = 0; i < 35; ++i)
+    {
+        origins["old#d" + std::to_string(i)] = { static_cast<double>(i), 0.0, 1000 + i, 0.0, 0.0 };
+    }
+    landLayout.updatedAtMs = 0;
+    PeerProtocol::RecordRememberedDisplayOrigins(origins, landLayout, nullptr);
+    assert(origins.size() == PeerProtocol::kMaxRememberedDisplayOrigins);
+    assert(origins.find(winKey) != origins.end());
+    assert(origins.find("old#d0") == origins.end());
+
+    // 7) Two-step switch (liveSib == nullptr): newer remSib > 15mm heals stale ownRem with center alignment
+    PeerProtocol::PeerHostTopology macLandTopo{};
+    macLandTopo.hostId = macId;
+    macLandTopo.hostName = "Mac";
+    macLandTopo.os = "macos";
+    macLandTopo.activeDisplayCount = 1;
+    macLandTopo.displays = { makeDesc("mac-shared", 1920, 1080, 598.4, 340.8, 0, true) };
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> newerSibOrigins{
+        { macKey, { -855.3, 500.0, 100, 598.4, 340.8 } },
+        { winKey, { -598.5, 495.2, 200, 597.0, 336.0 } },
+    };
+    auto healed = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        std::nullopt, macLandTopo, std::nullopt, 300, false, &newerSibOrigins, &topo);
+    assert(healed.displays.size() == 1u);
+    assert(std::fabs(healed.displays[0].xMm - (-599.2)) < 0.2);
+    assert(std::fabs(healed.displays[0].yMm - 492.8) < 0.2);
+
+    // 8) <= 15mm difference preserves ownRem even when sibling timestamp is newer
+    PeerProtocol::PeerHostTopology macPortTopo = macLandTopo;
+    macPortTopo.displays = { makeDesc("mac-shared", 1440, 2560, 336.0, 597.0, 90, true) };
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> fineOrigins{
+        { macKey, { -594.3, 495.2, 100, 336.0, 597.0 } },
+        { winKey, { -598.5, 494.1, 200, 340.8, 598.4 } },
+    };
+    auto keptFine = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        std::nullopt, macPortTopo, std::nullopt, 310, false, &fineOrigins, &topo);
+    assert(std::fabs(keptFine.displays[0].xMm - (-594.3)) < 0.1);
+
+    // 9) Orientation mismatch guard: portrait remembered sibling must not pollute landscape display
+    std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> mismatchOrigins{
+        { winKey, { -999.0, 123.0, 400, 336.0, 597.0 } },
+    };
+    auto guarded = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        std::nullopt, macLandTopo, std::nullopt, 450, false, &mismatchOrigins, &topo);
+    assert(std::fabs(guarded.displays[0].xMm - 0.0) < 0.1);
+}
+
 } // namespace
 
 int main()
@@ -2625,6 +2774,7 @@ int main()
     TestWindowsDisplayNames();
     TestDetachedDisplayRename();
     TestConsecutiveSwitchesPreserveCalibratedLayoutWithoutEdidKick();
+    TestRememberedOriginsSyncTwoStepSwitchAndOrientationGuard();
     std::printf("ALL test_wave1_arrangement tests passed!\n");
     return 0;
 }
