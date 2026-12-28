@@ -4279,7 +4279,8 @@ final class SoftKvmController: ObservableObject {
             payload,
             context: ctx,
             nowMs: nowMs,
-            epsilonUs: clockSnap.epsilonUs
+            epsilonUs: clockSnap.epsilonUs,
+            epochNowMs: currentCanonicalEpochNowMs()
         )
         if effects.isEmpty && stateMachine.state.isPooledRemoteFocus {
             AppLogger.shared.info(
@@ -5639,7 +5640,9 @@ final class SoftKvmController: ObservableObject {
                     let baseEpoch = payload.epochMs ?? currentCanonicalEpochNowMs()
                     let monotonicWall = max(baseEpoch, lastOutboundCrossingEpochMs + 1)
                     lastOutboundCrossingEpochMs = monotonicWall
-                    stateMachine.advancePoolEpochWatermark(monotonicWall)
+                    if payload.action == KvmControlSyncPayload.actionCrossingModeSync {
+                        stateMachine.advancePoolEpochWatermark(monotonicWall)
+                    }
                     let activeLease = motionLease.activeHolder(atMonoUs: PeerClockSync.monotonicNowUs())
                     wirePayload = KvmControlSyncPayload(
                         sessionId: payload.sessionId,
@@ -6664,7 +6667,7 @@ final class SoftKvmController: ObservableObject {
         }
         if stateMachine.state.isPooledLocalFocus {
             let pId = peerHostId
-            if isLocalCursorDissociatedForPeerLease
+            if (isLocalCursorDissociatedForPeerLease || isMouseDissociated)
                 && (pId.isEmpty || !motionLease.isHeldByPeer(pId, atMonoUs: PeerClockSync.monotonicNowUs())) {
                 reassociateLocalMouseZeroJumpIfNeeded(fromEventLocation: currentCursorCGPoint())
                 AppLogger.shared.info(

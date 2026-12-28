@@ -8479,6 +8479,75 @@ func runSoftKvmTests() {
         try kvmExpect(decodedLegacy.senderIdleMs == nil)
     }
 
+    test("Anti-Hijack 7: 对称审计回归（emergency_reclaim_paused 拒收静默同步暂停 + 拓扑/接缝铁闸先于防抢焦点）") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-HOST", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let emptyWinTopo = PeerHostTopology(hostId: "WIN-HOST", hostName: "Win", os: "windows", activeDisplayCount: 0, displays: [])
+
+        // 1) 收到对端 crossing_mode_reject(reason: "emergency_reclaim_paused")：退回 .locked、置位暂停且不误弹 .peerDisabled HUD
+        let normalCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: winTopo, localOs: "macos", peerOs: "windows")
+        var sm = SoftKvmStateMachine()
+        _ = sm.reconcileAutoPool(context: normalCtx, nowMs: 1_000, epochNowMs: 7_000_000)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+        let rejectFx = sm.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: sm.activeSessionId ?? 1,
+                action: KvmControlSyncPayload.actionCrossingModeReject,
+                targetDisplayKey: "",
+                crossingActive: false,
+                cursorLockedOnPeer: false,
+                reason: "emergency_reclaim_paused",
+                epochMs: 7_000_005,
+                kvmSymVer: 2,
+                writerHostId: "WIN-HOST"
+            ),
+            context: normalCtx,
+            nowMs: 1_005,
+            epochNowMs: 7_000_005
+        )
+        try kvmExpectEqual(sm.state, .locked)
+        try kvmExpectEqual(sm.emergencyReclaimPausedAutoPool, true)
+        try kvmExpect(!rejectFx.contains {
+            if case .notifyToggleRejected = $0 { return true }
+            return false
+        }, "emergency_reclaim_paused reject must NOT emit spurious notifyToggleRejected HUD")
+
+        // 2) 铁闸 3 先于铁闸 2：即使本机处于 5s 本地物理活跃保护窗内，对端 0 活跃屏发来 auto_pool 必须直接拒收而非发 auto_pool_keep_focus
+        let deadPeerCtx = SoftKvmContext(isEnabled: true, isPeerConnected: true, localHostId: "MAC-HOST", peerHostName: "Win", localTopology: macTopo, peerTopology: emptyWinTopo, localOs: "macos", peerOs: "windows")
+        var gateOrderSM = SoftKvmStateMachine()
+        gateOrderSM.recordLocalPhysicalInput(nowMs: 2_000)
+        let gateOrderFx = gateOrderSM.handleIncomingControlSync(
+            KvmControlSyncPayload(
+                sessionId: 88,
+                action: KvmControlSyncPayload.actionCrossingModeSync,
+                targetDisplayKey: "",
+                crossingActive: true,
+                cursorLockedOnPeer: false,
+                reason: "auto_pool",
+                epochMs: 7_001_000,
+                kvmSymVer: 2,
+                writerHostId: "WIN-HOST",
+                initiatorHostId: "WIN-HOST",
+                activeFocusHostId: "WIN-HOST",
+                senderIdleMs: 3_000
+            ),
+            context: deadPeerCtx,
+            nowMs: 2_050,
+            epochNowMs: 7_001_000
+        )
+        try kvmExpectEqual(gateOrderSM.state, .locked, "invalid peer topology must reject before keep_focus")
+        try kvmExpectEqual(gateOrderSM.ledger.poolEpochMs, 0, "rejected sync must not pollute epoch watermark")
+        try kvmExpect(gateOrderFx.contains {
+            if case .sendControlSync(let p) = $0 {
+                return p.action == KvmControlSyncPayload.actionCrossingModeReject
+                    && p.reason == SoftKvmToggleRejectReason.noActivePeerDisplay.rawValue
+            }
+            return false
+        })
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

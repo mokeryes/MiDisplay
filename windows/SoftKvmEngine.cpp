@@ -9650,9 +9650,14 @@ namespace SoftKvm
             {
                 AbortActiveCrossedDragLocked(/*deferNetworkSend=*/true);
                 AbortReverseInboundDragLocked(/*deferNetworkSend=*/true);
+                std::string const reason = fx.sendCrossingModeSync.has_value()
+                    ? fx.sendCrossingModeSync->reason
+                    : std::string{};
                 QueueAsyncLogLocked(
                     MiDisplay::LogLevel::Info,
-                    "Soft KVM 对端无活跃可见屏，自动收回本机控制权");
+                    reason == "no_overlapping_seam"
+                        ? "Soft KVM 当前已无有效跨屏接缝，自动收回本机控制权"
+                        : "Soft KVM 对端无活跃可见屏，自动收回本机控制权");
             }
             else if (IsLocalFocusReceivableState(prev) && next != prev)
             {

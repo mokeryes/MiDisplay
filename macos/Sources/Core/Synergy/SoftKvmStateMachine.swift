@@ -5296,8 +5296,10 @@ struct SoftKvmStateMachine: Sendable {
         _ payload: KvmCrossEnterPayload,
         context: SoftKvmContext,
         nowMs: Int64,
-        epsilonUs: Int64 = PeerClockSync.bootstrapEpsilonUs
+        epsilonUs: Int64 = PeerClockSync.bootstrapEpsilonUs,
+        epochNowMs: Int64? = nil
     ) -> [SoftKvmEffect] {
+        let effectiveEpochNowMs = epochNowMs ?? nowMs
         advanceSessionWatermark(payload.sessionId)
         guard context.isEnabled else {
             lastOutboundSessionEndMs = nowMs
@@ -5363,7 +5365,7 @@ struct SoftKvmStateMachine: Sendable {
             var blockEffects: [SoftKvmEffect] = []
             let wasRemoteFocus = state.isPooledRemoteFocus
             let wasPooled = state.isPooled
-            let epochMs = nextMonotonicEpochMs(nowMs)
+            let epochMs = nextMonotonicEpochMs(effectiveEpochNowMs)
             let stale = controlledSweepTracker.drainSweep()
             if wasRemoteFocus {
                 blockEffects.append(.releaseLocalInput(warpTo: nil))
@@ -5432,7 +5434,7 @@ struct SoftKvmStateMachine: Sendable {
                     action: KvmControlSyncPayload.actionEmergencyReclaim,
                     targetDisplayKey: "",
                     reason: reason,
-                    epochMs: nextMonotonicEpochMs(nowMs),
+                    epochMs: nextMonotonicEpochMs(effectiveEpochNowMs),
                     kvmSymVer: 2
                 )))
                 return blockEffects
@@ -5448,7 +5450,7 @@ struct SoftKvmStateMachine: Sendable {
                 if !stale.keys.isEmpty || !stale.buttons.isEmpty {
                     blockEffects.append(.executeLocalKeyUpSweep(keys: stale.keys, buttons: stale.buttons))
                 }
-                let epochMs = nextMonotonicEpochMs(nowMs)
+                let epochMs = nextMonotonicEpochMs(effectiveEpochNowMs)
                 state = .locked
                 ledger.poolMode = .locked
                 ledger.activeFocusHostId = ""
@@ -6088,10 +6090,61 @@ struct SoftKvmStateMachine: Sendable {
                 let focusIsLocal = focusHostId.lowercased() == context.localHostId.lowercased()
                 let effectivePeerHostId = !peerHostId.isEmpty ? peerHostId : focusHostId
 
-                // 铁闸 2：扩展防抢焦点至 `.locked || .pooledLocalFocus` + `senderIdleMs` 活跃度裁决（严格 0 乒乓）
                 let localHasActiveDisplay = context.localTopology.map {
                     $0.activeDisplayCount > 0 && $0.displays.contains(where: \.isActive)
                 } ?? false
+
+                // 铁闸 3（先于铁闸 2，与 Windows 侧 100% 对称）：
+                // 任何即将进入 `.pooledRemoteFocus` 或触发防抢焦点的对端入池同步，在修改 ledger 与 state 之前必须先通过拓扑与接缝门禁
+                if !focusIsLocal {
+                    if let blockReason = SoftKvmTopologyGate.evaluate(
+                        isPeerConnected: context.isPeerConnected,
+                        peerTopology: context.peerTopology,
+                        portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                        peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+                    ) {
+                        let rejectReason: SoftKvmToggleRejectReason
+                        switch blockReason {
+                        case .peerDisconnected:
+                            rejectReason = .peerDisconnected
+                        case .noPeerActiveDisplay:
+                            rejectReason = .noActivePeerDisplay
+                        case .noSharedLayoutOrSeam:
+                            rejectReason = .noOverlappingSeam
+                        }
+                        return [
+                            .sendControlSync(KvmControlSyncPayload(
+                                sessionId: payload.sessionId,
+                                action: KvmControlSyncPayload.actionCrossingModeReject,
+                                targetDisplayKey: "",
+                                crossingActive: false,
+                                cursorLockedOnPeer: false,
+                                reason: rejectReason.rawValue,
+                                epochMs: effectiveEpochNowMs,
+                                kvmSymVer: 2,
+                                writerHostId: context.localHostId
+                            )),
+                        ]
+                    }
+                    // 合法无头模式豁免：仅当本机有活跃屏幕时要求至少存在 1 条有效重叠接缝，防止进入有去无回的 .pooledRemoteFocus
+                    if localHasActiveDisplay && Self.resolveActiveSeams(context: context).isEmpty {
+                        return [
+                            .sendControlSync(KvmControlSyncPayload(
+                                sessionId: payload.sessionId,
+                                action: KvmControlSyncPayload.actionCrossingModeReject,
+                                targetDisplayKey: "",
+                                crossingActive: false,
+                                cursorLockedOnPeer: false,
+                                reason: SoftKvmToggleRejectReason.noOverlappingSeam.rawValue,
+                                epochMs: effectiveEpochNowMs,
+                                kvmSymVer: 2,
+                                writerHostId: context.localHostId
+                            )),
+                        ]
+                    }
+                }
+
+                // 铁闸 2：扩展防抢焦点至 `.locked || .pooledLocalFocus` + `senderIdleMs` 活跃度裁决（严格 0 乒乓）
                 let localIdleMs = currentLocalInputIdleMs(nowMs: nowMs)
                 let isProtectedLocalFocus = (recentLocalFocusGuardUntilMs > 0 && nowMs < recentLocalFocusGuardUntilMs)
                     || (localIdleMs != nil && localIdleMs! <= SoftKvmWireConstants.autoPoolLocalFocusGuardMs)
@@ -6200,55 +6253,6 @@ struct SoftKvmStateMachine: Sendable {
                         reason: "auto_pool_keep_focus"
                     ))
                     return effects
-                }
-
-                // 铁闸 3：任何即将进入 `.pooledRemoteFocus` 的同步在修改 ledger 与 state 之前必须通过拓扑与接缝门禁
-                if !focusIsLocal {
-                    if let blockReason = SoftKvmTopologyGate.evaluate(
-                        isPeerConnected: context.isPeerConnected,
-                        peerTopology: context.peerTopology,
-                        portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
-                        peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
-                    ) {
-                        let rejectReason: SoftKvmToggleRejectReason
-                        switch blockReason {
-                        case .peerDisconnected:
-                            rejectReason = .peerDisconnected
-                        case .noPeerActiveDisplay:
-                            rejectReason = .noActivePeerDisplay
-                        case .noSharedLayoutOrSeam:
-                            rejectReason = .noOverlappingSeam
-                        }
-                        return [
-                            .sendControlSync(KvmControlSyncPayload(
-                                sessionId: payload.sessionId,
-                                action: KvmControlSyncPayload.actionCrossingModeReject,
-                                targetDisplayKey: "",
-                                crossingActive: false,
-                                cursorLockedOnPeer: false,
-                                reason: rejectReason.rawValue,
-                                epochMs: effectiveEpochNowMs,
-                                kvmSymVer: 2,
-                                writerHostId: context.localHostId
-                            )),
-                        ]
-                    }
-                    // 合法无头模式豁免：仅当本机有活跃屏幕时要求至少存在 1 条有效重叠接缝，防止进入有去无回的 .pooledRemoteFocus
-                    if localHasActiveDisplay && Self.resolveActiveSeams(context: context).isEmpty {
-                        return [
-                            .sendControlSync(KvmControlSyncPayload(
-                                sessionId: payload.sessionId,
-                                action: KvmControlSyncPayload.actionCrossingModeReject,
-                                targetDisplayKey: "",
-                                crossingActive: false,
-                                cursorLockedOnPeer: false,
-                                reason: SoftKvmToggleRejectReason.noOverlappingSeam.rawValue,
-                                epochMs: effectiveEpochNowMs,
-                                kvmSymVer: 2,
-                                writerHostId: context.localHostId
-                            )),
-                        ]
-                    }
                 }
 
                 // 全部门禁通过，提交 LWW epoch 水位
@@ -6409,6 +6413,11 @@ struct SoftKvmStateMachine: Sendable {
                 if wasRemoteFocus {
                     effects.append(.releaseLocalInput(warpTo: restorePt))
                 }
+            }
+            let normalizedRejectReason = (payload.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedRejectReason == "emergency_reclaim_paused" {
+                emergencyReclaimPausedAutoPool = true
+                return effects
             }
             let rejectReason = payload.reason.flatMap(SoftKvmToggleRejectReason.init(rawValue:)) ?? .peerDisabled
             effects.append(.notifyToggleRejected(rejectReason))

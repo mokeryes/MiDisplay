@@ -7148,7 +7148,9 @@ namespace SoftKvm
                 {
                     fx.crossingActiveChanged = true;
                     fx.notifyCrossing = CrossingNotification{
-                        CrossingNotificationKind::Activated,
+                        (nextMode == PoolMode::PooledCursorLocked)
+                            ? CrossingNotificationKind::CursorLocked
+                            : CrossingNotificationKind::Activated,
                         ToggleRejectReason::None,
                         msg.reason,
                         std::nullopt, std::nullopt, std::nullopt
@@ -7746,13 +7748,14 @@ namespace SoftKvm
         {
             StateMachineEffects fx{};
             PeerProtocol::PeerHostTopology const* peerPtr = m_peerTopology ? &(*m_peerTopology) : nullptr;
+            int64_t const effectiveEpochNowMs = (wallClockMs > 0) ? wallClockMs : static_cast<int64_t>(nowMs);
 
             if ((m_state == KvmState::ControlledByPeer || m_state == KvmState::PooledLocalFocus)
                 && CountActiveDisplays(m_localTopology) == 0)
             {
                 uint32_t const oldSession = m_activeSessionId;
                 bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
-                int64_t const nextEpoch = NextPoolEpochMs(static_cast<int64_t>(nowMs));
+                int64_t const nextEpoch = NextPoolEpochMs(effectiveEpochNowMs);
                 RecordOutboundSessionEnd(nowMs);
                 m_ledger.poolEpochMs = nextEpoch;
                 m_ledger.poolMode = PoolMode::Locked;
@@ -7794,8 +7797,9 @@ namespace SoftKvm
             bool const localHasActiveDisplay = (m_localTopology.activeDisplayCount > 0
                 && CountActiveDisplays(m_localTopology) > 0);
             bool const peerDisplayMissing = !HasIndependentActivePeerDisplay(m_localTopology, peerPtr);
-            bool const seamMissingForNonHeadless = localHasActiveDisplay && (m_geometries.empty() || !m_geometry.valid);
-            int64_t const effectiveEpochNowMs = (wallClockMs > 0) ? wallClockMs : static_cast<int64_t>(nowMs);
+            bool const seamMissingForNonHeadless = (m_ledger.poolMode != PoolMode::PooledCursorLocked)
+                && localHasActiveDisplay
+                && (m_geometries.empty() || !m_geometry.valid);
 
             if (m_state == KvmState::PooledRemoteFocus
                 && m_peerConnected
