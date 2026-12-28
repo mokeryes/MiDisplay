@@ -764,6 +764,21 @@ namespace PeerLayout
         return std::max(localEpochMs + clockBiasMs, currentLayoutUpdatedAtMs + 1);
     }
 
+    inline int CompareAsciiLower(std::string_view a, std::string_view b) noexcept
+    {
+        size_t const n = (std::min)(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i)
+        {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb) return ca < cb ? -1 : 1;
+        }
+        if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+        return 0;
+    }
+
     class CanonicalClock
     {
     public:
@@ -795,15 +810,19 @@ namespace PeerLayout
             std::string_view peerHostId,
             bool connected) noexcept
         {
-            if (connected && !localHostId.empty() && !peerHostId.empty() && localHostId != peerHostId)
+            if (connected && !localHostId.empty() && !peerHostId.empty())
             {
-                if (localHostId < peerHostId)
+                int const cmp = CompareAsciiLower(localHostId, peerHostId);
+                if (cmp != 0)
                 {
-                    m_lastBiasMs = 0;
-                }
-                else
-                {
-                    m_lastBiasMs = m_hasSample ? m_peerMinusLocalOffsetMs : m_lastBiasMs;
+                    if (cmp < 0)
+                    {
+                        m_lastBiasMs = 0;
+                    }
+                    else
+                    {
+                        m_lastBiasMs = m_hasSample ? m_peerMinusLocalOffsetMs : m_lastBiasMs;
+                    }
                 }
             }
             return m_lastBiasMs;

@@ -148,6 +148,9 @@ namespace SoftKvm
 
         // PooledRemoteFocus 或本地双盘合并窗口下拦截音量键后的回调（无锁上下文：vk=0xAD/0xAE/0xAF，isRemoteFocus 区分远端/本地目标主机）
         std::function<void(uint32_t /*vk*/, bool /*isRepeat*/, bool /*isRemoteFocus*/)> onRemoteVolumeKey;
+
+        // 双端对齐规范时钟（毫秒，源自 PeerLink::Manager::CanonicalNowMs）；默认空回退本机墙钟
+        std::function<int64_t()> canonicalNowMs;
     };
 
     class Engine
