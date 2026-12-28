@@ -1329,7 +1329,7 @@ namespace PeerLayout
         };
 
         constexpr double kCrossOsEdidOverlapToleranceMm = 8.0;
-        constexpr double kSiblingRelocationThresholdMm = 15.0;
+        constexpr double kSiblingRelocationThresholdMm = PeerProtocol::kSiblingRelocationThresholdMm;
 
         auto findLiveSiblingOrigin = [&](std::string const& hostId, std::string const& displayKey,
                                          double widthMm, double heightMm)
@@ -1357,37 +1357,86 @@ namespace PeerLayout
             return std::nullopt;
         };
 
-        auto findRememberedSiblingOrigin = [&](std::string const& hostId, std::string const& displayKey)
-            -> std::optional<PeerProtocol::UnifiedDisplayOriginMm> {
+        struct RememberedSiblingCandidate
+        {
+            PeerProtocol::UnifiedDisplayOriginMm origin{};
+            int64_t updatedAtMs{ 0 };
+        };
+
+        auto findRememberedSiblingOrigin = [&](std::string const& hostId, std::string const& displayKey,
+                                               double itemWidthMm, double itemHeightMm)
+            -> std::optional<RememberedSiblingCandidate> {
             if (effectivePhysicalTopology == nullptr || !rememberedOrigins || rememberedOrigins->empty())
                 return std::nullopt;
             auto const epKey = PhysicalTopology::MakeEndpointKey(hostId, displayKey);
             auto const* group = PhysicalTopology::FindMergedGroupContaining(*effectivePhysicalTopology, epKey);
             if (group == nullptr) return std::nullopt;
+            bool const wantLandscape = (itemWidthMm >= itemHeightMm);
+            std::optional<RememberedSiblingCandidate> best;
             for (auto const& ep : group->endpointKeys)
             {
                 auto parsed = PhysicalTopology::ParseEndpointKey(ep);
                 if (!parsed) continue;
                 if (parsed->first == hostId && parsed->second == displayKey) continue;
-                if (auto const* rem = findRemembered(parsed->first, parsed->second))
+                auto const* rem = findRemembered(parsed->first, parsed->second);
+                if (rem == nullptr) continue;
+
+                bool const hasSize = std::isfinite(rem->widthMm) && std::isfinite(rem->heightMm)
+                    && rem->widthMm > 0.0 && rem->heightMm > 0.0;
+                if (hasSize)
                 {
-                    return *rem;
+                    bool const sibLandscape = (rem->widthMm >= rem->heightMm);
+                    if (sibLandscape != wantLandscape) continue;
+                }
+                int64_t const stamp = rem->updatedAtMs > 0 ? rem->updatedAtMs : 0;
+                PeerProtocol::UnifiedDisplayOriginMm resolved = *rem;
+                if (hasSize && std::isfinite(itemWidthMm) && std::isfinite(itemHeightMm)
+                    && itemWidthMm > 0.0 && itemHeightMm > 0.0)
+                {
+                    resolved.xMm = UnifiedDetail::Round1(rem->xMm + (rem->widthMm - itemWidthMm) * 0.5);
+                    resolved.yMm = UnifiedDetail::Round1(rem->yMm + (rem->heightMm - itemHeightMm) * 0.5);
+                }
+                if (!best.has_value() || stamp > best->updatedAtMs)
+                {
+                    best = RememberedSiblingCandidate{ resolved, stamp };
                 }
             }
-            return std::nullopt;
+            return best;
         };
 
         auto resolveReturningOrigin = [&](PeerProtocol::UnifiedDisplayPlacement const& p)
             -> std::optional<PeerProtocol::UnifiedDisplayOriginMm> {
             auto const* ownRem = findRemembered(p.hostId, p.displayKey);
             auto const liveSib = findLiveSiblingOrigin(p.hostId, p.displayKey, p.widthMm, p.heightMm);
+            auto const remSib = findRememberedSiblingOrigin(p.hostId, p.displayKey, p.widthMm, p.heightMm);
+            bool const wantLandscape = (p.widthMm >= p.heightMm);
+            bool const ownOrientationMismatched = (ownRem != nullptr)
+                && std::isfinite(ownRem->widthMm) && std::isfinite(ownRem->heightMm)
+                && ownRem->widthMm > 0.0 && ownRem->heightMm > 0.0
+                && ((ownRem->widthMm >= ownRem->heightMm) != wantLandscape);
             if (ownRem != nullptr)
             {
                 if (liveSib.has_value()
-                    && (std::fabs(liveSib->xMm - ownRem->xMm) > kSiblingRelocationThresholdMm
+                    && (ownOrientationMismatched
+                        || std::fabs(liveSib->xMm - ownRem->xMm) > kSiblingRelocationThresholdMm
                         || std::fabs(liveSib->yMm - ownRem->yMm) > kSiblingRelocationThresholdMm))
                 {
                     return *liveSib;
+                }
+                int64_t const ownStamp = ownRem->updatedAtMs > 0 ? ownRem->updatedAtMs : 0;
+                if (remSib.has_value()
+                    && remSib->updatedAtMs > ownStamp
+                    && remSib->updatedAtMs > 0
+                    && (ownOrientationMismatched
+                        || std::fabs(remSib->origin.xMm - ownRem->xMm) > kSiblingRelocationThresholdMm
+                        || std::fabs(remSib->origin.yMm - ownRem->yMm) > kSiblingRelocationThresholdMm))
+                {
+                    return remSib->origin;
+                }
+                if (ownOrientationMismatched)
+                {
+                    if (liveSib.has_value()) return *liveSib;
+                    if (remSib.has_value()) return remSib->origin;
                 }
                 return *ownRem;
             }
@@ -1395,7 +1444,11 @@ namespace PeerLayout
             {
                 return *liveSib;
             }
-            return findRememberedSiblingOrigin(p.hostId, p.displayKey);
+            if (remSib.has_value())
+            {
+                return remSib->origin;
+            }
+            return std::nullopt;
         };
 
         auto computeRememberedShift = [&](std::vector<PeerProtocol::UnifiedDisplayPlacement> const& rawPlacements)

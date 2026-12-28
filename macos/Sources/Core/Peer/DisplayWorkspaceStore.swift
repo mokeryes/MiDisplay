@@ -196,7 +196,11 @@ final class DisplayWorkspaceStore {
             }
         }
         if let layout {
-            Self.mergeRememberedOrigins(from: layout, into: &workspace.rememberedDisplayOrigins)
+            Self.mergeRememberedOrigins(
+                from: layout,
+                physicalTopology: workspace.physicalTopology,
+                into: &workspace.rememberedDisplayOrigins
+            )
         }
         let snapshot = workspace
         lock.unlock()
@@ -215,6 +219,14 @@ final class DisplayWorkspaceStore {
         if var layout = workspace.unifiedLayout {
             layout.physicalTopology = normalized
             workspace.unifiedLayout = layout
+            if let normalized {
+                Self.pruneStaleInactiveSiblingOrigins(
+                    for: layout,
+                    movedDisplayIds: [],
+                    physicalTopology: normalized,
+                    into: &workspace.rememberedDisplayOrigins
+                )
+            }
         }
         let snapshot = workspace
         lock.unlock()
@@ -296,21 +308,117 @@ final class DisplayWorkspaceStore {
 
     private static func mergeRememberedOrigins(
         from layout: UnifiedWorkspaceLayout,
+        physicalTopology: PhysicalTopologyConfig? = nil,
         into storage: inout [String: PeerRememberedOrigin]
     ) {
         guard !layout.displays.isEmpty else { return }
-        let stamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : PeerLayoutEngine.currentEpochMs()
+        let incomingStamp: Int64? = layout.updatedAtMs > 0 ? layout.updatedAtMs : nil
+        var activeKeys: Set<String> = []
+        activeKeys.reserveCapacity(layout.displays.count)
+        var movedDisplayIds: Set<String> = []
+
         for disp in layout.displays {
-            storage[disp.id] = PeerRememberedOrigin(xMm: disp.xMm, yMm: disp.yMm, updatedAtMs: stamp)
+            guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
+                  disp.xMm.isFinite, disp.yMm.isFinite else { continue }
+            activeKeys.insert(disp.id)
+            let prevOwn = storage[disp.id]
+            let ownMoved: Bool = prevOwn.map {
+                !$0.xMm.isFinite || !$0.yMm.isFinite
+                    || abs(disp.xMm - $0.xMm) > 1.0
+                    || abs(disp.yMm - $0.yMm) > 1.0
+            } ?? false
+            if ownMoved {
+                movedDisplayIds.insert(disp.id)
+            }
+            let effectiveStamp = incomingStamp ?? (ownMoved ? nil : prevOwn?.updatedAtMs)
+            storage[disp.id] = PeerRememberedOrigin(
+                xMm: disp.xMm,
+                yMm: disp.yMm,
+                updatedAtMs: effectiveStamp,
+                widthMm: (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil,
+                heightMm: (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+            )
         }
-        storage = pruneRememberedOrigins(storage)
+
+        let effectiveTopology = (physicalTopology?.isDefaultEmpty == false ? physicalTopology : nil)
+            ?? (layout.physicalTopology?.isDefaultEmpty == false ? layout.physicalTopology : nil)
+        if let effectiveTopology {
+            pruneStaleInactiveSiblingOrigins(
+                for: layout,
+                movedDisplayIds: movedDisplayIds,
+                physicalTopology: effectiveTopology,
+                into: &storage
+            )
+        }
+        storage = pruneRememberedOrigins(storage, protectedKeys: activeKeys)
+    }
+
+    private static func pruneStaleInactiveSiblingOrigins(
+        for layout: UnifiedWorkspaceLayout,
+        movedDisplayIds: Set<String>,
+        physicalTopology: PhysicalTopologyConfig,
+        into storage: inout [String: PeerRememberedOrigin]
+    ) {
+        guard !layout.displays.isEmpty, !physicalTopology.mergedGroups.isEmpty else { return }
+        let activeKeys = Set(layout.displays.map(\.id))
+        let threshold = PeerLayoutEngine.siblingRelocationThresholdMm
+
+        for disp in layout.displays {
+            guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
+                  disp.xMm.isFinite, disp.yMm.isFinite else { continue }
+            let ep = PhysicalTopologyConfig.endpointKey(hostId: disp.hostId, displayKey: disp.displayKey)
+            guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { continue }
+            let ownMoved = movedDisplayIds.contains(disp.id)
+            let dispHasSize = disp.widthMm.isFinite && disp.heightMm.isFinite && disp.widthMm > 0 && disp.heightMm > 0
+
+            for candidateEp in group.endpointKeys {
+                guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
+                if parsed.hostId == disp.hostId && parsed.displayKey == disp.displayKey { continue }
+                let sibKey = "\(parsed.hostId)#\(parsed.displayKey)"
+                if activeKeys.contains(sibKey) { continue }
+                guard let sibRem = storage[sibKey] else { continue }
+
+                let shouldEvict: Bool
+                if ownMoved || !sibRem.xMm.isFinite || !sibRem.yMm.isFinite {
+                    shouldEvict = true
+                } else if dispHasSize,
+                          let sibW = sibRem.widthMm, let sibH = sibRem.heightMm,
+                          sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
+                    let sameOrientation = (sibW >= sibH) == (disp.widthMm >= disp.heightMm)
+                    if sameOrientation {
+                        let expectedX = disp.xMm + (disp.widthMm - sibW) * 0.5
+                        let expectedY = disp.yMm + (disp.heightMm - sibH) * 0.5
+                        shouldEvict = abs(sibRem.xMm - expectedX) > threshold
+                            || abs(sibRem.yMm - expectedY) > threshold
+                    } else {
+                        let dispCenterX = disp.xMm + disp.widthMm * 0.5
+                        let dispCenterY = disp.yMm + disp.heightMm * 0.5
+                        let sibCenterX = sibRem.xMm + sibW * 0.5
+                        let sibCenterY = sibRem.yMm + sibH * 0.5
+                        shouldEvict = abs(sibCenterX - dispCenterX) > threshold
+                            || abs(sibCenterY - dispCenterY) > threshold
+                    }
+                } else {
+                    shouldEvict = abs(sibRem.xMm - disp.xMm) > threshold
+                        || abs(sibRem.yMm - disp.yMm) > threshold
+                }
+
+                if shouldEvict {
+                    storage.removeValue(forKey: sibKey)
+                }
+            }
+        }
     }
 
     private static func pruneRememberedOrigins(
-        _ map: [String: PeerRememberedOrigin]
+        _ map: [String: PeerRememberedOrigin],
+        protectedKeys: Set<String> = []
     ) -> [String: PeerRememberedOrigin] {
         guard map.count > maxRememberedOriginEntries else { return map }
         let kept = map.sorted { lhs, rhs in
+            let la = protectedKeys.contains(lhs.key)
+            let ra = protectedKeys.contains(rhs.key)
+            if la != ra { return la }
             let lt = lhs.value.updatedAtMs ?? 0
             let rt = rhs.value.updatedAtMs ?? 0
             if lt != rt { return lt > rt }

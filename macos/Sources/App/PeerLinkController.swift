@@ -677,7 +677,7 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: nil,
                 updatedByHostId: identityStore.hostId,
                 updatedAtMs: nowMs,
-                rememberedOrigins: identityStore.rememberedDisplayOrigins
+                rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords
             )
             identityStore.saveUnifiedLayout(reconciled)
             unifiedLayout = reconciled
@@ -874,7 +874,7 @@ final class PeerLinkController: ObservableObject {
         let boundsActuallyChanged = hasInitializedLocalOsBoundsSignature && boundsSignature != lastLocalOsBoundsSignature
         hasInitializedLocalOsBoundsSignature = true
         lastLocalOsBoundsSignature = boundsSignature
-        let rememberedOrigins = identityStore.rememberedDisplayOrigins
+        let rememberedOriginRecords = identityStore.rememberedDisplayOriginRecords
 
         let activeLocalDisplayKeys = Set(descriptors.filter(\.isActive).map(\.displayKey))
         let localPrefix = "\(identityStore.hostId)#"
@@ -903,7 +903,7 @@ final class PeerLinkController: ObservableObject {
                 localTopology: topology,
                 peerTopology: peerTopology,
                 updatedAtMs: canonicalNowMs(),
-                rememberedOrigins: rememberedOrigins,
+                rememberedOriginRecords: rememberedOriginRecords,
                 physicalTopology: physicalTopology
             )
             unifiedLayout = updated
@@ -944,7 +944,7 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
                 updatedAtMs: existingStamp,
-                rememberedOrigins: rememberedOrigins,
+                rememberedOriginRecords: rememberedOriginRecords,
                 physicalTopology: physicalTopology
             )
             let reconciledChanged = (reconciled != unifiedLayout)
@@ -1125,7 +1125,7 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
                 updatedAtMs: existingStamp,
-                rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
                 physicalTopology: nextConfig
             )
         } else if var existing = unifiedLayout {
@@ -2540,7 +2540,7 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
                 updatedAtMs: existingStamp,
-                rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
                 physicalTopology: physicalTopology
             )
             if cleaned != unifiedLayout {
@@ -3149,7 +3149,7 @@ final class PeerLinkController: ObservableObject {
                 peerTopology: topo,
                 updatedByHostId: unifiedLayout?.updatedByHostId ?? identityStore.hostId,
                 updatedAtMs: hadPeerDisplays ? (unifiedLayout?.updatedAtMs ?? canonicalNowMs()) : canonicalNowMs(),
-                rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
                 physicalTopology: physicalTopology
             )
             if reconciled != unifiedLayout {
@@ -3219,7 +3219,7 @@ final class PeerLinkController: ObservableObject {
                     peerTopology: peerTopology,
                     updatedByHostId: remote.updatedByHostId,
                     updatedAtMs: remote.updatedAtMs,
-                    rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                    rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
                     physicalTopology: physicalTopology
                 )
                 stored.applyToSystem = remote.applyToSystem
@@ -3256,7 +3256,7 @@ final class PeerLinkController: ObservableObject {
                     peerTopology: peerTopology,
                     updatedByHostId: local.updatedByHostId,
                     updatedAtMs: local.updatedAtMs,
-                    rememberedOrigins: identityStore.rememberedDisplayOrigins,
+                    rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
                     physicalTopology: physicalTopology
                 )
             } else {

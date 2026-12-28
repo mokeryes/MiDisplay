@@ -9573,12 +9573,43 @@ namespace SoftKvm
                     MiDisplay::LogLevel::Info,
                     "Soft KVM 对端无活跃可见屏，自动收回本机控制权");
             }
-            else if (prev == KvmState::ControlledByPeer && next != KvmState::ControlledByPeer)
+            else if (IsLocalFocusReceivableState(prev) && next != prev)
             {
-                AbortSuspendedReverseSourceDragLocked("no_local_display", /*deferNetworkSend=*/true);
-                QueueAsyncLogLocked(
-                    MiDisplay::LogLevel::Info,
-                    "Soft KVM 本机已无活跃可见屏，自动结束受控态并归还控制权");
+                std::string const reason = fx.sendControlSync.has_value()
+                    ? fx.sendControlSync->reason
+                    : std::string{};
+                if (reason == "local_no_active_display")
+                {
+                    AbortSuspendedReverseSourceDragLocked("no_local_display", /*deferNetworkSend=*/true);
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Info,
+                        "Soft KVM 本机已无活跃可见屏，自动结束受控态并归还控制权");
+                }
+                else if (reason == "peer_disconnected")
+                {
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Info,
+                        "Soft KVM 对端已断连，自动退出共享池并回到锁定态");
+                }
+                else if (reason == "no_active_peer_display")
+                {
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Info,
+                        "Soft KVM 对端无活跃可见屏，自动退出共享池并回到锁定态");
+                }
+                else if (reason == "no_overlapping_seam")
+                {
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Info,
+                        "Soft KVM 无有效跨屏接缝，自动退出共享池并回到锁定态");
+                }
+                else
+                {
+                    std::string const displayReason = reason.empty() ? std::string("topology_gate") : reason;
+                    QueueAsyncLogLocked(
+                        MiDisplay::LogLevel::Info,
+                        "Soft KVM 拓扑门禁触发 (" + displayReason + ")，自动退出共享池并回到锁定态");
+                }
             }
             else if (prev == KvmState::Locked && next == KvmState::CrossedToPeer)
             {
@@ -10794,6 +10825,19 @@ namespace SoftKvm
                                 : std::string("none")));
                     }
                     bool const enteredLocalFocus = IsLocalFocusReceivableState(m_impl->sm.State());
+                    if (!enteredLocalFocus
+                        && !fx.glareRejectedRemoteEnter
+                        && fx.sendControlSync.has_value()
+                        && !fx.sendControlSync->reason.empty())
+                    {
+                        m_impl->QueueAsyncLogLocked(
+                            MiDisplay::LogLevel::Info,
+                            "Soft KVM 拓扑门禁拒收远端跨入 0x30 (sid=#" + std::to_string(msg->sessionId)
+                            + ", prev=" + FormatKvmStateLabel(prev, prevActiveSid)
+                            + ", next=" + FormatKvmStateLabel(m_impl->sm.State(), m_impl->sm.ActiveSessionId())
+                            + ", action=" + fx.sendControlSync->action
+                            + ", reason=" + fx.sendControlSync->reason + ")");
+                    }
                     if (prev == KvmState::PooledRemoteFocus && enteredLocalFocus)
                     {
                         m_impl->lastInboundFocusReturnMs = static_cast<int64_t>(nowMs);
