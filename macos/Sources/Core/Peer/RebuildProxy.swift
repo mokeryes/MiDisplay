@@ -85,8 +85,10 @@ struct RebuildProxyOffer: Equatable {
                       targetGroup.endpointKeys.contains(where: { $0.lowercased() == other.lowercased() })
                 else { continue }
             }
+            // Allow rebuilding even when target is already on the dark Mac input (target.source == source),
+            // as long as it is not Windows's local input and matches the opposite transport family.
             let available = target.inputs.filter { source in
-                source != target.source && source != target.localSource
+                source != target.localSource
                     && TopologyRolePlanner.isDpSource(Int(source)) == (hdmi == 1)
                     && (confirmed.first.map { matches($0, source: source) } ?? true)
             }

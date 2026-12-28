@@ -69,6 +69,8 @@ final class PeerLinkController: ObservableObject {
     private var proxySubmitted = false
     private var handoffPoll: Task<Void, Never>?
     private var handoffTimeout: Task<Void, Never>?
+    private var pendingRemoteWakeDisplayKey: (requestId: String, displayKey: String)?
+    private var postSwitchRebuildCheckTask: Task<Void, Never>?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器 ID 集合（用于准确判定 `hardwareSwitchKind`）
     var pairedSmartMonitorIdsProvider: (() -> Set<String>)?
     /// 由 `AppState` 注入本机已配对且在线的智能显示器绑定本地 displayKey 集合（覆盖仅 ADB 配对场景）
@@ -1339,11 +1341,27 @@ final class PeerLinkController: ObservableObject {
                       owner == localHostId || owner == connectedPeerHostId,
                       let source = panel.target(kind: port.kind, label: port.label, toWindows: owner != localHostId)
                 else { return .denied }
-                if owner == localHostId, let localKey = localKeys.first {
-                    // 0ms instant wake of any locally soft-disconnected Mac display before hardware switch
-                    onWakeLocalDisplayForRemoteSwitch?(localKey)
+                if owner == localHostId {
+                    let hasLocalHandle = lastSystemDisplaysSnapshot.contains { disp in
+                        localKeys.contains { disp.stableSettingsKey.caseInsensitiveCompare($0) == .orderedSame }
+                    }
+                    // If Apple Silicon DCP evicted this external display (not even in trackedDisabled)
+                    // while the other external display is active, run Proxy Rebuild directly so
+                    // HDMI dual-pipe lock is released and DP HPD is pulsed automatically.
+                    if !hasLocalHandle,
+                       rebuildOffer.ports[panel.key]?.contains(source) == true,
+                       requestRebuildViaWindows(key: panel.key, source: source) {
+                        return .applied
+                    }
                 }
-                return requestHardwareInput(key: panel.key, source: source) ? .applied : .denied
+                // Never call CGSConfigureDisplayEnabled(true) BEFORE hardware switches inputs:
+                // waking a sleeping DP port before the monitor switches to DP causes macOS DCP to evict it.
+                // Wake on incoming 0x11 or 0x19 .done after hardware confirmation instead.
+                return requestHardwareInput(
+                    key: panel.key,
+                    source: source,
+                    wakeLocalDisplayKeyOnDone: owner == localHostId ? localKeys.first : nil
+                ) ? .applied : .denied
             }
         }
         if !manualMarkOnly,
@@ -1665,6 +1683,9 @@ final class PeerLinkController: ObservableObject {
         handoffPoll = nil
         handoffTimeout?.cancel()
         handoffTimeout = nil
+        postSwitchRebuildCheckTask?.cancel()
+        postSwitchRebuildCheckTask = nil
+        pendingRemoteWakeDisplayKey = nil
         if handoff.generation != 0 { handoff.reset(to: 0) }
     }
 
@@ -1775,14 +1796,25 @@ final class PeerLinkController: ObservableObject {
         return false
     }
 
-    func requestHardwareInput(key: UInt32, source: UInt32) -> Bool {
+    func requestHardwareInput(
+        key: UInt32,
+        source: UInt32,
+        wakeLocalDisplayKeyOnDone: String? = nil
+    ) -> Bool {
         guard handoff.transaction == nil, !localRebuildBusy(),
               handoff.panels.contains(where: { $0.key == key && $0.online && $0.inputs.contains(source) })
         else { return false }
         suppressOsLayoutPush(for: 6.0)
+        postSwitchRebuildCheckTask?.cancel()
+        postSwitchRebuildCheckTask = nil
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let frame = HandoffFrame(kind: .request, id: id, key: key, source: source)
         guard sendHandoff(frame), handoff.accept(frame, generation: handoff.generation) else { return false }
+        if let wakeKey = wakeLocalDisplayKeyOnDone, !wakeKey.isEmpty {
+            pendingRemoteWakeDisplayKey = (requestId: id, displayKey: wakeKey)
+        } else {
+            pendingRemoteWakeDisplayKey = nil
+        }
         startHandoffTimeout(id: id, generation: handoff.generation)
         return true
     }
@@ -1847,6 +1879,12 @@ final class PeerLinkController: ObservableObject {
         guard frame.kind == .begin else {
             proxyTask?.cancel()
             proxyTask = nil
+            if let pendingWake = pendingRemoteWakeDisplayKey, pendingWake.requestId == id {
+                pendingRemoteWakeDisplayKey = nil
+                if frame.kind == .done {
+                    onWakeLocalDisplayForRemoteSwitch?(pendingWake.displayKey)
+                }
+            }
             if wasObserving {
                 // Reuse the wake gate to replay the latest snapshot without
                 // treating mode changes as a user editing the spatial layout.
@@ -3250,9 +3288,52 @@ final class PeerLinkController: ObservableObject {
                 false,
                 physicalTopology.manualAttributionOnly
             )
+            if !physicalTopology.manualAttributionOnly {
+                schedulePostSwitchRebuildCheckIfNeeded(for: pendingChangedActiveGroups)
+            }
         }
         if physicalTopologyAccepted || !pendingChangedActiveGroups.isEmpty {
             notifyAudioPhysicalTopologyChanged()
+        }
+    }
+
+    private func schedulePostSwitchRebuildCheckIfNeeded(for changedGroups: [PhysicalMergedGroup]) {
+        guard let peer = connectedPeerHostId else { return }
+        var targetToCheck: (localKey: String, panelKey: UInt32, source: UInt32)?
+        for group in changedGroups {
+            guard let activeId = group.activePortId,
+                  let port = group.ports.first(where: { $0.portId == activeId }),
+                  port.hostId == localHostId else { continue }
+            let localKeys = group.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+                .filter { $0.hostId == localHostId }
+                .map(\.displayKey)
+            guard let localKey = localKeys.first else { continue }
+            let hasLocalHandle = lastSystemDisplaysSnapshot.contains { disp in
+                localKeys.contains { disp.stableSettingsKey.caseInsensitiveCompare($0) == .orderedSame }
+            }
+            guard !hasLocalHandle else { continue }
+            guard let panel = HandoffPanel.matching(group.endpointKeys, hostId: peer, panels: handoff.panels),
+                  panel.online,
+                  let source = panel.target(kind: port.kind, label: port.label, toWindows: false) else { continue }
+            targetToCheck = (localKey: localKey, panelKey: panel.key, source: source)
+            break
+        }
+        guard let check = targetToCheck else { return }
+        postSwitchRebuildCheckTask?.cancel()
+        postSwitchRebuildCheckTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            let nowActive = self.lastSystemDisplaysSnapshot.contains {
+                $0.stableSettingsKey.caseInsensitiveCompare(check.localKey) == .orderedSame && $0.isActive
+            }
+            guard !nowActive, self.handoff.transaction == nil, !self.localRebuildBusy() else { return }
+            if self.rebuildOffer.ports[check.panelKey]?.contains(check.source) == true {
+                AppLogger.shared.info(
+                    "PeerLink 检测到切回 Mac 的外接屏(\(check.localKey))未能在 1.2s 内被 macOS 枚举，自动触发代控拓扑重建 (panel=\(check.panelKey), source=\(check.source))",
+                    category: .peer
+                )
+                _ = self.requestRebuildViaWindows(key: check.panelKey, source: check.source)
+            }
         }
     }
 

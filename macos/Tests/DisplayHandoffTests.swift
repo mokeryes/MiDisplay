@@ -151,6 +151,10 @@ func runDisplayHandoffTests() {
     check(evaluate(observation, [holder, panel], config).hint.contains("无需重建"), "already active")
     let noBuiltin = HandoffFrame.observation(id: id, active: [.init(key: "horizontal", transport: .hdmi)], builtin: false)
     check(evaluate(noBuiltin, [holder, panel], config) == proposal, "clamshell mode supports proxy rebuild")
+    let darkAlreadyOnDp = HandoffPanel(key: 123, name: "小米竖屏", source: 29, inputs: [23, 24, 29], online: true,
+                                       displayKey: "screen-2", localSource: 24)
+    check(evaluate(initial, [holder, darkAlreadyOnDp], config) == proposal,
+          "proxy rebuild stays available when dark DP target is already on DP (29)")
     let wrongIdentity = HandoffFrame.observation(id: id, active: [.init(key: "elsewhere", transport: .hdmi)], builtin: true)
     check(evaluate(wrongIdentity, [holder, panel], config).ports.isEmpty, "active output must be exact holder")
     let duplicate = HandoffPanel(key: 8, name: "同型号", source: 23, inputs: [23, 29], online: true, displayKey: "screen-1")

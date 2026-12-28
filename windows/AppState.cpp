@@ -757,7 +757,7 @@ bool AppState::StartHardwareInput(uint32_t key, uint32_t source, std::string con
     job->targetIdentity = MacHandoff::Identity(entry.profile);
     if (!bind(entry, job->target)) return false;
     job->plan = { requested, toMac, entry.lastVerifiedReturnInput, {}, {} };
-    if (!rebuild && !job->plan.rescue)
+    if (!job->plan.rescue)
         job->plan.rescue = entry.pinnedLocalPort.value_or(entry.lockedLocalPort.value_or(
             entry.profile.lastKnownLocalPort.value_or(0)));
     if (rebuild)
@@ -3946,6 +3946,12 @@ void AppState::SwitchSourceForEntry(
     }
     ClearScreenOffForExternalWake(*entry);
     ArmSwitchOsLayoutSuppression(6000ULL);
+    if (entry->currentSource.has_value()
+        && BleProtocol::IsValidSourceId(*entry->currentSource)
+        && *entry->currentSource != sourceId)
+    {
+        entry->lastVerifiedReturnInput = *entry->currentSource;
+    }
     uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     entry->pendingLocalSwitchTarget = sourceId;
     entry->pendingLocalSwitchExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);

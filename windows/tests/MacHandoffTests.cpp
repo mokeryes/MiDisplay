@@ -244,6 +244,15 @@ int main()
         Check(Run<true>(d, p) == Result::Restored && d.now == 24 && d.releaseCalls == 1,
               "cancelled retry on black input restores previous verified source");
     }
+    {
+        ProxyDriver d;
+        d.now = 29;
+        auto p = proxy;
+        p.rescue = 23;
+        p.catalogSource = 29;
+        Check(Run<true>(d, p) == Result::Done && d.now == 29 && d.releaseCalls == 1,
+              "proxy rebuild wakes dark DP target already on DP when rescue input is known");
+    }
     for (int test = 0; test < 7; ++test)
     {
         ProxyDriver d;
