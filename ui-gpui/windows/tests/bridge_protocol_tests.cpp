@@ -909,6 +909,132 @@ void TestModularBridgesAudioHostInvariantAndTrayAdapter()
     assert(!preferencesBridge.TryDispatchPreferencesCommand(cLayout, backend));
 }
 
+void TestLayoutCommitMovesProtocol()
+{
+    // 1. Valid round-trip including negative, zero, positive, and INT32 extremes
+    CommandJson cmd{ 1u, 123u, 4u, 0u, 42u, "layout.commit", 0u };
+    cmd.moves = {
+        LayoutMoveEntry{ 1u, -340, -600 },
+        LayoutMoveEntry{ 2u, 0, 0 },
+        LayoutMoveEntry{ 3u, 940, 144 },
+        LayoutMoveEntry{ 4u, (std::numeric_limits<int32_t>::min)(), (std::numeric_limits<int32_t>::max)() },
+    };
+    auto built = BuildCommandJson(cmd);
+    assert(built.has_value());
+    assert(built->size() <= kMaxGpuiCommandJsonBytes);
+    assert(IsValidJson(*built));
+    auto parsed = ParseCommandJson(*built);
+    assert(parsed.has_value());
+    assert(parsed->op == "layout.commit");
+    assert(parsed->moves == cmd.moves);
+
+    // 2. Empty moves array parses cleanly (semantic rejection happens in HandleCommand)
+    auto emptyMoves = ParseCommandJson(
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[]})");
+    assert(emptyMoves.has_value());
+    assert(emptyMoves->moves.empty());
+
+    // 3. "-0" parses cleanly as 0
+    auto negZero = ParseCommandJson(
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":2,"op":"layout.commit","value":0,"moves":[{"id":1,"x":-0,"y":0}]})");
+    assert(negZero.has_value());
+    assert(negZero->moves.size() == 1u && negZero->moves[0].x == 0 && negZero->moves[0].y == 0);
+
+    // 4. Max 32 tiles succeeds and fits within 4096 bytes
+    CommandJson maxCmd{ 1u, 99u, 2u, 0u, 100u, "layout.commit", 0u };
+    for (uint32_t i = 1u; i <= kMaxLayoutCommitMoves; ++i)
+    {
+        maxCmd.moves.push_back(LayoutMoveEntry{ i, static_cast<int32_t>(i) * -1000, static_cast<int32_t>(i) * 500 });
+    }
+    auto maxJson = BuildCommandJson(maxCmd);
+    assert(maxJson.has_value());
+    assert(maxJson->size() <= kMaxGpuiCommandJsonBytes);
+    auto maxParsed = ParseCommandJson(*maxJson);
+    assert(maxParsed.has_value());
+    assert(maxParsed->moves == maxCmd.moves);
+
+    // 5. BuildCommandJson rejections
+    {
+        CommandJson tooMany = maxCmd;
+        tooMany.moves.push_back(LayoutMoveEntry{ 33u, 0, 0 });
+        assert(!BuildCommandJson(tooMany).has_value());
+
+        CommandJson wrongOp = cmd;
+        wrongOp.op = "layout.move";
+        assert(!BuildCommandJson(wrongOp).has_value());
+
+        CommandJson withText = cmd;
+        withText.text = "bad";
+        assert(!BuildCommandJson(withText).has_value());
+
+        CommandJson withText2 = cmd;
+        withText2.text2 = "bad";
+        assert(!BuildCommandJson(withText2).has_value());
+
+        CommandJson withIdentify = cmd;
+        withIdentify.identify.push_back(DisplayIdentify::Request{ 1u, 0u, 1u, "A" });
+        assert(!BuildCommandJson(withIdentify).has_value());
+    }
+
+    // 6. ParseCommandJson rejections
+    std::string raw33 = R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[)";
+    for (uint32_t i = 1u; i <= 33u; ++i)
+    {
+        if (i > 1u) raw33.push_back(',');
+        raw33.append(R"({"id":)" + std::to_string(i) + R"(,"x":0,"y":0})");
+    }
+    raw33.append("]}");
+    assert(!ParseCommandJson(raw33).has_value());
+
+    // Oversized > 4096 bytes rejected (padded with spaces)
+    std::string oversized = *built;
+    oversized.resize(kMaxGpuiCommandJsonBytes + 1u, ' ');
+    assert(!ParseCommandJson(oversized).has_value());
+
+    const char* badPayloads[] = {
+        // Unknown key inside move object
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":0,"y":0,"z":1}]})",
+        // Missing "y"
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":0}]})",
+        // Missing "x"
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"y":0}]})",
+        // Missing "id"
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"x":0,"y":0}]})",
+        // Duplicate key inside move object
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"id":2,"x":0,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":0,"x":1,"y":0}]})",
+        // Duplicate top-level "moves"
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[],"moves":[]})",
+        // Float / scientific / leading zero / plus sign / overflow
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":12.5,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":-0.0,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":1e2,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":-01,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":01,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":+10,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":2147483648,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":-2147483649,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":-1,"x":0,"y":0}]})",
+        // Wrong type / trailing comma / bare minus
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":"0","y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":-,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":0,"y":0},]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"moves":[{"id":1,"x":0,"y":0,}]})",
+        // "moves" attached to non-"layout.commit" op
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.move","value":0,"moves":[{"id":1,"x":0,"y":0}]})",
+        // Mutual exclusion with text, text2, identify (even when empty array)
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"text":"a","moves":[{"id":1,"x":0,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"text2":"b","moves":[{"id":1,"x":0,"y":0}]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"text":"a","moves":[]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.commit","value":0,"identify":[],"moves":[]})",
+        R"({"version":1,"session":1,"generation":1,"key":0,"request":1,"op":"layout.identify","value":0,"identify":[{"monitor":1,"screen":0,"number":1,"name":"A"}],"moves":[]})",
+    };
+    for (const char* bad : badPayloads)
+    {
+        assert(!ParseCommandJson(bad).has_value());
+    }
+}
+
 } // namespace
 
 int main()
@@ -919,6 +1045,7 @@ int main()
     TestG3EndToEndCommandsReplayProtectionAndAck();
     TestOverflowGracefulTrimmingAndHardCap();
     TestModularBridgesAudioHostInvariantAndTrayAdapter();
-    std::printf("bridge_protocol_tests: all 6 suites passed\n");
+    TestLayoutCommitMovesProtocol();
+    std::printf("bridge_protocol_tests: all 7 suites passed\n");
     return 0;
 }

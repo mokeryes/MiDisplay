@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,6 +37,7 @@ inline constexpr size_t kMaxGpuiIdentifyJsonBytes = 20u * 1024u; // 32 escaped d
 inline constexpr size_t kMaxPendingCommandQueue = 64u;
 inline constexpr size_t kMaxGpuiDisplays = 16u;
 inline constexpr size_t kMaxCommandOpBytes = 128u;
+inline constexpr size_t kMaxLayoutCommitMoves = 32u;
 
 inline void AppendUtf8CodePoint(std::string& out, uint32_t cp)
 {
@@ -417,6 +419,14 @@ inline void SecureWipeString(std::string& s) noexcept
 #endif
 }
 
+struct LayoutMoveEntry
+{
+    uint32_t id = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    bool operator==(const LayoutMoveEntry&) const = default;
+};
+
 struct CommandJson
 {
     uint32_t version{ 0 };
@@ -429,6 +439,7 @@ struct CommandJson
     std::string text;
     std::string text2;
     std::vector<DisplayIdentify::Request> identify;
+    std::vector<LayoutMoveEntry> moves;
 
     CommandJson() = default;
     CommandJson(
@@ -623,6 +634,128 @@ inline std::optional<UInt> ParseJsonUnsigned(std::string_view s, size_t& pos) no
     return value;
 }
 
+template <typename Int>
+inline std::optional<Int> ParseJsonSigned(std::string_view s, size_t& pos) noexcept
+{
+    static_assert(std::is_signed_v<Int> && std::is_integral_v<Int>);
+    if (pos >= s.size())
+    {
+        return std::nullopt;
+    }
+    bool negative = false;
+    if (s[pos] == '-')
+    {
+        negative = true;
+        ++pos;
+        if (pos >= s.size())
+        {
+            return std::nullopt;
+        }
+    }
+    char const first = s[pos];
+    if (first < '0' || first > '9')
+    {
+        return std::nullopt;
+    }
+    if (first == '0')
+    {
+        ++pos;
+        if (pos < s.size())
+        {
+            char const next = s[pos];
+            if ((next >= '0' && next <= '9') || next == '.' || next == 'e' || next == 'E')
+            {
+                return std::nullopt;
+            }
+        }
+        return static_cast<Int>(0);
+    }
+    using UInt = std::make_unsigned_t<Int>;
+    constexpr UInt kPosMax = static_cast<UInt>((std::numeric_limits<Int>::max)());
+    constexpr UInt kNegMaxMag = kPosMax + static_cast<UInt>(1);
+    UInt const limit = negative ? kNegMaxMag : kPosMax;
+    UInt value = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
+    {
+        UInt const digit = static_cast<UInt>(s[pos] - '0');
+        if (value > (limit - digit) / static_cast<UInt>(10))
+        {
+            return std::nullopt;
+        }
+        value = static_cast<UInt>(value * static_cast<UInt>(10) + digit);
+        ++pos;
+    }
+    if (pos < s.size() && (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E'))
+    {
+        return std::nullopt;
+    }
+    if (!negative)
+    {
+        return static_cast<Int>(value);
+    }
+    if (value == kNegMaxMag)
+    {
+        return (std::numeric_limits<Int>::min)();
+    }
+    return static_cast<Int>(-static_cast<Int>(value));
+}
+
+inline bool ParseLayoutMovesList(std::string_view src, size_t& pos, std::vector<LayoutMoveEntry>& list)
+{
+    auto take = [&](char token) {
+        SkipWs(src, pos);
+        if (pos >= src.size() || src[pos] != token) return false;
+        ++pos;
+        SkipWs(src, pos);
+        return true;
+    };
+    if (!take('[')) return false;
+    if (take(']')) return true;
+    do
+    {
+        if (list.size() >= kMaxLayoutCommitMoves || !take('{')) return false;
+        LayoutMoveEntry entry{};
+        uint32_t fields = 0u;
+        constexpr uint32_t kBitId = 1u << 0;
+        constexpr uint32_t kBitX = 1u << 1;
+        constexpr uint32_t kBitY = 1u << 2;
+        constexpr uint32_t kAllMoveFields = kBitId | kBitX | kBitY;
+        do
+        {
+            auto key = ParseJsonString(src, pos);
+            if (!key || !take(':')) return false;
+            if (*key == "id" && !(fields & kBitId))
+            {
+                auto v = ParseJsonUnsigned<uint32_t>(src, pos);
+                if (!v) return false;
+                entry.id = *v;
+                fields |= kBitId;
+            }
+            else if (*key == "x" && !(fields & kBitX))
+            {
+                auto v = ParseJsonSigned<int32_t>(src, pos);
+                if (!v) return false;
+                entry.x = *v;
+                fields |= kBitX;
+            }
+            else if (*key == "y" && !(fields & kBitY))
+            {
+                auto v = ParseJsonSigned<int32_t>(src, pos);
+                if (!v) return false;
+                entry.y = *v;
+                fields |= kBitY;
+            }
+            else
+            {
+                return false;
+            }
+        } while (take(','));
+        if (!take('}') || fields != kAllMoveFields) return false;
+        list.push_back(entry);
+    } while (take(','));
+    return take(']');
+}
+
 inline bool ParseIdentifyList(std::string_view src, size_t& pos, std::vector<DisplayIdentify::Request>& list)
 {
     auto take = [&](char token) {
@@ -704,6 +837,7 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
     constexpr uint32_t kBitText = 1u << 7;
     constexpr uint32_t kBitText2 = 1u << 8;
     constexpr uint32_t kBitIdentify = 1u << 9;
+    constexpr uint32_t kBitMoves = 1u << 10;
     constexpr uint32_t kAllRequired =
         kBitVersion | kBitSession | kBitGeneration | kBitKey | kBitRequest | kBitOp | kBitValue;
 
@@ -801,6 +935,12 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
                 return std::nullopt;
             seenMask |= kBitIdentify;
         }
+        else if (field == "moves")
+        {
+            if ((seenMask & kBitMoves) || !detail::ParseLayoutMovesList(raw, pos, cmd.moves))
+                return std::nullopt;
+            seenMask |= kBitMoves;
+        }
         else
         {
             return std::nullopt;
@@ -831,7 +971,9 @@ inline std::optional<CommandJson> ParseCommandJson(std::string_view raw)
         return std::nullopt;
     }
     if (cmd.identify.empty() && raw.size() > kMaxGpuiCommandJsonBytes) return std::nullopt;
-    if ((seenMask & kBitIdentify) && (cmd.op != "layout.identify" || (seenMask & (kBitText | kBitText2))))
+    if ((seenMask & kBitIdentify) && (cmd.op != "layout.identify" || (seenMask & (kBitText | kBitText2 | kBitMoves))))
+        return std::nullopt;
+    if ((seenMask & kBitMoves) && (cmd.op != "layout.commit" || (seenMask & (kBitText | kBitText2 | kBitIdentify))))
         return std::nullopt;
     if (cmd.text.size() > kMaxGpuiCommandJsonBytes - cmd.text2.size())
     {
@@ -852,8 +994,19 @@ inline std::optional<std::string> BuildCommandJson(const CommandJson& cmd)
     {
         return std::nullopt;
     }
+    if (!cmd.moves.empty())
+    {
+        if (cmd.moves.size() > kMaxLayoutCommitMoves ||
+            cmd.op != "layout.commit" ||
+            !cmd.identify.empty() ||
+            !cmd.text.empty() ||
+            !cmd.text2.empty())
+        {
+            return std::nullopt;
+        }
+    }
     JsonWriter w;
-    w.Reserve(256u + cmd.op.size() + cmd.text.size() + cmd.text2.size());
+    w.Reserve(256u + cmd.op.size() + cmd.text.size() + cmd.text2.size() + cmd.moves.size() * 48u);
     w.BeginObject();
     w.KeyUint("version", cmd.version);
     w.KeyUint("session", cmd.session);
@@ -885,9 +1038,24 @@ inline std::optional<std::string> BuildCommandJson(const CommandJson& cmd)
         }
         w.EndArray();
     }
+    if (!cmd.moves.empty())
+    {
+        w.Key("moves");
+        w.BeginArray();
+        for (auto const& entry : cmd.moves)
+        {
+            w.BeginObject();
+            w.KeyUint("id", entry.id);
+            w.KeyInt("x", entry.x);
+            w.KeyInt("y", entry.y);
+            w.EndObject();
+        }
+        w.EndArray();
+    }
     w.EndObject();
     std::string json = w.Take();
-    if (cmd.identify.empty() ? json.size() > kMaxGpuiCommandJsonBytes : !ParseCommandJson(json))
+    if (cmd.identify.empty() ? (json.size() > kMaxGpuiCommandJsonBytes || (!cmd.moves.empty() && !ParseCommandJson(json)))
+                             : !ParseCommandJson(json))
     {
         return std::nullopt;
     }
