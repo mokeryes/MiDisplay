@@ -1775,62 +1775,67 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
     }
 
     /// 记录一次跨屏态鼠标移动事件（由归一化后的纳秒时间戳与当前单调纳秒时钟计算 HID 间隔、长停顿与 Tap 排队延迟）。
-    mutating func recordMouseMoveEvent(eventTimestampNs: UInt64, nowNs: UInt64) {
+    /// 返回本次有效样本的 `queueDelayMs`（若样本无效返回 `nil`）。
+    @discardableResult
+    mutating func recordMouseMoveEvent(eventTimestampNs: UInt64, nowNs: UInt64) -> Double? {
         window.mouseMoveEvents += 1
         sessionTotal.mouseMoveEvents += 1
 
-        if eventTimestampNs > 0 {
-            if let prevNs = lastMouseEventNs, eventTimestampNs >= prevNs {
-                let gapMs = Double(eventTimestampNs - prevNs) / 1_000_000.0
-                if gapMs > 0.0 && gapMs <= Self.maxContinuousGapMs {
-                    window.hidGapMs.record(gapMs)
-                    sessionTotal.hidGapMs.record(gapMs)
-                    if gapMs > 8.0 {
-                        window.hidGapOver8Count += 1
-                        sessionTotal.hidGapOver8Count += 1
-                    }
-                    if gapMs > 16.0 {
-                        window.hidGapOver16Count += 1
-                        sessionTotal.hidGapOver16Count += 1
-                    }
+        guard eventTimestampNs > 0 else {
+            return nil
+        }
+        if let prevNs = lastMouseEventNs, eventTimestampNs >= prevNs {
+            let gapMs = Double(eventTimestampNs - prevNs) / 1_000_000.0
+            if gapMs > 0.0 && gapMs <= Self.maxContinuousGapMs {
+                window.hidGapMs.record(gapMs)
+                sessionTotal.hidGapMs.record(gapMs)
+                if gapMs > 8.0 {
+                    window.hidGapOver8Count += 1
+                    sessionTotal.hidGapOver8Count += 1
                 }
-                if gapMs > 0.0 && gapMs <= Self.maxActiveStallGapMs {
-                    if gapMs > window.hidMaxActiveGapMs {
-                        window.hidMaxActiveGapMs = gapMs
-                    }
-                    if gapMs > sessionTotal.hidMaxActiveGapMs {
-                        sessionTotal.hidMaxActiveGapMs = gapMs
-                    }
-                    if gapMs > 40.0 {
-                        window.hidStallOver40Count += 1
-                        sessionTotal.hidStallOver40Count += 1
-                    }
-                    if gapMs > 80.0 {
-                        window.hidStallOver80Count += 1
-                        sessionTotal.hidStallOver80Count += 1
-                    }
-                    if gapMs > 150.0 {
-                        window.hidStallOver150Count += 1
-                        sessionTotal.hidStallOver150Count += 1
-                    }
+                if gapMs > 16.0 {
+                    window.hidGapOver16Count += 1
+                    sessionTotal.hidGapOver16Count += 1
                 }
             }
-            lastMouseEventNs = eventTimestampNs
-
-            let queueDelayMs: Double?
-            if nowNs >= eventTimestampNs {
-                queueDelayMs = Double(nowNs - eventTimestampNs) / 1_000_000.0
-            } else if (eventTimestampNs - nowNs) <= 1_000_000 {
-                // 允许 <= 1ms 的转换/舍入微偏，钳位为 0.0ms 而非丢弃
-                queueDelayMs = 0.0
-            } else {
-                queueDelayMs = nil
-            }
-            if let queueDelayMs, queueDelayMs <= Self.maxPlausibleTapQueueDelayMs {
-                window.tapQueueDelayMs.record(queueDelayMs)
-                sessionTotal.tapQueueDelayMs.record(queueDelayMs)
+            if gapMs > 0.0 && gapMs <= Self.maxActiveStallGapMs {
+                if gapMs > window.hidMaxActiveGapMs {
+                    window.hidMaxActiveGapMs = gapMs
+                }
+                if gapMs > sessionTotal.hidMaxActiveGapMs {
+                    sessionTotal.hidMaxActiveGapMs = gapMs
+                }
+                if gapMs > 40.0 {
+                    window.hidStallOver40Count += 1
+                    sessionTotal.hidStallOver40Count += 1
+                }
+                if gapMs > 80.0 {
+                    window.hidStallOver80Count += 1
+                    sessionTotal.hidStallOver80Count += 1
+                }
+                if gapMs > 150.0 {
+                    window.hidStallOver150Count += 1
+                    sessionTotal.hidStallOver150Count += 1
+                }
             }
         }
+        lastMouseEventNs = eventTimestampNs
+
+        let queueDelayMs: Double?
+        if nowNs >= eventTimestampNs {
+            queueDelayMs = Double(nowNs - eventTimestampNs) / 1_000_000.0
+        } else if (eventTimestampNs - nowNs) <= 1_000_000 {
+            // 允许 <= 1ms 的转换/舍入微偏，钳位为 0.0ms 而非丢弃
+            queueDelayMs = 0.0
+        } else {
+            queueDelayMs = nil
+        }
+        if let queueDelayMs, queueDelayMs <= Self.maxPlausibleTapQueueDelayMs {
+            window.tapQueueDelayMs.record(queueDelayMs)
+            sessionTotal.tapQueueDelayMs.record(queueDelayMs)
+            return queueDelayMs
+        }
+        return nil
     }
 
     /// 记录一次包含鼠标相对位移的 `0x32` 批次发出时刻与触发来源（前沿 push / 对齐定时器 timer / 按键前 immediate）。
@@ -3753,6 +3758,14 @@ public enum SoftKvmPoolMode: UInt8, Codable, Equatable, Sendable {
     case locked = 0
     case pooledOpen = 1
     case pooledCursorLocked = 2
+
+    public var logLabel: String {
+        switch self {
+        case .locked: return "locked"
+        case .pooledOpen: return "pooledOpen"
+        case .pooledCursorLocked: return "pooledCursorLocked"
+        }
+    }
 }
 
 /// 分布式共享合体账本（SYMMETRIC_KVM_SPEC §1.3.1）。
@@ -5215,6 +5228,139 @@ struct SoftKvmStateMachine: Sendable {
             }
         }
 
+        // 入站 0x30 拓扑门禁（Bug B 根治）：
+        // 1) 本机 0 活跃屏时不得进入 .pooledLocalFocus 或升格 poolMode，收敛至 .locked 并回发 emergency_reclaim。
+        if let localTopo = context.localTopology,
+           localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive) {
+            var blockEffects: [SoftKvmEffect] = []
+            let wasRemoteFocus = state.isPooledRemoteFocus
+            let wasPooled = state.isPooled
+            let epochMs = nextMonotonicEpochMs(nowMs)
+            let stale = controlledSweepTracker.drainSweep()
+            if wasRemoteFocus {
+                blockEffects.append(.releaseLocalInput(warpTo: nil))
+            }
+            if !stale.keys.isEmpty || !stale.buttons.isEmpty {
+                blockEffects.append(.executeLocalKeyUpSweep(keys: stale.keys, buttons: stale.buttons))
+            }
+            state = .locked
+            ledger.poolMode = .locked
+            ledger.activeFocusHostId = ""
+            ledger.initiatorHostId = ""
+            ledger.sessionId = 0
+            ledger.poolEpochMs = epochMs
+            ledger.preParkCursorPoint = nil
+            clearOutboundCrossGlareToken()
+            lastCrossingSyncEpochMs = epochMs
+            isCrossingToggleActive = false
+            isRemoteCrossingActive = false
+            isCrossingArmedOnRemote = false
+            remoteSessionWatchdogArmed = false
+            watchdogGraceUntilMs = 0
+            autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+            recentLocalFocusGuardUntilMs = 0
+            entryBounceGuard = nil
+            resetLocalDragSeamHysteresis()
+            prevCursorPoint = nil
+            lastControlledRealInputMs = 0
+            lastOutboundSessionEndMs = nowMs
+            tripleEscape.reset()
+            if wasPooled {
+                blockEffects.append(.updateOverlay(.hidden))
+            }
+            blockEffects.append(.sendControlSync(KvmControlSyncPayload(
+                sessionId: payload.sessionId,
+                action: KvmControlSyncPayload.actionEmergencyReclaim,
+                targetDisplayKey: "",
+                reason: "local_no_active_display",
+                epochMs: epochMs,
+                kvmSymVer: 2
+            )))
+            return blockEffects
+        }
+
+        // 2) 对端无活跃屏 / 断连门禁（保留 peerTopology == nil 兼容场景与免按键校准模式）：
+        //    避免 .locked 下收到滞后/无效 0x30 后瞬时升格 .pooledOpen 再被 reconcileTopology 砸回 .locked（2ms 抖动）。
+        if !context.isCalibrationFreeCrossActive && !isCalibrationFreeCrossActive,
+           context.peerTopology != nil,
+           let blockReason = SoftKvmTopologyGate.evaluate(
+               isPeerConnected: context.isPeerConnected,
+               peerTopology: context.peerTopology,
+               portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+               peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+           ) {
+            let reason = (blockReason == .peerDisconnected) ? "peer_disconnected" : "no_active_peer_display"
+            if state == .locked || state == .blockedNoPeerDisplay {
+                var blockEffects: [SoftKvmEffect] = []
+                state = .locked
+                ledger.poolMode = .locked
+                let stale = controlledSweepTracker.drainSweep()
+                if !stale.keys.isEmpty || !stale.buttons.isEmpty {
+                    blockEffects.append(.executeLocalKeyUpSweep(keys: stale.keys, buttons: stale.buttons))
+                }
+                lastOutboundSessionEndMs = nowMs
+                blockEffects.append(.sendControlSync(KvmControlSyncPayload(
+                    sessionId: payload.sessionId,
+                    action: KvmControlSyncPayload.actionEmergencyReclaim,
+                    targetDisplayKey: "",
+                    reason: reason,
+                    epochMs: nextMonotonicEpochMs(nowMs),
+                    kvmSymVer: 2
+                )))
+                return blockEffects
+            } else if state.isPooledRemoteFocus {
+                let rawEntryPoint = CGPoint(x: payload.entryX, y: payload.entryY)
+                let (clampedEntryPoint, _) = Self.clampInboundPointAndMatchSeam(
+                    rawEntryPoint,
+                    targetDisplayKey: payload.targetDisplayKey,
+                    context: context
+                )
+                var blockEffects: [SoftKvmEffect] = [.releaseLocalInput(warpTo: clampedEntryPoint)]
+                let stale = controlledSweepTracker.drainSweep()
+                if !stale.keys.isEmpty || !stale.buttons.isEmpty {
+                    blockEffects.append(.executeLocalKeyUpSweep(keys: stale.keys, buttons: stale.buttons))
+                }
+                let epochMs = nextMonotonicEpochMs(nowMs)
+                state = .locked
+                ledger.poolMode = .locked
+                ledger.activeFocusHostId = ""
+                ledger.initiatorHostId = ""
+                ledger.sessionId = 0
+                ledger.poolEpochMs = epochMs
+                ledger.preParkCursorPoint = nil
+                clearOutboundCrossGlareToken()
+                lastCrossingSyncEpochMs = epochMs
+                isCrossingToggleActive = false
+                isRemoteCrossingActive = false
+                isCrossingArmedOnRemote = false
+                remoteSessionWatchdogArmed = false
+                watchdogGraceUntilMs = 0
+                autoPoolKeepFocusUsedInCurrentLockedEpoch = false
+                recentLocalFocusGuardUntilMs = 0
+                entryBounceGuard = nil
+                resetLocalDragSeamHysteresis()
+                prevCursorPoint = nil
+                lastControlledRealInputMs = 0
+                lastOutboundSessionEndMs = nowMs
+                tripleEscape.reset()
+                blockEffects.append(.updateOverlay(.hidden))
+                blockEffects.append(.sendControlSync(KvmControlSyncPayload(
+                    sessionId: payload.sessionId,
+                    action: KvmControlSyncPayload.actionCrossingModeSync,
+                    targetDisplayKey: "",
+                    crossingActive: false,
+                    cursorLockedOnPeer: false,
+                    reason: reason,
+                    epochMs: epochMs,
+                    kvmSymVer: 2,
+                    writerHostId: context.localHostId,
+                    initiatorHostId: "",
+                    activeFocusHostId: ""
+                )))
+                return blockEffects
+            }
+        }
+
         var effects: [SoftKvmEffect] = []
 
         let rawEntryPoint = CGPoint(x: payload.entryX, y: payload.entryY)
@@ -6110,6 +6256,55 @@ struct SoftKvmStateMachine: Sendable {
     }
 
     // MARK: - 5. 在途拓扑门禁对账、定时心跳（100ms）与防粘键看门狗（>1500ms）
+
+    /// 从拓扑门禁或入站拒绝生成的 `effects` 中提取真实触发原因（按优先级：
+    /// `notifyEmergencyReclaim` > `notifyCrossingModeChanged` > `sendControlSync.reason` > 上下文回退推导），
+    /// 供 `SoftKvmController` 精准打点日志，杜绝误报 `local_no_active_display`。
+    static func extractReconcileReason(
+        from effects: [SoftKvmEffect],
+        oldState: SoftKvmState,
+        context: SoftKvmContext
+    ) -> String {
+        for effect in effects {
+            if case .notifyEmergencyReclaim(let reason, _, _, _) = effect, !reason.isEmpty {
+                return reason
+            }
+        }
+        for effect in effects {
+            if case .notifyCrossingModeChanged(_, _, let reason) = effect,
+               let reason, !reason.isEmpty {
+                return reason
+            }
+        }
+        for effect in effects {
+            if case .sendControlSync(let payload) = effect,
+               let reason = payload.reason, !reason.isEmpty {
+                return reason
+            }
+        }
+        if oldState.isPooledRemoteFocus {
+            return "peer_no_active_display"
+        }
+        if oldState.isPooledLocalFocus {
+            if let localTopo = context.localTopology,
+               localTopo.activeDisplayCount <= 0 || !localTopo.displays.contains(where: \.isActive) {
+                return "local_no_active_display"
+            }
+            if let blockReason = SoftKvmTopologyGate.evaluate(
+                isPeerConnected: context.isPeerConnected,
+                peerTopology: context.peerTopology,
+                portHostAllSharedDisplaysOnLocal: context.portHostAllSharedDisplaysOnLocal,
+                peerIndependentActiveDisplayCount: context.peerIndependentActiveDisplayCount
+            ) {
+                return (blockReason == .peerDisconnected) ? "peer_disconnected" : "no_active_peer_display"
+            }
+            if Self.resolveActiveSeams(context: context).isEmpty {
+                return "no_overlapping_seam"
+            }
+            return "topology_gate_blocked"
+        }
+        return "topology_gate_blocked"
+    }
 
     mutating func reconcileTopology(
         context: SoftKvmContext,
