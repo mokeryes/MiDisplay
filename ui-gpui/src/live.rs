@@ -602,7 +602,7 @@ impl State {
                     Op::SelectTopo(id) => self.select_topo_request(id),
                     _ => unreachable!(),
                 };
-                // Reveal a drawer selection even after docking or closing it.
+                // Keep the selected display visible after closing the inspector.
                 // Do this on explicit selection only, so manual collapse survives refresh.
                 model.desk_extras |= self.selected_in_extras();
                 if let Some(req) = req {

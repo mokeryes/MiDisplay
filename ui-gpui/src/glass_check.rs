@@ -311,19 +311,17 @@ fn check_controls(
         sources::key(win, cx, if cfg!(windows) { "ctrl-2" } else { "cmd-2" });
         assert_eq!(actions(), [Action::Page(1)], "cold inspector shortcut");
     } else if page == 1 {
-        if gestures.test_target("inspector-display").is_some() {
-            sources::verify_inspector(gestures, win, cx, rx);
-            sources::key(win, cx, "escape");
-            assert_eq!(
-                actions(),
-                [Action::ToggleInspector],
-                "close inspector after picker"
-            );
-            let blank = bounds("layout-tab-overview").center()
-                + point(px(0.), px(64. * layout::scale(win)));
-            drag(win, cx, blank, blank);
-            assert_eq!(actions(), [Action::Page(0)], "dismiss on empty canvas");
-        }
+        sources::verify_inspector(gestures, win, cx, rx);
+        sources::key(win, cx, "escape");
+        assert_eq!(
+            actions(),
+            [Action::ToggleInspector],
+            "close inspector after picker"
+        );
+        let blank =
+            bounds("layout-tab-overview").center() + point(px(0.), px(64. * layout::scale(win)));
+        drag(win, cx, blank, blank);
+        assert_eq!(actions(), [Action::Page(0)], "dismiss on empty canvas");
         let a = bounds("layout-tab-overview").center();
         let b = bounds("layout-tab-topo").center();
         drag(win, cx, a, b);
@@ -338,6 +336,7 @@ fn check_controls(
             ("right", Action::LayoutTab(1)),
             ("right", Action::LayoutTab(0)),
             ("left", Action::LayoutTab(1)),
+            ("left", Action::Page(0)),
         ] {
             sources::key(win, cx, key);
             assert_eq!(actions(), [action], "workbench keyboard {key}");
@@ -391,7 +390,7 @@ pub fn run() {
                     (CENTER, 10, 2, dark),
                     (CENTER, 0, 3, dark),
                     (CENTER, 0, 4, dark),
-                    (CENTER, 1, 3, dark), // Wide, docked inspector.
+                    (CENTER, 1, 3, dark), // Wide floating inspector.
                     (CENTER, 1, 4, dark), // Smallest drawer and chooser.
                     (CENTER, 2, 4, dark), // Narrow topology.
                     (CENTER, 8, 1, dark),
@@ -700,14 +699,7 @@ pub fn run() {
                         {
                             lift::verify(&gestures, w, cx, &rx, &out, dark);
                         }
-                        if role == CENTER && page == 1 && tab == 3 {
-                            assert!(
-                                gestures.test_target("inspector-display").is_none(),
-                                "wide inspector should dock"
-                            );
-                            assert!(gestures.test_target("desk-trigger-topo-1").is_some());
-                        }
-                        if role == CENTER && page == 1 && tab == 4 {
+                        if role == CENTER && page == 1 && matches!(tab, 3 | 4) {
                             sources::verify_inspector(&gestures, w, cx, &rx);
                         }
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {

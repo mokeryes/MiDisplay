@@ -104,7 +104,6 @@ pub struct Model {
     pub page: usize,
     pub sidebar_hidden: bool,
     pub desk_extras: bool,
-    pub return_to_inspector: bool,
     pub settings_tab: usize,
     pub layout_tab: usize,
     pub topo_menu: Option<TopoMenu>,
@@ -213,7 +212,6 @@ impl Default for Model {
             page: 0,
             sidebar_hidden: false,
             desk_extras: false,
-            return_to_inspector: false,
             settings_tab: 0,
             layout_tab: 0,
             topo_menu: None,
@@ -492,7 +490,6 @@ impl Model {
                 self.topo_menu = None;
             }
             Page(n) if n < NAV.len() => {
-                self.return_to_inspector = false;
                 if n == 2 {
                     // Direct page requests from the host mean spatial arrangement.
                     self.layout_tab = 0;
@@ -506,9 +503,6 @@ impl Model {
                 self.topo_menu = None;
             }
             LayoutTab(n) if n <= 1 => {
-                if self.page != 2 {
-                    self.return_to_inspector = self.page == 1;
-                }
                 self.page = 2;
                 self.layout_tab = n;
                 self.topo_menu = None;

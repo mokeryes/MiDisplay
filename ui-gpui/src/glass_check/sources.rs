@@ -215,4 +215,16 @@ pub(super) fn verify_inspector(
         commands(rx),
         [Message::Ui(Action::Device(live::Op::SelectTopo(2)))]
     );
+
+    // The same desk stays underneath the card, even at widths that used to
+    // dock it. The source control catches column reflow as well as row shifts.
+    let underlay = || gestures.test_target("desk-trigger-topo-1").unwrap();
+    let original = underlay();
+    let view = w.root::<Surface>().flatten().unwrap();
+    for open in [false, true] {
+        view.update(cx, |s, _| s.model.apply(Action::ToggleInspector));
+        draw(w, cx);
+        assert_eq!(gestures.test_target("inspector-display").is_some(), open);
+        assert_eq!(underlay(), original, "inspector must not reflow the desk");
+    }
 }

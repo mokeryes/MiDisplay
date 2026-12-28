@@ -615,7 +615,7 @@ fn current_input(mon: &TopoMonitor, port: &TopoPort) -> bool {
 }
 
 impl Kit {
-    pub(crate) fn layout_tabs(&self, restore_inspector: bool) -> Div {
+    pub(crate) fn layout_tabs(&self) -> Div {
         let suspect_count = with(|s| s.topo().map_or(0, |t| t.suspect_count))
             .unwrap_or_else(|| preview_topology().suspect_count);
         let tab = |id: &str, symbol: &'static str, a: Action, label: &'static str, on: bool| {
@@ -628,11 +628,7 @@ impl Kit {
                 .child(icon(symbol, 14.).text_color(if on { self.accent } else { self.sub }))
                 .child(txt(label, 12.).font_weight(FontWeight::MEDIUM))
         };
-        let overview = if self.m.page == 1 || restore_inspector {
-            Page(1)
-        } else {
-            Page(0)
-        };
+        let overview = if self.m.page == 1 { Page(1) } else { Page(0) };
         self.track()
             .h(ui(34.))
             .flex_none()

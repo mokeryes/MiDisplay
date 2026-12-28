@@ -26,15 +26,12 @@ impl Inspector {
     const MARGIN: f32 = 12.;
     const INSET: f32 = 12.;
 
-    fn fit(content: f32) -> Self {
-        // Leave space for real controls at the existing density. An overlay
-        // does not alter the desk's geometry, scroll origin or hit targets.
-        let overlay = content < 672. + 312. + Self::MARGIN;
-        Self {
-            width: if overlay { 320. } else { 312. },
-            overlay,
-        }
-    }
+    // Inspecting a display must leave the physical desktop and table in place,
+    // even when the window grows or the navigation sidebar is collapsed.
+    const DISPLAY: Self = Self {
+        width: 320.,
+        overlay: true,
+    };
 
     fn audio(window_width: f32) -> Self {
         Self {
@@ -275,7 +272,7 @@ impl Kit {
                     .child(self.nav_item(SETTINGS_SECTION)),
             )
     }
-    fn section_tabs(&self, inside: f32) -> Option<Div> {
+    fn section_tabs(&self) -> Option<Div> {
         let group = section(self.m.page);
         let pages = GROUPS[group].2;
         if group == 0 {
@@ -286,9 +283,7 @@ impl Kit {
             {
                 return Some(header);
             }
-            return Some(
-                self.layout_tabs(self.m.return_to_inspector && !Inspector::fit(inside).overlay),
-            );
+            return Some(self.layout_tabs());
         }
         if pages.len() == 1 {
             return None;
@@ -386,10 +381,10 @@ impl Kit {
         let (pad, inside) = content_width(width, m.sidebar_hidden);
         let height = f32::from(window.viewport_size().height) / layout::scale(window);
         let show_inspector_button = m.page <= 1 && live::enabled();
-        let inspector = (m.page == 1 && show_inspector_button).then(|| Inspector::fit(inside));
+        let inspector = (m.page == 1 && show_inspector_button).then_some(Inspector::DISPLAY);
         let mixer = (m.page == 7).then(live::audio::mixer).flatten();
         let settings = (m.audio_settings && mixer.is_some()).then(|| Inspector::audio(width));
-        let inside = inside - inspector.or(settings).map_or(0., Inspector::reserved);
+        let inside = inside - settings.map_or(0., Inspector::reserved);
         let reveal = self.selection("inspector-reveal", inspector.is_some());
         let audio_reveal = self.selection("audio-settings-reveal", settings.is_some());
         let button_height = if self.liquid() { 35. } else { 32. };
@@ -452,11 +447,7 @@ impl Kit {
         } else {
             match m.page {
                 1 if inspector.is_none() => self.preview_manage(),
-                0 | 1 => self.overview(
-                    inside,
-                    (height - 72.).max(300.),
-                    inspector.is_some_and(|i| i.overlay),
-                ),
+                0 | 1 => self.overview(inside, (height - 72.).max(300.), inspector.is_some()),
                 2 => self.layout(inside, height),
                 3 => self.collaboration(),
                 4 => self.kvm(),
@@ -502,7 +493,7 @@ impl Kit {
                             col()
                                 .flex_1()
                                 .min_w_0()
-                                .children(self.section_tabs(inside).map(|t| {
+                                .children(self.section_tabs().map(|t| {
                                     row()
                                         .flex_none()
                                         .px(ui(pad))
@@ -543,11 +534,8 @@ impl Kit {
                         }))
                         .children(inspector.and_then(|layout| {
                             live::with(|state| {
-                                let detail = self.live_manage(
-                                    state,
-                                    layout.width - 2. * Inspector::INSET - 2.,
-                                    layout.overlay,
-                                );
+                                let detail = self
+                                    .live_manage(state, layout.width - 2. * Inspector::INSET - 2.);
                                 let key = state.inspector_key();
                                 self.inspector_panel(layout, key, detail, reveal)
                             })
@@ -607,15 +595,15 @@ mod tests {
     }
 
     #[test]
-    fn inspector_only_reserves_space_after_the_controls_fit() {
+    fn only_audio_settings_can_dock_in_wide_windows() {
+        assert!(Inspector::DISPLAY.overlay);
+        assert_eq!(Inspector::DISPLAY.reserved(), 0.);
         for width in 962..=1920 {
             let inside = content_width(width as f32, false).1;
-            let inspector = Inspector::fit(inside);
+            let inspector = Inspector::audio(width as f32);
             assert_eq!(inspector.overlay, width < 1240);
-            assert!(inside - inspector.reserved() >= 672.);
-            if inspector.overlay {
-                assert_eq!(inspector.reserved(), 0.);
-            }
+            assert_eq!(inspector.reserved(), if width < 1240 { 0. } else { 334. });
+            assert!(inside - inspector.reserved() >= 662.);
         }
     }
 
@@ -636,12 +624,6 @@ mod tests {
                 assert_eq!(m.layout_tab, 0);
             }
         }
-        m.apply(Page(1));
-        m.apply(LayoutTab(1));
-        m.apply(LayoutTab(0));
-        assert!(m.return_to_inspector);
-        m.apply(Page(0));
-        assert!(!m.return_to_inspector);
         m.apply(Page(7));
         m.apply(ToggleInspector);
         assert_eq!(m.page, 7);

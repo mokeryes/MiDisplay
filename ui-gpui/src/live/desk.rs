@@ -477,7 +477,7 @@ impl Kit {
             .w_full()
             .flex_none()
             .justify_between()
-            .child(self.layout_tabs(false))
+            .child(self.layout_tabs())
             .when(
                 !cfg!(windows) && l.snapshot.displays.iter().any(|d| d.off && d.physical()),
                 |d| d.child(self.pill("全部开启", Device(Op::All), "power")),

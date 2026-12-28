@@ -336,7 +336,7 @@ impl Kit {
         section
     }
 
-    pub(crate) fn live_manage(&self, l: &State, width: f32, overlay: bool) -> Div {
+    pub(crate) fn live_manage(&self, l: &State, width: f32) -> Div {
         let rows = managed_rows(l);
         let (mon, local) = match resolve_manage_selection(l) {
             ManageSelection::TopoLocal { mon_id, screen_key } => {
@@ -347,7 +347,7 @@ impl Kit {
             ManageSelection::None => (None, None),
         };
         let mut body = col().w_full().gap(ui(10.)).flex_none();
-        if !rows.is_empty() && (overlay || !rows.iter().any(|r| r.selected)) {
+        if !rows.is_empty() {
             body = body.child(
                 row()
                     .flex_none()
