@@ -202,7 +202,7 @@ int main()
         Check(Run<true>(d, Plan{ 23, true, 0, "landscape", "portrait", 29, 29 }) == Result::Done,
               "reverse family");
     }
-    for (int test = 0; test < 13; ++test)
+    for (int test = 0; test < 12; ++test)
     {
         ProxyDriver d;
         auto p = proxy;
@@ -215,14 +215,18 @@ int main()
         case 4: d.samples = {both, both}; break;
         case 5: d.samples = {dp, dp}; break;
         case 6: d.samples = {Observation{}, Observation{}}; break;
-        case 7: d.samples[0].builtin = d.samples[1].builtin = false; d.samples.resize(2); break;
-        case 8: d.now = p.catalogSource = 29; break;
-        case 9: p.holderSource = 30; break;
-        case 10: p.toMac = false; break;
-        case 11: d.changedBeforeHold = true; break;
-        case 12: d.now = 23; break; // input changed after the user selected the panel
+        case 7: d.now = p.catalogSource = 29; break;
+        case 8: p.holderSource = 30; break;
+        case 9: p.toMac = false; break;
+        case 10: d.changedBeforeHold = true; break;
+        case 11: d.now = 23; break; // input changed after the user selected the panel
         }
         Check(Run<true>(d, p) == Result::Failed && d.events.empty(), "unsafe preflight issues no hardware writes");
+    }
+    {
+        ProxyDriver d;
+        d.samples[0].builtin = d.samples[1].builtin = false;
+        Check(Run<true>(d, proxy) == Result::Done, "clamshell mode proxy rebuild succeeds");
     }
     {
         ProxyDriver d;
@@ -240,7 +244,7 @@ int main()
         Check(Run<true>(d, p) == Result::Restored && d.now == 24 && d.releaseCalls == 1,
               "cancelled retry on black input restores previous verified source");
     }
-    for (int test = 0; test < 13; ++test)
+    for (int test = 0; test < 7; ++test)
     {
         ProxyDriver d;
         auto p = proxy;
@@ -251,17 +255,19 @@ int main()
         case 2: d.commands = {Step::Wake, Step::Pulse, Step::Pulse}; break;
         case 3: d.releaseFails = 1; break;
         case 4: d.ack = false; break;
-        case 5: d.loseHolder = true; break;
-        case 6: d.samples[4].hdmiKey = "unexpected"; break;
-        case 7: d.samples[4].builtin = false; break;
-        case 8: d.samples[4].dpKey = "other"; break;
-        case 9: d.samples.pop_back(); break;
-        case 10: p.targetKey = "different-target"; break;
-        case 11: d.stale = true; break;
-        case 12: d.commit = false; break;
+        case 5: d.stale = true; break;
+        case 6: d.commit = false; break;
         }
         Check(Run<true>(d, p) == Result::Restored && d.now == 24 && d.releaseCalls && d.events.back() == "switch24",
-              "proxy requires release, verified fresh stable scanouts and exact selectors");
+              "proxy failure before Mac finish releases HPD and restores");
+    }
+    {
+        // Once Mac's TopologyRebuildCoordinator confirmed dual-screen convergence and sent Finish,
+        // a late telemetry jitter must not revert a working screen back to Windows.
+        ProxyDriver d;
+        d.samples.resize(2);
+        Check(Run<true>(d, proxy) == Result::Done && d.now == 29 && d.releaseCalls == 1,
+              "proxy commits cleanly after Mac Finish without redundant revert");
     }
     {
         ProxyDriver d;
@@ -442,9 +448,9 @@ int main()
         stop.join();
     }
     {
-        Watch w(true);
+        Watch w(true, 200);
         w.Observe(hdmi);
-        Check(!w.Fresh(3500, 1, [](auto const&) { return true; }) && !w.Ready(),
+        Check(!w.Fresh(500, 1, [](auto const&) { return true; }) && !w.Ready(),
               "local heartbeat timeout without a peer disconnect event");
         w.Observe(both);
         Check(!w.Commit(), "a late heartbeat cannot revive an expired transfer");

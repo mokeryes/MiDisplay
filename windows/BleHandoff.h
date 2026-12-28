@@ -34,7 +34,7 @@ namespace BleProtocol
     public:
         HandoffClock::time_point const deadline;
         explicit HandoffTicket(HandoffClock::time_point until)
-            : startBefore((std::min)(until, HandoffClock::now() + std::chrono::milliseconds(350))),
+            : startBefore((std::min)(until, HandoffClock::now() + std::chrono::milliseconds(1500))),
               deadline(until) {}
 
         bool Begin()

@@ -1269,7 +1269,7 @@ struct BleManager::Impl : public std::enable_shared_from_this<BleManager::Impl>
                                     session->wakeRequested = false;
                                     session->resetBackoffRequested.store(false);
                                     ++session->readyGeneration;
-                                    session->authenticatedDeviceId = authResp.deviceId.value_or("");
+                                    session->authenticatedDeviceId = resolvedId.value_or("");
                                     session->ready.store(true);
                                 }
                                 EmitStatus(session, BleStatus::Ready, authRtt);

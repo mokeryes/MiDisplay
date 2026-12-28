@@ -160,9 +160,10 @@ namespace MacHandoff
             bool const onTargetFamily = (wantDp ? first->dp : first->hdmi) != 0;
             if constexpr (Proxy)
             {
-                // A rebuild may interrupt only the sole, positively identified
-                // external on a Mac with a working built-in fallback.
-                if (!first->builtin || first->external != 1 || !onOtherInput || onTargetFamily)
+                // A rebuild interrupts the sole, positively identified external
+                // display so Mac's TopologyRebuildCoordinator can wake the second one
+                // (works both with built-in open and in clamshell mode, matching main).
+                if (first->external != 1 || !onOtherInput || onTargetFamily)
                     return Result::Failed;
             }
             if (onTargetFamily && (plan.targetKey.empty() || !TargetActive(*first, plan)))
@@ -226,9 +227,10 @@ namespace MacHandoff
                 }
                 if (step != Step::Release || !d.Ready() || !release()
                     || d.Advance("released") != Step::Finish || !d.Ready()) return unwind();
-                // Reconfirm both selectors. Mac's finish is permission to
-                // verify, never proof that the panel(s) stayed on that input.
-                if (d.ReadSource(true) != held || !d.Ready()) return unwind();
+                // Mac's TopologyRebuildCoordinator already verified dual-screen
+                // convergence (3 consecutive ticks with externalCount >= 2) before
+                // sending Finish. Never revert a working rebuild on a late readback stall.
+                return d.Commit() ? Result::Done : unwind();
             }
             else
             {

@@ -607,25 +607,34 @@ private:
     void ApplyBleResponseToEntry(MonitorEntry& entry, BleProtocol::Response const& response);
 
     void ProbeAdbForEntry(std::shared_ptr<MonitorEntry> const& entry, bool fullSync);
-    void SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId);
+    using SourceSwitchCallback = std::function<void(bool ok, int confirmedSource)>;
+    void SwitchSourceForEntry(
+        std::shared_ptr<MonitorEntry> const& entry,
+        int sourceId,
+        bool syncPhysicalTopology = true,
+        SourceSwitchCallback onComplete = {});
+    void SyncPhysicalTopologyAfterSmartSwitch(MonitorEntry const& entry, int sourceId);
     struct HandoffJob;
     bool CanHandoff() const;
     bool SendHandoff(DisplayHandoff::Frame const& frame);
     void PublishHardwareInputs(bool force = false);
     void ReceiveHandoff(DisplayHandoff::Frame const& frame);
+    bool ExecuteDirectHardwareSwitch(uint32_t key, uint32_t source, std::string const& requestId);
     bool StartHardwareInput(uint32_t key, uint32_t source, std::string const& requestId,
                             bool confirmedMac = false, DisplayHandoff::Frame const* rebuild = nullptr);
     void FinishHardwareInput(std::shared_ptr<HandoffJob> const& job);
-    bool RoutesToMac(MonitorEntry const& entry, int source) const;
-    bool InterceptMacInput(int source);
-    bool BlockUnsafeGroupSwitch(int source);
-    bool IsLegacyMacActivation(PeerProtocol::PhysicalTopologyConfig const& next) const;
     std::string HardwareDisplayKey(MonitorEntry const& entry) const;
     void SwitchDdcInputForEntry(
         std::shared_ptr<MonitorEntry> const& entry,
         DdcProtocol::DdcInputPortSpec spec,
         DdcMonitor::WriteCallback onComplete = {});
-    void SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen = 0);
+    void SwitchSourceViaAdb(
+        std::shared_ptr<MonitorEntry> const& entry,
+        int sourceId,
+        bool allowBleFallback,
+        uint64_t switchGen = 0,
+        bool syncPhysicalTopology = true,
+        SourceSwitchCallback onComplete = {});
     void SetBacklightViaAdb(std::shared_ptr<MonitorEntry> const& entry, int predicted, bool allowBleFallback);
 
     std::shared_ptr<MonitorEntry> ActiveEntryShared() const;

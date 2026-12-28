@@ -864,7 +864,8 @@ enum PhysicalTopologyEngine {
         config: PhysicalTopologyConfig,
         activeLocalPhysicalCount: Int,
         pairedSmartMonitorIds: Set<String> = [],
-        pairedSmartLocalDisplayKeys: Set<String> = []
+        pairedSmartLocalDisplayKeys: Set<String> = [],
+        remoteSmartPeerDisplayKeys: Set<String> = []
     ) -> ResolvedPhysicalTopology {
         _ = activeLocalPhysicalCount
 
@@ -873,6 +874,11 @@ enum PhysicalTopologyEngine {
         )
         let normalizedPairedLocalDisplayKeys: Set<String> = Set(
             pairedSmartLocalDisplayKeys
+                .map { trimAsciiWhitespace($0).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let normalizedRemoteSmartPeerDisplayKeys: Set<String> = Set(
+            remoteSmartPeerDisplayKeys
                 .map { trimAsciiWhitespace($0).lowercased() }
                 .filter { !$0.isEmpty }
         )
@@ -1024,6 +1030,11 @@ enum PhysicalTopologyEngine {
                     }
                     if ep.isLocal,
                        normalizedPairedLocalDisplayKeys.contains(ep.descriptor.displayKey.lowercased()) {
+                        return true
+                    }
+                    if !ep.isLocal,
+                       peerOnline,
+                       normalizedRemoteSmartPeerDisplayKeys.contains(ep.descriptor.displayKey.lowercased()) {
                         return true
                     }
                     return false

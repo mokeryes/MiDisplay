@@ -467,3 +467,41 @@ fn provisional_sources_require_confirmation_and_retain_their_port_actions() {
         }
     }
 }
+
+#[test]
+fn unmerged_paired_smart_monitor_exposes_direct_hardware_inputs_in_workbench_and_tray() {
+    let mut l = state(json!([{
+        "id":15,"name":"Redmi 27","displayKey":44,"hardwareSwitchKind":"smart",
+        "ports":[port(20,"DP",1,true)]
+    }]));
+    let mut display: super::super::Screen = serde_json::from_value(json!({
+        "key":44,"name":"Redmi 27","builtin":false,"width":2560,"height":1440,
+        "hz":144,"mmW":598,"mmH":336,"channel":"智能背光","light":80,"off":false,
+        "canOff":false,"input":29,"writable":true,
+        "ports":[
+            {"code":29,"label":"DP","host":1},
+            {"code":23,"label":"HDMI 1","host":0},
+            {"code":24,"label":"HDMI 2","host":-1}
+        ]
+    }))
+    .unwrap();
+    display.detail.smart = true;
+    display.detail.connected = true;
+    l.snapshot.displays.push(display);
+
+    for view in [
+        l.quick_panels(true, true).remove(0).card.routes,
+        collect_rows(&l).remove(0).card.routes,
+    ] {
+        let V27Routes::Switch(ports) = view else {
+            panic!("expected direct smart inputs")
+        };
+        assert_eq!(
+            ports.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
+            ["DP", "HDMI 1", "HDMI 2"]
+        );
+        assert!(ports[0].active && ports[0].action.is_none());
+        assert_eq!(ports[1].action, Some(Device(Op::QuickInput(44, 23))));
+        assert_eq!(ports[2].action, Some(Device(Op::QuickInput(44, 24))));
+    }
+}

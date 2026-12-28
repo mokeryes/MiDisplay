@@ -43,11 +43,33 @@ struct HandoffPanel: Codable, Equatable, Sendable {
             let normalized = label.uppercased().filter { !$0.isWhitespace && $0 != "-" }
             if normalized == "HDMI1" { code = 23 }
             else if normalized == "HDMI2" { code = 24 }
-            else if toWindows && (localSource == 23 || localSource == 24) { code = localSource }
-            else {
-                let supported = inputs.filter { $0 == 23 || $0 == 24 }
-                guard supported.count == 1 else { return nil }
-                code = supported[0]
+            else if toWindows {
+                if (localSource == 23 || localSource == 24) && inputs.contains(localSource) {
+                    code = localSource
+                } else if inputs.contains(23) {
+                    code = 23
+                } else if inputs.contains(24) {
+                    code = 24
+                } else {
+                    return nil
+                }
+            } else {
+                // Switching to Mac with a generic OS-detected "HDMI" label:
+                // exclude Windows's known HDMI port when both hosts use HDMI,
+                // keep current HDMI 2 if already observed there, otherwise default to HDMI 1 (23) -> HDMI 2 (24).
+                if localSource == 23 && inputs.contains(24) {
+                    code = 24
+                } else if localSource == 24 && inputs.contains(23) {
+                    code = 23
+                } else if source == 24 && localSource != 24 && inputs.contains(24) {
+                    code = 24
+                } else if inputs.contains(23) {
+                    code = 23
+                } else if inputs.contains(24) {
+                    code = 24
+                } else {
+                    return nil
+                }
             }
         default: return nil
         }

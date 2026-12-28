@@ -26,7 +26,7 @@ namespace MacHandoffHardware
     {
         using Clock = std::chrono::steady_clock;
         using Ms = std::chrono::milliseconds;
-        inline constexpr Ms Budget{ 2750 };
+        inline constexpr Ms Budget{ 5000 };
         inline constexpr wchar_t SourceQuery[] = L"settings get global mitv.tvplayer.hdmi.last.source";
 
         inline std::optional<int> ParseSource(std::optional<std::wstring> const& text)
@@ -95,16 +95,16 @@ namespace MacHandoffHardware
             };
             if (op != Op::Release) args.push_back(std::to_wstring(duration));
             return Adb::WithDeviceShell(target.address, deadline, [&](Adb::ShellCall const& shell) {
-                auto const before = shell(HpdLog, 650);
+                auto const before = shell(HpdLog, 900);
                 // Always attempt release, even if logging is unavailable.
                 if (op != Op::Release && (!before || Clock::now() + Ms{ 500 } >= deadline)) return false;
                 // Some firmware waits on the remote hold. Limit the local wait
                 // and look for the actual register-write acknowledgement.
-                shell(Adb::TvServiceCommand(args), 800);
+                shell(Adb::TvServiceCommand(args), 1200);
                 if (!before) return false;
                 while (Clock::now() < deadline)
                 {
-                    auto const after = shell(HpdLog, 600);
+                    auto const after = shell(HpdLog, 800);
                     if (after && Acknowledged(*before, *after, op, mode, duration)) return true;
                     if (Clock::now() + Ms{ 110 } >= deadline) break;
                     std::this_thread::sleep_for(Ms{ 110 });
@@ -157,11 +157,13 @@ namespace MacHandoffHardware
     }
 
     inline std::optional<int> ReadSource(Target const& target,
-                                         Detail::Clock::time_point deadline = Detail::Clock::now() + Detail::Ms{1800})
+                                         Detail::Clock::time_point deadline = Detail::Clock::now() + Detail::Ms{2500})
     {
         if (target.ble && Detail::Clock::now() < deadline)
         {
-            auto const until = (std::min)(deadline, Detail::Clock::now() + Detail::Ms{1050});
+            auto const until = target.address.empty()
+                ? deadline
+                : (std::min)(deadline, Detail::Clock::now() + Detail::Ms{1200});
             auto const state = target.ble(BleProtocol::Command::State(), until);
             if (Detail::Accepted(state, BleProtocol::CommandName::State)
                 && BleProtocol::IsValidSourceId(state.response->source.value_or(0)))
@@ -183,42 +185,64 @@ namespace MacHandoffHardware
         auto const deadline = Detail::Clock::now() + Detail::Budget;
         if (target.ble)
         {
-            auto const result = target.ble(BleProtocol::Command::Source(source), deadline);
-            if (Detail::Accepted(result, BleProtocol::CommandName::Source) ||
-                (result.started && result.response && result.response->cmd == BleProtocol::CommandName::Source
-                 && result.response->err == "not_applied"))
+            auto const bleUntil = target.address.empty()
+                ? deadline
+                : (std::min)(deadline, Detail::Clock::now() + Detail::Ms{3000});
+            auto const result = target.ble(BleProtocol::Command::Source(source), bleUntil);
+            if (result.started && result.response && result.response->cmd == BleProtocol::CommandName::Source
+                && !result.response->ok && result.response->err == BleProtocol::kInvalidArgumentError)
             {
-                // SOURCE and the first STATE can race LAST_SOURCE updates.
-                // Poll the selector only, never reissue SOURCE. All transports
-                // share one deadline within the coordinator's wake budget.
+                return false;
+            }
+            if (Detail::Accepted(result, BleProtocol::CommandName::Source))
+            {
+                if (result.response->source == source) return true;
                 for (int i = 0; i < 6 && Detail::Clock::now() < deadline; ++i)
                 {
                     if (ReadSource(target, deadline) == source) return true;
                     if (i == 5 || Detail::Clock::now() + Detail::Ms{120} >= deadline) break;
                     std::this_thread::sleep_for(Detail::Ms{120});
                 }
+                if (target.address.empty()) return false;
+            }
+            else if (result.started && result.response
+                && result.response->cmd == BleProtocol::CommandName::Source
+                && result.response->err == "not_applied")
+            {
+                // Briefly verify whether a delayed switch already landed; if not,
+                // fall back to Wireless ADB just like main's SwitchSourceForEntry.
+                for (int i = 0; i < 2 && Detail::Clock::now() < deadline; ++i)
+                {
+                    if (ReadSource(target, (std::min)(deadline, Detail::Clock::now() + Detail::Ms{600})) == source)
+                        return true;
+                    if (i == 1 || Detail::Clock::now() + Detail::Ms{120} >= deadline) break;
+                    std::this_thread::sleep_for(Detail::Ms{120});
+                }
+                if (target.address.empty()) return false;
+            }
+            else if (target.address.empty())
+            {
                 return false;
             }
-            if (!Detail::CanRetryWrite(result, BleProtocol::CommandName::Source)) return false;
         }
         if (target.address.empty() || Detail::Clock::now() >= deadline) return false;
         return Adb::WithDeviceShell(target.address, deadline, [&](Adb::ShellCall const& shell) {
-            auto const current = Detail::ParseSource(shell(Detail::SourceQuery, 500));
+            auto const current = Detail::ParseSource(shell(Detail::SourceQuery, 600));
             if (Detail::Clock::now() + Detail::Ms{ 500 } >= deadline) return false;
             // A retry on the same input still needs to foreground the player.
             // Keep force-stop and restart together even if the client times out.
             std::wstring command;
-            if (current && current != source) command = L"am force-stop com.xiaomi.mitv.tvplayer; ";
+            if (!current || *current != source) command = L"am force-stop com.xiaomi.mitv.tvplayer; ";
             command += L"am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
                        L"-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input ";
             command += std::to_wstring(source) + L" -f 0x10000000";
-            auto const start = shell(command, 1100);
+            auto const start = shell(command, 1500);
             if (!start || start->find(L"Error:") != start->npos
                 || start->find(L"Exception") != start->npos) return false;
             while (Detail::Clock::now() + Detail::Ms{ 120 } < deadline)
             {
                 std::this_thread::sleep_for(Detail::Ms{ 120 });
-                if (Detail::ParseSource(shell(Detail::SourceQuery, 600)) == source) return true;
+                if (Detail::ParseSource(shell(Detail::SourceQuery, 800)) == source) return true;
             }
             return false;
         });

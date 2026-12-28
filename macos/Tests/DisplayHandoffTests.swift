@@ -28,7 +28,18 @@ func runDisplayHandoffTests() {
     let cancel = HandoffFrame(kind: .cancel, id: id)
     let restored = HandoffFrame(kind: .restored, id: id)
     check(panel.target(kind: "hdmi", label: "HDMI", toWindows: true) == 24, "keep exact HDMI 2")
-    check(panel.target(kind: "hdmi", label: "HDMI", toWindows: false) == nil, "never guess an ambiguous port")
+    check(panel.target(kind: "hdmi", label: "HDMI", toWindows: false) == 23,
+          "generic Mac HDMI excludes Windows HDMI 2 and picks HDMI 1")
+    let winDpPanel = HandoffPanel(key: 124, name: "横屏", source: 29, inputs: [23, 24, 29], online: true,
+                                  displayKey: "screen-1", localSource: 29)
+    check(winDpPanel.target(kind: "hdmi", label: "HDMI", toWindows: false) == 23,
+          "generic Mac HDMI defaults to HDMI 1 when Windows uses DP")
+    check(winDpPanel.target(kind: "hdmi", label: "HDMI 2", toWindows: false) == 24,
+          "explicit HDMI 2 label resolves to 24")
+    let macHdmi2Panel = HandoffPanel(key: 125, name: "横屏", source: 24, inputs: [23, 24, 29], online: true,
+                                     displayKey: "screen-1", localSource: 29)
+    check(macHdmi2Panel.target(kind: "hdmi", label: "HDMI", toWindows: false) == 24,
+          "generic Mac HDMI preserves observed HDMI 2")
     check(panel.target(kind: "usbc", label: "USB-C", toWindows: false) == nil, "reject unsupported input")
     check(panel.target(kind: "dp", label: "DP", toWindows: false) == 29, "resolve DP")
     let endpoints = ["Mac|offline", "mpc|SCREEN-2"]
@@ -139,7 +150,7 @@ func runDisplayHandoffTests() {
     check(evaluate(initial, [holder, panel], .empty).ports.isEmpty, "never infer holder wiring")
     check(evaluate(observation, [holder, panel], config).hint.contains("无需重建"), "already active")
     let noBuiltin = HandoffFrame.observation(id: id, active: [.init(key: "horizontal", transport: .hdmi)], builtin: false)
-    check(evaluate(noBuiltin, [holder, panel], config).ports.isEmpty, "no built-in fallback")
+    check(evaluate(noBuiltin, [holder, panel], config) == proposal, "clamshell mode supports proxy rebuild")
     let wrongIdentity = HandoffFrame.observation(id: id, active: [.init(key: "elsewhere", transport: .hdmi)], builtin: true)
     check(evaluate(wrongIdentity, [holder, panel], config).ports.isEmpty, "active output must be exact holder")
     let duplicate = HandoffPanel(key: 8, name: "同型号", source: 23, inputs: [23, 29], online: true, displayKey: "screen-1")
@@ -208,6 +219,46 @@ func runDisplayHandoffTests() {
           "abort with holder leased")
     check(!session.accept(step(.wake), generation: 7) && !session.accept(step(.done), generation: 7)
           && session.accept(restored, generation: 7), "abort blocks writes and awaits rollback")
+    // Verify PhysicalTopology marks peer-controlled smart panels as .smart even when Mac has 0 local pairings,
+    // so incoming 0x11 with manualAttributionOnly=false cleanly allows OS soft-disconnect (no ghost displays).
+    let macDisp = PeerDisplayDescriptor(
+        displayKey: "mac-hdmi-1", name: "Redmi横屏", pnpId: "XMI27B3", serialNumber: 0,
+        boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+        pixelWidth: 2560, pixelHeight: 1440, scaleFactor: 1.0, rotationDegrees: 0,
+        orientedWidthMm: 599, orientedHeightMm: 340, isActive: true,
+        isBuiltin: false, isPrimary: false, isSmartMonitor: true,
+        supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: nil,
+        transportFamily: "hdmi", refreshRateHz: 144
+    )
+    let winDisp = PeerDisplayDescriptor(
+        displayKey: "screen-1", name: "Redmi横屏", pnpId: "XMI27B3", serialNumber: 0,
+        boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+        pixelWidth: 2560, pixelHeight: 1440, scaleFactor: 1.0, rotationDegrees: 0,
+        orientedWidthMm: 599, orientedHeightMm: 340, isActive: true,
+        isBuiltin: false, isPrimary: false, isSmartMonitor: true,
+        supportsDdcInput: false, anchoredVcp60: 0, smartMonitorId: nil,
+        transportFamily: "dp", refreshRateHz: 144
+    )
+    let macTopo = PeerHostTopology(hostId: "Mac", hostName: "MacBook", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+    let winTopo = PeerHostTopology(hostId: "mpc", hostName: "PC", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+    let peerSmartCfg = PhysicalTopologyConfig(mergedGroups: [
+        PhysicalMergedGroup(groupId: "g1", endpointKeys: ["Mac|mac-hdmi-1", "mpc|screen-1"], activePortId: "p-win", ports: [
+            .init(portId: "p-mac", kind: "hdmi", label: "HDMI", hostId: "Mac", endpointKey: "Mac|mac-hdmi-1", confirmed: true),
+            .init(portId: "p-win", kind: "dp", label: "DP", hostId: "mpc", endpointKey: "mpc|screen-1", confirmed: true),
+        ])
+    ])
+    let resolvedPeerSmart = PhysicalTopologyEngine.resolve(
+        localTopology: macTopo, peerTopology: winTopo, localHostId: "Mac", localHostName: "MacBook",
+        peerHostId: "mpc", peerHostName: "PC", peerOs: "windows", peerOnline: true,
+        config: peerSmartCfg, activeLocalPhysicalCount: 1,
+        pairedSmartMonitorIds: [], pairedSmartLocalDisplayKeys: [],
+        remoteSmartPeerDisplayKeys: ["screen-1"]
+    )
+    check(resolvedPeerSmart.monitors.first?.hardwareSwitchKind == HardwareSwitchKind.smart,
+          "peer handoff panel resolves hardwareSwitchKind=.smart even without local Mac pairing")
+    check(PhysicalTopologyEngine.shouldAllowOsSoftDisconnect(
+        hardwareSwitched: false, isLocalInitiated: false, hardwareSwitchKind: HardwareSwitchKind.smart, manualMarkOnly: false),
+          "incoming 0x11 from Windows with manualAttributionOnly=false allows Mac OS soft-disconnect")
     checkSyntheticRebuild(proxy)
     print("DisplayHandoff: \(passed) checks passed")
 }

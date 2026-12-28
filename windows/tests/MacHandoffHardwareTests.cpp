@@ -36,12 +36,12 @@ bool Adb::WithDeviceShell(std::wstring const& address, std::chrono::steady_clock
 {
     Check(address == panel.address, "serial selected from profile");
     auto remaining = deadline - std::chrono::steady_clock::now();
-    Check(remaining > std::chrono::milliseconds{0} && remaining <= std::chrono::seconds{3}, "bounded device turn");
+    Check(remaining > std::chrono::milliseconds{0} && remaining <= std::chrono::seconds{6}, "bounded device turn");
     ++turns;
     return operation([](std::wstring const& command, int timeout) -> Text {
         if (staleSource && command == MacHandoffHardware::Detail::SourceQuery)
             return L"23";
-        Check(timeout > 0 && timeout <= 2800, "bounded ADB call");
+        Check(timeout > 0 && timeout <= 5000, "bounded ADB call");
         Check(!replies.empty(), "unexpected ADB call");
         commands.push_back(command);
         Text reply = replies.front();
@@ -84,7 +84,7 @@ int main()
     staleSource = true;
     auto const began = Detail::Clock::now();
     Check(!SwitchSource(panel, 29), "activity dispatch without readback cannot commit");
-    Check(Detail::Clock::now() - began < std::chrono::seconds{4}, "bounded stale readback timeout");
+    Check(Detail::Clock::now() - began < std::chrono::seconds{6}, "bounded stale readback timeout");
     staleSource = false;
 
     std::wstring const old = L"12-28 11:00:00.000 1 2 I HpdDirectTool: hold engaged mode=hdmi orig=3 alt=0 durationMs=15000";
@@ -129,13 +129,14 @@ int main()
     auto const stale = Response::Decode(R"({"cmd":"STATE","ok":true,"source":23})");
     auto const noInput = Response::Decode(R"({"cmd":"STATE","ok":true})");
     auto const source = Response::Decode(R"({"cmd":"SOURCE","ok":true,"source":29})");
+    auto const sourceNoVal = Response::Decode(R"({"cmd":"SOURCE","ok":true})");
     auto const pending = Response::Decode(R"({"cmd":"SOURCE","ok":false,"source":23,"err":"not_applied"})");
     auto const refused = Response::Decode(R"({"cmd":"SOURCE","ok":false,"err":"invalid_argument"})");
     auto const held = Response::Decode(R"({"cmd":"HPD_HOLD","ok":true})");
     auto const released = Response::Decode(R"({"cmd":"HPD_RELEASE","ok":true})");
     auto const pulsed = Response::Decode(R"({"cmd":"HPD_PULSE","ok":true})");
     auto const unsupported = Response::Decode(R"({"cmd":"HPD_HOLD","ok":false,"err":"unknown_command"})");
-    Check(state && stale && noInput && source && pending && refused && held && released && pulsed && unsupported,
+    Check(state && stale && noInput && source && sourceNoVal && pending && refused && held && released && pulsed && unsupported,
           "BLE decode");
 
     std::vector<std::string> sent;
@@ -154,27 +155,38 @@ int main()
     Check(!Target{}.Available() && panel.Available() && radio.Available() && dual.Available(), "transport eligibility");
     Check(!Hold(radio, 0, 500) && !SwitchSource(radio, 0), "no implicit ports for handoff");
     Prepare({});
-    notifications = { {true, stale}, {true, held}, {true, source}, {true, state}, {true, pulsed}, {true, released} };
+    notifications = { {true, stale}, {true, held}, {true, source}, {true, pulsed}, {true, released} };
     Check(ReadSource(radio) == 23 && Hold(radio, 23, 15000) && SwitchSource(radio, 29)
           && Pulse(radio, 29, 800) && Release(radio, 23), "no ADB profile needed");
     Check(sent == std::vector<std::string>{"STATE\n", "HPD_HOLD 23 15000\n", "SOURCE 29\n",
-                                         "STATE\n", "HPD_PULSE 29 800\n", "HPD_RELEASE 23\n"}
+                                         "HPD_PULSE 29 800\n", "HPD_RELEASE 23\n"}
           && notifications.empty() && commands.empty(), "verified BLE round trips in order");
     sent.clear();
-    notifications = { {true, source}, {true, stale}, {true, noInput}, {true, state} };
+    notifications = { {true, sourceNoVal}, {true, stale}, {true, noInput}, {true, state} };
     Check(SwitchSource(radio, 29) && notifications.empty()
           && sent == std::vector<std::string>{"SOURCE 29\n", "STATE\n", "STATE\n", "STATE\n"},
           "delayed STATE converges without reissuing SOURCE");
     notifications = { {true, pending}, {true, state}, {true, refused} };
     Check(SwitchSource(dual, 29) && !SwitchSource(dual, 29) && notifications.empty() && commands.empty(),
           "verify a late source change and never replay rejected arguments over ADB");
-    notifications = { {true, noInput}, {true, source} };
+    // BLE not_applied that stays on old source falls back to Wireless ADB (matching main).
+    notifications = { {true, pending}, {true, stale}, {true, stale} };
+    Prepare({L"23", L"Starting: Intent", L"29"});
+    Check(SwitchSource(dual, 29) && notifications.empty() && replies.empty(),
+          "BLE not_applied without convergence falls back to Wireless ADB");
+    // BLE SOURCE timeout falls back to Wireless ADB when ADB is configured.
+    notifications = { {true, std::nullopt} };
+    Prepare({L"23", L"Starting: Intent", L"29"});
+    Check(SwitchSource(dual, 29) && notifications.empty() && replies.empty(),
+          "BLE SOURCE timeout falls back to Wireless ADB");
+    notifications = { {true, noInput}, {true, sourceNoVal} };
     for (int i = 0; i < 6; ++i) notifications.push_back({true, i % 2 ? stale : noInput});
     Check(!ReadSource(radio) && !SwitchSource(radio, 29) && notifications.empty(),
           "never infer input from missing or stale STATE after SOURCE");
-    notifications = { {true, source}, {true, released}, {true, std::nullopt}, {true, std::nullopt} };
-    Check(!ReadSource(radio) && !Hold(dual, 23, 15000) && !Pulse(dual, 29, 800) && !SwitchSource(dual, 29)
-          && notifications.empty() && commands.empty(), "do not replay uncertain BLE writes over ADB");
+    Prepare({});
+    notifications = { {true, source}, {true, released}, {true, std::nullopt} };
+    Check(!ReadSource(radio) && !Hold(dual, 23, 15000) && !Pulse(dual, 29, 800)
+          && notifications.empty() && commands.empty(), "do not replay uncertain BLE HPD writes over ADB");
     notifications = { {true, held}, {true, released} };
     Check(Hold(dual, 23, 15000) && Release(dual, 23) && notifications.empty() && commands.empty(),
           "healthy BLE preferred even with ADB online");
@@ -186,7 +198,7 @@ int main()
     Prepare({fresh, L"Result: Parcel", restored});
     Check(Hold(dual, 23, 15000) && Release(dual, 23) && notifications.empty() && replies.empty(),
           "if BLE drops, release idempotently over ADB");
-    notifications = { {true, noInput}, {}, {true, source}, {true, noInput} };
+    notifications = { {true, noInput}, {}, {true, sourceNoVal}, {true, noInput} };
     Prepare({L"23", L"23", L"Starting: Intent", L"29", L"29"});
     Check(ReadSource(dual) == 23 && SwitchSource(dual, 29) && SwitchSource(dual, 29)
           && replies.empty() && notifications.empty(), "ADB fallback for missing STATE and undispatched SOURCE");

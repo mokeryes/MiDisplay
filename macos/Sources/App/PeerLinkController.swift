@@ -61,6 +61,8 @@ final class PeerLinkController: ObservableObject {
     private var displayIdentifyGeneration: UInt64 = 0
     @Published private(set) var handoff = HandoffSession()
     var localRebuildBusy: () -> Bool = { false }
+    var hasLocalOnlineSmartController: (([String]) -> Bool)?
+    var onWakeLocalDisplayForRemoteSwitch: ((String) -> Void)?
     private var handoffHelloGeneration: UInt64 = 0
     private var handoffCatalogRetry: Task<Void, Never>?
     private var proxyTask: Task<Void, Never>?
@@ -1028,6 +1030,9 @@ final class PeerLinkController: ObservableObject {
             }
         }
         let pairedLocalDisplayKeys = pairedSmartLocalDisplayKeysProvider?() ?? []
+        let remoteSmartPeerDisplayKeys: Set<String> = Set(
+            handoff.panels.filter(\.online).map(\.displayKey).filter { !$0.isEmpty }
+        )
         return PhysicalTopologyEngine.resolve(
             localTopology: localTopology,
             peerTopology: peerTopology,
@@ -1040,7 +1045,8 @@ final class PeerLinkController: ObservableObject {
             config: physicalTopology,
             activeLocalPhysicalCount: activeLocalPhysicalCount,
             pairedSmartMonitorIds: pairedSmartIds,
-            pairedSmartLocalDisplayKeys: pairedLocalDisplayKeys
+            pairedSmartLocalDisplayKeys: pairedLocalDisplayKeys,
+            remoteSmartPeerDisplayKeys: remoteSmartPeerDisplayKeys
         )
     }
 
@@ -1296,16 +1302,25 @@ final class PeerLinkController: ObservableObject {
         let resolved = resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
         let prevConfig = physicalTopology
         guard handoff.transaction == nil else { return .denied }
-        // Do not broadcast an optimistic active port. Only the controller with
-        // the original source can commit the confirmed change after takeover.
-        if !manualMarkOnly, let monitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
-           let panel = remoteController(for: monitor) {
-            guard let port = monitor.ports.first(where: { $0.portId == portId }),
-                  port.canActivate, port.detected, let owner = port.hostId,
-                  owner == localHostId || owner == connectedPeerHostId,
-                  let source = panel.target(kind: port.kind, label: port.label, toWindows: owner != localHostId)
-            else { return .denied }
-            return requestHardwareInput(key: panel.key, source: source) ? .applied : .denied
+        // Only delegate to Windows proxy when Mac does NOT own a local online smart controller
+        // for this monitor. If Mac is paired locally, always use Mac's own direct BLE/ADB engine (main behavior).
+        if !manualMarkOnly, let monitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }) {
+            let localKeys = monitor.endpointKeys.compactMap { PhysicalTopologyConfig.parseEndpointKey($0) }
+                .filter { $0.hostId == localHostId }
+                .map(\.displayKey)
+            let localSmartReady = hasLocalOnlineSmartController?(localKeys) == true
+            if !localSmartReady, let panel = remoteController(for: monitor), panel.online {
+                guard let port = monitor.ports.first(where: { $0.portId == portId }),
+                      port.canActivate, port.detected, let owner = port.hostId,
+                      owner == localHostId || owner == connectedPeerHostId,
+                      let source = panel.target(kind: port.kind, label: port.label, toWindows: owner != localHostId)
+                else { return .denied }
+                if owner == localHostId, let localKey = localKeys.first {
+                    // 0ms instant wake of any locally soft-disconnected Mac display before hardware switch
+                    onWakeLocalDisplayForRemoteSwitch?(localKey)
+                }
+                return requestHardwareInput(key: panel.key, source: source) ? .applied : .denied
+            }
         }
         if !manualMarkOnly,
            let targetMonitor = resolved.monitors.first(where: { $0.stableKey == monitorKey }),
@@ -1342,6 +1357,69 @@ final class PeerLinkController: ObservableObject {
     func commitRollbackPhysicalTopology(_ rolledBack: PhysicalTopologyConfig) {
         lastReconciledTopologyRevision = rolledBack.revision
         commitPhysicalTopology(rolledBack, broadcastToPeer: true)
+    }
+
+    func syncActivePortForLocalSmartSwitch(
+        localDisplayKeys: [String],
+        sourceId: Int,
+        localPortSourceId: Int?,
+        peerPortSourceIds: [Int],
+        supportedSourceIds: Set<Int>?
+    ) {
+        guard !localDisplayKeys.isEmpty, !physicalTopology.mergedGroups.isEmpty else { return }
+        let loweredKeys = Set(localDisplayKeys.map { $0.lowercased() })
+        let sourceIsLocal = (localPortSourceId != nil && localPortSourceId == sourceId)
+        let sourceIsPeer = !sourceIsLocal
+            && (peerPortSourceIds.contains(sourceId) || (localPortSourceId != nil && localPortSourceId != sourceId))
+
+        var next = physicalTopology
+        for idx in next.mergedGroups.indices {
+            let group = next.mergedGroups[idx]
+            let matchesGroup = group.endpointKeys.contains { raw in
+                guard let parsed = PhysicalTopologyConfig.parseEndpointKey(raw),
+                      parsed.hostId == localHostId else { return false }
+                return loweredKeys.contains(parsed.displayKey.lowercased())
+            }
+            guard matchesGroup else { continue }
+
+            var selected: PhysicalPortEntry?
+            for port in group.ports {
+                guard let hostId = port.hostId, !hostId.isEmpty else { continue }
+                let portIsLocal = (hostId == localHostId)
+                let resolved = PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                    portKind: port.kind,
+                    label: port.label,
+                    supportedSourceIds: supportedSourceIds,
+                    localPortSourceId: localPortSourceId,
+                    peerPortSourceIds: peerPortSourceIds,
+                    targetIsLocal: portIsLocal
+                )
+                guard resolved?.sourceId == sourceId else { continue }
+                if let existing = selected {
+                    let existingLocal = (existing.hostId == localHostId)
+                    if (sourceIsLocal && portIsLocal && !existingLocal)
+                        || (sourceIsPeer && !portIsLocal && existingLocal) {
+                        selected = port
+                    } else {
+                        selected = nil
+                        break
+                    }
+                } else {
+                    selected = port
+                }
+            }
+
+            if let selected, selected.portId != group.activePortId {
+                next.mergedGroups[idx].activePortId = selected.portId
+                next.revision &+= 1
+                next.updatedAtMs = max(canonicalNowMs(), physicalTopology.updatedAtMs + 1)
+                next.originHostId = localHostId
+                next.manualAttributionOnly = false
+                lastReconciledTopologyRevision = next.revision
+                commitPhysicalTopology(next, broadcastToPeer: true)
+            }
+            break
+        }
     }
 
     func noteManualLocalDisplayPowerChanged(displayKey: String, enabled: Bool) {

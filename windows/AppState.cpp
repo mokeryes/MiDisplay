@@ -436,11 +436,11 @@ namespace
 
 std::string AppState::HardwareDisplayKey(MonitorEntry const& entry) const
 {
-    // The generic display mapper can infer an unbound profile by list order.
-    // Only the persisted display binding may authorize HPD on another screen.
-    auto const& key = entry.profile.linkedDisplayKey;
     auto const& live = entry.isAutoSoftDisconnected ? entry.pinnedDisplayKey : entry.physicalDisplayKey;
-    if (key.empty() || (!live.empty() && !OffHostDisconnect::Detail::DisplayKeysEqual(key, live))) return {};
+    auto const& key = !entry.profile.linkedDisplayKey.empty() ? entry.profile.linkedDisplayKey : live;
+    if (key.empty() || (!entry.profile.linkedDisplayKey.empty() && !live.empty()
+        && !OffHostDisconnect::Detail::DisplayKeysEqual(entry.profile.linkedDisplayKey, live)))
+        return {};
     auto encoded = Util::WideToUtf8(key);
     return DisplayHandoff::ValidKey(encoded) ? encoded : std::string{};
 }
@@ -475,8 +475,9 @@ AppState::HardwareInputSnapshot AppState::GetHardwareInputs() const
         // Legacy firmware can reach Ready without returning a short ID.
         // Advertise BLE only when the same session can be pinned for a job.
         auto const links = HandoffLinks(*entry);
-        p.online = links.adb || (links.bluetooth && m_bleManager
-            && m_bleManager->BindHandoff(entry->profile.id, entry->profile.bleDeviceId));
+        p.online = entry->selection.primary.has_value() || links.adb
+            || (links.bluetooth && m_bleManager
+                && m_bleManager->BindHandoff(entry->profile.id, entry->profile.bleDeviceId));
         for (auto source : SupportedPortsFromMask(entry->supportedInputsMask))
             p.inputs.push_back(static_cast<uint32_t>(source));
         snapshot.panels.push_back(std::move(p));
@@ -506,21 +507,6 @@ void AppState::PublishHardwareInputs(bool force)
     if (!CanHandoff()) return;
     auto panels = GetHardwareInputs().panels;
     if (!force && panels == m_lastHardwarePanels) return;
-    if (!m_handoff && m_peerTopology->supportsRebuildProxy)
-    {
-        for (auto& panel : panels)
-        {
-            auto const old = std::find_if(m_lastHardwarePanels.begin(), m_lastHardwarePanels.end(),
-                [&](auto const& p) { return p.key == panel.key; });
-            if (old == m_lastHardwarePanels.end() || panel.SameInputs(*old)) continue;
-            for (auto const& e : m_monitors)
-                if (e->handoffKey == panel.key)
-                {
-                    e->handoffKey = panel.key = ++m_nextHandoffKey;
-                    break;
-                }
-        }
-    }
     DisplayHandoff::Frame catalog{};
     catalog.kind = "catalog";
     catalog.panels = std::move(panels);
@@ -536,9 +522,11 @@ void AppState::ReceiveHandoff(DisplayHandoff::Frame const& f)
         // Never replay even a completed action. Bound memory per control session.
         auto const token = PhysicalTopology::Detail::ToAsciiLower(f.id);
         if (m_handoffRequests.contains(token)) return;
-        if (m_handoffRequests.size() >= 4096 || !m_handoffRequests.insert(token).second
-            || !StartHardwareInput(f.key, f.source, f.id, false, f.kind == "rebuild" ? &f : nullptr))
-            SendHandoff({ "failed", f.id });
+        bool const ok = m_handoffRequests.size() < 4096 && m_handoffRequests.insert(token).second
+            && (f.kind == "rebuild"
+                ? StartHardwareInput(f.key, f.source, f.id, false, &f)
+                : ExecuteDirectHardwareSwitch(f.key, f.source, f.id));
+        if (!ok) SendHandoff({ "failed", f.id });
         return;
     }
     if (!m_handoff || m_handoff->session != m_handoffSession || f.id != m_handoff->id) return;
@@ -566,109 +554,168 @@ bool AppState::CancelHardwareInput(uint32_t cancelId)
 
 bool AppState::SwitchHardwareInput(uint32_t key, uint32_t source)
 {
-    return StartHardwareInput(key, source, {});
+    return ExecuteDirectHardwareSwitch(key, source, {});
 }
 
-bool AppState::RoutesToMac(MonitorEntry const& entry, int source) const
+void AppState::SyncPhysicalTopologyAfterSmartSwitch(MonitorEntry const& entry, int sourceId)
 {
-    if (!entry.profile.HasAnyTransport() || !m_peerState.paired || entry.isSyntheticExternal) return false;
-    bool const peerMac = m_peerState.peerOs == "macos" || (m_peerTopology && m_peerTopology->os == "macos");
-    if (!peerMac) return false;
-    auto const key = HardwareDisplayKey(entry);
-    auto const localPort = entry.pinnedLocalPort.value_or(
+    if (m_physicalTopology.mergedGroups.empty() || !BleProtocol::IsValidSourceId(sourceId)) return;
+    auto const localHost = LocalPeerHostId();
+    if (localHost.empty()) return;
+
+    std::vector<std::string> candidateKeys;
+    auto addKey = [&](std::wstring const& rawW) {
+        if (rawW.empty()) return;
+        auto utf8 = Util::WideToUtf8(rawW);
+        if (!utf8.empty()) candidateKeys.push_back(std::move(utf8));
+    };
+    addKey(entry.profile.linkedDisplayKey);
+    addKey(entry.physicalDisplayKey);
+    addKey(entry.pinnedDisplayKey);
+    if (candidateKeys.empty()) return;
+
+    int const localPort = entry.pinnedLocalPort.value_or(
         entry.lockedLocalPort.value_or(entry.profile.lastKnownLocalPort.value_or(0)));
-    for (auto const& group : m_physicalTopology.mergedGroups)
+    bool const sourceIsLocal = (localPort != 0 && localPort == sourceId)
+        || (entry.portHosts.contains(sourceId) && entry.portHosts.at(sourceId) == BleProtocol::ConnectedHostOS::Win);
+    bool const sourceIsPeer = !sourceIsLocal
+        && ((localPort != 0 && localPort != sourceId)
+            || (entry.portHosts.contains(sourceId) && entry.portHosts.at(sourceId) == BleProtocol::ConnectedHostOS::Mac)
+            || entry.peerClaimedPorts.contains(sourceId));
+
+    auto next = m_physicalTopology;
+    bool updated = false;
+    for (auto& group : next.mergedGroups)
     {
-        if (!HasHandoffEndpoint(group.endpointKeys, LocalPeerHostId(), key)) continue;
+        bool matchesGroup = false;
+        for (auto const& key : candidateKeys)
+        {
+            if (HasHandoffEndpoint(group.endpointKeys, localHost, key))
+            {
+                matchesGroup = true;
+                break;
+            }
+        }
+        if (!matchesGroup) continue;
+
+        size_t hdmiPortCount = 0;
         for (auto const& p : group.ports)
         {
-            if (!p.confirmed || p.hostId != m_peerState.peerHostId || !p.endpointKey) continue;
-            int const exact = HandoffInput(p.kind, p.label, entry.supportedInputsMask);
-            if (exact == source) return true;
-            if (!exact && p.kind == "hdmi" && MacHandoff::IsHdmi(source) && localPort != source) return true;
+            if (p.hostId && !p.hostId->empty() && p.kind == "hdmi") ++hdmiPortCount;
         }
-    }
-    if (localPort == source) return false;
-    if (auto host = entry.portHosts.find(source); host != entry.portHosts.end()
-        && host->second != BleProtocol::ConnectedHostOS::None)
-        return host->second == BleProtocol::ConnectedHostOS::Mac;
-    // After a split the DP can be absent from both host maps. Explicitly picking
-    // it on a Windows HDMI screen still requires Mac confirmation. This inference
-    // is never written into the saved topology.
-    return MacHandoff::IsDp(source);
-}
 
-bool AppState::InterceptMacInput(int source)
-{
-    if (m_handoff) return true;
-    auto const* entry = ActiveEntry();
-    if (!entry || !RoutesToMac(*entry, source)) return false;
-    if (!SwitchHardwareInput(entry->handoffKey, static_cast<uint32_t>(source)))
-        NotifyUser(2u, L"无法切换到 Mac", L"请检查 Mac 连接及显示器的蓝牙或 ADB 状态", 1u);
-    return true;
-}
-
-bool AppState::BlockUnsafeGroupSwitch(int source)
-{
-    // A synchronized switch would race the coordinator for the screen it
-    // needs to hold. Never perform a partial group write in this case.
-    for (auto const& e : m_monitors)
-    {
-        if (e->selection.primary && BleProtocol::IsSourceSupportedByMask(source, e->supportedInputsMask)
-            && RoutesToMac(*e, source))
+        PeerProtocol::PhysicalPortEntry const* selected = nullptr;
+        for (auto const& p : group.ports)
         {
-            NotifyUser(2u, L"请单独切换到 Mac", L"请在硬件切源中选择一台显示器，避免同时切换多台", 1u);
-            return true;
+            if (!p.hostId || p.hostId->empty()) continue;
+            bool const portIsLocal = (*p.hostId == localHost);
+            int const exact = HandoffInput(p.kind, p.label, entry.supportedInputsMask,
+                portIsLocal ? localPort : 0);
+            bool portMatches = (exact == sourceId);
+            if (!portMatches && !exact && p.kind == "hdmi" && MacHandoff::IsHdmi(sourceId))
+            {
+                if (hdmiPortCount == 1) portMatches = true;
+                else if (portIsLocal && sourceIsLocal) portMatches = true;
+                else if (!portIsLocal && sourceIsPeer) portMatches = true;
+            }
+            if (!portMatches) continue;
+            if (selected)
+            {
+                // Prefer the port whose host matches sourceIsLocal / sourceIsPeer
+                bool const selLocal = selected->hostId && *selected->hostId == localHost;
+                if ((sourceIsLocal && portIsLocal && !selLocal)
+                    || (sourceIsPeer && !portIsLocal && selLocal))
+                {
+                    selected = &p;
+                }
+                else
+                {
+                    selected = nullptr;
+                    break;
+                }
+            }
+            else
+            {
+                selected = &p;
+            }
         }
+
+        if (selected && (selected->portId != group.activePortId || next.manualAttributionOnly))
+        {
+            group.activePortId = selected->portId;
+            next = PhysicalTopology::Detail::BumpRevision(
+                std::move(next), localHost, CanonicalNowMs(), /*manualAttributionOnly=*/false);
+            m_lastReconciledTopologyRevision = next.revision;
+            CommitPhysicalTopology(std::move(next), /*broadcastToPeer=*/true);
+            updated = true;
+        }
+        break;
     }
-    return false;
+    (void)updated;
 }
 
-bool AppState::IsLegacyMacActivation(PeerProtocol::PhysicalTopologyConfig const& next) const
+bool AppState::ExecuteDirectHardwareSwitch(uint32_t key, uint32_t source, std::string const& requestId)
 {
-    if (next.manualAttributionOnly || next.originHostId != m_peerState.peerHostId
-        || m_peerState.peerOs != "macos" || next.mergedGroups.size() != m_physicalTopology.mergedGroups.size())
+    if (!key || !DisplayHandoff::ValidSource(source) || m_shutdownPrepared || m_calibrationActive || m_handoff)
         return false;
-    // Only filter a pure legacy activation of an existing, locally controlled
-    // smart panel. Preserve all user edits, manual attribution and new wiring.
-    auto probe = m_physicalTopology;
-    for (auto& group : probe.mergedGroups)
+    auto found = std::find_if(m_monitors.begin(), m_monitors.end(),
+        [key](auto const& e) { return e->handoffKey == key; });
+    if (found == m_monitors.end()) return false;
+    auto entry = *found;
+    auto const requested = static_cast<int>(source);
+    if (entry->isSyntheticExternal
+        || !BleProtocol::IsSourceSupportedByMask(requested, entry->supportedInputsMask))
+        return false;
+    if (!entry->selection.primary && !entry->profile.HasValidAdb()) return false;
+
+    uint64_t const reqSession = m_handoffSession;
+    std::string const reqPeer = m_peerState.peerHostId;
+    auto weakSelf = weak_from_this();
+    SourceSwitchCallback done = [weakSelf, requestId, reqSession, reqPeer](bool ok, int) {
+        auto self = weakSelf.lock();
+        if (!self || self->m_shutdownPrepared) return;
+        self->m_handoffStatus = ok ? "显示器已确认切源" : "未能切换，请检查显示器的蓝牙或无线 ADB 连接";
+        if (!requestId.empty() && self->m_handoffSession == reqSession && self->m_peerState.peerHostId == reqPeer)
+        {
+            self->SendHandoff({ ok ? "done" : "failed", requestId });
+        }
+        if (!ok)
+        {
+            self->NotifyUser(2u, L"显示器切换未完成", Util::Utf8ToWide(self->m_handoffStatus), 1u);
+        }
+        self->Notify();
+    };
+
+    m_handoffStatus = "正在切换硬件输入…";
+    if (entry->selection.primary)
     {
-        auto const it = std::find_if(next.mergedGroups.begin(), next.mergedGroups.end(),
-            [&](auto const& g) { return g.groupId == group.groupId; });
-        if (it == next.mergedGroups.end() || !it->activePortId || group.activePortId == it->activePortId)
-            continue;
-        if (!std::any_of(group.ports.begin(), group.ports.end(), [&](auto const& p) {
-            return p.portId == it->activePortId && p.hostId == next.originHostId;
-        })) continue;
-        if (!std::any_of(m_monitors.begin(), m_monitors.end(), [&](auto const& e) {
-            return !e->isSyntheticExternal && e->profile.HasAnyTransport() && e->selection.primary
-                && HasHandoffEndpoint(group.endpointKeys, LocalPeerHostId(), HardwareDisplayKey(*e));
-        })) continue;
-        group.activePortId = it->activePortId;
-        probe.revision = next.revision;
-        probe.originHostId = next.originHostId;
-        probe.updatedAtMs = next.updatedAtMs;
-        probe.manualAttributionOnly = false;
-        return probe == next;
+        SwitchSourceForEntry(entry, requested, /*syncPhysicalTopology=*/true, std::move(done));
     }
-    return false;
+    else
+    {
+        ClearScreenOffForExternalWake(*entry);
+        uint64_t const switchGen = ++entry->sourceSwitchGeneration;
+        entry->pendingLocalSwitchTarget = requested;
+        entry->pendingLocalSwitchExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        ReconcileOffHostDisconnect();
+        SwitchSourceViaAdb(entry, requested, /*allowBleFallback=*/false, switchGen,
+            /*syncPhysicalTopology=*/true, std::move(done));
+    }
+    Notify();
+    return true;
 }
 
 bool AppState::StartHardwareInput(uint32_t key, uint32_t source, std::string const& requestId,
                                   bool confirmedMac, DisplayHandoff::Frame const* rebuild)
 {
     if (!key || !DisplayHandoff::ValidSource(source) || m_shutdownPrepared || m_calibrationActive) return false;
-    // A rejected rebuild must never fall through to a direct hardware switch.
-    if (rebuild && (m_handoff || !CanHandoff() || !m_peerTopology->supportsRebuildProxy)) return false;
-    if (m_handoff)
+    // Non-rebuild switches always use the direct, battle-tested SwitchSourceForEntry path.
+    if (!rebuild)
     {
-        if (key != m_handoff->key || static_cast<int>(source) != m_handoff->original.load()
-            || !m_handoff->rescueRequest.empty()) return false;
-        if (!CancelHardwareInput(m_handoff->cancelId)) return false;
-        m_handoff->rescueRequest = requestId;
-        return true;
+        return ExecuteDirectHardwareSwitch(key, source, requestId);
     }
+    // A rejected rebuild must never fall through to a direct hardware switch.
+    if (m_handoff || !CanHandoff() || !m_peerTopology->supportsRebuildProxy) return false;
     auto found = std::find_if(m_monitors.begin(), m_monitors.end(),
         [key](auto const& e) { return e->handoffKey == key; });
     if (found == m_monitors.end()) return false;
@@ -685,11 +732,15 @@ bool AppState::StartHardwareInput(uint32_t key, uint32_t source, std::string con
         auto const links = HandoffLinks(e);
         if (links.bluetooth && m_bleManager)
             control.ble = m_bleManager->BindHandoff(e.profile.id, e.profile.bleDeviceId);
-        if (links.adb) control.address = *e.profile.NormalizedAdbAddress();
+        if (links.adb || (control.ble && e.profile.HasValidAdb()))
+        {
+            if (auto addr = e.profile.NormalizedAdbAddress()) control.address = *addr;
+        }
         return control.Available();
     };
-    bool const toMac = rebuild || confirmedMac || RoutesToMac(entry, requested);
-    if (toMac && !CanHandoff()) return false;
+    (void)confirmedMac;
+    bool const toMac = true;
+    if (!CanHandoff()) return false;
 
     auto job = std::make_shared<HandoffJob>(toMac);
     job->key = key;
@@ -868,38 +919,11 @@ void AppState::FinishHardwareInput(std::shared_ptr<HandoffJob> const& job)
         if (job->result == Result::Uncertain) e->currentSource.reset();
         SchedulePostSwitchPortHostReconcile(e);
     }
-    // Commit the selected port only after confirmation. Never replace endpoints,
-    // materialize unknown cabling, or overwrite a newer user/sync revision.
-    if (done && matched && sameSession && m_physicalTopology.revision == job->revision
-        && !job->displayKey.empty() && HardwareDisplayKey(*matched) == job->displayKey)
+    // Commit the selected port only after confirmation. Never set manualAttributionOnly=true
+    // on a real hardware switch, or Mac will skip OS soft-disconnect and retain ghost displays.
+    if (done && matched && sameSession && m_physicalTopology.revision == job->revision)
     {
-        auto next = m_physicalTopology;
-        auto const local = LocalPeerHostId();
-        auto const& host = job->plan.toMac ? job->peer : local;
-        int const known = job->plan.toMac ? 0 : matched->pinnedLocalPort.value_or(
-            matched->lockedLocalPort.value_or(matched->profile.lastKnownLocalPort.value_or(0)));
-        for (auto& group : next.mergedGroups)
-        {
-            if (!HasHandoffEndpoint(group.endpointKeys, local, job->displayKey)) continue;
-            PeerProtocol::PhysicalPortEntry const* selected = nullptr;
-            for (auto const& p : group.ports)
-            {
-                if (!p.confirmed || p.hostId != host || !p.endpointKey) continue;
-                auto const ep = PhysicalTopology::ParseEndpointKey(*p.endpointKey);
-                if (!ep || ep->first != host || (!job->plan.toMac && ep->second != job->displayKey)) continue;
-                if (HandoffInput(p.kind, p.label, matched->supportedInputsMask, known) != job->plan.target) continue;
-                if (selected) { selected = nullptr; break; }
-                selected = &p;
-            }
-            if (selected && selected->portId != group.activePortId)
-            {
-                group.activePortId = selected->portId;
-                next = PhysicalTopology::Detail::BumpRevision(std::move(next), local, CanonicalNowMs(), true);
-                m_lastReconciledTopologyRevision = next.revision;
-                CommitPhysicalTopology(std::move(next));
-            }
-            break;
-        }
+        SyncPhysicalTopologyAfterSmartSwitch(*matched, job->plan.target);
     }
     RefreshPhysicalDisplays();
     ReconcileOffHostDisconnect();
@@ -3758,7 +3782,7 @@ void AppState::SwitchAllDisplaysInput(int encodedParam)
         ddcSpec = DdcProtocol::DdcInputPortSpec::Proprietary(opcode, code);
     }
 
-    if (m_handoff || (smartSourceId && BlockUnsafeGroupSwitch(*smartSourceId))) return;
+    if (m_handoff) return;
     int switchedCount = 0;
     std::shared_ptr<MonitorEntry> firstEntry;
     for (auto const& entry : m_monitors)
@@ -3877,10 +3901,9 @@ void AppState::ReloadExternalDisplayPrefs()
 
 void AppState::SwitchSource(int sourceId)
 {
-    if (InterceptMacInput(sourceId)) return;
+    if (m_handoff) return;
     if (m_syncInputSwitch && m_monitors.size() >= 2)
     {
-        if (BlockUnsafeGroupSwitch(sourceId)) return;
         // 多屏同步切源：并发对所有在线显示器执行（每台显示器各自走自己的主通道，互不阻塞）
         int dispatched = 0;
         for (auto const& entry : m_monitors)
@@ -3907,10 +3930,17 @@ void AppState::SwitchSource(int sourceId)
     }
 }
 
-void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, int sourceId)
+void AppState::SwitchSourceForEntry(
+    std::shared_ptr<MonitorEntry> const& entry,
+    int sourceId,
+    bool syncPhysicalTopology,
+    SourceSwitchCallback onComplete)
 {
-    if (m_handoff) return;
-    if (!entry->selection.primary) return;
+    if (m_handoff || !entry->selection.primary)
+    {
+        if (onComplete) onComplete(false, 0);
+        return;
+    }
     ClearScreenOffForExternalWake(*entry);
     uint64_t const switchGen = ++entry->sourceSwitchGeneration;
     entry->pendingLocalSwitchTarget = sourceId;
@@ -3931,23 +3961,35 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
         uint64_t generation = entry->connectionGeneration;
         auto weakSelf = weak_from_this();
         auto dispatch = m_dispatch;
+        auto sharedCb = onComplete
+            ? std::make_shared<SourceSwitchCallback>(std::move(onComplete))
+            : std::shared_ptr<SourceSwitchCallback>{};
         m_bleManager->Send(entry->profile.id, BleProtocol::Command::Source(sourceId),
-            [weakSelf, entry, generation, sourceId, switchGen, dispatch](
+            [weakSelf, entry, generation, sourceId, switchGen, dispatch, syncPhysicalTopology, sharedCb](
                 std::optional<BleProtocol::Response> const& resp,
                 std::optional<int>) {
                 bool hasResp = resp.has_value();
                 BleProtocol::Response value = resp.value_or(BleProtocol::Response{});
-                dispatch([weakSelf, entry, generation, sourceId, switchGen, hasResp, value] {
+                dispatch([weakSelf, entry, generation, sourceId, switchGen, hasResp, value, syncPhysicalTopology, sharedCb] {
                     auto self = weakSelf.lock();
-                    if (!self || entry->connectionGeneration != generation) return;
+                    if (!self || entry->connectionGeneration != generation)
+                    {
+                        if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
+                        return;
+                    }
                     // 已有更新一次切源请求：丢弃过期回调，避免回滚 currentSource 或触发陈旧 ADB 切源
-                    if (entry->sourceSwitchGeneration != switchGen) return;
+                    if (entry->sourceSwitchGeneration != switchGen)
+                    {
+                        if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
+                        return;
+                    }
                     if (hasResp)
                     {
                         if (value.ok)
                         {
                             entry->bleError.clear();
-                            entry->currentSource = value.source.value_or(sourceId);
+                            int const confirmed = value.source.value_or(sourceId);
+                            entry->currentSource = confirmed;
                             entry->pendingLocalSwitchTarget.reset();
                             entry->pendingLocalSwitchExpiresAt = {};
                             MiDisplay::AppLogger::Shared().Info(
@@ -3957,10 +3999,15 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                                 MiDisplay::LogCategory::Input);
                             self->SchedulePostSwitchPortHostReconcile(entry);
                             self->ReconcileOffHostDisconnect();
+                            if (syncPhysicalTopology)
+                            {
+                                self->SyncPhysicalTopologyAfterSmartSwitch(*entry, confirmed);
+                            }
                             self->MaybeNotifySoftKvmAfterSwitchAway(
                                 *entry,
-                                entry->currentSource.value_or(sourceId),
+                                confirmed,
                                 /*isDdcSwitch=*/false);
+                            if (sharedCb && *sharedCb) (*sharedCb)(true, confirmed);
                         }
                         else if (value.err != BleProtocol::kInvalidArgumentError && entry->profile.HasValidAdb())
                         {
@@ -3973,7 +4020,9 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                                 "BLE SOURCE returned err=" + value.err.value_or(std::string{}) + ", falling back to Wireless ADB",
                                 MiDisplay::LogCategory::Input);
                             entry->bleError.clear();
-                            self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
+                            self->SwitchSourceViaAdb(
+                                entry, sourceId, false, switchGen, syncPhysicalTopology,
+                                sharedCb ? *sharedCb : SourceSwitchCallback{});
                             return;
                         }
                         else
@@ -3987,10 +4036,11 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                             entry->pendingLocalSwitchTarget.reset();
                             entry->pendingLocalSwitchExpiresAt = {};
                             self->ReconcileOffHostDisconnect();
+                            if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
                         }
                         self->Notify();
                     }
-                    else if (entry->adbHealth.online)
+                    else if (entry->adbHealth.online || entry->profile.HasValidAdb())
                     {
                         MiDisplay::AppLogger::Shared().Info(
                             "SwitchSource BLE timeout monitor=" + entry->profile.id
@@ -3998,7 +4048,9 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                             MiDisplay::LogCategory::Input);
                         // 蓝牙主通道失败，即时故障转移到在线 ADB 热备通道
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
-                        self->SwitchSourceViaAdb(entry, sourceId, false, switchGen);
+                        self->SwitchSourceViaAdb(
+                            entry, sourceId, false, switchGen, syncPhysicalTopology,
+                            sharedCb ? *sharedCb : SourceSwitchCallback{});
                     }
                     else
                     {
@@ -4010,17 +4062,26 @@ void AppState::SwitchSourceForEntry(std::shared_ptr<MonitorEntry> const& entry, 
                         entry->pendingLocalSwitchExpiresAt = {};
                         self->MarkPrimaryFailed(*entry, BleProtocol::TransportKind::Bluetooth);
                         self->ReconcileOffHostDisconnect();
+                        if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
                     }
                 });
             });
     }
     else
     {
-        SwitchSourceViaAdb(entry, sourceId, entry->bleHealth.online, switchGen);
+        SwitchSourceViaAdb(
+            entry, sourceId, entry->bleHealth.online, switchGen,
+            syncPhysicalTopology, std::move(onComplete));
     }
 }
 
-void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, int sourceId, bool allowBleFallback, uint64_t switchGen)
+void AppState::SwitchSourceViaAdb(
+    std::shared_ptr<MonitorEntry> const& entry,
+    int sourceId,
+    bool allowBleFallback,
+    uint64_t switchGen,
+    bool syncPhysicalTopology,
+    SourceSwitchCallback onComplete)
 {
     auto addressOpt = entry->profile.NormalizedAdbAddress();
     if (!addressOpt)
@@ -4031,22 +4092,30 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
             entry->pendingLocalSwitchExpiresAt = {};
             ReconcileOffHostDisconnect();
         }
+        if (onComplete) onComplete(false, 0);
         return;
     }
     std::wstring address = *addressOpt;
     uint64_t generation = entry->connectionGeneration;
     auto self = shared_from_this();
+    auto sharedCb = onComplete
+        ? std::make_shared<SourceSwitchCallback>(std::move(onComplete))
+        : std::shared_ptr<SourceSwitchCallback>{};
 
     try
     {
-        std::thread([self, entry, address, generation, sourceId, allowBleFallback, switchGen] {
+        std::thread([self, entry, address, generation, sourceId, allowBleFallback, switchGen, syncPhysicalTopology, sharedCb] {
             try
             {
                 auto probe = Adb::Probe(address);
                 if (!probe.online)
                 {
-                    self->Post([self, entry, generation, sourceId, allowBleFallback, switchGen] {
-                        if (entry->connectionGeneration != generation) return;
+                    self->Post([self, entry, generation, sourceId, allowBleFallback, switchGen, syncPhysicalTopology, sharedCb] {
+                        if (entry->connectionGeneration != generation)
+                        {
+                            if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
+                            return;
+                        }
                         MiDisplay::AppLogger::Shared().Info(
                             "SwitchSource ADB offline monitor=" + entry->profile.id
                                 + " target=" + std::to_string(sourceId),
@@ -4055,39 +4124,61 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                         if (allowBleFallback && entry->bleHealth.online
                             && entry->sourceSwitchGeneration == switchGen)
                         {
-                            self->SwitchSourceForEntry(entry, sourceId);
+                            self->SwitchSourceForEntry(
+                                entry, sourceId, syncPhysicalTopology,
+                                sharedCb ? *sharedCb : SourceSwitchCallback{});
                         }
-                        else if (entry->sourceSwitchGeneration == switchGen)
+                        else
                         {
-                            entry->pendingLocalSwitchTarget.reset();
-                            entry->pendingLocalSwitchExpiresAt = {};
-                            self->ReconcileOffHostDisconnect();
+                            if (entry->sourceSwitchGeneration == switchGen)
+                            {
+                                entry->pendingLocalSwitchTarget.reset();
+                                entry->pendingLocalSwitchExpiresAt = {};
+                                self->ReconcileOffHostDisconnect();
+                            }
+                            if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
                         }
                     });
                     return;
                 }
 
-                Adb::Shell(address, L"am force-stop com.xiaomi.mitv.tvplayer");
-                Adb::Shell(address,
+                auto prevRaw = Adb::Shell(address, L"settings get global mitv.tvplayer.hdmi.last.source", 1500);
+                auto prevParsed = prevRaw ? Util::ParseInt(*prevRaw) : std::nullopt;
+                if (!prevParsed || *prevParsed != sourceId)
+                {
+                    Adb::Shell(address, L"am force-stop com.xiaomi.mitv.tvplayer");
+                }
+                auto startOut = Adb::Shell(address,
                     std::wstring(L"am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY "
                                  L"-n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity "
                                  L"--ei input ") +
                     std::to_wstring(sourceId) + L" -f 0x10000000");
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                bool const startOk = startOut.has_value();
+                std::this_thread::sleep_for(std::chrono::milliseconds(900));
 
                 auto raw = Adb::Shell(address, L"settings get global mitv.tvplayer.hdmi.last.source");
                 auto parsed = raw ? Util::ParseInt(*raw) : std::nullopt;
-                self->Post([self, entry, generation, probe, parsed, sourceId, switchGen] {
-                    if (entry->connectionGeneration != generation) return;
+                self->Post([self, entry, generation, probe, parsed, startOk, sourceId, switchGen, syncPhysicalTopology, sharedCb] {
+                    if (entry->connectionGeneration != generation)
+                    {
+                        if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
+                        return;
+                    }
                     ApplyLatencySample(entry->adbSmoothedMs, entry->adbHealth.latencyMs, probe.latencyMs);
+                    bool const succeeded = startOk || (parsed && *parsed == sourceId);
+                    int const confirmed = parsed.value_or(sourceId);
                     // 仅最新一次切源请求可覆盖 currentSource 并安排端口重对账
                     if (entry->sourceSwitchGeneration == switchGen)
                     {
-                        entry->currentSource = parsed.value_or(sourceId);
+                        if (succeeded)
+                        {
+                            entry->currentSource = confirmed;
+                        }
                         entry->pendingLocalSwitchTarget.reset();
                         entry->pendingLocalSwitchExpiresAt = {};
                         MiDisplay::AppLogger::Shared().Info(
-                            "SwitchSource ADB ok monitor=" + entry->profile.id
+                            std::string(succeeded ? "SwitchSource ADB ok monitor=" : "SwitchSource ADB failed monitor=")
+                                + entry->profile.id
                                 + " target=" + std::to_string(sourceId)
                                 + " actual=" + FormatOptInt(entry->currentSource),
                             MiDisplay::LogCategory::Input);
@@ -4097,24 +4188,41 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
                     {
                         self->SchedulePostSwitchPortHostReconcile(entry);
                         self->ReconcileOffHostDisconnect();
-                        self->MaybeNotifySoftKvmAfterSwitchAway(
-                            *entry,
-                            entry->currentSource.value_or(sourceId),
-                            /*isDdcSwitch=*/false);
+                        if (succeeded && syncPhysicalTopology)
+                        {
+                            self->SyncPhysicalTopologyAfterSmartSwitch(*entry, confirmed);
+                        }
+                        if (succeeded)
+                        {
+                            self->MaybeNotifySoftKvmAfterSwitchAway(
+                                *entry,
+                                confirmed,
+                                /*isDdcSwitch=*/false);
+                        }
+                        if (sharedCb && *sharedCb) (*sharedCb)(succeeded, succeeded ? confirmed : 0);
+                    }
+                    else if (sharedCb && *sharedCb)
+                    {
+                        (*sharedCb)(false, 0);
                     }
                     self->Notify();
                 });
             }
             catch (...)
             {
-                self->Post([self, entry, generation, switchGen] {
-                    if (entry->connectionGeneration != generation) return;
+                self->Post([self, entry, generation, switchGen, sharedCb] {
+                    if (entry->connectionGeneration != generation)
+                    {
+                        if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
+                        return;
+                    }
                     if (entry->sourceSwitchGeneration == switchGen)
                     {
                         entry->pendingLocalSwitchTarget.reset();
                         entry->pendingLocalSwitchExpiresAt = {};
                         self->ReconcileOffHostDisconnect();
                     }
+                    if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
                 });
             }
         }).detach();
@@ -4127,6 +4235,7 @@ void AppState::SwitchSourceViaAdb(std::shared_ptr<MonitorEntry> const& entry, in
             entry->pendingLocalSwitchExpiresAt = {};
             ReconcileOffHostDisconnect();
         }
+        if (sharedCb && *sharedCb) (*sharedCb)(false, 0);
     }
 }
 
@@ -11080,8 +11189,7 @@ void AppState::HandlePeerControlMessage(
             // when a reconnect carries an equal or older wiring revision.
             bool const acceptWiring = !remote->sharedNamesOnly && remote->physicalTopology
                 && !remote->physicalTopology->IsEmpty()
-                && PhysicalTopology::ShouldAcceptPhysicalTopology(*remote->physicalTopology, m_physicalTopology)
-                && !IsLegacyMacActivation(*remote->physicalTopology);
+                && PhysicalTopology::ShouldAcceptPhysicalTopology(*remote->physicalTopology, m_physicalTopology);
             bool namesChanged = false;
             if (remote->physicalTopology && !acceptWiring)
             {
@@ -15889,11 +15997,49 @@ AppState::HardwareSwitchDispatchResult AppState::TryHardwareSwitchForPhysicalPor
     // Tier 1：已配对/在线智能屏（BLE 或无线 ADB）
     if (matchedSmart && matchedSmart->selection.primary.has_value())
     {
-        // A late legacy 0x11 is topology state, not a transaction. It has
-        // no readback/heartbeat contract and may not bypass the coordinator.
-        if (matchedSmart->profile.HasAnyTransport() && targetHostId && *targetHostId == m_peerState.peerHostId
-            && (m_peerState.peerOs == "macos" || (m_peerTopology && m_peerTopology->os == "macos")))
-            return result;
+        // 若收到对端 0x11 且对端自身也拥有该智能屏的在线直控通道，跳过重复硬件下发，仅执行本机 OS 软断开/恢复
+        if (!isLocalInitiated && m_peerTopology.has_value())
+        {
+            std::unordered_set<std::string> peerClaimedSmartIds;
+            for (auto const& claim : m_peerTopology->smartPortClaims)
+            {
+                if (auto norm = BleProtocol::NormalizeDeviceId(claim.smartMonitorId); norm && !norm->empty())
+                {
+                    peerClaimedSmartIds.insert(*norm);
+                }
+            }
+            bool peerHasLocalSmart = false;
+            if (auto norm = BleProtocol::NormalizeDeviceId(matchedSmart->profile.bleDeviceId);
+                norm && peerClaimedSmartIds.contains(*norm))
+            {
+                peerHasLocalSmart = true;
+            }
+            else if (!peerDisplayKey.empty())
+            {
+                std::wstring const peerKeyW = Util::Utf8ToWide(peerDisplayKey);
+                for (auto const& pd : m_peerTopology->displays)
+                {
+                    if (OffHostDisconnect::Detail::DisplayKeysEqual(Util::Utf8ToWide(pd.displayKey), peerKeyW))
+                    {
+                        if (auto normSid = BleProtocol::NormalizeDeviceId(pd.smartMonitorId);
+                            normSid && peerClaimedSmartIds.contains(*normSid))
+                        {
+                            peerHasLocalSmart = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (peerHasLocalSmart)
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "PhysicalTopology Tier1 Smart skipped duplicate remote switch (peer owns direct smart control) monitor="
+                        + matchedSmart->profile.id,
+                    MiDisplay::LogCategory::Topology);
+                result.kind = HardwareSwitchDispatchKind::SwitchedLocally;
+                return result;
+            }
+        }
         auto findLocalSmartSourceId = [&]() -> std::optional<int> {
             if (matchedSmart->lockedLocalPort.has_value())
             {
@@ -15943,8 +16089,7 @@ AppState::HardwareSwitchDispatchResult AppState::TryHardwareSwitchForPhysicalPor
                 knownSourceForHost,
                 excludeLocalSourceId))
         {
-            if (!switchingToLocal && RoutesToMac(*matchedSmart, *srcOpt)) return result;
-            SwitchSourceForEntry(matchedSmart, *srcOpt);
+            SwitchSourceForEntry(matchedSmart, *srcOpt, /*syncPhysicalTopology=*/false);
             MiDisplay::AppLogger::Shared().Info(
                 "PhysicalTopology hardware switch Tier1 Smart monitor=" + matchedSmart->profile.id
                     + " source=" + std::to_string(*srcOpt)
@@ -16726,44 +16871,6 @@ AppState::PhysicalTopologyActivateOutcome AppState::HandlePhysicalTopologyActiva
     }
 
     if (m_handoff) return PhysicalTopologyActivateOutcome::Denied;
-    if (!isManualAttributionOnly && targetPort->hostId == m_peerState.peerHostId
-        && targetMon->hardwareSwitchKind == PhysicalTopology::HardwareSwitchKind::Smart
-        && (m_peerState.peerOs == "macos" || (m_peerTopology && m_peerTopology->os == "macos")))
-    {
-        if (!targetPort->canActivate || !targetPort->endpointKey || targetPort->endpointKey->empty())
-            return PhysicalTopologyActivateOutcome::Denied;
-        std::shared_ptr<MonitorEntry> selected;
-        bool haveControl = false;
-        for (auto const& e : m_monitors)
-        {
-            if (e->isSyntheticExternal) continue;
-            bool const configured = e->profile.HasAnyTransport();
-            haveControl = haveControl || configured;
-            auto const local = configured ? HardwareDisplayKey(*e) : Util::WideToUtf8(e->physicalDisplayKey);
-            if (local.empty() || (PhysicalTopology::Detail::ToAsciiLower(local)
-                != PhysicalTopology::Detail::ToAsciiLower(targetMon->localDisplayKey)
-                && !HasHandoffEndpoint(targetMon->endpointKeys, LocalPeerHostId(), local))) continue;
-            if (selected) return PhysicalTopologyActivateOutcome::Denied;
-            selected = e;
-        }
-        if (!selected && haveControl)
-        {
-            NotifyUser(2u, L"未切换到 Mac", L"无法确认显示器绑定，请在硬件切源中选择对应显示器", 1u);
-            return PhysicalTopologyActivateOutcome::Denied;
-        }
-        if (selected && selected->profile.HasAnyTransport())
-        {
-            int known = 0;
-            for (auto const& [source, os] : selected->portHosts)
-                if (os == BleProtocol::ConnectedHostOS::Mac && MacHandoff::IsHdmi(source))
-                    known = known == 0 ? source : -1;
-            auto const source = HandoffInput(targetPort->kind, targetPort->label, selected->supportedInputsMask, known);
-            if (source && StartHardwareInput(selected->handoffKey, static_cast<uint32_t>(source), {}, true))
-                return PhysicalTopologyActivateOutcome::Applied;
-            NotifyUser(2u, L"未切换到 Mac", L"请检查蓝牙或 ADB 连接，并确认目标接口", 1u);
-            return PhysicalTopologyActivateOutcome::Denied;
-        }
-    }
     auto const prevConfig = m_physicalTopology;
     auto actOpt = PhysicalTopology::ActivatePort(
         monitorKey,

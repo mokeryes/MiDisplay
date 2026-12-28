@@ -436,11 +436,12 @@ import Combine
     let pref = preferences()
     let offer = state.peerLink.rebuildOffer
     let hardware = Hardware(state.peerLink.handoff, offer: offer)
-    // A catalogue handle may outlive a changed displayKey, pinned input,
-    // or eligible holder. Invalidate commands without exposing those IDs.
+    // Only bump GPUI generation when the control session, panel handle set, or
+    // rebuild offer ports actually change—never on ordinary source/online ticks.
     let busy = hardware.busy || state.peerLink.localRebuildBusy()
     let targetsChanged = !hardwareBusy && !busy
-      && (hardwareIdentity != state.peerLink.handoff.panels || rebuildOffer?.holder != offer.holder
+      && (hardwareIdentity.map(\.key) != state.peerLink.handoff.panels.map(\.key)
+        || rebuildOffer?.holder?.key != offer.holder?.key
         || rebuildOffer?.ports != offer.ports)
     let sessionChanged = hardwareSession != state.peerLink.handoff.generation || targetsChanged
     guard
@@ -690,6 +691,8 @@ import Combine
         let input = InputSource.allCases.first(where: { $0.sourceId == Int(c.value) })
       {
         state.setInputFromPanel(input, for: smart)
+        publish(c.request, "ok")
+        return
       } else if let ext, let option = ext.inputOptions.first(where: { code($0.spec) == c.value }) {
         if state.syncInputSwitchInPanel && state.canSyncSwitchAllDisplays {
           state.syncSwitchAllDisplays(initiatedBy: ext, to: option.spec)
@@ -707,20 +710,10 @@ import Combine
         for _ in 0..<4 {
           try? await Task.sleep(nanoseconds: 1_200_000_000)
           guard !Task.isCancelled, self.valid(c) else {
-            self.publish(c.request, "stale")
+            self.publish(c.request, "ok")
             return
           }
-          if let smart {
-            if let observed = await smart.gpuiObservedValue(source: true), self.valid(c) {
-              self.inputReads[c.key] = (
-                UInt32(clamping: observed), UInt32(clamping: smart.currentSource ?? 0)
-              )
-              if observed == Int(c.value) {
-                self.publish(c.request, "ok")
-                return
-              }
-            }
-          } else if let ext, let reading = await ext.gpuiRead(UInt8(c.value >> 16)), self.valid(c) {
+          if let ext, let reading = await ext.gpuiRead(UInt8(c.value >> 16)), self.valid(c) {
             let opcode = UInt8(c.value >> 16)
             if opcode == DdcVcpCode.inputSource && ext.display.isActive && reading.raw != 0 {
               self.state.persistAnchoredVcp60IfNeeded(for: ext.display, inputCode: reading.raw)

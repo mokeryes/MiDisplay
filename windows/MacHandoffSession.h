@@ -21,6 +21,7 @@ namespace MacHandoff
         Clock::time_point const deadline;
         Clock::time_point heartbeat;
         Clock::time_point leaseUntil;
+        Millis const heartbeatWindow;
         Step expected{}, pending{};
         bool optionalPulse{};
         bool cancelled{}, committed{};
@@ -33,9 +34,12 @@ namespace MacHandoff
             return !cancelled && now < leaseUntil && (!remote || now < heartbeat);
         }
     public:
-        explicit Watch(bool needsPeer)
-            : deadline(Clock::now() + Millis(34000)), heartbeat(Clock::now() + Millis(4200)),
-              leaseUntil(deadline), remote(needsPeer) {}
+        explicit Watch(bool needsPeer, int heartbeatMs = 8000)
+            : deadline(Clock::now() + Millis(45000)),
+              heartbeat(Clock::now() + Millis((std::max)(heartbeatMs, 100))),
+              leaseUntil(deadline),
+              heartbeatWindow(Millis((std::max)(heartbeatMs, 100))),
+              remote(needsPeer) {}
         bool StartLease(int ms)
         {
             std::lock_guard lock(mutex);
@@ -107,7 +111,7 @@ namespace MacHandoff
             std::lock_guard lock(mutex);
             if (!Alive() || committed) return;
             latest = std::move(value);
-            heartbeat = Clock::now() + Millis(2800);
+            heartbeat = Clock::now() + heartbeatWindow;
             ++sequence;
             changed.notify_all();
         }

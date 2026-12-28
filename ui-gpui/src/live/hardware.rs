@@ -281,7 +281,7 @@ impl Kit {
             let note = if rebuild {
                 "两块外接屏可能短暂黑屏。失败时会尝试回切，请备好遥控器。"
             } else {
-                "切到 Mac 时可能重建拓扑，画面会短暂中断。"
+                "直接切换该显示器的硬件输入源；若 Mac 双外接屏未点亮，可再使用「重建显示拓扑」。"
             };
             card = card
                 .child(txt(note, 13.).text_color(self.sub).whitespace_normal())

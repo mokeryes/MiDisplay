@@ -503,13 +503,39 @@ bool Adb::WithDeviceShell(std::wstring const& address, std::chrono::steady_clock
     auto addressMutex = LockForAddress(device);
     std::unique_lock<std::timed_mutex> lock(*addressMutex, deadline);
     if (!lock.owns_lock() || steady_clock::now() >= deadline) return false;
+    bool triedReconnect = false;
     return operation([&](std::wstring const& command, int timeoutMs) -> std::optional<std::wstring> {
-        auto const remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
-        if (remaining <= 0 || timeoutMs <= 0) return std::nullopt;
-        auto result = Run(*binary, { L"-s", device, L"shell", command },
-                          remaining < timeoutMs ? static_cast<int>(remaining) : timeoutMs);
-        if (result.exitCode != 0 || steady_clock::now() >= deadline) return std::nullopt;
-        return result.output;
+        auto runOnce = [&]() -> std::optional<ProcResult> {
+            auto const remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+            if (remaining <= 0 || timeoutMs <= 0) return std::nullopt;
+            return Run(*binary, { L"-s", device, L"shell", command },
+                       remaining < timeoutMs ? static_cast<int>(remaining) : timeoutMs);
+        };
+        auto result = runOnce();
+        if (!result) return std::nullopt;
+        if (result->exitCode != 0 && !triedReconnect && steady_clock::now() < deadline)
+        {
+            auto const& err = result->errorOutput;
+            bool const transportDropped = err.find(L"not found") != std::wstring::npos
+                || err.find(L"offline") != std::wstring::npos
+                || err.find(L"closed") != std::wstring::npos
+                || err.find(L"no devices") != std::wstring::npos
+                || (result->output.empty() && err.empty());
+            if (transportDropped)
+            {
+                triedReconnect = true;
+                auto const remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+                if (remaining > 300)
+                {
+                    int const connTimeout = static_cast<int>((std::min<long long>)(remaining - 200, 2000LL));
+                    Run(*binary, { L"connect", device }, connTimeout);
+                    result = runOnce();
+                    if (!result) return std::nullopt;
+                }
+            }
+        }
+        if (result->exitCode != 0 || steady_clock::now() >= deadline) return std::nullopt;
+        return result->output;
     });
 }
 

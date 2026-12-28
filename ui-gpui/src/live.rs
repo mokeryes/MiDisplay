@@ -1052,6 +1052,54 @@ fn build_topo_v27_card(
             .unwrap_or(model::HOSTS[LOCAL])
             .to_owned()
     });
+    let routes = {
+        let topo_routes = resolve_topo_routes(mon, topo);
+        let single_or_none_topo_port = match &topo_routes {
+            panel::V27Routes::Switch(items) => items.len() <= 1,
+            panel::V27Routes::Unavailable => true,
+            panel::V27Routes::Hidden => false,
+        };
+        if !mon.builtin
+            && !mon.merged
+            && single_or_none_topo_port
+            && let Some(s) = local_screen
+            && s.detail.smart
+            && s.detail.connected
+            && s.writable
+            && s.ports.len() >= 2
+        {
+            let pending_input = l.pending_for(s.key, "input").map(|r| r.value);
+            let items: Vec<_> = s
+                .ports
+                .iter()
+                .map(|p| {
+                    let active = s.input == p.code && !s.off;
+                    let host = if p.host >= 0 {
+                        model::HOSTS
+                            .get(p.host as usize)
+                            .copied()
+                            .unwrap_or("")
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                    panel::V27Route {
+                        id: format!("route-smart-{}-{}", s.key, p.code),
+                        host,
+                        label: p.label.clone(),
+                        active,
+                        action: (!active && pending_input.is_none())
+                            .then_some(Device(Op::QuickInput(s.key, p.code))),
+                    }
+                })
+                .collect();
+            panel::V27Routes::Switch(items)
+        } else {
+            // DDC management options may include presets absent from the physical
+            // topology. Keep them out of the workbench and tray quick switches.
+            topo_routes
+        }
+    };
     panel::V27Card {
         id: format!("topo-{}", mon.id),
         name: topology::display_monitor_name(&topo.monitors, mon),
@@ -1060,9 +1108,7 @@ fn build_topo_v27_card(
         subtitle: format_topo_subtitle(mon, topo, local_screen),
         asleep: mon.off || mon.offline,
         power: power_enabled.then(|| resolve_topo_power(mon, local_screen)),
-        // DDC management options may include presets absent from the physical
-        // topology. Keep them out of the workbench and tray quick switches.
-        routes: resolve_topo_routes(mon, topo),
+        routes,
         brightness: resolve_topo_brightness(l, mon, local_screen, light_enabled),
     }
 }

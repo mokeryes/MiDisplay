@@ -44,9 +44,8 @@ struct RebuildProxyOffer: Equatable {
             }
             return denied("Windows 端需能通过蓝牙或无线 ADB 控制两台显示器")
         }
-        guard state.builtin == true else { return denied("请先打开 Mac 内置显示器") }
         if state.external == 2, state.hdmi == 1, state.dp == 1 {
-            return denied("Mac 已检测到两台外接屏和内置屏，无需重建")
+            return denied("Mac 已检测到两台外接屏，无需重建")
         }
         guard state.external == 1, let hdmi = state.hdmi, let dp = state.dp, hdmi + dp == 1,
               let key = hdmi == 1 ? state.hdmiKey : state.dpKey, !key.isEmpty else {

@@ -1225,6 +1225,20 @@ final class AppState: ObservableObject {
             return self.screenCalibration.isActive || self.isPreparingTopologyRebuild
                 || self.topologyRebuildPhase.isRunning || self.topologyRebuildTask != nil
         }
+        peerLink.hasLocalOnlineSmartController = { [weak self] localKeys in
+            guard let self else { return false }
+            return self.findSmartMonitorController(matchingDisplayKeys: localKeys)?.online == true
+        }
+        peerLink.onWakeLocalDisplayForRemoteSwitch = { [weak self] displayKey in
+            guard let self else { return }
+            guard let disp = self.systemDisplays.first(where: {
+                $0.stableSettingsKey.caseInsensitiveCompare(displayKey) == .orderedSame
+            }) else { return }
+            if self.displayManager.isTrackedDisabled(disp.id) || !disp.isActive {
+                self.peerLink.suppressOsLayoutPush(for: 3.0)
+                self.setSystemDisplayEnabled(disp.id, enabled: true, syncTopologyActivePort: false)
+            }
+        }
         peerLink.onPhysicalTopologyActivePortChanged = { [weak self] config, prevConfig, changedGroups, targetStandaloneEndpointKey, isLocalInitiated, manualMarkOnly in
             guard let self else { return .denied }
             return self.reconcilePhysicalTopologyActivePorts(
@@ -2978,6 +2992,27 @@ final class AppState: ObservableObject {
 
         // Tier 1: 已配对且在线的智能屏（BLE / ADB 硬件切源）
         if let smart = findSmartMonitorController(matchingDisplayKeys: localKeys), smart.online {
+            // 收到对端 0x11 时，若对端已持有在线智能直控通道，跳过重复 BLE/ADB 下发，仅执行本机 OS 软断开/恢复
+            if !isLocalInitiated,
+               let peerDesc = peerDescriptor(in: group),
+               let peerTopo = peerLink.peerTopology {
+                let peerClaimedIds = Set((peerTopo.smartPortClaims ?? []).compactMap { Config.normalizeDeviceId($0.smartMonitorId) })
+                let smartId = Config.normalizeDeviceId(smart.profile.bluetooth.deviceId)
+                let peerSmartId = Config.normalizeDeviceId(peerDesc.smartMonitorId)
+                let peerOwnsControl = (smartId != nil && peerClaimedIds.contains(smartId!))
+                    || (peerSmartId != nil && peerClaimedIds.contains(peerSmartId!))
+                    || peerLink.handoff.panels.contains(where: {
+                        $0.online && !$0.displayKey.isEmpty
+                            && $0.displayKey.caseInsensitiveCompare(peerDesc.displayKey) == .orderedSame
+                    })
+                if peerOwnsControl {
+                    AppLogger.shared.info(
+                        "PhysicalTopology Tier 1 收到对端 0x11，对端已持有智能屏直控通道，跳过重复硬件下发仅同步本机软断开/恢复: [\(smart.profile.displayName)]",
+                        category: .peer
+                    )
+                    return .switchedLocally
+                }
+            }
             let peerPortIds = smart.portHosts.filter { $0.value == .win }.map(\.key)
             if let targetSource = PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
                 portKind: targetPort.kind,
@@ -6002,6 +6037,7 @@ final class AppState: ObservableObject {
         }
         guard !targets.isEmpty else {
             controller.switchSource(source.sourceId)
+            syncPhysicalTopologyAfterLocalSmartSwitch(controller: controller, sourceId: source.sourceId)
             if isTargetPortOwnedByPeer(source.sourceId, on: controller) {
                 let switchedIds = Set([displayIdentityMapping.displayIdByMonitorId[controller.id]].compactMap { $0 })
                 softKvm.notifyInputSourceSwitchedToPeer(
@@ -6014,6 +6050,7 @@ final class AppState: ObservableObject {
         var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
         for target in targets {
             target.switchSource(source.sourceId)
+            syncPhysicalTopologyAfterLocalSmartSwitch(controller: target, sourceId: source.sourceId)
             if isTargetPortOwnedByPeer(source.sourceId, on: target) {
                 switchedAnyToPeer = true
                 if let did = displayIdentityMapping.displayIdByMonitorId[target.id] {
@@ -6034,6 +6071,28 @@ final class AppState: ObservableObject {
                 }
             }
         }
+    }
+
+    private func syncPhysicalTopologyAfterLocalSmartSwitch(controller: MonitorController, sourceId: Int) {
+        var keys: [String] = []
+        if let disp = resolvedSystemDisplay(for: controller) {
+            keys.append(disp.stableSettingsKey)
+        } else if let did = displayIdentityMapping.displayIdByMonitorId[controller.id],
+                  let disp = systemDisplays.first(where: { $0.id == did }) {
+            keys.append(disp.stableSettingsKey)
+        }
+        if let uuid = controller.profile.linkedDisplayUUID, !uuid.isEmpty {
+            keys.append(uuid)
+        }
+        guard !keys.isEmpty else { return }
+        let peerPortIds = controller.portHosts.filter { $0.value == .win }.map(\.key)
+        peerLink.syncActivePortForLocalSmartSwitch(
+            localDisplayKeys: keys,
+            sourceId: sourceId,
+            localPortSourceId: controller.effectiveLocalPort ?? controller.lockedLocalPort,
+            peerPortSourceIds: peerPortIds,
+            supportedSourceIds: controller.supportedInputs.map(Set.init)
+        )
     }
 }
 
