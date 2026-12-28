@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use serde::{Deserialize, Serialize};
-mod arrangement;
+pub(crate) mod arrangement;
 pub(crate) mod audio;
 mod desk;
 mod grid;
@@ -148,6 +148,8 @@ enum HardwareDialog {
 pub struct State {
     pub(crate) snapshot: Snapshot,
     motion: Option<arrangement::Motion>,
+    pub(crate) draft: Option<arrangement::DraftLayout>,
+    pub(crate) pending_commit: Option<Vec<arrangement::CommitMove>>,
     selected: u32,
     selected_topo: u32,
     desk_hover: Option<u32>,
@@ -195,12 +197,16 @@ pub(crate) fn has_overlay() -> bool {
     })
     .unwrap_or(false)
 }
+pub fn is_dragging_arrangement() -> bool {
+    with(|s| s.motion.is_some()).unwrap_or(false)
+}
 pub fn can_calibrate() -> bool {
     with(|s| {
-        s.snapshot
-            .layout
-            .as_ref()
-            .is_some_and(|l| l.can_calibrate())
+        !s.has_unsaved_draft()
+            && s.snapshot
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.can_calibrate())
     })
     .unwrap_or(false)
 }
@@ -277,6 +283,9 @@ impl State {
     fn timeout(&mut self, k: PendingKey, id: u64) {
         if self.pending.get(&k).is_some_and(|r| r.request == id) {
             self.pending.remove(&k);
+            if k == PendingKey::new(0, "layout.commit") {
+                self.pending_commit = None;
+            }
             self.timed_out_req = id;
             self.error = "设备未确认，请刷新核对";
         }
@@ -377,7 +386,14 @@ impl State {
         {
             return;
         }
-        if self.snapshot.generation != s.generation {
+        let generation_changed = self.snapshot.generation != s.generation;
+        let baseline_changed = arrangement::layout_baseline(s.layout.as_ref())
+            != arrangement::layout_baseline(self.snapshot.layout.as_ref());
+        let clear_draft = generation_changed
+            || s.layout.is_none()
+            || s.layout.as_ref().is_some_and(|l| l.active)
+            || baseline_changed;
+        if generation_changed {
             crate::gesture::cancel();
             self.desk_hover = None;
             self.desk_outputs = false;
@@ -399,6 +415,9 @@ impl State {
                 .find_map(|(&k, r)| (r.request == s.ack).then_some(k))
             {
                 self.pending.remove(&k);
+                if k == PendingKey::new(0, "layout.commit") {
+                    self.pending_commit = None;
+                }
                 if self.timed_out_req == s.ack {
                     self.timed_out_req = 0;
                 }
@@ -408,8 +427,10 @@ impl State {
                 self.error = Self::ack_error(&s.result);
             }
         }
-        if self.snapshot.layout != s.layout {
+        if clear_draft {
+            self.draft = None;
             self.motion = None;
+            self.pending_commit = None;
         }
         s.hardware = s.hardware.filter(hardware::Hardware::valid);
         self.refresh_hardware(s.hardware.as_ref());
@@ -506,6 +527,11 @@ impl State {
         if req.op == "layout.identify" {
             let mut command = serde_json::to_value(req)?;
             command["identify"] = serde_json::to_value(self.identify_labels())?;
+            serde_json::to_vec(&command)
+        } else if req.op == "layout.commit" {
+            let mut command = serde_json::to_value(req)?;
+            command["moves"] =
+                serde_json::to_value(self.pending_commit.as_deref().unwrap_or(&[]))?;
             serde_json::to_vec(&command)
         } else {
             serde_json::to_vec(&req)
@@ -680,6 +706,10 @@ impl State {
                 return;
             }
             Op::Cancel => {
+                if self.motion.is_some() {
+                    self.motion(arrangement::Drag::Cancel);
+                    return;
+                }
                 self.hardware_dialog = None;
                 self.desk_outputs = false;
                 self.options = None;
