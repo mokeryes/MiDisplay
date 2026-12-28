@@ -45,9 +45,15 @@ import Combine
     struct IdentifyLabel: Decodable {
       let monitor: UInt32, screen: UInt32, number: Int, name: String
     }
+    struct LayoutMove: Decodable {
+      let id: UInt32
+      let x: Int
+      let y: Int
+    }
     let version: Int, session: UInt32, generation: UInt32, key: UInt32, request: UInt64
     let op: String, value: UInt32
     let identify: [IdentifyLabel]?
+    let moves: [LayoutMove]?
   }
   let state = AppState(deferStartupServices: true)
   var peerHandles = [String: UInt32]()
@@ -542,7 +548,8 @@ import Combine
     // must not race the temporary HPD lease or invalidate its return port.
     if state.peerLink.handoff.transaction != nil,
        c.op == "input" || c.op == "power" || c.op == "all" || c.op == "layout.start"
-       || c.op == "layout.move" || c.op == "layout.undo" || c.op.hasPrefix("layout.topo.") {
+       || c.op == "layout.move" || c.op == "layout.commit" || c.op == "layout.undo"
+       || c.op.hasPrefix("layout.topo.") {
       publish(c.request, "denied")
       return
     }
