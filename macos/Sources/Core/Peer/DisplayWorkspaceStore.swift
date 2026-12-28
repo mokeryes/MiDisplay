@@ -184,6 +184,18 @@ final class DisplayWorkspaceStore {
 
     @discardableResult
     func saveUnifiedLayout(_ layout: UnifiedWorkspaceLayout?) -> Bool {
+        saveAuthoritativeUserLayout(layout)
+    }
+
+    /// 权威用户布局写入（画布拖拽应用、实屏校准确认、稳态系统设置拖动、胜出远端 0x11）：
+    /// - 写入本机/活跃屏幕权威物理槽位（含 `rotationDegrees` 与 `widthMm/heightMm`）；
+    /// - 对同 `mergedGroup` 非活跃兄弟端点**绝不抹除**，而是中心对齐同步至共享物理槽位并保留兄弟自身尺寸与旋转角；
+    /// - 若携带 `canonicalOrigins`，按每键 LWW 合并。
+    @discardableResult
+    func saveAuthoritativeUserLayout(
+        _ layout: UnifiedWorkspaceLayout?,
+        canonicalStampMs: Int64? = nil
+    ) -> Bool {
         lock.lock()
         workspace.unifiedLayout = layout
         if let topo = layout?.physicalTopology, !topo.isDefaultEmpty {
@@ -196,12 +208,117 @@ final class DisplayWorkspaceStore {
             }
         }
         if let layout {
-            Self.mergeRememberedOrigins(
+            let effectiveTopology = Self.effectivePhysicalTopology(
+                stored: workspace.physicalTopology,
+                layout: layout.physicalTopology
+            )
+            if let incomingCanonical = layout.canonicalOrigins, !incomingCanonical.isEmpty {
+                _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
+            }
+            Self.applyAuthoritativeRememberedOrigins(
                 from: layout,
-                physicalTopology: workspace.physicalTopology,
+                canonicalStampMs: canonicalStampMs,
+                physicalTopology: effectiveTopology,
                 into: &workspace.rememberedDisplayOrigins
             )
+            if let incomingCanonical = layout.canonicalOrigins, !incomingCanonical.isEmpty {
+                _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
+            }
+            let activeKeys = Set(layout.displays.map(\.id))
+            let protected = Self.protectedKeysWithMergedSiblings(
+                activeKeys: activeKeys,
+                physicalTopology: effectiveTopology
+            )
+            workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(
+                workspace.rememberedDisplayOrigins,
+                protectedKeys: protected
+            )
         }
+        let snapshot = workspace
+        lock.unlock()
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
+    }
+
+    /// 运行时投影布局写入（常规拓扑刷新、0x10 拓扑同步、切源收敛）：
+    /// - 更新运行时活跃视图 `workspace.unifiedLayout` 与 LWW 物理拓扑；
+    /// - 对已存在的权威常量键 **100% 只读**（绝不覆写坐标、尺寸、旋转角或时间戳）；
+    /// - 仅对完全缺失的新键补种初始值（优先中心对齐同 `mergedGroup` 兄弟槽位）；
+    /// - 若携带 `canonicalOrigins`，按每键 LWW 合并（绝不回退本机更新条目）。
+    @discardableResult
+    func saveRuntimeProjectedLayout(_ layout: UnifiedWorkspaceLayout?) -> Bool {
+        lock.lock()
+        workspace.unifiedLayout = layout
+        if let topo = layout?.physicalTopology, !topo.isDefaultEmpty {
+            if let existing = workspace.physicalTopology {
+                if PhysicalTopologyConfig.shouldAccept(incoming: topo, over: existing) {
+                    workspace.physicalTopology = topo
+                }
+            } else {
+                workspace.physicalTopology = topo
+            }
+        }
+        if let layout {
+            let effectiveTopology = Self.effectivePhysicalTopology(
+                stored: workspace.physicalTopology,
+                layout: layout.physicalTopology
+            )
+            if let incomingCanonical = layout.canonicalOrigins, !incomingCanonical.isEmpty {
+                _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
+            }
+            Self.seedMissingRememberedOrigins(
+                from: layout,
+                physicalTopology: effectiveTopology,
+                into: &workspace.rememberedDisplayOrigins
+            )
+            let activeKeys = Set(layout.displays.map(\.id))
+            let protected = Self.protectedKeysWithMergedSiblings(
+                activeKeys: activeKeys,
+                physicalTopology: effectiveTopology
+            )
+            workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(
+                workspace.rememberedDisplayOrigins,
+                protectedKeys: protected
+            )
+        }
+        let snapshot = workspace
+        lock.unlock()
+        let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+        lock.lock()
+        persistedOnDisk = ok
+        lock.unlock()
+        return ok
+    }
+
+    /// 显式按每键 LWW 合并远端 `0x11` 携带的 `canonicalOrigins`（不修改运行时 `unifiedLayout`）。
+    @discardableResult
+    func mergeCanonicalOrigins(
+        _ incoming: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig? = nil
+    ) -> Bool {
+        guard !incoming.isEmpty else { return true }
+        lock.lock()
+        let changed = Self.mergeCanonicalOriginMap(incoming, into: &workspace.rememberedDisplayOrigins)
+        guard changed else {
+            lock.unlock()
+            return true
+        }
+        let effectiveTopology = Self.effectivePhysicalTopology(
+            stored: workspace.physicalTopology,
+            layout: physicalTopology ?? workspace.unifiedLayout?.physicalTopology
+        )
+        let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
+        let protected = Self.protectedKeysWithMergedSiblings(
+            activeKeys: activeKeys,
+            physicalTopology: effectiveTopology
+        )
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(
+            workspace.rememberedDisplayOrigins,
+            protectedKeys: protected
+        )
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
@@ -219,14 +336,23 @@ final class DisplayWorkspaceStore {
         if var layout = workspace.unifiedLayout {
             layout.physicalTopology = normalized
             workspace.unifiedLayout = layout
-            if let normalized {
-                Self.pruneStaleInactiveSiblingOrigins(
-                    for: layout,
-                    movedDisplayIds: [],
-                    physicalTopology: normalized,
-                    into: &workspace.rememberedDisplayOrigins
-                )
-            }
+        }
+        // 合组时绝不抹除任一端点的权威原点记忆；若一端活跃/较新而另一端缺失，仅同步补种共享槽位。
+        if let normalized {
+            Self.syncMissingMergedGroupEndpoints(
+                for: workspace.unifiedLayout,
+                physicalTopology: normalized,
+                into: &workspace.rememberedDisplayOrigins
+            )
+            let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
+            let protected = Self.protectedKeysWithMergedSiblings(
+                activeKeys: activeKeys,
+                physicalTopology: normalized
+            )
+            workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(
+                workspace.rememberedDisplayOrigins,
+                protectedKeys: protected
+            )
         }
         let snapshot = workspace
         lock.unlock()
@@ -306,108 +432,291 @@ final class DisplayWorkspaceStore {
 
     // MARK: - Internal Helpers
 
-    private static func mergeRememberedOrigins(
+    private static func effectivePhysicalTopology(
+        stored: PhysicalTopologyConfig?,
+        layout: PhysicalTopologyConfig?
+    ) -> PhysicalTopologyConfig? {
+        if let stored, !stored.isDefaultEmpty { return stored }
+        if let layout, !layout.isDefaultEmpty { return layout }
+        return nil
+    }
+
+    static func mergeCanonicalOriginMap(
+        _ incoming: [String: PeerRememberedOrigin],
+        into storage: inout [String: PeerRememberedOrigin]
+    ) -> Bool {
+        var changed = false
+        for (key, rawInc) in incoming {
+            guard !key.isEmpty, rawInc.xMm.isFinite, rawInc.yMm.isFinite else { continue }
+            let inc = PeerRememberedOrigin(
+                xMm: rawInc.xMm,
+                yMm: rawInc.yMm,
+                updatedAtMs: rawInc.updatedAtMs,
+                widthMm: (rawInc.widthMm.map { $0.isFinite && $0 > 0 } == true) ? rawInc.widthMm : nil,
+                heightMm: (rawInc.heightMm.map { $0.isFinite && $0 > 0 } == true) ? rawInc.heightMm : nil,
+                rotationDegrees: rawInc.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+            )
+            guard let local = storage[key] else {
+                storage[key] = inc
+                changed = true
+                continue
+            }
+            let incTs = inc.updatedAtMs ?? 0
+            let locTs = local.updatedAtMs ?? 0
+            if incTs > locTs {
+                if local != inc {
+                    storage[key] = inc
+                    changed = true
+                }
+            } else if incTs == locTs {
+                var merged = local
+                var backfilled = false
+                if merged.rotationDegrees == nil, let rot = inc.rotationDegrees {
+                    merged.rotationDegrees = rot
+                    backfilled = true
+                }
+                let localHasW = merged.widthMm.map { $0.isFinite && $0 > 0 } == true
+                let localHasH = merged.heightMm.map { $0.isFinite && $0 > 0 } == true
+                if !localHasW, let w = inc.widthMm {
+                    merged.widthMm = w
+                    backfilled = true
+                }
+                if !localHasH, let h = inc.heightMm {
+                    merged.heightMm = h
+                    backfilled = true
+                }
+                if backfilled && merged != local {
+                    storage[key] = merged
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    static func applyAuthoritativeRememberedOrigins(
         from layout: UnifiedWorkspaceLayout,
+        canonicalStampMs: Int64? = nil,
         physicalTopology: PhysicalTopologyConfig? = nil,
         into storage: inout [String: PeerRememberedOrigin]
     ) {
         guard !layout.displays.isEmpty else { return }
-        let incomingStamp: Int64? = layout.updatedAtMs > 0 ? layout.updatedAtMs : nil
-        var activeKeys: Set<String> = []
-        activeKeys.reserveCapacity(layout.displays.count)
-        var movedDisplayIds: Set<String> = []
+        let explicitStamp: Int64? = (canonicalStampMs.flatMap { $0 > 0 ? $0 : nil })
+            ?? (layout.updatedAtMs > 0 ? layout.updatedAtMs : nil)
+        let activeKeys = Set(layout.displays.map(\.id))
 
         for disp in layout.displays {
             guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
                   disp.xMm.isFinite, disp.yMm.isFinite else { continue }
-            activeKeys.insert(disp.id)
             let prevOwn = storage[disp.id]
             let ownMoved: Bool = prevOwn.map {
                 !$0.xMm.isFinite || !$0.yMm.isFinite
                     || abs(disp.xMm - $0.xMm) > 1.0
                     || abs(disp.yMm - $0.yMm) > 1.0
             } ?? false
-            if ownMoved {
-                movedDisplayIds.insert(disp.id)
-            }
-            let effectiveStamp = incomingStamp ?? (ownMoved ? nil : prevOwn?.updatedAtMs)
+            let effectiveStamp = explicitStamp ?? (ownMoved ? nil : prevOwn?.updatedAtMs)
+            let validW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
+            let validH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
             storage[disp.id] = PeerRememberedOrigin(
                 xMm: disp.xMm,
                 yMm: disp.yMm,
                 updatedAtMs: effectiveStamp,
-                widthMm: (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil,
-                heightMm: (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+                widthMm: validW,
+                heightMm: validH,
+                rotationDegrees: PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
             )
-        }
 
-        let effectiveTopology = (physicalTopology?.isDefaultEmpty == false ? physicalTopology : nil)
-            ?? (layout.physicalTopology?.isDefaultEmpty == false ? layout.physicalTopology : nil)
-        if let effectiveTopology {
-            pruneStaleInactiveSiblingOrigins(
-                for: layout,
-                movedDisplayIds: movedDisplayIds,
-                physicalTopology: effectiveTopology,
-                into: &storage
-            )
-        }
-        storage = pruneRememberedOrigins(storage, protectedKeys: activeKeys)
-    }
-
-    private static func pruneStaleInactiveSiblingOrigins(
-        for layout: UnifiedWorkspaceLayout,
-        movedDisplayIds: Set<String>,
-        physicalTopology: PhysicalTopologyConfig,
-        into storage: inout [String: PeerRememberedOrigin]
-    ) {
-        guard !layout.displays.isEmpty, !physicalTopology.mergedGroups.isEmpty else { return }
-        let activeKeys = Set(layout.displays.map(\.id))
-        let threshold = PeerLayoutEngine.siblingRelocationThresholdMm
-
-        for disp in layout.displays {
-            guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
-                  disp.xMm.isFinite, disp.yMm.isFinite else { continue }
+            guard let physicalTopology, !physicalTopology.mergedGroups.isEmpty else { continue }
             let ep = PhysicalTopologyConfig.endpointKey(hostId: disp.hostId, displayKey: disp.displayKey)
             guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { continue }
-            let ownMoved = movedDisplayIds.contains(disp.id)
-            let dispHasSize = disp.widthMm.isFinite && disp.heightMm.isFinite && disp.widthMm > 0 && disp.heightMm > 0
+            let dispHasSize = (validW != nil && validH != nil)
 
             for candidateEp in group.endpointKeys {
                 guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                 if parsed.hostId == disp.hostId && parsed.displayKey == disp.displayKey { continue }
                 let sibKey = "\(parsed.hostId)#\(parsed.displayKey)"
                 if activeKeys.contains(sibKey) { continue }
-                guard let sibRem = storage[sibKey] else { continue }
 
-                let shouldEvict: Bool
-                if ownMoved || !sibRem.xMm.isFinite || !sibRem.yMm.isFinite {
-                    shouldEvict = true
-                } else if dispHasSize,
-                          let sibW = sibRem.widthMm, let sibH = sibRem.heightMm,
-                          sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
-                    let sameOrientation = (sibW >= sibH) == (disp.widthMm >= disp.heightMm)
-                    if sameOrientation {
-                        let expectedX = disp.xMm + (disp.widthMm - sibW) * 0.5
-                        let expectedY = disp.yMm + (disp.heightMm - sibH) * 0.5
-                        shouldEvict = abs(sibRem.xMm - expectedX) > threshold
-                            || abs(sibRem.yMm - expectedY) > threshold
-                    } else {
-                        let dispCenterX = disp.xMm + disp.widthMm * 0.5
-                        let dispCenterY = disp.yMm + disp.heightMm * 0.5
-                        let sibCenterX = sibRem.xMm + sibW * 0.5
-                        let sibCenterY = sibRem.yMm + sibH * 0.5
-                        shouldEvict = abs(sibCenterX - dispCenterX) > threshold
-                            || abs(sibCenterY - dispCenterY) > threshold
-                    }
+                let existing = storage[sibKey]
+                if let sib = existing,
+                   dispHasSize,
+                   let sibW = sib.widthMm, let sibH = sib.heightMm,
+                   sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
+                    let syncedX = PeerLayoutEngine.round1(disp.xMm + (disp.widthMm - sibW) * 0.5)
+                    let syncedY = PeerLayoutEngine.round1(disp.yMm + (disp.heightMm - sibH) * 0.5)
+                    storage[sibKey] = PeerRememberedOrigin(
+                        xMm: syncedX,
+                        yMm: syncedY,
+                        updatedAtMs: effectiveStamp ?? sib.updatedAtMs,
+                        widthMm: sibW,
+                        heightMm: sibH,
+                        rotationDegrees: sib.rotationDegrees
+                    )
                 } else {
-                    shouldEvict = abs(sibRem.xMm - disp.xMm) > threshold
-                        || abs(sibRem.yMm - disp.yMm) > threshold
-                }
-
-                if shouldEvict {
-                    storage.removeValue(forKey: sibKey)
+                    storage[sibKey] = PeerRememberedOrigin(
+                        xMm: disp.xMm,
+                        yMm: disp.yMm,
+                        updatedAtMs: effectiveStamp ?? existing?.updatedAtMs,
+                        widthMm: existing?.widthMm,
+                        heightMm: existing?.heightMm,
+                        rotationDegrees: existing?.rotationDegrees
+                    )
                 }
             }
         }
+    }
+
+    private static func seedMissingRememberedOrigins(
+        from layout: UnifiedWorkspaceLayout,
+        physicalTopology: PhysicalTopologyConfig?,
+        into storage: inout [String: PeerRememberedOrigin]
+    ) {
+        guard !layout.displays.isEmpty else { return }
+        let layoutStamp: Int64? = layout.updatedAtMs > 0 ? layout.updatedAtMs : nil
+
+        for disp in layout.displays {
+            guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
+                  disp.xMm.isFinite, disp.yMm.isFinite else { continue }
+            // 已有权威记录：100% 只读，严禁修改任何字段
+            guard storage[disp.id] == nil else { continue }
+
+            let validW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
+            let validH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+            let normRot = PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
+
+            // 优先从同 mergedGroup 已有权威兄弟槽位中心对齐补种
+            var seededFromSibling: PeerRememberedOrigin?
+            if let physicalTopology, !physicalTopology.mergedGroups.isEmpty {
+                let ep = PhysicalTopologyConfig.endpointKey(hostId: disp.hostId, displayKey: disp.displayKey)
+                if let group = physicalTopology.mergedGroup(containingEndpoint: ep) {
+                    var bestSib: PeerRememberedOrigin?
+                    for candidateEp in group.endpointKeys {
+                        guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
+                        if parsed.hostId == disp.hostId && parsed.displayKey == disp.displayKey { continue }
+                        let sibKey = "\(parsed.hostId)#\(parsed.displayKey)"
+                        guard let sib = storage[sibKey], sib.xMm.isFinite, sib.yMm.isFinite else { continue }
+                        if bestSib == nil || (sib.updatedAtMs ?? 0) > (bestSib?.updatedAtMs ?? 0) {
+                            bestSib = sib
+                        }
+                    }
+                    if let sib = bestSib {
+                        let xMm: Double
+                        let yMm: Double
+                        if let w = validW, let h = validH,
+                           let sibW = sib.widthMm, let sibH = sib.heightMm,
+                           sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
+                            xMm = PeerLayoutEngine.round1(sib.xMm + (sibW - w) * 0.5)
+                            yMm = PeerLayoutEngine.round1(sib.yMm + (sibH - h) * 0.5)
+                        } else {
+                            xMm = sib.xMm
+                            yMm = sib.yMm
+                        }
+                        seededFromSibling = PeerRememberedOrigin(
+                            xMm: xMm,
+                            yMm: yMm,
+                            updatedAtMs: sib.updatedAtMs ?? layoutStamp,
+                            widthMm: validW,
+                            heightMm: validH,
+                            rotationDegrees: normRot
+                        )
+                    }
+                }
+            }
+
+            storage[disp.id] = seededFromSibling ?? PeerRememberedOrigin(
+                xMm: disp.xMm,
+                yMm: disp.yMm,
+                updatedAtMs: layoutStamp,
+                widthMm: validW,
+                heightMm: validH,
+                rotationDegrees: normRot
+            )
+        }
+    }
+
+    private static func syncMissingMergedGroupEndpoints(
+        for layout: UnifiedWorkspaceLayout?,
+        physicalTopology: PhysicalTopologyConfig,
+        into storage: inout [String: PeerRememberedOrigin]
+    ) {
+        guard !physicalTopology.mergedGroups.isEmpty else { return }
+        let activeById: [String: UnifiedDisplayPlacement] = Dictionary(
+            (layout?.displays ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        for group in physicalTopology.mergedGroups {
+            var anchorRecord: PeerRememberedOrigin?
+            var anchorIsActive = false
+
+            for candidateEp in group.endpointKeys {
+                guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
+                let fullId = "\(parsed.hostId)#\(parsed.displayKey)"
+                let activeDisp = activeById[fullId]
+                let storedRec = storage[fullId]
+                let candidateRec: PeerRememberedOrigin? = {
+                    if let rec = storedRec, rec.xMm.isFinite, rec.yMm.isFinite {
+                        return rec
+                    }
+                    if let disp = activeDisp, disp.xMm.isFinite, disp.yMm.isFinite {
+                        return PeerRememberedOrigin(
+                            xMm: disp.xMm,
+                            yMm: disp.yMm,
+                            updatedAtMs: (layout?.updatedAtMs ?? 0) > 0 ? layout?.updatedAtMs : nil,
+                            widthMm: (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil,
+                            heightMm: (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil,
+                            rotationDegrees: PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
+                        )
+                    }
+                    return nil
+                }()
+                guard let rec = candidateRec else { continue }
+                let isActive = (activeDisp != nil)
+                if anchorRecord == nil
+                    || (isActive && !anchorIsActive)
+                    || (isActive == anchorIsActive && (rec.updatedAtMs ?? 0) > (anchorRecord?.updatedAtMs ?? 0)) {
+                    anchorRecord = rec
+                    anchorIsActive = isActive
+                }
+            }
+
+            guard let anchor = anchorRecord else { continue }
+            for candidateEp in group.endpointKeys {
+                guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
+                let fullId = "\(parsed.hostId)#\(parsed.displayKey)"
+                guard storage[fullId] == nil else { continue }
+                storage[fullId] = PeerRememberedOrigin(
+                    xMm: anchor.xMm,
+                    yMm: anchor.yMm,
+                    updatedAtMs: anchor.updatedAtMs,
+                    widthMm: nil,
+                    heightMm: nil,
+                    rotationDegrees: nil
+                )
+            }
+        }
+    }
+
+    private static func protectedKeysWithMergedSiblings(
+        activeKeys: Set<String>,
+        physicalTopology: PhysicalTopologyConfig?
+    ) -> Set<String> {
+        guard let physicalTopology, !physicalTopology.mergedGroups.isEmpty, !activeKeys.isEmpty else {
+            return activeKeys
+        }
+        var protected = activeKeys
+        for group in physicalTopology.mergedGroups {
+            let groupFullIds: [String] = group.endpointKeys.compactMap { ep in
+                guard let parsed = PhysicalTopologyConfig.parseEndpointKey(ep) else { return nil }
+                return "\(parsed.hostId)#\(parsed.displayKey)"
+            }
+            if groupFullIds.contains(where: { activeKeys.contains($0) }) {
+                for id in groupFullIds {
+                    protected.insert(id)
+                }
+            }
+        }
+        return protected
     }
 
     private static func pruneRememberedOrigins(

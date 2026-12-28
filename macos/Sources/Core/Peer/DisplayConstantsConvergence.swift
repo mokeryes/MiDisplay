@@ -1,0 +1,501 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - Module B: Structural Active-Set Write Gate & Cross-Host Sandwich Guard
+
+enum OsDisplayChangeGateDecision: Equatable, Sendable {
+    case initialBaseline
+    case activeSetChanged(added: Set<String>, removed: Set<String>)
+    case suppressedWindow
+    case allowStationaryOsEdit(rotationChangedKeys: Set<String>)
+}
+
+struct DisplayWriteGateState: Equatable, Sendable {
+    private(set) var hasInitialized: Bool
+    private(set) var lastStableActiveDisplayKeys: Set<String>
+    private(set) var lastStableRotations: [String: Int]
+
+    init(
+        hasInitialized: Bool = false,
+        lastStableActiveDisplayKeys: Set<String> = [],
+        lastStableRotations: [String: Int] = [:]
+    ) {
+        self.hasInitialized = hasInitialized
+        self.lastStableActiveDisplayKeys = lastStableActiveDisplayKeys
+        self.lastStableRotations = lastStableRotations.mapValues(PeerRememberedOrigin.normalizeRotationDegrees)
+    }
+
+    /// 结构性写门控：
+    /// - 首次基线初始化 -> `.initialBaseline`（绝不覆写权威常量）；
+    /// - 只要活跃屏集合发生变化（无论 6s 抑制定时器是否已过期，或用户按了显示器物理 OSD 按钮）-> `.activeSetChanged`（100% 阻断常量写入）；
+    /// - 处于抑制/校准/休眠唤醒窗口 -> `.suppressedWindow`（阻断常量写入）；
+    /// - 仅当活跃屏集合严格稳定且未受抑制时 -> `.allowStationaryOsEdit`。
+    mutating func evaluateOsDisplayChange(
+        currentActiveDisplayKeys: Set<String>,
+        currentRotations: [String: Int],
+        isSuppressed: Bool
+    ) -> OsDisplayChangeGateDecision {
+        let normalizedRotations = currentRotations.mapValues(PeerRememberedOrigin.normalizeRotationDegrees)
+
+        if !hasInitialized {
+            hasInitialized = true
+            lastStableActiveDisplayKeys = currentActiveDisplayKeys
+            lastStableRotations = normalizedRotations
+            return .initialBaseline
+        }
+
+        if currentActiveDisplayKeys != lastStableActiveDisplayKeys {
+            let added = currentActiveDisplayKeys.subtracting(lastStableActiveDisplayKeys)
+            let removed = lastStableActiveDisplayKeys.subtracting(currentActiveDisplayKeys)
+            lastStableActiveDisplayKeys = currentActiveDisplayKeys
+            lastStableRotations = normalizedRotations
+            return .activeSetChanged(added: added, removed: removed)
+        }
+
+        if isSuppressed {
+            lastStableRotations = normalizedRotations
+            return .suppressedWindow
+        }
+
+        var rotationChangedKeys = Set<String>()
+        for key in currentActiveDisplayKeys {
+            if let nextRot = normalizedRotations[key],
+               let prevRot = lastStableRotations[key],
+               nextRot != prevRot {
+                rotationChangedKeys.insert(key)
+            }
+        }
+        lastStableRotations = normalizedRotations
+        return .allowStationaryOsEdit(rotationChangedKeys: rotationChangedKeys)
+    }
+}
+
+struct CrossHostSandwichAxes: Equatable, Sendable {
+    var xSandwiched: Bool
+    var ySandwiched: Bool
+
+    var isSandwiched: Bool { xSandwiched || ySandwiched }
+
+    static let none = CrossHostSandwichAxes(xSandwiched: false, ySandwiched: false)
+}
+
+struct StationaryOsEditResult: Equatable, Sendable {
+    let layout: UnifiedWorkspaceLayout
+    let sandwichAxes: CrossHostSandwichAxes
+    let updatedCanonicalOrigins: [String: PeerRememberedOrigin]
+}
+
+// MARK: - Module D: Convergence-Settled Deterministic OS Layout Projection Readiness
+
+enum OsProjectionReadiness: Equatable, Sendable {
+    case deferPendingMissing(missingKeys: Set<String>)
+    case readyToProject(isSandwiched: Bool)
+}
+
+enum DisplayConvergenceEvaluator {
+    static let defaultMaxMissingWaitMs: Int64 = 1800
+    static let sandwichOverlapMinMm: Double = 15.0
+
+    private struct CanonicalRect {
+        let key: String
+        let minX: Double
+        let minY: Double
+        let width: Double
+        let height: Double
+
+        var maxX: Double { minX + width }
+        var maxY: Double { minY + height }
+        var midX: Double { minX + width * 0.5 }
+        var midY: Double { minY + height * 0.5 }
+    }
+
+    /// 跨机夹心检测：判断是否存在任意非本机/对端拥有的物理显示器 `M`，
+    /// 在权威物理毫米坐标系中水平或垂直夹在两块当前活跃的本机显示器 `(A, B)` 之间（且另一轴重叠 > 15mm）。
+    static func detectCrossHostSandwich(
+        activeLocalKeys: Set<String>,
+        localHostId: String,
+        canonicalOrigins: [String: PeerRememberedOrigin],
+        currentLayout: UnifiedWorkspaceLayout?,
+        physicalTopology: PhysicalTopologyConfig?
+    ) -> CrossHostSandwichAxes {
+        guard activeLocalKeys.count >= 2, !localHostId.isEmpty else {
+            return .none
+        }
+
+        let effectiveTopology = (physicalTopology?.isDefaultEmpty == false ? physicalTopology : nil)
+            ?? (currentLayout?.physicalTopology?.isDefaultEmpty == false ? currentLayout?.physicalTopology : nil)
+
+        let layoutById: [String: UnifiedDisplayPlacement] = Dictionary(
+            (currentLayout?.displays ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        func makeRect(forId id: String) -> CanonicalRect? {
+            let rec = canonicalOrigins[id]
+            let disp = layoutById[id]
+            let xMm: Double?
+            let yMm: Double?
+            if let rec, rec.xMm.isFinite, rec.yMm.isFinite {
+                xMm = rec.xMm
+                yMm = rec.yMm
+            } else if let disp, disp.xMm.isFinite, disp.yMm.isFinite {
+                xMm = disp.xMm
+                yMm = disp.yMm
+            } else {
+                xMm = nil
+                yMm = nil
+            }
+            let wMm: Double? = {
+                if let w = rec?.widthMm, w.isFinite, w > 0 { return w }
+                if let w = disp?.widthMm, w.isFinite, w > 0 { return w }
+                return nil
+            }()
+            let hMm: Double? = {
+                if let h = rec?.heightMm, h.isFinite, h > 0 { return h }
+                if let h = disp?.heightMm, h.isFinite, h > 0 { return h }
+                return nil
+            }()
+            guard let x = xMm, let y = yMm, let w = wMm, let h = hMm else { return nil }
+            return CanonicalRect(key: id, minX: x, minY: y, width: w, height: h)
+        }
+
+        var localRects: [CanonicalRect] = []
+        localRects.reserveCapacity(activeLocalKeys.count)
+        var activeLocalGroupIds = Set<String>()
+
+        for displayKey in activeLocalKeys {
+            let fullId = "\(localHostId)#\(displayKey)"
+            if let rect = makeRect(forId: fullId) {
+                localRects.append(rect)
+            }
+            if let topo = effectiveTopology {
+                let ep = PhysicalTopologyConfig.endpointKey(hostId: localHostId, displayKey: displayKey)
+                if let grp = topo.mergedGroup(containingEndpoint: ep) {
+                    activeLocalGroupIds.insert(grp.groupId)
+                }
+            }
+        }
+        guard localRects.count >= 2 else { return .none }
+
+        var offHostRects: [CanonicalRect] = []
+        var seenOffHostKeys = Set<String>()
+
+        // 1) mergedGroups 中当前非本机活跃的共享物理屏（activePortId 指向对端，或本机端点不在线而存在权威槽位）
+        if let topo = effectiveTopology {
+            for group in topo.mergedGroups {
+                if activeLocalGroupIds.contains(group.groupId) { continue }
+                let activePort = group.activePortId.flatMap { pid in
+                    group.ports.first(where: { $0.portId == pid })
+                }
+                let explicitlyLocal = (activePort?.hostId == localHostId)
+                let explicitlyPeer = (activePort?.hostId != nil && activePort?.hostId != localHostId)
+
+                let parsedEndpoints = group.endpointKeys.compactMap(PhysicalTopologyConfig.parseEndpointKey)
+                let peerIds = parsedEndpoints
+                    .filter { $0.hostId != localHostId }
+                    .map { "\($0.hostId)#\($0.displayKey)" }
+                let localIds = parsedEndpoints
+                    .filter { $0.hostId == localHostId }
+                    .map { "\($0.hostId)#\($0.displayKey)" }
+
+                // 如果 activePort 指向对端，或者该合组有对端端点且本机端点未激活（如物理 OSD 按钮切走）
+                guard explicitlyPeer || (!explicitlyLocal && !peerIds.isEmpty) else { continue }
+
+                var chosenRect: CanonicalRect?
+                for candidateId in peerIds + localIds {
+                    if let rect = makeRect(forId: candidateId) {
+                        chosenRect = rect
+                        break
+                    }
+                }
+                if let rect = chosenRect, seenOffHostKeys.insert("grp:\(group.groupId)").inserted {
+                    offHostRects.append(rect)
+                }
+            }
+        }
+
+        // 2) 当前布局中归属对端且未在本机活跃的屏幕（覆盖独立对端屏与未合组对端屏）
+        for disp in currentLayout?.displays ?? [] where disp.hostId != localHostId {
+            let ep = PhysicalTopologyConfig.endpointKey(hostId: disp.hostId, displayKey: disp.displayKey)
+            if let grp = effectiveTopology?.mergedGroup(containingEndpoint: ep) {
+                if activeLocalGroupIds.contains(grp.groupId) { continue }
+                if !seenOffHostKeys.insert("grp:\(grp.groupId)").inserted { continue }
+            } else {
+                if !seenOffHostKeys.insert(disp.id).inserted { continue }
+            }
+            if let rect = makeRect(forId: disp.id) {
+                offHostRects.append(rect)
+            }
+        }
+
+        guard !offHostRects.isEmpty else { return .none }
+
+        var xSandwiched = false
+        var ySandwiched = false
+        let tol = sandwichOverlapMinMm
+
+        for i in 0..<(localRects.count - 1) {
+            for j in (i + 1)..<localRects.count {
+                let a = localRects[i]
+                let b = localRects[j]
+
+                let left = a.midX <= b.midX ? a : b
+                let right = a.midX <= b.midX ? b : a
+                let top = a.midY <= b.midY ? a : b
+                let bottom = a.midY <= b.midY ? b : a
+
+                let spanMinY = min(a.minY, b.minY)
+                let spanMaxY = max(a.maxY, b.maxY)
+                let spanMinX = min(a.minX, b.minX)
+                let spanMaxX = max(a.maxX, b.maxX)
+
+                for m in offHostRects {
+                    if !xSandwiched {
+                        let vOverlap = min(m.maxY, spanMaxY) - max(m.minY, spanMinY)
+                        let sitsHorizontallyBetween = (right.minX - left.maxX > tol)
+                            && m.minX < right.minX
+                            && m.maxX > left.maxX
+                            && m.midX > left.maxX - tol
+                            && m.midX < right.minX + tol
+                        if sitsHorizontallyBetween && vOverlap > tol {
+                            xSandwiched = true
+                        }
+                    }
+
+                    if !ySandwiched {
+                        let hOverlap = min(m.maxX, spanMaxX) - max(m.minX, spanMinX)
+                        let sitsVerticallyBetween = (bottom.minY - top.maxY > tol)
+                            && m.minY < bottom.minY
+                            && m.maxY > top.maxY
+                            && m.midY > top.maxY - tol
+                            && m.midY < bottom.minY + tol
+                        if sitsVerticallyBetween && hOverlap > tol {
+                            ySandwiched = true
+                        }
+                    }
+
+                    if xSandwiched && ySandwiched {
+                        return CrossHostSandwichAxes(xSandwiched: true, ySandwiched: true)
+                    }
+                }
+            }
+        }
+
+        return CrossHostSandwichAxes(xSandwiched: xSandwiched, ySandwiched: ySandwiched)
+    }
+
+    /// 稳态 OS 设置修改更新：
+    /// - 仅在结构性写门控返回 `.allowStationaryOsEdit` 时调用；
+    /// - 无夹心时：常规更新本机各屏 `(xMm, yMm)`、方向尺寸与 `rotationDegrees` 并同步非活跃合组兄弟；
+    /// - 存在跨机夹心时：冻结被夹心轴的权威坐标（如 `xSandwiched` 冻结 `xMm`），仅应用非夹心轴相对位移（如 `ΔyMm`）
+    ///   以及实际发生的 `rotationDegrees` / 方向尺寸变更；绝不推离权威对端屏！
+    static func applyStationaryOsChange(
+        existingLayout: UnifiedWorkspaceLayout?,
+        localTopology: PeerHostTopology,
+        peerTopology: PeerHostTopology?,
+        canonicalOrigins: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig?,
+        updatedAtMs: Int64
+    ) -> StationaryOsEditResult {
+        let effectiveTopology = (physicalTopology?.isDefaultEmpty == false ? physicalTopology : nil)
+            ?? (existingLayout?.physicalTopology?.isDefaultEmpty == false ? existingLayout?.physicalTopology : nil)
+
+        let activeLocalKeys = Set(localTopology.displays.filter(\.isActive).map(\.displayKey))
+        let sandwich = detectCrossHostSandwich(
+            activeLocalKeys: activeLocalKeys,
+            localHostId: localTopology.hostId,
+            canonicalOrigins: canonicalOrigins,
+            currentLayout: existingLayout,
+            physicalTopology: effectiveTopology
+        )
+
+        let existingDisplays = existingLayout?.displays ?? []
+        let existingLocalByKey: [String: UnifiedDisplayPlacement] = Dictionary(
+            existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        let rawOsLocals = PeerLayoutEngine.convertHostTopologyToMmPlacements(
+            topology: localTopology,
+            anchorOriginMm: .zero
+        )
+
+        func canonicalPoint(for item: UnifiedDisplayPlacement) -> CGPoint? {
+            if let rec = canonicalOrigins[item.id], rec.xMm.isFinite, rec.yMm.isFinite {
+                return CGPoint(x: rec.xMm, y: rec.yMm)
+            }
+            if let prev = existingLocalByKey[item.displayKey], prev.xMm.isFinite, prev.yMm.isFinite {
+                return CGPoint(x: prev.xMm, y: prev.yMm)
+            }
+            return nil
+        }
+
+        let anchorItem = rawOsLocals.first(where: { $0.isPrimary && canonicalPoint(for: $0) != nil })
+            ?? rawOsLocals.first(where: { canonicalPoint(for: $0) != nil })
+            ?? rawOsLocals.first
+
+        let dx: Double
+        let dy: Double
+        if let anchor = anchorItem, let anchorCanon = canonicalPoint(for: anchor) {
+            dx = Double(anchorCanon.x) - anchor.xMm
+            dy = Double(anchorCanon.y) - anchor.yMm
+        } else {
+            dx = 0.0
+            dy = 0.0
+        }
+
+        let updatedLocals: [UnifiedDisplayPlacement] = rawOsLocals.map { item in
+            let freshX = PeerLayoutEngine.round1(item.xMm + dx)
+            let freshY = PeerLayoutEngine.round1(item.yMm + dy)
+            let canon = canonicalPoint(for: item)
+
+            let finalX: Double
+            let finalY: Double
+            if sandwich.xSandwiched, let canon {
+                finalX = PeerLayoutEngine.round1(Double(canon.x))
+            } else {
+                finalX = freshX
+            }
+            if sandwich.ySandwiched, let canon {
+                finalY = PeerLayoutEngine.round1(Double(canon.y))
+            } else {
+                finalY = freshY
+            }
+
+            var copy = item
+            copy.xMm = finalX
+            copy.yMm = finalY
+            return copy
+        }
+
+        // 用更新后的本机坐标作为种子，复用 reconcileUnifiedLayout 合并对端活跃屏并严格零踢飞保护权威对端屏
+        let existingPeers = existingDisplays.filter { $0.hostId != localTopology.hostId }
+        let seedLayout = UnifiedWorkspaceLayout(
+            v: PeerWireConstants.protocolVersion,
+            updatedAtMs: updatedAtMs,
+            updatedByHostId: localTopology.hostId,
+            applyToSystem: false,
+            displays: updatedLocals + existingPeers,
+            physicalTopology: effectiveTopology
+        )
+
+        var updatedOrigins = canonicalOrigins
+        let localOnlyAuthoritative = UnifiedWorkspaceLayout(
+            v: PeerWireConstants.protocolVersion,
+            updatedAtMs: updatedAtMs,
+            updatedByHostId: localTopology.hostId,
+            applyToSystem: false,
+            displays: updatedLocals,
+            physicalTopology: effectiveTopology
+        )
+        DisplayWorkspaceStore.applyAuthoritativeRememberedOrigins(
+            from: localOnlyAuthoritative,
+            canonicalStampMs: updatedAtMs,
+            physicalTopology: effectiveTopology,
+            into: &updatedOrigins
+        )
+
+        let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: seedLayout,
+            localTopology: localTopology,
+            peerTopology: peerTopology,
+            updatedByHostId: localTopology.hostId,
+            updatedAtMs: updatedAtMs,
+            rememberedOriginRecords: updatedOrigins,
+            physicalTopology: effectiveTopology
+        )
+
+        return StationaryOsEditResult(
+            layout: reconciled,
+            sandwichAxes: sandwich,
+            updatedCanonicalOrigins: updatedOrigins
+        )
+    }
+
+    /// 计算本机期望在线的 `displayKey` 集合：
+    /// - `mergedGroup.activePortId` 明确指向本机的所有本机端点均属于期望在线集合；
+    /// - 当前活跃且不属于“指向对端的 mergedGroup”的所有独立/内建屏均属于期望在线集合；
+    /// - `mergedGroup.activePortId` 指向对端的屏幕不属于本机期望集合。
+    static func desiredLocalActiveKeys(
+        localHostId: String,
+        physicalTopology: PhysicalTopologyConfig?,
+        observedLocalActiveKeys: Set<String>,
+        localDescriptors: [PeerDisplayDescriptor]
+    ) -> Set<String> {
+        var desired = Set<String>()
+        var peerOwnedLocalKeys = Set<String>()
+
+        if let topo = physicalTopology, !topo.mergedGroups.isEmpty {
+            for group in topo.mergedGroups {
+                let localGroupKeys: [String] = group.endpointKeys.compactMap { ep in
+                    guard let parsed = PhysicalTopologyConfig.parseEndpointKey(ep),
+                          parsed.hostId == localHostId else { return nil }
+                    return parsed.displayKey
+                }
+                guard !localGroupKeys.isEmpty else { continue }
+                guard let activePortId = group.activePortId, !activePortId.isEmpty,
+                      let activePort = group.ports.first(where: { $0.portId == activePortId }),
+                      let ownerHostId = activePort.hostId, !ownerHostId.isEmpty else {
+                    continue
+                }
+                if ownerHostId == localHostId {
+                    if let ep = activePort.endpointKey,
+                       let parsed = PhysicalTopologyConfig.parseEndpointKey(ep),
+                       parsed.hostId == localHostId {
+                        desired.insert(parsed.displayKey)
+                    } else {
+                        for k in localGroupKeys {
+                            desired.insert(k)
+                        }
+                    }
+                } else {
+                    for k in localGroupKeys {
+                        peerOwnedLocalKeys.insert(k)
+                    }
+                }
+            }
+        }
+
+        for key in observedLocalActiveKeys where !peerOwnedLocalKeys.contains(key) {
+            desired.insert(key)
+        }
+        for desc in localDescriptors where desc.isActive && !peerOwnedLocalKeys.contains(desc.displayKey) {
+            desired.insert(desc.displayKey)
+        }
+
+        return desired
+    }
+
+    /// 评估当前是否已收敛到可确定性投影回 OS 的终态：
+    /// - 若存在尚未到达的期望本机屏且等待时长 `< maxWaitMs`（默认 1800ms），返回 `.deferPendingMissing` 避免中途错写；
+    /// - 当全部期望本机屏就绪或超时达到 `maxWaitMs` 时，返回 `.readyToProject(isSandwiched:)`。
+    static func evaluateOsProjectionReadiness(
+        localHostId: String,
+        physicalTopology: PhysicalTopologyConfig?,
+        observedLocalActiveKeys: Set<String>,
+        localDescriptors: [PeerDisplayDescriptor],
+        canonicalOrigins: [String: PeerRememberedOrigin],
+        currentLayout: UnifiedWorkspaceLayout?,
+        elapsedSinceFirstMissingMs: Int64,
+        maxWaitMs: Int64 = defaultMaxMissingWaitMs
+    ) -> OsProjectionReadiness {
+        let desired = desiredLocalActiveKeys(
+            localHostId: localHostId,
+            physicalTopology: physicalTopology,
+            observedLocalActiveKeys: observedLocalActiveKeys,
+            localDescriptors: localDescriptors
+        )
+        let missing = desired.subtracting(observedLocalActiveKeys)
+        if !missing.isEmpty && elapsedSinceFirstMissingMs < maxWaitMs {
+            return .deferPendingMissing(missingKeys: missing)
+        }
+        let sandwich = detectCrossHostSandwich(
+            activeLocalKeys: observedLocalActiveKeys,
+            localHostId: localHostId,
+            canonicalOrigins: canonicalOrigins,
+            currentLayout: currentLayout,
+            physicalTopology: physicalTopology
+        )
+        return .readyToProject(isSandwiched: sandwich.isSandwiched)
+    }
+}
