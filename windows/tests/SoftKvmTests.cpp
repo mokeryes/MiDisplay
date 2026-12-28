@@ -8579,6 +8579,245 @@ namespace
         EXPECT_TRUE(!SoftKvm::ShouldRouteIncomingDragToReverseInbound(
             SoftKvm::KvmState::PooledLocalFocus, false, 1200, 1000));
     }
+
+    // 回归 1：Locked + 对端 0 活跃屏（含断连）收到 OnRemoteCrossEnter（v1 & v2 leaseOwnerHostId）严格拒收不抖动
+    void TestOnRemoteCrossEnterLockedZeroPeerDisplayRejects()
+    {
+        ZeroDisplayScenarioFixture fix{};
+        for (auto& d : fix.macTopo.displays) d.isActive = false;
+        fix.macTopo.activeDisplayCount = 0;
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+
+        // v1 CrossEnter（无 leaseOwnerHostId）
+        SoftKvm::KvmCrossEnterMessage enterV1{};
+        enterV1.sessionId = 301;
+        enterV1.fromHostId = "mac-host";
+        enterV1.targetDisplayKey = fix.winPortrait.displayKey;
+        enterV1.entryX = 2100.0;
+        enterV1.entryY = 1920.0;
+        enterV1.swapCmdCtrl = true;
+        enterV1.tsMs = 1000;
+
+        auto fxV1 = sm.OnRemoteCrossEnter(enterV1, 1000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+        EXPECT_TRUE(!sm.IsCrossingToggleActive());
+        EXPECT_TRUE(!fxV1.warpLocalCursor.has_value());
+        EXPECT_TRUE(!fxV1.setLocalCursorLocked.has_value());
+        EXPECT_TRUE(!fxV1.hideAndParkLocalCursor.has_value());
+        EXPECT_TRUE(!fxV1.runLocalKeyUpSweep);
+        EXPECT_TRUE(!fxV1.inheritedLeaseOwnerHostId.has_value());
+        EXPECT_TRUE(fxV1.sendControlSync.has_value());
+        EXPECT_EQ(fxV1.sendControlSync->sessionId, 301u);
+        EXPECT_EQ(fxV1.sendControlSync->action, std::string("emergency_reclaim"));
+        EXPECT_EQ(fxV1.sendControlSync->reason, std::string("no_active_peer_display"));
+
+        // v2 CrossEnter（携带 leaseOwnerHostId 与 unifiedTsUs）
+        SoftKvm::KvmCrossEnterMessage enterV2 = enterV1;
+        enterV2.sessionId = 302;
+        enterV2.leaseOwnerHostId = "mac-host";
+        enterV2.unifiedTsUs = 1234567;
+        enterV2.heldButtonsMask = 1u;
+
+        auto fxV2 = sm.OnRemoteCrossEnter(enterV2, 1050);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+        EXPECT_TRUE(!sm.IsCrossingToggleActive());
+        EXPECT_TRUE(!fxV2.warpLocalCursor.has_value());
+        EXPECT_TRUE(!fxV2.inheritedLeaseOwnerHostId.has_value());
+        EXPECT_TRUE(fxV2.sendControlSync.has_value());
+        EXPECT_EQ(fxV2.sendControlSync->sessionId, 302u);
+        EXPECT_EQ(fxV2.sendControlSync->action, std::string("emergency_reclaim"));
+        EXPECT_EQ(fxV2.sendControlSync->reason, std::string("no_active_peer_display"));
+
+        // 对端断连时拒收原因应为 peer_disconnected
+        ZeroDisplayScenarioFixture discFix{};
+        sm.UpdateUnifiedContext(false, discFix.winTopo, discFix.macTopo, discFix.unified);
+        auto fxDisc = sm.OnRemoteCrossEnter(enterV2, 1100);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+        EXPECT_TRUE(!fxDisc.warpLocalCursor.has_value());
+        EXPECT_TRUE(fxDisc.sendControlSync.has_value());
+        EXPECT_EQ(fxDisc.sendControlSync->action, std::string("emergency_reclaim"));
+        EXPECT_EQ(fxDisc.sendControlSync->reason, std::string("peer_disconnected"));
+    }
+
+    // 回归 2：PooledRemoteFocus + 对端 0 活跃屏收到 OnRemoteCrossEnter -> 释放捕获、warp 落点并直接收敛 Locked + crossing_mode_sync(false)
+    void TestOnRemoteCrossEnterPooledRemoteFocusZeroPeerDisplayConverges()
+    {
+        ZeroDisplayScenarioFixture fix{};
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+
+        sm.ToggleCrossingMode(1000);
+        sm.OnLocalCursorAt(2159.0, 1920.0, 20, 0, 1050, 1050, false);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        uint32_t const outboundSid = sm.ActiveSessionId();
+
+        // 对端失去全部活跃屏后仍发来 0x30 归还焦点
+        for (auto& d : fix.macTopo.displays) d.isActive = false;
+        fix.macTopo.activeDisplayCount = 0;
+        sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+
+        SoftKvm::KvmCrossEnterMessage enter{};
+        enter.sessionId = outboundSid + 1u;
+        enter.prevSessionId = outboundSid;
+        enter.fromHostId = "mac-host";
+        enter.targetDisplayKey = fix.winPortrait.displayKey;
+        enter.entryX = 2100.0;
+        enter.entryY = 1920.0;
+        enter.swapCmdCtrl = true;
+        enter.tsMs = 1200;
+
+        auto fx = sm.OnRemoteCrossEnter(enter, 1200);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+        EXPECT_EQ(sm.ActiveSessionId(), 0u);
+        EXPECT_TRUE(!sm.IsCrossingToggleActive());
+        EXPECT_TRUE(fx.setLocalCursorLocked.has_value() && !(*fx.setLocalCursorLocked));
+        EXPECT_TRUE(fx.hideAndParkLocalCursor.has_value() && !(*fx.hideAndParkLocalCursor));
+        EXPECT_TRUE(fx.warpLocalCursor.has_value());
+        EXPECT_NEAR(fx.warpLocalCursor->first, 2100.0, 0.01);
+        EXPECT_NEAR(fx.warpLocalCursor->second, 1920.0, 0.01);
+        EXPECT_TRUE(fx.runLocalKeyUpSweep);
+        EXPECT_TRUE(fx.crossingActiveChanged.has_value() && !(*fx.crossingActiveChanged));
+        EXPECT_TRUE(!fx.updatePortalVisual.has_value()
+            || fx.updatePortalVisual->mode == SoftKvm::PortalVisualMode::Hidden);
+        EXPECT_EQ(sm.LastVisual().mode, SoftKvm::PortalVisualMode::Hidden);
+        EXPECT_TRUE(fx.sendControlSync.has_value());
+        EXPECT_EQ(fx.sendControlSync->sessionId, 0u);
+        EXPECT_EQ(fx.sendControlSync->action, std::string("crossing_mode_sync"));
+        EXPECT_TRUE(fx.sendControlSync->crossingActive.has_value() && !(*fx.sendControlSync->crossingActive));
+        EXPECT_EQ(fx.sendControlSync->reason, std::string("no_active_peer_display"));
+    }
+
+    // 回归 3：Locked + 本机已初始化但 0 活跃屏收到 OnRemoteCrossEnter -> 保持 Locked 并回发 local_no_active_display
+    void TestOnRemoteCrossEnterLockedZeroLocalDisplayRejects()
+    {
+        ZeroDisplayScenarioFixture fix{};
+        fix.winTopo.displays[0].isActive = false;
+        fix.winTopo.activeDisplayCount = 0;
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{};
+        cfg.enabled = true;
+        sm.Configure(cfg, "win-host");
+        sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+
+        SoftKvm::KvmCrossEnterMessage enter{};
+        enter.sessionId = 401;
+        enter.fromHostId = "mac-host";
+        enter.targetDisplayKey = fix.winPortrait.displayKey;
+        enter.entryX = 2100.0;
+        enter.entryY = 1920.0;
+        enter.swapCmdCtrl = true;
+        enter.tsMs = 1000;
+
+        auto fx = sm.OnRemoteCrossEnter(enter, 1000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+        EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+        EXPECT_TRUE(!fx.warpLocalCursor.has_value());
+        EXPECT_TRUE(!fx.runLocalKeyUpSweep);
+        EXPECT_TRUE(fx.sendControlSync.has_value());
+        EXPECT_EQ(fx.sendControlSync->sessionId, 401u);
+        EXPECT_EQ(fx.sendControlSync->action, std::string("emergency_reclaim"));
+        EXPECT_EQ(fx.sendControlSync->reason, std::string("local_no_active_display"));
+    }
+
+    // 回归 4：ReconcileActiveTopology 在 PooledLocalFocus + PooledCursorLocked 下豁免对端失屏，但本机 0 活跃屏仍须强退
+    void TestReconcilePooledCursorLockedTopologyGates()
+    {
+        // Case A: PooledCursorLocked 下对端失屏 -> 保持 PooledLocalFocus + PooledCursorLocked
+        {
+            ZeroDisplayScenarioFixture fix{};
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+
+            sm.ToggleCrossingMode(1000);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::PooledOpen);
+            sm.SetCursorLocked(true, 1050);
+            EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::PooledCursorLocked);
+
+            // 对端失去全部活跃屏 -> 豁免，绝不误拆
+            for (auto& d : fix.macTopo.displays) d.isActive = false;
+            fix.macTopo.activeDisplayCount = 0;
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+
+            auto peerLostFx = sm.ReconcileActiveTopology(1100);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::PooledCursorLocked);
+            EXPECT_TRUE(!peerLostFx.runLocalKeyUpSweep);
+            EXPECT_TRUE(!peerLostFx.sendControlSync.has_value());
+
+            // 本机也失去全部活跃屏 -> 不可豁免，必须强退 Locked + runLocalKeyUpSweep + emergency_reclaim
+            fix.winTopo.displays[0].isActive = false;
+            fix.winTopo.activeDisplayCount = 0;
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+
+            auto localLostFx = sm.ReconcileActiveTopology(1200);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::Locked);
+            EXPECT_TRUE(localLostFx.runLocalKeyUpSweep);
+            EXPECT_TRUE(localLostFx.sendControlSync.has_value());
+            EXPECT_EQ(localLostFx.sendControlSync->action, std::string("emergency_reclaim"));
+            EXPECT_EQ(localLostFx.sendControlSync->reason, std::string("local_no_active_display"));
+        }
+
+        // Case B: PooledOpen 下区分 peer_disconnected / no_active_peer_display / no_overlapping_seam
+        {
+            ZeroDisplayScenarioFixture fix{};
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            sm.Configure(cfg, "win-host");
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+            sm.ToggleCrossingMode(1000);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_EQ(sm.CurrentPoolMode(), SoftKvm::PoolMode::PooledOpen);
+
+            sm.UpdateUnifiedContext(false, fix.winTopo, fix.macTopo, fix.unified);
+            auto discFx = sm.ReconcileActiveTopology(1050);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(discFx.sendControlSync.has_value());
+            EXPECT_EQ(discFx.sendControlSync->action, std::string("crossing_mode_sync"));
+            EXPECT_EQ(discFx.sendControlSync->reason, std::string("peer_disconnected"));
+
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+            sm.ToggleCrossingMode(1100);
+            for (auto& d : fix.macTopo.displays) d.isActive = false;
+            fix.macTopo.activeDisplayCount = 0;
+            sm.UpdateUnifiedContext(true, fix.winTopo, fix.macTopo, fix.unified);
+            auto noPeerFx = sm.ReconcileActiveTopology(1150);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(noPeerFx.sendControlSync.has_value());
+            EXPECT_EQ(noPeerFx.sendControlSync->reason, std::string("no_active_peer_display"));
+
+            ZeroDisplayScenarioFixture seamFix{};
+            PeerProtocol::UnifiedWorkspaceLayout emptyLayout{};
+            sm.UpdateUnifiedContext(true, seamFix.winTopo, seamFix.macTopo, seamFix.unified);
+            sm.ToggleCrossingMode(1200);
+            sm.UpdateUnifiedContext(true, seamFix.winTopo, seamFix.macTopo, emptyLayout);
+            auto noSeamFx = sm.ReconcileActiveTopology(1250);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::Locked);
+            EXPECT_TRUE(noSeamFx.sendControlSync.has_value());
+            EXPECT_EQ(noSeamFx.sendControlSync->reason, std::string("no_overlapping_seam"));
+        }
+    }
 } // namespace
 
 int main()
@@ -8686,6 +8925,10 @@ int main()
     RunTest("W2: CheckSeamCrossing & drag hysteresis #23645 parallel jump anti-pollution", TestCheckSeamCrossingAndDragHysteresisParallelJumpAntiPollution);
     RunTest("W2: EntryBounceGuard internal ghost display escape recovery & pullback safety", TestEntryBounceGuardInternalGhostDisplayEscapeRecovery);
     RunTest("W2: Symmetric v2 cross-enter Path A returns active crossed drag & 500ms grace", TestSymmetricV2CrossEnterPathAReturnsActiveCrossedDrag);
+    RunTest("WinSym: Locked + 0 peer active displays rejects OnRemoteCrossEnter (v1/v2/disconnected)", TestOnRemoteCrossEnterLockedZeroPeerDisplayRejects);
+    RunTest("WinSym: PooledRemoteFocus + 0 peer active displays converges directly to Locked", TestOnRemoteCrossEnterPooledRemoteFocusZeroPeerDisplayConverges);
+    RunTest("WinSym: Locked + initialized 0 local active displays rejects OnRemoteCrossEnter", TestOnRemoteCrossEnterLockedZeroLocalDisplayRejects);
+    RunTest("WinSym: ReconcileActiveTopology PooledCursorLocked exemption & reason separation", TestReconcilePooledCursorLockedTopologyGates);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

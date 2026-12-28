@@ -6199,6 +6199,141 @@ namespace SoftKvm
                 // 对端跨出胜出：继续落入下方接收分支，撤回本机跨出并显形光标
             }
 
+            // 对称拓扑门禁（§1.4）：
+            // 1) 本机拓扑已初始化但 0 活跃屏：禁止进入 PooledLocalFocus 或升格 PooledOpen，直接回发 local_no_active_display 收敛。
+            bool const localTopoInitialized = !m_localTopology.hostId.empty() || !m_localTopology.displays.empty();
+            if (localTopoInitialized && CountActiveDisplays(m_localTopology) == 0)
+            {
+                bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
+                bool const wasInSession = (m_state != KvmState::Locked);
+                bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
+                int64_t const nextEpoch = NextPoolEpochMs(static_cast<int64_t>(nowMs));
+                RecordOutboundSessionEnd(nowMs);
+                m_ledger.poolEpochMs = nextEpoch;
+                m_ledger.poolMode = PoolMode::Locked;
+                ResetPendingOutboundCross();
+                if (wasRemoteFocus)
+                {
+                    fx.setLocalCursorLocked = false;
+                    fx.hideAndParkLocalCursor = false;
+                }
+                if (wasInSession)
+                {
+                    fx.runLocalKeyUpSweep = true;
+                    if (wasAnyActive)
+                    {
+                        fx.crossingActiveChanged = false;
+                    }
+                    m_ledger.activeFocusHostId.clear();
+                    m_ledger.initiatorHostId.clear();
+                    m_ledger.sessionId = 0;
+                    m_state = KvmState::Locked;
+                    m_recentLocalFocusGuardUntilMs = 0;
+                    m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
+                    m_activeSessionId = 0;
+                    m_crossingToggleActive = false;
+                    m_remoteCrossingActive = false;
+                    m_crossingArmedOnRemote = false;
+                    m_lastRemoteActivityMs = 0;
+                    m_lastRemoteRealInputMs = 0;
+                    m_pendingSwitchHandoff.Reset();
+                    ClearLastEntryAnchor();
+                    ResetBounceGuard();
+                    ResetLocalDragSeamHysteresis();
+                    ResetLastCursor();
+                    SetVisual(fx, MakeHiddenVisual());
+                }
+                fx.sendControlSync = MakeEmergencyReclaimMessage(
+                    msg.sessionId,
+                    "local_no_active_display",
+                    nextEpoch,
+                    PeerProtocol::kKvmSymmetricProtocolVersion,
+                    m_localHostId,
+                    m_localHostId,
+                    LocalOs());
+                return fx;
+            }
+
+            // 2) 非校准自由跨屏且已收到对端拓扑时：对端断连或无独立活跃屏 -> 禁止解锁→重锁抖动
+            if (!m_calibrationFreeCross && m_peerTopology.has_value())
+            {
+                bool const peerMissing = !m_peerConnected
+                    || !HasIndependentActivePeerDisplay(m_localTopology, &(*m_peerTopology));
+                if (peerMissing)
+                {
+                    std::string const reason = !m_peerConnected
+                        ? "peer_disconnected"
+                        : "no_active_peer_display";
+                    int64_t const nextEpoch = NextPoolEpochMs(static_cast<int64_t>(nowMs));
+                    if (m_state == KvmState::Locked)
+                    {
+                        RecordOutboundSessionEnd(nowMs);
+                        m_ledger.poolEpochMs = nextEpoch;
+                        m_ledger.poolMode = PoolMode::Locked;
+                        fx.sendControlSync = MakeEmergencyReclaimMessage(
+                            msg.sessionId,
+                            reason,
+                            nextEpoch,
+                            PeerProtocol::kKvmSymmetricProtocolVersion,
+                            m_localHostId,
+                            m_localHostId,
+                            LocalOs());
+                        return fx;
+                    }
+                    if (m_state == KvmState::PooledRemoteFocus)
+                    {
+                        double entryX = msg.entryX;
+                        double entryY = msg.entryY;
+                        if (auto const* matchedSeam = FindSeamForLanding(msg.targetDisplayKey, entryX, entryY))
+                        {
+                            auto [clampedX, clampedY] = ClampEntryPointInset(
+                                matchedSeam->localDisplay, matchedSeam->localExitEdge, entryX, entryY);
+                            entryX = clampedX;
+                            entryY = clampedY;
+                        }
+                        RecordOutboundSessionEnd(nowMs);
+                        m_ledger.poolEpochMs = nextEpoch;
+                        m_ledger.poolMode = PoolMode::Locked;
+                        m_ledger.activeFocusHostId.clear();
+                        m_ledger.initiatorHostId.clear();
+                        m_ledger.sessionId = 0;
+                        m_state = KvmState::Locked;
+                        m_recentLocalFocusGuardUntilMs = 0;
+                        m_autoPoolKeepFocusUsedInCurrentLockedEpoch = false;
+                        m_activeSessionId = 0;
+                        m_crossingToggleActive = false;
+                        m_remoteCrossingActive = false;
+                        m_crossingArmedOnRemote = false;
+                        m_lastRemoteActivityMs = 0;
+                        m_lastRemoteRealInputMs = 0;
+                        ResetPendingOutboundCross();
+                        m_pendingSwitchHandoff.Reset();
+                        ClearLastEntryAnchor();
+                        ResetBounceGuard();
+                        ResetLocalDragSeamHysteresis();
+                        ResetLastCursor();
+
+                        fx.setLocalCursorLocked = false;
+                        fx.hideAndParkLocalCursor = false;
+                        fx.warpLocalCursor = std::make_pair(entryX, entryY);
+                        fx.runLocalKeyUpSweep = true;
+                        fx.crossingActiveChanged = false;
+                        fx.sendControlSync = MakeCrossingModeSyncMessage(
+                            0,
+                            false,
+                            false,
+                            nextEpoch,
+                            reason,
+                            PeerProtocol::kKvmSymmetricProtocolVersion,
+                            m_localHostId,
+                            std::string{},
+                            std::string{});
+                        SetVisual(fx, MakeHiddenVisual());
+                        return fx;
+                    }
+                }
+            }
+
             bool const wasRemoteFocus = (m_state == KvmState::PooledRemoteFocus);
             if (wasRemoteFocus)
             {
@@ -7388,7 +7523,9 @@ namespace SoftKvm
             {
                 uint32_t const oldSession = m_activeSessionId;
                 bool const wasAnyActive = IsCrossingToggleActive() || m_remoteCrossingActive;
+                int64_t const nextEpoch = NextPoolEpochMs(static_cast<int64_t>(nowMs));
                 RecordOutboundSessionEnd(nowMs);
+                m_ledger.poolEpochMs = nextEpoch;
                 m_ledger.poolMode = PoolMode::Locked;
                 m_ledger.activeFocusHostId.clear();
                 m_ledger.initiatorHostId.clear();
@@ -7409,7 +7546,14 @@ namespace SoftKvm
                 ResetLastCursor();
 
                 fx.runLocalKeyUpSweep = true;
-                fx.sendControlSync = MakeEmergencyReclaimMessage(oldSession);
+                fx.sendControlSync = MakeEmergencyReclaimMessage(
+                    oldSession,
+                    "local_no_active_display",
+                    nextEpoch,
+                    PeerProtocol::kKvmSymmetricProtocolVersion,
+                    m_localHostId,
+                    m_localHostId,
+                    LocalOs());
                 if (wasAnyActive)
                 {
                     fx.crossingActiveChanged = false;
@@ -7467,8 +7611,16 @@ namespace SoftKvm
             }
 
             if (m_state == KvmState::PooledLocalFocus
-                && (!HasIndependentActivePeerDisplay(m_localTopology, peerPtr) || m_geometries.empty()))
+                && m_ledger.poolMode != PoolMode::PooledCursorLocked
+                && (!m_peerConnected
+                    || !HasIndependentActivePeerDisplay(m_localTopology, peerPtr)
+                    || m_geometries.empty()))
             {
+                std::string const reason = !m_peerConnected
+                    ? "peer_disconnected"
+                    : (!HasIndependentActivePeerDisplay(m_localTopology, peerPtr)
+                        ? "no_active_peer_display"
+                        : "no_overlapping_seam");
                 bool const wasAnyActive = IsCrossingToggleActive();
                 int64_t const nextEpoch = NextPoolEpochMs(static_cast<int64_t>(nowMs));
                 m_ledger.poolEpochMs = nextEpoch;
@@ -7497,7 +7649,7 @@ namespace SoftKvm
                         false,
                         false,
                         nextEpoch,
-                        "no_active_peer_display",
+                        reason,
                         PeerProtocol::kKvmSymmetricProtocolVersion,
                         m_localHostId,
                         std::string{},
