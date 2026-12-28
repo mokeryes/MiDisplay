@@ -23,6 +23,7 @@
 #include "Config.h"
 #include "DdcMonitor.h"
 #include "DdcProtocol.h"
+#include "DisplayConvergence.h"
 #include "DisplayIdentifyRouting.h"
 #include "DisplayHandoff.h"
 #include "DiagnosticReportBuilder.h"
@@ -257,7 +258,9 @@ public:
     SoftDisconnectResult SetDisplaySoftDisconnectedByKey(
         std::wstring const& stableKey,
         bool disconnect,
-        bool syncTopologyActivePort = true);
+        bool syncTopologyActivePort = true,
+        std::optional<int> expectedRotationDegrees = std::nullopt,
+        std::unordered_set<std::wstring> const& excludedMonitorKeys = {});
     void SetLocalSeamWarpEnabled(bool enabled);
     void SwitchToTrustedPeerSlot(int slotIndex);
     void RemoveTrustedPeerSlot(int slotIndex);
@@ -768,7 +771,15 @@ private:
     void SendPeerTopologyIfConnected(uint64_t clipboardClockRequest = 0, uint64_t clipboardClockReply = 0);
     void SendPeerLayoutIfConnected(bool applyToSystem = false);
     void ArmSwitchOsLayoutSuppression(uint64_t durationMs = 6000ULL);
-    void MaybeRestoreLocalOsOriginsAfterSwitch();
+    std::unordered_map<std::string, int> BuildObservedActiveRotations() const;
+    void SeedKnownDisplayRotationsFromCanonicalOrigins();
+    std::unordered_set<std::string> CollectPendingHardwareSwitchGroupIds(
+        std::unordered_set<std::string> const& extraDeferredGroupIds = {}) const;
+    bool IsLocalDesktopSandwiched() const;
+    void ReconcileLevelTriggeredActiveDisplays(
+        char const* reasonTag,
+        std::unordered_set<std::string> const& extraDeferredGroupIds = {});
+    void ScheduleOrRunConvergedOsProjection(char const* reasonTag);
     void SyncLocalOsLayoutChangeToUnified(
         bool refreshLocalPositionsFromOs = true,
         char const* reasonTag = "os_change");
@@ -1048,7 +1059,12 @@ private:
     uint64_t m_lastClipboardClockRequest{ 0 };
     uint64_t m_suppressOsLayoutCallbackUntilMs{ 0 };
     uint64_t m_suppressOsLayoutPushUntilMs{ 0 };
-    std::string m_lastSwitchOsOriginRestoreSig;
+    DisplayConvergence::DisplayWriteGateState m_displayWriteGate{};
+    DisplayConvergence::HpdReconnectBackoffTracker m_hpdDisconnectBackoff{};
+    bool m_inLevelTriggeredReconcile{ false };
+    bool m_pendingOsProjectionAfterConvergence{ false };
+    uint64_t m_osProjectionPendingSinceMs{ 0 };
+    uint64_t m_osProjectionTimerGeneration{ 0 };
     std::string m_hostId;
     std::vector<std::shared_ptr<MonitorEntry>> m_monitors;
     int m_selectedIndex{ 0 };
