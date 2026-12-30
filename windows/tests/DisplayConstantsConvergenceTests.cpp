@@ -273,7 +273,7 @@ namespace
         CHECK(Near(origins.at(macPort).xMm, -251.0)); // -250 + (336-338)/2
         CHECK(Near(origins.at(macPort).yMm, -101.0)); // -100 + (597-599)/2
         CHECK(origins.at(macPort).widthMm == 338.0 && origins.at(macPort).heightMm == 599.0);
-        CHECK(origins.at(macPort).rotationDegrees == 270); // 兄弟自己的旋转不被覆盖
+        CHECK(origins.at(macPort).rotationDegrees == 90); // 严格托管：兄弟旋转强制同步为权威屏旋转
         CHECK(origins.at(macPort).updatedAtMs == 300);
 
         // 旧 API 兼容包装：同样永不抹除兄弟（旧实现会 erase）
@@ -283,11 +283,11 @@ namespace
         CHECK(legacyOrigins.count(macPort) == 1u);
         CHECK(Near(legacyOrigins.at(macPort).xMm, -101.0));
 
-        // 兄弟缺尺寸（旧数据）→ 以活跃屏坐标播种、保留既有旋转
+        // 兄弟缺尺寸（旧数据）→ 以活跃屏坐标播种并继承活跃屏旋转
         OriginMap noSize;
         noSize[macPort] = { 999.0, 999.0, 50, 0.0, 0.0, 270 };
         PeerProtocol::RecordAuthoritativeDisplayConstants(noSize, layout, &topo, 300);
-        CHECK(Near(noSize.at(macPort).xMm, -100.0) && noSize.at(macPort).rotationDegrees == 270);
+        CHECK(Near(noSize.at(macPort).xMm, -100.0) && noSize.at(macPort).rotationDegrees == 90);
 
         // layout.canonicalOrigins 被 LWW 合并（权威 & 运行期都合并）
         PeerProtocol::UnifiedWorkspaceLayout withCo{};
@@ -696,7 +696,7 @@ namespace
             auto rot = ApplyStationaryOsChangeWithSandwichGuard(origins, kWin, observed, layout, &topo, 6000);
             CHECK(rot.changed);
             CHECK(origins.at(winPort).rotationDegrees == 270);
-            CHECK(origins.at(macPort).rotationDegrees == 90); // 兄弟旋转由其自身权威路径维护
+            CHECK(origins.at(macPort).rotationDegrees == 270); // 严格托管：兄弟旋转随权威屏强制同步
         }
 
         // —— P1-3 夹心（Mac-Win-Mac）：[Portrait(-293, Mac)] - [Landscape(43, Win)] - [MacBook(642, Mac)] ——
@@ -1514,6 +1514,252 @@ namespace
         auto placements = PeerLayout::ConvertHostTopologyToMmPlacements(topoWithGhost);
         CHECK(placements.size() == 1u && placements[0].displayKey == "MAC4354");
     }
+
+    using DisplayConvergence::DisplayModeCandidate;
+
+    DisplayModeCandidate Mode(int w, int h, int hz, bool interlaced = false, int bpp = 32)
+    {
+        DisplayModeCandidate c{};
+        c.pixelWidth = w;
+        c.pixelHeight = h;
+        c.refreshRateHz = hz;
+        c.interlaced = interlaced;
+        c.bitsPerPel = bpp;
+        return c;
+    }
+
+    // 12. Windows strict custody: pure mode selection
+    void TestSelectBestWindowsDisplayMode()
+    {
+        std::printf("[12] SelectBestWindowsDisplayMode: exact / Hz fallback / transpose / native fallback / rejection\n");
+        using DisplayConvergence::SelectBestWindowsDisplayMode;
+        std::vector<DisplayModeCandidate> const modes = {
+            Mode(3840, 2160, 60), Mode(3840, 2160, 144), Mode(3840, 2160, 160),
+            Mode(2560, 1440, 60), Mode(2560, 1440, 144),
+            Mode(1920, 1080, 60),
+            Mode(7680, 4320, 240, /*interlaced=*/true),   // rejected
+            Mode(5120, 2880, 60, false, 16),              // rejected (16 bpp)
+            Mode(0, 1080, 60), Mode(1920, 0, 60), Mode(1920, 1080, 0), // rejected (invalid)
+        };
+
+        // exact (W, H, Hz)
+        auto r = SelectBestWindowsDisplayMode(modes, 0, 2560, 1440, 144);
+        CHECK(r.has_value() && r->pixelWidth == 2560 && r->pixelHeight == 1440 && r->refreshRateHz == 144);
+        CHECK(r->matchedTargetResolution && r->matchedTargetRefreshRate);
+
+        // ±1 Hz tolerance (59 -> 60)
+        r = SelectBestWindowsDisplayMode(modes, 0, 1920, 1080, 59);
+        CHECK(r.has_value() && r->refreshRateHz == 60 && r->matchedTargetRefreshRate);
+
+        // Hz unavailable on this port/cable -> highest available for the same (W, H)
+        r = SelectBestWindowsDisplayMode(modes, 0, 2560, 1440, 165);
+        CHECK(r.has_value() && r->pixelWidth == 2560 && r->refreshRateHz == 144);
+        CHECK(r->matchedTargetResolution && !r->matchedTargetRefreshRate);
+
+        // no Hz target -> highest available
+        r = SelectBestWindowsDisplayMode(modes, 0, 3840, 2160, 0);
+        CHECK(r.has_value() && r->refreshRateHz == 160 && !r->matchedTargetRefreshRate && r->matchedTargetResolution);
+
+        // auto transpose under 90 / 270: the target (3840, 2160) becomes (2160, 3840); candidates are orientation-agnostic
+        r = SelectBestWindowsDisplayMode(modes, 90, 3840, 2160, 160);
+        CHECK(r.has_value() && r->pixelWidth == 2160 && r->pixelHeight == 3840 && r->refreshRateHz == 160);
+        r = SelectBestWindowsDisplayMode(modes, 270, 1440, 2560, 144);
+        CHECK(r.has_value() && r->pixelWidth == 1440 && r->pixelHeight == 2560 && r->refreshRateHz == 144);
+        // landscape rotation re-aligns a portrait-reported target
+        r = SelectBestWindowsDisplayMode(modes, 180, 2160, 3840, 60);
+        CHECK(r.has_value() && r->pixelWidth == 3840 && r->pixelHeight == 2160 && r->refreshRateHz == 60);
+        // candidates enumerated in portrait are matched too
+        std::vector<DisplayModeCandidate> const portraitEnum = { Mode(2160, 3840, 120), Mode(1080, 1920, 60) };
+        r = SelectBestWindowsDisplayMode(portraitEnum, 0, 3840, 2160, 120);
+        CHECK(r.has_value() && r->pixelWidth == 3840 && r->pixelHeight == 2160 && r->refreshRateHz == 120);
+
+        // dual-mode monitor switched: (W, H) vanished -> native / highest area + highest Hz, in target orientation
+        r = SelectBestWindowsDisplayMode(modes, 0, 5120, 1440, 120);
+        CHECK(r.has_value() && r->pixelWidth == 3840 && r->pixelHeight == 2160 && r->refreshRateHz == 160);
+        CHECK(!r->matchedTargetResolution && !r->matchedTargetRefreshRate);
+        r = SelectBestWindowsDisplayMode(modes, 90, 5120, 1440, 120);
+        CHECK(r.has_value() && r->pixelWidth == 2160 && r->pixelHeight == 3840 && r->refreshRateHz == 160);
+        // missing target resolution also falls back to native
+        r = SelectBestWindowsDisplayMode(modes, 0, 0, 0, 0);
+        CHECK(r.has_value() && r->pixelWidth == 3840 && r->refreshRateHz == 160);
+
+        // interlaced / < 32 bpp / invalid only -> nullopt
+        std::vector<DisplayModeCandidate> const onlyBad = {
+            Mode(1920, 1080, 60, true), Mode(1920, 1080, 60, false, 24), Mode(0, 0, 0)
+        };
+        CHECK(!SelectBestWindowsDisplayMode(onlyBad, 0, 1920, 1080, 60).has_value());
+        CHECK(!SelectBestWindowsDisplayMode({}, 0, 1920, 1080, 60).has_value());
+        // interlaced duplicate of the target must not be chosen even if it has a better Hz
+        std::vector<DisplayModeCandidate> const mixed = { Mode(1920, 1080, 60), Mode(1920, 1080, 120, true) };
+        r = SelectBestWindowsDisplayMode(mixed, 0, 1920, 1080, 120);
+        CHECK(r.has_value() && r->refreshRateHz == 60 && !r->matchedTargetRefreshRate);
+    }
+
+    // 13. Windows strict custody: curated mode list
+    void TestCurateDisplayModeOptions()
+    {
+        std::printf("[13] CurateDisplayModeOptions: cap <= 24, active kept, descending rates, deterministic ids\n");
+        using DisplayConvergence::CurateDisplayModeOptions;
+        std::vector<DisplayModeCandidate> const modes = {
+            Mode(1920, 1080, 60), Mode(1920, 1080, 144), Mode(1920, 1080, 60), // duplicate rate
+            Mode(3840, 2160, 60), Mode(3840, 2160, 160), Mode(3840, 2160, 120),
+            Mode(2560, 1440, 144), Mode(2560, 1440, 60),
+            Mode(1280, 720, 60, true),            // interlaced -> dropped
+            Mode(1024, 768, 60, false, 16),       // 16 bpp -> dropped
+        };
+        auto const out = CurateDisplayModeOptions(modes, 2560, 1440, 144);
+        CHECK(out.size() == 3u);
+        CHECK(out[0].w == 3840u && out[1].w == 2560u && out[2].w == 1920u); // area desc
+        CHECK((out[0].rates == std::vector<uint16_t>{ 160, 120, 60 }));
+        CHECK((out[2].rates == std::vector<uint16_t>{ 144, 60 }));
+        CHECK(!out[0].active && out[1].active && !out[2].active);
+        CHECK(out[1].pxW == 2560u && out[1].pxH == 1440u && !out[1].hidpi);
+        CHECK(out[1].id == (((2560u & 0x7FFFu) << 16) | ((1440u & 0x7FFFu) << 1)));
+        CHECK(out[0].id != out[1].id && out[1].id != out[2].id);
+        // deterministic regardless of input order
+        std::vector<DisplayModeCandidate> reversed(modes.rbegin(), modes.rend());
+        CHECK(CurateDisplayModeOptions(reversed, 2560, 1440, 144) == out);
+
+        // cap <= 24 and active mode (smallest area) preserved
+        std::vector<DisplayModeCandidate> many;
+        for (int i = 0; i < 60; ++i)
+        {
+            for (int hz = 30; hz < 70; ++hz) many.push_back(Mode(3840 - i * 32, 2160 - i * 18, hz));
+        }
+        auto const capped = CurateDisplayModeOptions(many, 3840 - 59 * 32, 2160 - 59 * 18, 45);
+        CHECK(capped.size() == 24u);
+        bool activeKept = false;
+        size_t activeCount = 0;
+        for (auto const& m : capped)
+        {
+            CHECK(m.rates.size() <= 16u);
+            for (size_t i = 1; i < m.rates.size(); ++i) CHECK(m.rates[i - 1] > m.rates[i]);
+            if (m.active)
+            {
+                ++activeCount;
+                activeKept = (m.w == static_cast<uint32_t>(3840 - 59 * 32));
+                CHECK(std::find(m.rates.begin(), m.rates.end(), 45) != m.rates.end()); // current Hz survives the 16-rate cap
+            }
+        }
+        CHECK(activeKept && activeCount == 1u);
+        CHECK(capped.front().w == 3840u);
+
+        // current mode missing from enumeration is still surfaced
+        auto const synthetic = CurateDisplayModeOptions({ Mode(1920, 1080, 60) }, 1366, 768, 75);
+        CHECK(synthetic.size() == 2u);
+        CHECK(synthetic[1].active && synthetic[1].w == 1366u && synthetic[1].rates.size() == 1u && synthetic[1].rates[0] == 75u);
+        // explicit small caps
+        auto const tiny = CurateDisplayModeOptions(modes, 1920, 1080, 60, 2, 1);
+        CHECK(tiny.size() == 2u);
+        CHECK(tiny[1].active && tiny[1].w == 1920u && tiny[1].rates.size() == 1u);
+        CHECK(CurateDisplayModeOptions({}, 0, 0, 0).empty());
+    }
+
+    // 14. Windows strict custody: canonical mode + rotation mismatches (single display included)
+    void TestCanonicalModeAndRotationMismatches()
+    {
+        std::printf("[14] ComputeCanonicalModeAndRotationMismatches: single display, Hz drop, rotation, in-sync\n");
+        using DisplayConvergence::ComputeCanonicalModeAndRotationMismatches;
+        auto makeTopo = [](int rot, int pw, int ph, int hz) {
+            PeerProtocol::PeerHostTopology t{};
+            t.hostId = kWin;
+            auto d = MakeDesc("UID4352", 0, 0, static_cast<double>(pw), static_cast<double>(ph), 597.0, 336.0, rot, true);
+            d.pixelWidth = pw;
+            d.pixelHeight = ph;
+            d.refreshRateHz = hz;
+            t.displays = { d };
+            t.activeDisplayCount = 1;
+            return t;
+        };
+        OriginMap canon;
+        UnifiedDisplayOriginMm o{ 0.0, 0.0, 100, 597.0, 336.0, 0 };
+        o.pixelWidth = 3840;
+        o.pixelHeight = 2160;
+        o.refreshRateHz = 160;
+        canon[MakeRememberedDisplayOriginKey(kWin, "UID4352")] = o;
+
+        // in sync
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 3840, 2160, 160), canon).empty());
+        // +-1 Hz noise (59.94 style rounding) is not a mismatch
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 3840, 2160, 159), canon).empty());
+
+        // Hz drop 160 -> 60 on a single display
+        auto hz = ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 3840, 2160, 60), canon);
+        CHECK(hz.size() == 1u && hz[0].refreshRateDiffers && !hz[0].rotationDiffers && !hz[0].modeDiffers);
+        CHECK(hz[0].displayKey == "UID4352" && hz[0].targetRefreshRateHz == 160);
+        CHECK(hz[0].targetRotationDegrees == 0 && hz[0].targetPixelWidth == 3840 && hz[0].targetPixelHeight == 2160);
+
+        // resolution drop
+        auto res = ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 1920, 1080, 160), canon);
+        CHECK(res.size() == 1u && res[0].modeDiffers && !res[0].refreshRateDiffers);
+        CHECK(res[0].targetPixelWidth == 3840 && res[0].targetPixelHeight == 2160);
+
+        // rotation mismatch: canonical expects 90, OS is at 0 (landscape 3840x2160) -> target is oriented 2160x3840
+        canon[MakeRememberedDisplayOriginKey(kWin, "UID4352")].rotationDegrees = 90;
+        auto rot = ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 3840, 2160, 160), canon);
+        CHECK(rot.size() == 1u && rot[0].rotationDiffers && rot[0].targetRotationDegrees == 90);
+        CHECK(rot[0].targetPixelWidth == 2160 && rot[0].targetPixelHeight == 3840);
+        CHECK(!rot[0].modeDiffers && !rot[0].refreshRateDiffers); // same mode, only parity differs
+        // already rotated and in sync
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(90, 2160, 3840, 160), canon).empty());
+        // everything differs at once
+        auto all = ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(270, 1440, 2560, 60), canon);
+        CHECK(all.size() == 1u && all[0].rotationDiffers && all[0].modeDiffers && all[0].refreshRateDiffers);
+        CHECK(all[0].targetRotationDegrees == 90 && all[0].targetPixelWidth == 2160 && all[0].targetRefreshRateHz == 160);
+
+        // no canonical record / inactive display / legacy record without Layer-2 -> nothing to enforce
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 3840, 2160, 160), OriginMap{}).empty());
+        auto inactive = makeTopo(0, 1920, 1080, 30);
+        inactive.displays[0].isActive = false;
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, inactive, canon).empty());
+        OriginMap legacy;
+        legacy[MakeRememberedDisplayOriginKey(kWin, "UID4352")] = { 0.0, 0.0, 100, 597.0, 336.0, 0 };
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 1920, 1080, 30), legacy).empty());
+        // case-insensitive key lookup
+        OriginMap lower;
+        lower[MakeRememberedDisplayOriginKey(kWin, "uid4352")] = o;
+        CHECK(ComputeCanonicalModeAndRotationMismatches(kWin, makeTopo(0, 3840, 2160, 60), lower).size() == 1u);
+    }
+
+    // 15. Windows strict custody: SystemDisplay mode APIs keep their non-Win32 stub shape; stationary Hz edit persists
+    void TestSystemDisplayModeStubsAndStationaryRefreshRateEdit()
+    {
+        std::printf("[15] SystemDisplay mode stubs + stationary refresh-rate edit with modeHints\n");
+        CHECK(SystemDisplay::EnumerateDisplayModes(L"\\\\.\\DISPLAY1").empty());
+        CHECK(SystemDisplay::ApplyDisplayModeAndRotation(L"\\\\.\\DISPLAY1", L"STUBKEY-MODE", 270, 3840, 2160, 144, true));
+        auto known = SystemDisplay::CcdSoftDisconnectManager::Instance().GetKnownDisplayRotation(L"STUBKEY-MODE");
+        CHECK(known.has_value() && *known == 270);
+
+        auto topo = MakeTopology(kWin, kWin);
+        OriginMap origins;
+        UnifiedDisplayOriginMm o{ 43.0, 0.0, 100, 597.0, 336.0, 0 };
+        o.pixelWidth = 3840;
+        o.pixelHeight = 2160;
+        o.refreshRateHz = 60;
+        std::string const landKey = MakeRememberedDisplayOriginKey(kWin, "UID4352");
+        origins[landKey] = o;
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 200;
+        layout.displays = { Placement(kWin, "UID4352", 43.0, 0.0, 597.0, 336.0, 0) };
+        std::vector<PeerProtocol::UnifiedDisplayPlacement> observed = layout.displays;
+        std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> hints;
+        PeerProtocol::DisplayModeCustody mode{};
+        mode.pixelWidth = 3840;
+        mode.pixelHeight = 2160;
+        mode.refreshRateHz = 144; // user raised 60 Hz -> 144 Hz in Windows Settings while stationary
+        hints[landKey] = mode;
+        auto res = DisplayConvergence::ApplyStationaryOsChangeWithSandwichGuard(
+            origins, kWin, observed, layout, &topo, 7000, &hints);
+        CHECK(res.changed);
+        CHECK(origins.at(landKey).refreshRateHz == 144 && origins.at(landKey).updatedAtMs == 7000);
+        CHECK(origins.at(landKey).pixelWidth == 3840);
+        // without hints the custodied Hz is preserved (never silently reset)
+        OriginMap kept = origins;
+        auto res2 = DisplayConvergence::ApplyStationaryOsChangeWithSandwichGuard(kept, kWin, observed, layout, &topo, 8000);
+        (void)res2;
+        CHECK(kept.at(landKey).refreshRateHz == 144);
+    }
+
 } // namespace
 
 int main()
@@ -1531,6 +1777,10 @@ int main()
     TestRealWorldRatchetRegressionBothLocalAndPeer();
     TestSizelessLegacySiblingDoesNotPolluteOwnOrigin();
     TestGhostDisplayKeySanitization();
+    TestSelectBestWindowsDisplayMode();
+    TestCurateDisplayModeOptions();
+    TestCanonicalModeAndRotationMismatches();
+    TestSystemDisplayModeStubsAndStationaryRefreshRateEdit();
     std::printf("DisplayConstantsConvergenceTests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

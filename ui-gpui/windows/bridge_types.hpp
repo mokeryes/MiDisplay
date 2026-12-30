@@ -99,6 +99,19 @@ struct DisplayTargetRef
     bool ddc{ false };
 };
 
+// One curated desktop mode (Windows: pixel resolution + available refresh rates; hidpi is always false).
+struct DisplayModeOptionDto
+{
+    uint32_t id{ 0u };
+    uint32_t w{ 0u };
+    uint32_t h{ 0u };
+    uint32_t pxW{ 0u };
+    uint32_t pxH{ 0u };
+    bool hidpi{ false };
+    std::vector<uint16_t> rates;
+    bool active{ false };
+};
+
 struct DisplayDto
 {
     std::string stableId;
@@ -121,6 +134,9 @@ struct DisplayDto
     bool isSmart{ false };
     bool supportsDdcInput{ false };
     std::vector<PortDto> ports;
+    uint16_t rotation{ 0u }; // 0 | 90 | 180 | 270
+    bool canRotate{ false };
+    std::vector<DisplayModeOptionDto> modes;
     DisplayDetailDto detail;
 };
 

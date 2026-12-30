@@ -1601,6 +1601,40 @@ namespace SystemDisplay
         int rotationDegrees,
         bool saveToDatabase = false);
 
+    // 桌面显示模式选项（Windows：像素分辨率 + 可用刷新率；hidpi 恒为 false —— 绝不触碰每显示器 DPI 缩放）。
+    // id 为确定性打包：((w & 0x7FFF) << 16) | ((h & 0x7FFF) << 1) | (hidpi ? 1 : 0)。
+    struct DisplayModeOption
+    {
+        uint32_t id{ 0 };
+        uint32_t w{ 0 };
+        uint32_t h{ 0 };
+        uint32_t pxW{ 0 };
+        uint32_t pxH{ 0 };
+        bool hidpi{ false };
+        std::vector<uint16_t> rates;   // 降序、去重
+        bool active{ false };
+
+        bool operator==(DisplayModeOption const&) const = default;
+    };
+
+    // 枚举指定 GDI 设备的精选桌面模式（跳过隔行与 < 32bpp；至多 24 个分辨率 × 16 个刷新率，始终含当前活动模式）。
+    // 非 Win32 平台返回空（桩）。
+    std::vector<DisplayModeOption> EnumerateDisplayModes(std::wstring const& gdiDeviceName);
+
+    // 一次性应用旋转 + 像素分辨率 + 刷新率（目标 (pixelWidth, pixelHeight) 自动按 targetRotationDegrees 奇偶转置；
+    // 最佳模式由纯函数 DisplayConvergence::SelectBestWindowsDisplayMode 选择：精确 (W,H,Hz) → 同分辨率最高 Hz → 原生最大面积 + 最高 Hz）。
+    // 绝不修改每显示器 Windows DPI 缩放；saveToDatabase == true 时附加 CDS_UPDATEREGISTRY。
+    // 成功后更新已知旋转缓存并修补软断开账本基线（宽高 / 旋转 / 刷新率）。
+    // 非 Win32 平台为桩：记录归一化旋转并返回 true。
+    bool ApplyDisplayModeAndRotation(
+        std::wstring const& gdiDeviceName,
+        std::wstring const& stableKey,
+        int targetRotationDegrees,
+        int targetPixelWidth,
+        int targetPixelHeight,
+        int targetRefreshRateHz,
+        bool saveToDatabase);
+
     // 使用 Win32 CCD (QueryDisplayConfig + SetDisplayConfig) 仅修改源模式原点，避免 ChangeDisplaySettingsExW 长黑屏；
     // saveToDatabase == false 时仅会话生效，true 时附加 SDC_SAVE_TO_DATABASE；CCD 失败时自动回退 ApplyDisplayOrigins。
     bool ApplyDisplayOriginsCcd(std::vector<DisplayOriginUpdate> const& updates, bool saveToDatabase);

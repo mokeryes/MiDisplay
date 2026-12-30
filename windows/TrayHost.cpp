@@ -670,6 +670,19 @@ namespace
         void RefreshCachedPhysicalDisplays()
         {
             cachedDisplays_ = SystemDisplay::EnumerateActiveDisplays();
+            // 显示模式 / 旋转可能已变：作废精选模式缓存，下次快照构建时按需重新枚举（快照路径保持 0 抖动）
+            displayModeCacheByGdi_.clear();
+        }
+
+        // 精选桌面模式缓存（按 GDI 设备名），仅在 RefreshCachedPhysicalDisplays() / WM_DISPLAYCHANGE 时失效。
+        std::vector<SystemDisplay::DisplayModeOption> const& CachedDisplayModes(std::wstring const& gdiDeviceName)
+        {
+            auto it = displayModeCacheByGdi_.find(gdiDeviceName);
+            if (it == displayModeCacheByGdi_.end())
+            {
+                it = displayModeCacheByGdi_.emplace(gdiDeviceName, SystemDisplay::EnumerateDisplayModes(gdiDeviceName)).first;
+            }
+            return it->second;
         }
 
         void RefreshBluetoothRadioAsync()
@@ -1452,6 +1465,55 @@ namespace
                     if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end() && it->second->refreshRateHz > 0)
                     {
                         dto.hz = static_cast<uint32_t>(it->second->refreshRateHz);
+                    }
+                }
+
+                // 严格显示器托管：旋转 / 可旋转 / 精选分辨率 + 刷新率模式（仅本机在线活跃物理屏）
+                if (dto.detail.kind == "display")
+                {
+                    SystemDisplay::DisplayInfo const* sysInfo = nullptr;
+                    if (dto.builtin)
+                    {
+                        for (auto const& d : cachedDisplays_)
+                        {
+                            if (d.isBuiltin)
+                            {
+                                sysInfo = &d;
+                                break;
+                            }
+                        }
+                    }
+                    else if (!stableKeyW.empty())
+                    {
+                        if (auto it = sysDispByKey.find(stableKeyW); it != sysDispByKey.end()) sysInfo = it->second;
+                    }
+                    if (sysInfo != nullptr)
+                    {
+                        dto.rotation = static_cast<uint16_t>(SystemDisplay::NormalizeRotation(sysInfo->rotationDegrees));
+                        dto.canRotate = !dto.builtin && !dto.off;
+                        if (!dto.off && !sysInfo->gdiDeviceName.empty())
+                        {
+                            auto const& modes = CachedDisplayModes(sysInfo->gdiDeviceName);
+                            dto.modes.clear();
+                            for (auto const& m : modes)
+                            {
+                                if (dto.modes.size() >= 24u) break;
+                                DisplayModeOptionDto mo{};
+                                mo.id = m.id;
+                                mo.w = m.w;
+                                mo.h = m.h;
+                                mo.pxW = m.pxW;
+                                mo.pxH = m.pxH;
+                                mo.hidpi = m.hidpi;
+                                mo.active = m.active;
+                                for (uint16_t const rate : m.rates)
+                                {
+                                    if (mo.rates.size() >= 16u) break;
+                                    mo.rates.push_back(rate);
+                                }
+                                dto.modes.push_back(std::move(mo));
+                            }
+                        }
                     }
                 }
 
@@ -3393,6 +3455,41 @@ namespace
                 stableKeyW = Util::Utf8ToWide(target->stableId.substr(5));
             }
 
+            // 严格显示器托管：GPUI 检查器直控旋转 / 分辨率模式 / 刷新率
+            if (cmd.op == "rotation" || cmd.op == "displayMode" || cmd.op == "refreshRate")
+            {
+                if (target->off) return "denied";
+                std::wstring physicalKey = stableKeyW;
+                if (physicalKey.empty() && target->builtin)
+                {
+                    for (auto const& d : cachedDisplays_)
+                    {
+                        if (d.isBuiltin && !d.stableKey.empty())
+                        {
+                            physicalKey = d.stableKey;
+                            break;
+                        }
+                    }
+                }
+                if (physicalKey.empty()) return "denied";
+                bool applied = false;
+                if (cmd.op == "rotation")
+                {
+                    if (target->builtin) return "denied";
+                    applied = state->ApplyInspectorDisplayRotation(physicalKey, static_cast<int>(cmd.value));
+                }
+                else if (cmd.op == "displayMode")
+                {
+                    applied = state->ApplyInspectorDisplayMode(physicalKey, cmd.value);
+                }
+                else
+                {
+                    applied = state->ApplyInspectorDisplayRefreshRate(physicalKey, static_cast<int>(cmd.value));
+                }
+                RefreshCachedPhysicalDisplays();
+                QueuePublish();
+                return applied ? "ok" : "stale";
+            }
             if (cmd.op == "picture")
             {
                 if (target->slotIndex < 0) return "denied";
@@ -5078,6 +5175,7 @@ namespace
         std::unordered_map<uint32_t, uint32_t> topoScreenByMonitorId_;
         std::unordered_map<uint32_t, TopoPortRef> topoPortRefById_;
         std::vector<SystemDisplay::DisplayInfo> cachedDisplays_;
+        std::unordered_map<std::wstring, std::vector<SystemDisplay::DisplayModeOption>> displayModeCacheByGdi_;
         std::unordered_map<std::string, PeerProtocol::UnifiedDisplayPlacement> layoutMetaByKey_;
         std::unordered_map<std::string, std::pair<std::wstring, std::wstring>> transferPathsById_;
         TransferHistoryScope transferHistory_;

@@ -1,5 +1,6 @@
 #include "SystemDisplay.h"
 #include "AlphaDimmingOverlay.h"
+#include "DisplayConvergence.h"
 
 #ifdef _WIN32
 
@@ -3024,6 +3025,174 @@ namespace SystemDisplay
         }
         return false;
     }
+
+    namespace
+    {
+        // 把 paths 中匹配 normTargetKey 的活跃路径修补为目标旋转 / 源模式宽高 / 刷新率（软断开账本基线用）。
+        bool PatchPathModeForTarget(
+            std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+            std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+            std::wstring const& normTargetKey,
+            DISPLAYCONFIG_ROTATION desiredRot,
+            int pixelWidth,
+            int pixelHeight,
+            int refreshRateHz)
+        {
+            bool patched = PatchPathRotationForTarget(paths, modes, normTargetKey, desiredRot);
+            for (auto& path : paths)
+            {
+                if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                if (NormalizeDevicePathKey(ResolvePathMonitorKey(path)) != normTargetKey) continue;
+                if (pixelWidth > 0 && pixelHeight > 0)
+                {
+                    if (auto srcIdx = GetPathSourceModeIdx(path, modes.size());
+                        srcIdx.has_value() && modes[*srcIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                    {
+                        modes[*srcIdx].sourceMode.width = static_cast<UINT32>(pixelWidth);
+                        modes[*srcIdx].sourceMode.height = static_cast<UINT32>(pixelHeight);
+                        patched = true;
+                    }
+                }
+                if (refreshRateHz > 0)
+                {
+                    path.targetInfo.refreshRate.Numerator = static_cast<UINT32>(refreshRateHz);
+                    path.targetInfo.refreshRate.Denominator = 1u;
+                    patched = true;
+                }
+            }
+            return patched;
+        }
+
+        int DmOrientationToDegrees(DWORD orientation) noexcept
+        {
+            switch (orientation)
+            {
+            case DMDO_90: return 90;
+            case DMDO_180: return 180;
+            case DMDO_270: return 270;
+            default: return 0;
+            }
+        }
+
+        DWORD DegreesToDmOrientation(int deg) noexcept
+        {
+            switch (deg)
+            {
+            case 90: return DMDO_90;
+            case 180: return DMDO_180;
+            case 270: return DMDO_270;
+            default: return DMDO_DEFAULT;
+            }
+        }
+
+        // 枚举 GDI 设备的全部桌面模式（含 EDS_ROTATEDMODE 旋转变体；隔行 / 位深信息原样保留，过滤交给纯函数）。
+        std::vector<DisplayConvergence::DisplayModeCandidate> EnumerateRawDisplayModeCandidates(
+            std::wstring const& gdiDeviceName)
+        {
+            std::vector<DisplayConvergence::DisplayModeCandidate> out;
+            for (DWORD i = 0; i < 8192u; ++i)
+            {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (!::EnumDisplaySettingsExW(gdiDeviceName.c_str(), i, &dm, EDS_ROTATEDMODE)) break;
+                DisplayConvergence::DisplayModeCandidate c;
+                c.pixelWidth = static_cast<int>(dm.dmPelsWidth);
+                c.pixelHeight = static_cast<int>(dm.dmPelsHeight);
+                // 0 / 1 表示“硬件默认刷新率”，不是真实可选 Hz
+                c.refreshRateHz = dm.dmDisplayFrequency > 1u ? static_cast<int>(dm.dmDisplayFrequency) : 0;
+                c.interlaced = (dm.dmFields & DM_DISPLAYFLAGS) != 0 && (dm.dmDisplayFlags & DM_INTERLACED) != 0;
+                c.bitsPerPel = static_cast<int>(dm.dmBitsPerPel);
+                out.push_back(c);
+            }
+            return out;
+        }
+    } // namespace
+
+    std::vector<DisplayModeOption> EnumerateDisplayModes(std::wstring const& gdiDeviceName)
+    {
+        if (gdiDeviceName.empty()) return {};
+        DEVMODEW cur{};
+        cur.dmSize = sizeof(cur);
+        if (!::EnumDisplaySettingsExW(gdiDeviceName.c_str(), ENUM_CURRENT_SETTINGS, &cur, 0)) return {};
+        int const curRot = (cur.dmFields & DM_DISPLAYORIENTATION) != 0 ? DmOrientationToDegrees(cur.dmDisplayOrientation) : 0;
+        int const curW = static_cast<int>(cur.dmPelsWidth);
+        int const curH = static_cast<int>(cur.dmPelsHeight);
+        int const curHz = cur.dmDisplayFrequency > 1u ? static_cast<int>(cur.dmDisplayFrequency) : 0;
+
+        auto candidates = EnumerateRawDisplayModeCandidates(gdiDeviceName);
+        // 统一按当前朝向奇偶定向，使横 / 竖变体合并到同一个桶
+        for (auto& c : candidates)
+        {
+            auto const [w, h] = PeerProtocol::AlignDimensionsToRotation(c.pixelWidth, c.pixelHeight, curRot);
+            c.pixelWidth = w;
+            c.pixelHeight = h;
+        }
+        return DisplayConvergence::CurateDisplayModeOptions(candidates, curW, curH, curHz);
+    }
+
+    bool ApplyDisplayModeAndRotation(
+        std::wstring const& gdiDeviceName,
+        std::wstring const& stableKey,
+        int targetRotationDegrees,
+        int targetPixelWidth,
+        int targetPixelHeight,
+        int targetRefreshRateHz,
+        bool saveToDatabase)
+    {
+        if (gdiDeviceName.empty()) return false;
+        int const deg = NormalizeKnownRotationDegrees(targetRotationDegrees);
+        std::wstring const normKey = NormalizeDevicePathKey(stableKey);
+
+        DEVMODEW cur{};
+        cur.dmSize = sizeof(cur);
+        if (!::EnumDisplaySettingsExW(gdiDeviceName.c_str(), ENUM_CURRENT_SETTINGS, &cur, 0)) return false;
+        DWORD const curOrientation = (cur.dmFields & DM_DISPLAYORIENTATION) != 0 ? cur.dmDisplayOrientation : DMDO_DEFAULT;
+        int const curW = static_cast<int>(cur.dmPelsWidth);
+        int const curH = static_cast<int>(cur.dmPelsHeight);
+        int const curHz = cur.dmDisplayFrequency > 1u ? static_cast<int>(cur.dmDisplayFrequency) : 0;
+
+        // 未指定的目标沿用当前值（纯旋转 / 纯刷新率请求不会意外跳到原生分辨率）
+        int const wantW = (targetPixelWidth > 0 && targetPixelHeight > 0) ? targetPixelWidth : curW;
+        int const wantH = (targetPixelWidth > 0 && targetPixelHeight > 0) ? targetPixelHeight : curH;
+        int const wantHz = targetRefreshRateHz > 0 ? targetRefreshRateHz : curHz;
+
+        auto const pick = DisplayConvergence::SelectBestWindowsDisplayMode(
+            EnumerateRawDisplayModeCandidates(gdiDeviceName), deg, wantW, wantH, wantHz);
+        if (!pick.has_value()) return false;
+
+        DWORD const newOrientation = DegreesToDmOrientation(deg);
+        auto recordSuccess = [&]() {
+            std::lock_guard<std::mutex> lock(g_ccdMutex);
+            if (normKey.empty()) return;
+            g_knownRotationsByNormKey[normKey] = deg;
+            if (!g_baselineActivePaths.empty())
+            {
+                PatchPathModeForTarget(
+                    g_baselineActivePaths, g_baselineActiveModes, normKey, CcdRotationFromDegrees(deg),
+                    pick->pixelWidth, pick->pixelHeight, pick->refreshRateHz);
+            }
+        };
+
+        if (curOrientation == newOrientation && curW == pick->pixelWidth && curH == pick->pixelHeight
+            && (pick->refreshRateHz <= 0 || curHz == pick->refreshRateHz))
+        {
+            recordSuccess();
+            return true;
+        }
+
+        DEVMODEW dm = cur;
+        dm.dmDisplayOrientation = newOrientation;
+        dm.dmPelsWidth = static_cast<DWORD>(pick->pixelWidth);
+        dm.dmPelsHeight = static_cast<DWORD>(pick->pixelHeight);
+        dm.dmDisplayFrequency = static_cast<DWORD>(pick->refreshRateHz);
+        // 仅写旋转 + 分辨率 + 刷新率；绝不触碰 DM_POSITION 与每显示器 DPI 缩放
+        dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        LONG const rc = ::ChangeDisplaySettingsExW(
+            gdiDeviceName.c_str(), &dm, nullptr, saveToDatabase ? CDS_UPDATEREGISTRY : 0u, nullptr);
+        if (rc != DISP_CHANGE_SUCCESSFUL) return false;
+        recordSuccess();
+        return true;
+    }
 } // namespace SystemDisplay
 
 #else
@@ -3092,6 +3261,24 @@ namespace SystemDisplay
         bool /*saveToDatabase*/)
     {
         CcdSoftDisconnectManager::Instance().SetKnownDisplayRotation(stableKey, rotationDegrees);
+        return true;
+    }
+
+    std::vector<DisplayModeOption> EnumerateDisplayModes(std::wstring const& /*gdiDeviceName*/)
+    {
+        return {};
+    }
+
+    bool ApplyDisplayModeAndRotation(
+        std::wstring const& /*gdiDeviceName*/,
+        std::wstring const& stableKey,
+        int targetRotationDegrees,
+        int /*targetPixelWidth*/,
+        int /*targetPixelHeight*/,
+        int /*targetRefreshRateHz*/,
+        bool /*saveToDatabase*/)
+    {
+        CcdSoftDisconnectManager::Instance().SetKnownDisplayRotation(stableKey, targetRotationDegrees);
         return true;
     }
 
