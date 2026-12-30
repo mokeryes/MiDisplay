@@ -1138,6 +1138,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     var supportsDisplayIdentify: Bool? = nil
     var supportsDisplayHandoff: Bool? = nil
     var supportsRebuildProxy: Bool? = nil
+    var systemMouseSpeedScale: Double? = nil
 
     /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
     static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
@@ -1185,6 +1186,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         case supportsDisplayIdentify
         case supportsDisplayHandoff
         case supportsRebuildProxy
+        case systemMouseSpeedScale
     }
 
     init(
@@ -1196,7 +1198,8 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         localTransport: String? = nil,
         localLinkLocal: Bool? = nil,
         advertisedEndpoints: [PeerAdvertisedEndpoint]? = nil,
-        smartPortClaims: [PeerSmartPortClaim]? = nil
+        smartPortClaims: [PeerSmartPortClaim]? = nil,
+        systemMouseSpeedScale: Double? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
@@ -1207,6 +1210,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.localLinkLocal = localLinkLocal
         self.advertisedEndpoints = advertisedEndpoints
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(smartPortClaims)
+        self.systemMouseSpeedScale = systemMouseSpeedScale
     }
 
     init(from decoder: Decoder) throws {
@@ -1229,6 +1233,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         supportsDisplayIdentify = try? c.decode(Bool.self, forKey: .supportsDisplayIdentify)
         supportsDisplayHandoff = try? c.decode(Bool.self, forKey: .supportsDisplayHandoff)
         supportsRebuildProxy = try? c.decode(Bool.self, forKey: .supportsRebuildProxy)
+        self.systemMouseSpeedScale = try c.decodeIfPresent(Double.self, forKey: .systemMouseSpeedScale)
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
@@ -1246,6 +1251,7 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encodeIfPresent(supportsDisplayIdentify, forKey: .supportsDisplayIdentify)
         try c.encodeIfPresent(supportsDisplayHandoff, forKey: .supportsDisplayHandoff)
         try c.encodeIfPresent(supportsRebuildProxy, forKey: .supportsRebuildProxy)
+        try c.encodeIfPresent(systemMouseSpeedScale, forKey: .systemMouseSpeedScale)
         if let clipboardClock, clipboardClock <= Self.maxClipboardClock {
             try c.encode(clipboardClock, forKey: .clipboardClock)
         }
