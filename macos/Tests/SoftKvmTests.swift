@@ -1803,6 +1803,8 @@ func runSoftKvmTests() {
         let line = tracker.formatWindowSummary(sessionId: 12, windowSec: 2.0)
         try kvmExpect(!line.contains("\n"), "window summary must be a single compact line")
         try kvmExpect(line.contains("Soft KVM 遥测[#12 2.0s]"), "missing prefix: \(line)")
+        try kvmExpect(line.contains("tapQ=0.5/0.5/0.5/0.5ms"), "tapQ must output P50/P95/P99/Max: \(line)")
+        try kvmExpect(line.contains("mainStall(>16/40/80/max)=0/0/0/0.0ms"), "missing mainStall in window summary: \(line)")
         try kvmExpect(line.contains(">8=2 >16=1"), "missing >8/>16 counts: \(line)")
         try kvmExpect(line.contains("push=3,tmr=2,imm=0,beat5-7=2"), "missing emit breakdown: \(line)")
         try kvmExpect(line.contains("armed=1 modFix=1 ev=k:2,b:1,w:1"), "missing counters: \(line)")
@@ -1818,7 +1820,131 @@ func runSoftKvmTests() {
 
         let totalLine = tracker.formatSessionSummary(sessionId: 12, totalSec: 6.4)
         try kvmExpect(totalLine.contains("Soft KVM 遥测汇总[#12 6.4s]"), "missing session summary prefix: \(totalLine)")
+        try kvmExpect(totalLine.contains("tapQ=0.5/0.5/0.5/0.5ms"), "session tapQ must output P50/P95/P99/Max: \(totalLine)")
+        try kvmExpect(totalLine.contains("mainStall(>16/40/80/max)=0/0/0/0.0ms"), "missing mainStall in session summary: \(totalLine)")
         try kvmExpect(totalLine.contains("push=3,tmr=2,imm=0,beat5-7=2"), "session summary must retain totals: \(totalLine)")
+    }
+
+    // 24b. KvmLatencyStats.p99 (>=100 samples + ring eviction) and tapQ P50/P95/P99/Max formatting
+    test("KvmLatencyStats p99 计算（>=100 样本与环形驱逐）与 tapQ 四值格式化") {
+        var stats = KvmLatencyStats(capacity: 100)
+        try kvmExpectEqual(stats.p99, 0.0)
+        for v in 1...100 {
+            stats.record(Double(v))
+        }
+        try kvmExpectEqual(stats.count, 100)
+        try kvmExpectEqual(stats.sampleCount, 100)
+        try kvmExpectNear(stats.p50, 50.0, tolerance: 0.01)
+        try kvmExpectNear(stats.p95, 95.0, tolerance: 0.01)
+        try kvmExpectNear(stats.p99, 99.0, tolerance: 0.01)
+        try kvmExpectNear(stats.max, 100.0, tolerance: 0.01)
+
+        // Partial ring eviction: overwrite 1...50 with 2.0 -> 51...100 remain, so p99 is still 99.0
+        for _ in 0..<50 {
+            stats.record(2.0)
+        }
+        try kvmExpectEqual(stats.count, 150)
+        try kvmExpectEqual(stats.sampleCount, 100)
+        try kvmExpectNear(stats.p99, 99.0, tolerance: 0.01)
+        try kvmExpectNear(stats.max, 100.0, tolerance: 0.01)
+
+        // Full ring eviction: overwrite remaining 51...100 with 2.0 -> p99 drops to 2.0 while true max stays 100.0
+        for _ in 0..<50 {
+            stats.record(2.0)
+        }
+        try kvmExpectEqual(stats.count, 200)
+        try kvmExpectEqual(stats.sampleCount, 100)
+        try kvmExpectNear(stats.p99, 2.0, tolerance: 0.01)
+        try kvmExpectNear(stats.max, 100.0, tolerance: 0.01)
+
+        // Verify tapQ=P50/P95/P99/Max in both window and session summaries
+        var tracker = KvmSessionTelemetryTracker(sampleCapacity: 100)
+        var evNs: UInt64 = 10_000_000_000
+        for i in 1...100 {
+            evNs += 1_000_000
+            let delayNs = UInt64(i) * 100_000 // 0.1ms ... 10.0ms
+            tracker.recordMouseMoveEvent(eventTimestampNs: evNs, nowNs: evNs + delayNs)
+        }
+        let winLine = tracker.formatWindowSummary(sessionId: 42, windowSec: 2.0)
+        try kvmExpect(winLine.contains("tapQ=5.0/9.5/9.9/10.0ms"), "expected 4-value tapQ in window summary: \(winLine)")
+        tracker.rotateWindow()
+        let totalLine = tracker.formatSessionSummary(sessionId: 42, totalSec: 4.0)
+        try kvmExpect(totalLine.contains("tapQ=5.0/9.5/9.9/10.0ms"), "expected 4-value tapQ in session summary: \(totalLine)")
+    }
+
+    // 24c. Main-thread 50ms heartbeat stall telemetry
+    test("KvmSessionTelemetryTracker 主线程心跳停顿统计（mainStall >16/40/80/max、休眠跳变过滤与窗口滚动）") {
+        var tracker = KvmSessionTelemetryTracker()
+
+        // Normal 50ms / 55ms ticks (and faster-than-expected 45ms + invalid inputs) -> 0 stalls, stays idle
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 50.0, expectedDtMs: 50.0)
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 55.0, expectedDtMs: 50.0)
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 45.0, expectedDtMs: 50.0)
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: .nan, expectedDtMs: 50.0)
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: .infinity, expectedDtMs: 50.0)
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: -10.0, expectedDtMs: 50.0)
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 80.0, expectedDtMs: 0.0)
+        try kvmExpectEqual(tracker.window.mainStallOver16Count, 0)
+        try kvmExpectEqual(tracker.window.mainStallOver40Count, 0)
+        try kvmExpectEqual(tracker.window.mainStallOver80Count, 0)
+        try kvmExpectNear(tracker.window.mainStallMaxMs, 5.0, tolerance: 0.001)
+        try kvmExpect(!tracker.window.hasActivityOrAnomaly)
+        try kvmExpectEqual(tracker.formatWindowSummary(sessionId: 5, windowSec: 2.0), "Soft KVM 遥测[#5 2.0s] idle")
+
+        // 70ms (+20ms stall) -> >16 increments
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 70.0, expectedDtMs: 50.0)
+        try kvmExpectEqual(tracker.window.mainStallOver16Count, 1)
+        try kvmExpectEqual(tracker.window.mainStallOver40Count, 0)
+        try kvmExpectEqual(tracker.window.mainStallOver80Count, 0)
+        try kvmExpectNear(tracker.window.mainStallMaxMs, 20.0, tolerance: 0.001)
+        try kvmExpect(tracker.window.hasActivityOrAnomaly)
+
+        // 100ms (+50ms stall) -> >16 and >40 increment
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 100.0, expectedDtMs: 50.0)
+        try kvmExpectEqual(tracker.window.mainStallOver16Count, 2)
+        try kvmExpectEqual(tracker.window.mainStallOver40Count, 1)
+        try kvmExpectEqual(tracker.window.mainStallOver80Count, 0)
+        try kvmExpectNear(tracker.window.mainStallMaxMs, 50.0, tolerance: 0.001)
+
+        // 195ms (+145ms stall) -> >16, >40, >80 increment, max = 145.0
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 195.0, expectedDtMs: 50.0)
+        try kvmExpectEqual(tracker.window.mainStallOver16Count, 3)
+        try kvmExpectEqual(tracker.window.mainStallOver40Count, 2)
+        try kvmExpectEqual(tracker.window.mainStallOver80Count, 1)
+        try kvmExpectNear(tracker.window.mainStallMaxMs, 145.0, tolerance: 0.001)
+
+        // 15_000ms sleep/wake jump -> ignored
+        tracker.recordMainThreadHeartbeatInterval(actualDtMs: 15_000.0, expectedDtMs: 50.0)
+        try kvmExpectEqual(tracker.window.mainStallOver16Count, 3)
+        try kvmExpectEqual(tracker.window.mainStallOver40Count, 2)
+        try kvmExpectEqual(tracker.window.mainStallOver80Count, 1)
+        try kvmExpectNear(tracker.window.mainStallMaxMs, 145.0, tolerance: 0.001)
+
+        let winLine = tracker.formatWindowSummary(sessionId: 5, windowSec: 2.0)
+        try kvmExpect(winLine.contains("mainStall(>16/40/80/max)=3/2/1/145.0ms"), "missing mainStall in window line: \(winLine)")
+
+        // rotateWindow resets window counters while preserving sessionTotal
+        tracker.rotateWindow()
+        try kvmExpectEqual(tracker.window.mainStallOver16Count, 0)
+        try kvmExpectEqual(tracker.window.mainStallOver40Count, 0)
+        try kvmExpectEqual(tracker.window.mainStallOver80Count, 0)
+        try kvmExpectNear(tracker.window.mainStallMaxMs, 0.0, tolerance: 0.001)
+        try kvmExpect(!tracker.window.hasActivityOrAnomaly)
+
+        try kvmExpectEqual(tracker.sessionTotal.mainStallOver16Count, 3)
+        try kvmExpectEqual(tracker.sessionTotal.mainStallOver40Count, 2)
+        try kvmExpectEqual(tracker.sessionTotal.mainStallOver80Count, 1)
+        try kvmExpectNear(tracker.sessionTotal.mainStallMaxMs, 145.0, tolerance: 0.001)
+
+        let sessionLine = tracker.formatSessionSummary(sessionId: 5, totalSec: 6.0)
+        try kvmExpect(sessionLine.contains("mainStall(>16/40/80/max)=3/2/1/145.0ms"), "missing mainStall in session line: \(sessionLine)")
+
+        // reset clears both window and sessionTotal
+        tracker.reset()
+        try kvmExpectEqual(tracker.sessionTotal.mainStallOver16Count, 0)
+        try kvmExpectEqual(tracker.sessionTotal.mainStallOver40Count, 0)
+        try kvmExpectEqual(tracker.sessionTotal.mainStallOver80Count, 0)
+        try kvmExpectNear(tracker.sessionTotal.mainStallMaxMs, 0.0, tolerance: 0.001)
     }
 
     // 25. KvmCursorDriftGuard relative frame-delta detection, fixed offset zero false positives, grace period, cooldown & reset semantics

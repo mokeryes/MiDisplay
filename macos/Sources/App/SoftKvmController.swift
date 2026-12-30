@@ -155,6 +155,8 @@ final class SoftKvmController: ObservableObject {
     var dragTokenRevoker: ((String) -> Void)?
     var onControlledSessionEnded: (() -> Void)?
     var onReverseInboundDropCommit: (@MainActor (DragSessionSyncPayload, CGPoint) -> Void)?
+    var onCrossedSessionTelemetryStarted: (() -> Void)?
+    var onBuildGpuiPerfSessionDeltaLine: (() -> String?)?
 
     private var isCalibrationSessionActive: Bool = false
     private var calibrationIsDriver: Bool = false
@@ -412,6 +414,7 @@ final class SoftKvmController: ObservableObject {
     private var coalesceTimerDeadlineMs: Double?
     private var heartbeatTimer: DispatchSourceTimer?
     private var heartbeatTimerIntervalMs: Int = 0
+    private var lastFastHeartbeatTickUptimeNs: UInt64?
     private let transportKeepaliveTracker = SoftKvmTransportKeepaliveTracker()
     private var heartbeatStallGuard = SoftKvmHeartbeatStallGuard()
     private var backgroundKeepaliveTimer: DispatchSourceTimer?
@@ -5727,10 +5730,12 @@ final class SoftKvmController: ObservableObject {
         if enteredCrossed, case .crossedToPeer(let newSessionId) = newState {
             let nowUptime = ProcessInfo.processInfo.systemUptime
             telemetryTracker.reset()
+            lastFastHeartbeatTickUptimeNs = nil
             keepalivePumpBox.resetSendTelemetry()
             telemetrySessionId = newSessionId
             telemetrySessionStartUptime = nowUptime
             telemetryWindowStartUptime = nowUptime
+            onCrossedSessionTelemetryStarted?()
             firstFrameSamplesSessionId = newSessionId
             firstFrameSamples.removeAll(keepingCapacity: true)
             firstWireMoves.removeAll(keepingCapacity: true)
@@ -6491,6 +6496,7 @@ final class SoftKvmController: ObservableObject {
             heartbeatTimer?.cancel()
             heartbeatTimer = nil
             heartbeatTimerIntervalMs = desiredHeartbeatIntervalMs
+            lastFastHeartbeatTickUptimeNs = nil
             let isFastTimer = desiredHeartbeatIntervalMs > 0 && desiredHeartbeatIntervalMs <= 50
             heartbeatStallGuard.reset(nowMonoMs: isFastTimer ? currentUptimeMs() : 0)
             if desiredHeartbeatIntervalMs > 0 {
@@ -6526,6 +6532,7 @@ final class SoftKvmController: ObservableObject {
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         heartbeatTimerIntervalMs = 0
+        lastFastHeartbeatTickUptimeNs = nil
         heartbeatStallGuard.reset()
         if let token = sessionActivityToken {
             ProcessInfo.processInfo.endActivity(token)
@@ -6629,6 +6636,16 @@ final class SoftKvmController: ObservableObject {
 
     private func handleSessionHeartbeatTick() {
         recordMainThreadPhase("heartbeat")
+        if stateMachine.state.isCrossedToPeer && heartbeatTimer != nil && heartbeatTimerIntervalMs == 50 {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if let prevNs = lastFastHeartbeatTickUptimeNs, nowNs >= prevNs {
+                let actualDtMs = Double(nowNs &- prevNs) / 1_000_000.0
+                telemetryTracker.recordMainThreadHeartbeatInterval(actualDtMs: actualDtMs, expectedDtMs: 50.0)
+            }
+            lastFastHeartbeatTickUptimeNs = nowNs
+        } else {
+            lastFastHeartbeatTickUptimeNs = nil
+        }
         let nowMonoMs = currentUptimeMs()
         let nowMs = currentStateMachineNowMs()
         if stateMachine.state.isPooled || isMouseDissociated {
@@ -7409,6 +7426,7 @@ final class SoftKvmController: ObservableObject {
     private func finalizeCrossedTelemetry(exitingSessionId: UInt32?) -> [String] {
         guard let sessionId = telemetrySessionId ?? exitingSessionId else {
             telemetryTracker.reset()
+            lastFastHeartbeatTickUptimeNs = nil
             keepalivePumpBox.resetSendTelemetry()
             return []
         }
@@ -7425,8 +7443,12 @@ final class SoftKvmController: ObservableObject {
             lines.append(telemetryTracker.formatWindowSummary(sessionId: sessionId, windowSec: windowSec) + " " + pollTag)
         }
         lines.append(telemetryTracker.formatSessionSummary(sessionId: sessionId, totalSec: totalSec) + " " + pollTag)
+        if let gpuiPerfLine = onBuildGpuiPerfSessionDeltaLine?(), !gpuiPerfLine.isEmpty {
+            lines.append(gpuiPerfLine)
+        }
 
         telemetryTracker.reset()
+        lastFastHeartbeatTickUptimeNs = nil
         telemetrySessionId = nil
         return lines
     }
