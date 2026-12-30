@@ -10248,7 +10248,7 @@ void AppState::StartPeerLink()
     {
         m_physicalTopology = PeerProtocol::PhysicalTopologyConfig{};
     }
-    bool needSave = false;
+    bool needSave = Config::RawPeerLinkConfigHasInvalidDisplayKeys();
     if (!m_peerConfig.HasLocalIdentity())
     {
         m_peerConfig.localHostId = Config::GenerateId();
