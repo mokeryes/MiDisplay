@@ -68,6 +68,14 @@ namespace SoftKvm
     inline constexpr uint64_t kDragSeamHysteresisWindowMs = 150;
     inline constexpr double kDragSeamOutwardThresholdLogical = 14.0;
     inline constexpr double kDragSeamInnerCrossThresholdLogical = 6.0;
+    inline constexpr double kCalibrationEdgeHitThresholdPx = 1.0;
+    inline constexpr uint64_t kCalibrationPushWindowMs = 250;
+    inline constexpr double kCalibrationPushThresholdDip = 36.0;
+    inline constexpr double kCalibrationPushRetreatResetDip = 4.0;
+    inline constexpr double kCalibrationEntryInsetDip = 40.0;
+    inline constexpr double kCalibrationEntryInsetMaxSpanRatio = 0.25;
+    inline constexpr uint64_t kCalibrationReCrossMinDwellMs = 180;
+    inline constexpr double kCalibrationSeamReleaseInsetDip = 12.0;
     inline constexpr uint64_t kControlledIdlePreemptThresholdMs = 1200;
     inline constexpr uint64_t kPendingSwitchHandoffTimeoutMs = 3000;
     inline constexpr uint64_t kSendInputStallThresholdUs = 300000ULL;  // 300ms（第三方低级钩子超时阻塞告警与恢复阈值）
@@ -4431,15 +4439,38 @@ namespace SoftKvm
         return out;
     }
 
-    inline double ClampInsetInsideEdge(double origin, double span, bool nearStartEdge) noexcept
+    inline double EffectiveCalibrationDpiScale(PeerProtocol::PeerDisplayDescriptor const& d) noexcept
     {
-        double safeSpan = std::max(1.0, span);
-        double inset = std::min(kEntryEdgeInsetLogical, std::max(0.0, (safeSpan - 1.0) * 0.5));
+        return std::clamp(PeerLayout::EffectiveBoundsDpiScale(d), 1.0, 4.0);
+    }
+
+    inline double CalibrationEntryInsetForEdge(
+        PeerProtocol::PeerDisplayDescriptor const& d,
+        PeerLayout::AdjacencyEdge edge) noexcept
+    {
+        double const span = (edge == PeerLayout::AdjacencyEdge::Left || edge == PeerLayout::AdjacencyEdge::Right)
+            ? (std::max)(1.0, d.boundsW)
+            : (std::max)(1.0, d.boundsH);
+        double const scale = EffectiveCalibrationDpiScale(d);
+        double const rawInset = kCalibrationEntryInsetDip * scale;
+        double const maxByRatio = span * kCalibrationEntryInsetMaxSpanRatio;
+        double const maxByHalf = (std::max)(0.0, (span - 1.0) * 0.5);
+        return (std::min)(rawInset, (std::min)(maxByRatio, maxByHalf));
+    }
+
+    inline double ClampInsetInsideEdge(
+        double origin,
+        double span,
+        bool nearStartEdge,
+        double inset = kEntryEdgeInsetLogical) noexcept
+    {
+        double safeSpan = (std::max)(1.0, span);
+        double effectiveInset = (std::min)((std::max)(0.0, inset), (std::max)(0.0, (safeSpan - 1.0) * 0.5));
         if (nearStartEdge)
         {
-            return PeerLayout::ClampLogicalCoord(origin + inset, origin, safeSpan);
+            return PeerLayout::ClampLogicalCoord(origin + effectiveInset, origin, safeSpan);
         }
-        return PeerLayout::ClampLogicalCoord(origin + safeSpan - 1.0 - inset, origin, safeSpan);
+        return PeerLayout::ClampLogicalCoord(origin + safeSpan - 1.0 - effectiveInset, origin, safeSpan);
     }
 
     // 计算点到指定屏幕边缘的向内法向距离（正值 = 屏幕内侧，负值 = 越出该边缘外侧）
@@ -4463,28 +4494,30 @@ namespace SoftKvm
         return 0.0;
     }
 
-    // 对入站落点按匹配边缝执行 max(inset, kEntryEdgeInsetLogical) 钳位（兼容旧版 2px 端发来的落点）
+    // 对入站落点按匹配边缝执行 max(inset, 指定内缩深度) 钳位（常态 6.0，校准期 DPI 感知深落点）
     inline std::pair<double, double> ClampEntryPointInset(
         PeerProtocol::PeerDisplayDescriptor const& d,
         PeerLayout::AdjacencyEdge enteredEdge,
         double x,
-        double y) noexcept
+        double y,
+        double inset = kEntryEdgeInsetLogical) noexcept
     {
-        if (InwardDistanceFromEdge(d, enteredEdge, x, y) < kEntryEdgeInsetLogical)
+        double const safeInset = (std::max)(0.0, inset);
+        if (InwardDistanceFromEdge(d, enteredEdge, x, y) < safeInset)
         {
             switch (enteredEdge)
             {
             case PeerLayout::AdjacencyEdge::Left:
-                x = ClampInsetInsideEdge(d.boundsX, d.boundsW, true);
+                x = ClampInsetInsideEdge(d.boundsX, d.boundsW, true, safeInset);
                 break;
             case PeerLayout::AdjacencyEdge::Right:
-                x = ClampInsetInsideEdge(d.boundsX, d.boundsW, false);
+                x = ClampInsetInsideEdge(d.boundsX, d.boundsW, false, safeInset);
                 break;
             case PeerLayout::AdjacencyEdge::Top:
-                y = ClampInsetInsideEdge(d.boundsY, d.boundsH, true);
+                y = ClampInsetInsideEdge(d.boundsY, d.boundsH, true, safeInset);
                 break;
             case PeerLayout::AdjacencyEdge::Bottom:
-                y = ClampInsetInsideEdge(d.boundsY, d.boundsH, false);
+                y = ClampInsetInsideEdge(d.boundsY, d.boundsH, false, safeInset);
                 break;
             }
         }
@@ -4564,7 +4597,8 @@ namespace SoftKvm
             double cursorY,
             int32_t pushDx,
             int32_t pushDy,
-            uint64_t nowMs) noexcept
+            uint64_t nowMs,
+            uint64_t minDwellMs = kReCrossMinDwellMs) noexcept
         {
             if (!active) return;
 
@@ -4581,7 +4615,7 @@ namespace SoftKvm
             }
 
             uint64_t const elapsedMs = (nowMs >= landedAtMs) ? (nowMs - landedAtMs) : 0ULL;
-            if (elapsedMs < kReCrossMinDwellMs)
+            if (elapsedMs < minDwellMs)
             {
                 // 硬驻留窗口内不累积外推步长，彻底吸收高速惯性与首帧抖动
                 outwardAccum = 0.0;
@@ -4602,12 +4636,16 @@ namespace SoftKvm
             }
         }
 
-        bool Blocks(std::string_view key, PeerLayout::AdjacencyEdge edge, uint64_t nowMs) const noexcept
+        bool Blocks(
+            std::string_view key,
+            PeerLayout::AdjacencyEdge edge,
+            uint64_t nowMs,
+            uint64_t minDwellMs = kReCrossMinDwellMs) const noexcept
         {
             if (!active) return false;
             if (displayKey != key || enteredEdge != edge) return false;
             uint64_t const elapsedMs = (nowMs >= landedAtMs) ? (nowMs - landedAtMs) : 0ULL;
-            if (elapsedMs < kReCrossMinDwellMs) return true;
+            if (elapsedMs < minDwellMs) return true;
             if (spatialCleared) return false;
             if (outwardAccum >= kShallowPullbackPushLogical) return false;
             return true;
@@ -4636,11 +4674,40 @@ namespace SoftKvm
         }
     };
 
-    // 计算跨入对端时的精确落点（向对端屏幕内缩 kEntryEdgeInsetLogical=6.0 逻辑单位构筑 3.0 几何死区防抖回弹）
+    // 校准期贴边防误跨阻尼状态（纯内存，<1µs；250ms 滑动窗口 + DPI 感知 36 DIP 穿透阈值 + 4 DIP 退回清零）
+    struct CalibrationEdgeDampingState
+    {
+        struct PushSample
+        {
+            uint64_t timestampMs{ 0 };
+            double outwardDelta{ 0.0 };
+        };
+
+        bool active{ false };
+        bool isInnerSeam{ false };
+        std::string displayKey;
+        PeerLayout::AdjacencyEdge edge{ PeerLayout::AdjacencyEdge::Right };
+        std::vector<PushSample> pushSamples;
+        std::pair<double, double> innerEntryPrev{ 0.0, 0.0 };
+        uint64_t innerStartedAtMs{ 0 };
+
+        void Reset() noexcept
+        {
+            active = false;
+            isInnerSeam = false;
+            displayKey.clear();
+            pushSamples.clear();
+            innerEntryPrev = { 0.0, 0.0 };
+            innerStartedAtMs = 0;
+        }
+    };
+
+    // 计算跨入对端时的精确落点（常态内缩 kEntryEdgeInsetLogical=6.0；校准期按目标屏 DPI 感知深落点 40 DIP*scale，上限 25% 跨度）
     inline std::pair<double, double> MapLocalCrossingToPeerEntry(
         ResolvedCrossingGeometry const& geom,
         double localX,
-        double localY) noexcept
+        double localY,
+        bool isCalibrationMode = false) noexcept
     {
         PeerLayout::MappedCursorPoint pt{};
         if (geom.localIsAnchor)
@@ -4657,17 +4724,37 @@ namespace SoftKvm
         switch (geom.localExitEdge)
         {
         case PeerLayout::AdjacencyEdge::Right:
-            pt.x = ClampInsetInsideEdge(geom.peerDisplay.boundsX, geom.peerDisplay.boundsW, true);
+        {
+            double const inset = isCalibrationMode
+                ? CalibrationEntryInsetForEdge(geom.peerDisplay, PeerLayout::AdjacencyEdge::Left)
+                : kEntryEdgeInsetLogical;
+            pt.x = ClampInsetInsideEdge(geom.peerDisplay.boundsX, geom.peerDisplay.boundsW, true, inset);
             break;
+        }
         case PeerLayout::AdjacencyEdge::Left:
-            pt.x = ClampInsetInsideEdge(geom.peerDisplay.boundsX, geom.peerDisplay.boundsW, false);
+        {
+            double const inset = isCalibrationMode
+                ? CalibrationEntryInsetForEdge(geom.peerDisplay, PeerLayout::AdjacencyEdge::Right)
+                : kEntryEdgeInsetLogical;
+            pt.x = ClampInsetInsideEdge(geom.peerDisplay.boundsX, geom.peerDisplay.boundsW, false, inset);
             break;
+        }
         case PeerLayout::AdjacencyEdge::Bottom:
-            pt.y = ClampInsetInsideEdge(geom.peerDisplay.boundsY, geom.peerDisplay.boundsH, true);
+        {
+            double const inset = isCalibrationMode
+                ? CalibrationEntryInsetForEdge(geom.peerDisplay, PeerLayout::AdjacencyEdge::Top)
+                : kEntryEdgeInsetLogical;
+            pt.y = ClampInsetInsideEdge(geom.peerDisplay.boundsY, geom.peerDisplay.boundsH, true, inset);
             break;
+        }
         case PeerLayout::AdjacencyEdge::Top:
-            pt.y = ClampInsetInsideEdge(geom.peerDisplay.boundsY, geom.peerDisplay.boundsH, false);
+        {
+            double const inset = isCalibrationMode
+                ? CalibrationEntryInsetForEdge(geom.peerDisplay, PeerLayout::AdjacencyEdge::Bottom)
+                : kEntryEdgeInsetLogical;
+            pt.y = ClampInsetInsideEdge(geom.peerDisplay.boundsY, geom.peerDisplay.boundsH, false, inset);
             break;
+        }
         }
         return { pt.x, pt.y };
     }
@@ -5567,6 +5654,7 @@ namespace SoftKvm
         bool PeerSoftKvmEnabled() const noexcept { return m_peerSoftKvmEnabled; }
         void SetPeerSoftKvmEnabled(bool enabled) noexcept { m_peerSoftKvmEnabled = enabled; }
         EntryBounceGuard const& BounceGuard() const noexcept { return m_bounceGuard; }
+        CalibrationEdgeDampingState const& CalibrationEdgeDamping() const noexcept { return m_calibrationEdgeDamping; }
         bool RemoteSwapCmdCtrl() const noexcept { return m_remoteSwapCmdCtrl; }
         ResolvedCrossingGeometry const& Geometry() const noexcept { return m_geometry; }
         std::vector<ResolvedCrossingGeometry> const& Geometries() const noexcept { return m_geometries; }
@@ -5627,6 +5715,7 @@ namespace SoftKvm
             m_pendingSwitchHandoff.Reset();
             ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
+            ResetCalibrationEdgeDamping();
             ResetLastCursor();
             m_lastVisual = MakeHiddenVisual();
         }
@@ -5654,6 +5743,7 @@ namespace SoftKvm
             m_hasLastCursor = true;
             m_lastCursorX = x;
             m_lastCursorY = y;
+            ResetCalibrationEdgeDamping();
         }
 
         // 立即清零拖拽态贴边阻尼累计（供 WM_LBUTTONUP 调用）
@@ -5662,12 +5752,19 @@ namespace SoftKvm
             m_dragSeamHysteresis.Reset();
         }
 
+        // 立即清零校准期贴边防误跨阻尼累计
+        void ResetCalibrationEdgeDamping() noexcept
+        {
+            m_calibrationEdgeDamping.Reset();
+        }
+
         // 实屏标尺校准期间临时自由跨屏开关（去角色化，不破坏原合体态）
         StateMachineEffects SetCalibrationFreeCross(bool active, uint64_t nowMs = 0)
         {
             (void)nowMs;
             StateMachineEffects fx{};
             m_calibrationFreeCross = active;
+            ResetCalibrationEdgeDamping();
 
             if (m_state == KvmState::PooledRemoteFocus)
             {
@@ -5992,6 +6089,7 @@ namespace SoftKvm
                     // PooledCursorLocked 态冻结接缝穿越与边缘辉光（但持续更新防反弹空间清除状态）
                     ObserveBounceGuard(prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs);
                     ResetLocalDragSeamHysteresis();
+                    ResetCalibrationEdgeDamping();
                     SetVisual(fx, MakeHiddenVisual());
                     m_hasLastCursor = true;
                     m_lastCursorX = cursorX;
@@ -6048,27 +6146,43 @@ namespace SoftKvm
                 {
                     ResetLocalDragSeamHysteresis();
                 }
+                if (!m_calibrationFreeCross)
+                {
+                    ResetCalibrationEdgeDamping();
+                }
 
+                uint64_t const minDwellMs = m_calibrationFreeCross ? kCalibrationReCrossMinDwellMs : kReCrossMinDwellMs;
                 bool crossed = false;
                 bool keepDragHysteresis = false;
+                bool keepCalibrationDamping = false;
                 for (auto const& geom : m_geometries)
                 {
-                    if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs))
+                    if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs, minDwellMs))
                     {
                         continue;
                     }
-                    auto hit = EvaluateCrossingWithDragHysteresis(
-                        geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
-                    if (!hit.has_value())
+                    std::optional<SeamCrossHit> hit;
+                    if (m_calibrationFreeCross)
                     {
-                        hit = TryRecoverBounceGuardEscapeCrossing(
+                        hit = EvaluateCalibrationEdgeDamping(
+                            geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, keepCalibrationDamping);
+                    }
+                    else
+                    {
+                        hit = EvaluateCrossingWithDragHysteresis(
                             geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
+                        if (!hit.has_value())
+                        {
+                            hit = TryRecoverBounceGuardEscapeCrossing(
+                                geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
+                        }
                     }
                     if (!hit.has_value())
                     {
                         continue;
                     }
-                    auto [entryX, entryY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
+                    auto [entryX, entryY] = MapLocalCrossingToPeerEntry(
+                        geom, hit->crossX, hit->crossY, m_calibrationFreeCross);
                     uint32_t const prevSid = (m_state == KvmState::PooledLocalFocus) ? m_activeSessionId : 0u;
                     m_activeSessionId = NextSessionId();
                     m_ledger.sessionId = m_activeSessionId;
@@ -6087,6 +6201,7 @@ namespace SoftKvm
                     m_pendingSwitchHandoff.Reset();
                     ResetBounceGuard();
                     ResetLocalDragSeamHysteresis();
+                    ResetCalibrationEdgeDamping();
                     ResetLastCursor();
 
                     KvmCrossEnterMessage enter{};
@@ -6125,6 +6240,10 @@ namespace SoftKvm
                     {
                         ResetLocalDragSeamHysteresis();
                     }
+                    if (m_calibrationFreeCross && !keepCalibrationDamping)
+                    {
+                        ResetCalibrationEdgeDamping();
+                    }
                     m_hasLastCursor = true;
                     m_lastCursorX = cursorX;
                     m_lastCursorY = cursorY;
@@ -6140,6 +6259,10 @@ namespace SoftKvm
                 {
                     ResetLocalDragSeamHysteresis();
                 }
+                if (!m_calibrationFreeCross)
+                {
+                    ResetCalibrationEdgeDamping();
+                }
 
                 bool const canReturn = m_hasAuthoritativeCrossingSync
                     ? (m_remoteCrossingActive || m_calibrationFreeCross)
@@ -6151,26 +6274,38 @@ namespace SoftKvm
                     {
                         SetVisual(fx, MakeArmedSeamVisual(*activeSeam));
                     }
+                    uint64_t const minDwellMs = m_calibrationFreeCross ? kCalibrationReCrossMinDwellMs : kReCrossMinDwellMs;
                     bool returned = false;
                     bool keepDragHysteresis = false;
+                    bool keepCalibrationDamping = false;
                     for (auto const& geom : m_geometries)
                     {
-                        if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs))
+                        if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs, minDwellMs))
                         {
                             continue;
                         }
-                        auto hit = EvaluateCrossingWithDragHysteresis(
-                            geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
-                        if (!hit.has_value())
+                        std::optional<SeamCrossHit> hit;
+                        if (m_calibrationFreeCross)
                         {
-                            hit = TryRecoverBounceGuardEscapeCrossing(
+                            hit = EvaluateCalibrationEdgeDamping(
+                                geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, keepCalibrationDamping);
+                        }
+                        else
+                        {
+                            hit = EvaluateCrossingWithDragHysteresis(
                                 geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
+                            if (!hit.has_value())
+                            {
+                                hit = TryRecoverBounceGuardEscapeCrossing(
+                                    geom, prevPt, cursorX, cursorY, pushDx, pushDy, effectiveNowMs, isLocalDragging, keepDragHysteresis);
+                            }
                         }
                         if (!hit.has_value())
                         {
                             continue;
                         }
-                        auto [returnX, returnY] = MapLocalCrossingToPeerEntry(geom, hit->crossX, hit->crossY);
+                        auto [returnX, returnY] = MapLocalCrossingToPeerEntry(
+                            geom, hit->crossX, hit->crossY, m_calibrationFreeCross);
                         KvmCrossLeaveMessage leave{};
                         leave.sessionId = m_activeSessionId;
                         leave.returnDisplayKey = geom.peerDisplay.displayKey;
@@ -6192,6 +6327,7 @@ namespace SoftKvm
                         ClearLastEntryAnchor();
                         ResetBounceGuard();
                         ResetLocalDragSeamHysteresis();
+                        ResetCalibrationEdgeDamping();
                         ResetLastCursor();
 
                         fx.runLocalKeyUpSweep = true;
@@ -6206,6 +6342,10 @@ namespace SoftKvm
                         {
                             ResetLocalDragSeamHysteresis();
                         }
+                        if (m_calibrationFreeCross && !keepCalibrationDamping)
+                        {
+                            ResetCalibrationEdgeDamping();
+                        }
                         m_hasLastCursor = true;
                         m_lastCursorX = cursorX;
                         m_lastCursorY = cursorY;
@@ -6214,6 +6354,7 @@ namespace SoftKvm
                 else
                 {
                     ResetLocalDragSeamHysteresis();
+                    ResetCalibrationEdgeDamping();
                     m_hasLastCursor = true;
                     m_lastCursorX = cursorX;
                     m_lastCursorY = cursorY;
@@ -6452,17 +6593,22 @@ namespace SoftKvm
             m_pendingSwitchHandoff.Reset();
             ResetBounceGuard();
             ResetLocalDragSeamHysteresis();
+            ResetCalibrationEdgeDamping();
 
             double entryX = msg.entryX;
             double entryY = msg.entryY;
             if (auto const* matchedSeam = FindSeamForLanding(msg.targetDisplayKey, entryX, entryY))
             {
+                double const entryInset = m_calibrationFreeCross
+                    ? CalibrationEntryInsetForEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge)
+                    : kEntryEdgeInsetLogical;
                 auto [clampedX, clampedY] = ClampEntryPointInset(
-                    matchedSeam->localDisplay, matchedSeam->localExitEdge, entryX, entryY);
+                    matchedSeam->localDisplay, matchedSeam->localExitEdge, entryX, entryY, entryInset);
                 entryX = clampedX;
                 entryY = clampedY;
-                if (InwardDistanceFromEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge, entryX, entryY)
-                    < kRearmClearanceLogical)
+                if (m_calibrationFreeCross
+                    || InwardDistanceFromEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge, entryX, entryY)
+                        < kRearmClearanceLogical)
                 {
                     ArmBounceGuard(matchedSeam->localDisplay.displayKey, matchedSeam->localExitEdge, nowMs);
                 }
@@ -6503,10 +6649,14 @@ namespace SoftKvm
                 ResolvedCrossingGeometry const* matchedSeam = FindSeamForLanding(msg.returnDisplayKey, returnX, returnY);
                 ResetBounceGuard();
                 ResetLocalDragSeamHysteresis();
+                ResetCalibrationEdgeDamping();
                 if (matchedSeam != nullptr)
                 {
+                    double const returnInset = m_calibrationFreeCross
+                        ? CalibrationEntryInsetForEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge)
+                        : kEntryEdgeInsetLogical;
                     auto [clampedX, clampedY] = ClampEntryPointInset(
-                        matchedSeam->localDisplay, matchedSeam->localExitEdge, returnX, returnY);
+                        matchedSeam->localDisplay, matchedSeam->localExitEdge, returnX, returnY, returnInset);
                     returnX = clampedX;
                     returnY = clampedY;
                 }
@@ -6532,8 +6682,9 @@ namespace SoftKvm
                     SyncCursorAnchor(returnX, returnY);
                     if (matchedSeam != nullptr)
                     {
-                        if (InwardDistanceFromEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge, returnX, returnY)
-                            < kRearmClearanceLogical)
+                        if (m_calibrationFreeCross
+                            || InwardDistanceFromEdge(matchedSeam->localDisplay, matchedSeam->localExitEdge, returnX, returnY)
+                                < kRearmClearanceLogical)
                         {
                             ArmBounceGuard(matchedSeam->localDisplay.displayKey, matchedSeam->localExitEdge, nowMs);
                         }
@@ -7603,7 +7754,7 @@ namespace SoftKvm
                     crossY = ld.boundsY + (std::max)(1.0, ld.boundsH) - 1.0;
                     break;
                 }
-                auto [returnX, returnY] = MapLocalCrossingToPeerEntry(*seam, crossX, crossY);
+                auto [returnX, returnY] = MapLocalCrossingToPeerEntry(*seam, crossX, crossY, m_calibrationFreeCross);
                 KvmCrossLeaveMessage leave{};
                 leave.sessionId = oldSession;
                 leave.returnDisplayKey = seam->peerDisplay.displayKey;
@@ -8244,7 +8395,8 @@ namespace SoftKvm
                 disp = FindExactActiveDisplayByKey(m_localTopology, m_bounceGuard.displayKey);
             }
             if (!disp) return;
-            m_bounceGuard.Observe(*disp, prevPt, cursorX, cursorY, pushDx, pushDy, nowMs);
+            uint64_t const minDwellMs = m_calibrationFreeCross ? kCalibrationReCrossMinDwellMs : kReCrossMinDwellMs;
+            m_bounceGuard.Observe(*disp, prevPt, cursorX, cursorY, pushDx, pushDy, nowMs, minDwellMs);
             if (m_bounceGuard.spatialCleared)
             {
                 m_bounceGuardPreEscapePt.reset();
@@ -8311,6 +8463,242 @@ namespace SoftKvm
                 }
             }
             return evalCandidates(false);
+        }
+
+        std::optional<SeamCrossHit> EvaluateCalibrationEdgeDamping(
+            ResolvedCrossingGeometry const& geom,
+            std::optional<std::pair<double, double>> const& prevPt,
+            double cursorX,
+            double cursorY,
+            int32_t pushDx,
+            int32_t pushDy,
+            uint64_t nowMs,
+            bool& keepCalibrationDamping)
+        {
+            if (!geom.valid) return std::nullopt;
+
+            auto const& d = geom.localDisplay;
+            double const scale = EffectiveCalibrationDpiScale(d);
+            double const thresholdPx = kCalibrationPushThresholdDip * scale;
+            double const retreatResetPx = kCalibrationPushRetreatResetDip * scale;
+            double const dPerp = InwardDistanceFromEdge(d, geom.localExitEdge, cursorX, cursorY);
+
+            double const w = (std::max)(1.0, d.boundsW);
+            double const h = (std::max)(1.0, d.boundsH);
+            double const leftEdge = d.boundsX;
+            double const rightBoundary = d.boundsX + w;
+            double const rightEdge = rightBoundary - 1.0;
+            double const topEdge = d.boundsY;
+            double const bottomBoundary = d.boundsY + h;
+            double const bottomEdge = bottomBoundary - 1.0;
+
+            double const seamStart = (std::min)(geom.LocalSeamStart(), geom.LocalSeamEnd());
+            double const seamEnd = (std::max)(geom.LocalSeamStart(), geom.LocalSeamEnd());
+            constexpr double kSeamTol = 2.0; // 校准期无边角死区，带 ±2.0 端点容差
+
+            bool const isVertical = (geom.localExitEdge == PeerLayout::AdjacencyEdge::Left
+                || geom.localExitEdge == PeerLayout::AdjacencyEdge::Right);
+            double const parallelCoord = isVertical ? cursorY : cursorX;
+            bool const inSeam = (parallelCoord >= seamStart - kSeamTol) && (parallelCoord <= seamEnd + kSeamTol);
+
+            std::optional<std::pair<double, double>> effectivePrev = prevPt;
+            if (!effectivePrev.has_value() && (pushDx != 0 || pushDy != 0))
+            {
+                effectivePrev = std::make_pair(
+                    cursorX - static_cast<double>(pushDx),
+                    cursorY - static_cast<double>(pushDy));
+            }
+            bool prevOnSide = true;
+            if (effectivePrev.has_value())
+            {
+                switch (geom.localExitEdge)
+                {
+                case PeerLayout::AdjacencyEdge::Right:  prevOnSide = (effectivePrev->first < rightBoundary); break;
+                case PeerLayout::AdjacencyEdge::Left:   prevOnSide = (effectivePrev->first >= leftEdge); break;
+                case PeerLayout::AdjacencyEdge::Bottom: prevOnSide = (effectivePrev->second < bottomBoundary); break;
+                case PeerLayout::AdjacencyEdge::Top:    prevOnSide = (effectivePrev->second >= topEdge); break;
+                }
+            }
+
+            auto [posDeltaOut, pushDeltaOut] = ComputeOutwardDeltasForEdge(
+                geom.localExitEdge, prevPt, cursorX, cursorY, pushDx, pushDy);
+            double const stepOut = (std::max)((std::max)(0.0, pushDeltaOut), (std::max)(0.0, posDeltaOut));
+
+            auto pruneAndSumSamples = [&](uint64_t tMs) noexcept -> double {
+                auto& samples = m_calibrationEdgeDamping.pushSamples;
+                samples.erase(
+                    std::remove_if(samples.begin(), samples.end(), [tMs](CalibrationEdgeDampingState::PushSample const& s) noexcept {
+                        return (tMs < s.timestampMs) || ((tMs - s.timestampMs) > kCalibrationPushWindowMs);
+                    }),
+                    samples.end());
+                double sum = 0.0;
+                for (auto const& s : samples)
+                {
+                    sum += s.outwardDelta;
+                }
+                return sum;
+            };
+
+            bool const isSameTrackedSeam = m_calibrationEdgeDamping.active
+                && m_calibrationEdgeDamping.displayKey == d.displayKey
+                && m_calibrationEdgeDamping.edge == geom.localExitEdge;
+
+            // 1. 夹心内接缝持续跟踪态：退回 > 4*scale 或窗口过期立即清零；250ms 窗内 overshoot 或累计 >= thresholdPx 才放行
+            if (isSameTrackedSeam && m_calibrationEdgeDamping.isInnerSeam)
+            {
+                if (dPerp > retreatResetPx)
+                {
+                    m_calibrationEdgeDamping.Reset();
+                    return std::nullopt;
+                }
+                double accum = pruneAndSumSamples(nowMs);
+                bool const withinStartWindow = (nowMs >= m_calibrationEdgeDamping.innerStartedAtMs)
+                    && ((nowMs - m_calibrationEdgeDamping.innerStartedAtMs) <= kCalibrationPushWindowMs);
+                if (m_calibrationEdgeDamping.pushSamples.empty() && !withinStartWindow)
+                {
+                    m_calibrationEdgeDamping.Reset();
+                    return std::nullopt;
+                }
+                auto fullHit = CheckSeamCrossing(
+                    geom, m_calibrationEdgeDamping.innerEntryPrev, cursorX, cursorY, pushDx, pushDy, false, true);
+                if (fullHit.has_value() && fullHit->isInnerSeamTraversal)
+                {
+                    if (stepOut > 0.0)
+                    {
+                        m_calibrationEdgeDamping.pushSamples.push_back({ nowMs, stepOut });
+                        accum += stepOut;
+                    }
+                    double const overshoot = fullHit->innerOvershoot;
+                    if ((withinStartWindow && overshoot >= thresholdPx) || accum >= thresholdPx)
+                    {
+                        return fullHit;
+                    }
+                    keepCalibrationDamping = true;
+                    return std::nullopt;
+                }
+                if (inSeam && (!m_calibrationEdgeDamping.pushSamples.empty() || withinStartWindow))
+                {
+                    keepCalibrationDamping = true;
+                }
+                return std::nullopt;
+            }
+
+            // 2. 夹心内接缝首次越界检测（轻微越界 < thresholdPx 吸收挂起，单帧猛推 >= thresholdPx 直接放行）
+            if (geom.isInternalLocalSeam)
+            {
+                auto rawHit = CheckSeamCrossing(geom, prevPt, cursorX, cursorY, pushDx, pushDy, false, true);
+                if (rawHit.has_value() && rawHit->isInnerSeamTraversal)
+                {
+                    std::pair<double, double> const anchor = prevPt.has_value()
+                        ? *prevPt
+                        : std::make_pair(cursorX - static_cast<double>(pushDx), cursorY - static_cast<double>(pushDy));
+                    double const overshoot = rawHit->innerOvershoot;
+                    double priorAccum = 0.0;
+                    if (isSameTrackedSeam && !m_calibrationEdgeDamping.isInnerSeam)
+                    {
+                        priorAccum = pruneAndSumSamples(nowMs);
+                    }
+                    else
+                    {
+                        m_calibrationEdgeDamping.Reset();
+                    }
+                    m_calibrationEdgeDamping.active = true;
+                    m_calibrationEdgeDamping.isInnerSeam = true;
+                    m_calibrationEdgeDamping.displayKey = d.displayKey;
+                    m_calibrationEdgeDamping.edge = geom.localExitEdge;
+                    m_calibrationEdgeDamping.innerEntryPrev = anchor;
+                    m_calibrationEdgeDamping.innerStartedAtMs = nowMs;
+                    if (overshoot > 0.0)
+                    {
+                        m_calibrationEdgeDamping.pushSamples.push_back({ nowMs, overshoot });
+                    }
+                    double const totalAccum = priorAccum + overshoot;
+                    if (overshoot >= thresholdPx || totalAccum >= thresholdPx)
+                    {
+                        return rawHit;
+                    }
+                    keepCalibrationDamping = true;
+                    return std::nullopt;
+                }
+            }
+
+            // 3. 外物理边跟踪态退回与过期维护
+            if (isSameTrackedSeam && !m_calibrationEdgeDamping.isInnerSeam)
+            {
+                if (dPerp > retreatResetPx)
+                {
+                    m_calibrationEdgeDamping.Reset();
+                    return std::nullopt;
+                }
+                (void)pruneAndSumSamples(nowMs);
+                if (m_calibrationEdgeDamping.pushSamples.empty())
+                {
+                    m_calibrationEdgeDamping.Reset();
+                }
+            }
+
+            // 4. 外物理边判定：|dPerp| <= 1.0px、平行坐标在重叠缝内、prevOnSide；250ms 窗内累计 stepOut >= thresholdPx 才放行
+            bool const atOuterEdge = (dPerp <= kCalibrationEdgeHitThresholdPx) && (dPerp >= -kCalibrationEdgeHitThresholdPx);
+            if (atOuterEdge && inSeam && prevOnSide)
+            {
+                if (stepOut > 0.0)
+                {
+                    if (!(isSameTrackedSeam && !m_calibrationEdgeDamping.isInnerSeam))
+                    {
+                        m_calibrationEdgeDamping.Reset();
+                        m_calibrationEdgeDamping.active = true;
+                        m_calibrationEdgeDamping.isInnerSeam = false;
+                        m_calibrationEdgeDamping.displayKey = d.displayKey;
+                        m_calibrationEdgeDamping.edge = geom.localExitEdge;
+                    }
+                    double accum = pruneAndSumSamples(nowMs);
+                    m_calibrationEdgeDamping.pushSamples.push_back({ nowMs, stepOut });
+                    accum += stepOut;
+                    if (accum >= thresholdPx)
+                    {
+                        double crossX = cursorX;
+                        double crossY = cursorY;
+                        switch (geom.localExitEdge)
+                        {
+                        case PeerLayout::AdjacencyEdge::Right:
+                            crossX = rightEdge;
+                            crossY = std::clamp(cursorY, seamStart, seamEnd);
+                            break;
+                        case PeerLayout::AdjacencyEdge::Left:
+                            crossX = leftEdge;
+                            crossY = std::clamp(cursorY, seamStart, seamEnd);
+                            break;
+                        case PeerLayout::AdjacencyEdge::Bottom:
+                            crossX = std::clamp(cursorX, seamStart, seamEnd);
+                            crossY = bottomEdge;
+                            break;
+                        case PeerLayout::AdjacencyEdge::Top:
+                            crossX = std::clamp(cursorX, seamStart, seamEnd);
+                            crossY = topEdge;
+                            break;
+                        }
+                        return SeamCrossHit{ crossX, crossY, false, 0.0 };
+                    }
+                    keepCalibrationDamping = true;
+                    return std::nullopt;
+                }
+                if (isSameTrackedSeam && !m_calibrationEdgeDamping.isInnerSeam && !m_calibrationEdgeDamping.pushSamples.empty())
+                {
+                    keepCalibrationDamping = true;
+                }
+                return std::nullopt;
+            }
+
+            // 5. 光标在缝内且轻微抖动在 (1.0, retreatResetPx] 内时保留未过期样本（超 4*scale 才清零）
+            if (isSameTrackedSeam
+                && !m_calibrationEdgeDamping.isInnerSeam
+                && inSeam
+                && dPerp <= retreatResetPx
+                && !m_calibrationEdgeDamping.pushSamples.empty())
+            {
+                keepCalibrationDamping = true;
+            }
+            return std::nullopt;
         }
 
         std::optional<SeamCrossHit> EvaluateCrossingWithDragHysteresis(
@@ -8454,6 +8842,7 @@ namespace SoftKvm
             m_hasLastCursor = false;
             m_lastCursorX = 0.0;
             m_lastCursorY = 0.0;
+            m_calibrationEdgeDamping.Reset();
         }
         uint32_t NextSessionId() noexcept
         {
@@ -8655,6 +9044,7 @@ namespace SoftKvm
         EntryBounceGuard m_bounceGuard{};
         std::optional<std::pair<double, double>> m_bounceGuardPreEscapePt;
         DragSeamHysteresisState m_dragSeamHysteresis{};
+        CalibrationEdgeDampingState m_calibrationEdgeDamping{};
         PendingSwitchFocusHandoff m_pendingSwitchHandoff{};
         PortalVisualState m_lastVisual{};
     };
