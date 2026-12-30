@@ -86,9 +86,11 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
     var widthMm: Double?
     var heightMm: Double?
     var rotationDegrees: Int?
+    var logicalWidth: Int?
+    var logicalHeight: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case xMm, yMm, updatedAtMs, widthMm, heightMm, rotationDegrees
+        case xMm, yMm, updatedAtMs, widthMm, heightMm, rotationDegrees, logicalWidth, logicalHeight
     }
 
     static func normalizeRotationDegrees(_ deg: Int) -> Int {
@@ -102,7 +104,9 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         updatedAtMs: Int64? = nil,
         widthMm: Double? = nil,
         heightMm: Double? = nil,
-        rotationDegrees: Int? = nil
+        rotationDegrees: Int? = nil,
+        logicalWidth: Int? = nil,
+        logicalHeight: Int? = nil
     ) {
         self.xMm = xMm
         self.yMm = yMm
@@ -110,6 +114,8 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         self.widthMm = widthMm
         self.heightMm = heightMm
         self.rotationDegrees = rotationDegrees.map(Self.normalizeRotationDegrees)
+        self.logicalWidth = logicalWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.logicalHeight = logicalHeight.flatMap { $0 > 0 ? $0 : nil }
     }
 
     private struct DynamicStringCodingKey: CodingKey {
@@ -125,7 +131,7 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         }
     }
 
-    /// 逐键容错解码 `[String: PeerRememberedOrigin]`：单条损坏时仅跳过该条，避免整张权威表被 `try?` 静默丢弃。
+    /// 逐键容错解码 `[String: PeerRememberedOrigin]`：单条损坏或幽灵键时仅跳过该条，避免整张权威表被 `try?` 静默丢弃。
     static func decodeLossyDictionary<K: CodingKey>(
         from container: KeyedDecodingContainer<K>,
         forKey key: K
@@ -136,7 +142,7 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         var out: [String: PeerRememberedOrigin] = [:]
         out.reserveCapacity(nested.allKeys.count)
         for entryKey in nested.allKeys {
-            guard !entryKey.stringValue.isEmpty else { continue }
+            guard !PeerLayoutEngine.isInvalidCompositeOriginKey(entryKey.stringValue) else { continue }
             if let value = try? nested.decode(PeerRememberedOrigin.self, forKey: entryKey),
                value.xMm.isFinite, value.yMm.isFinite {
                 out[entryKey.stringValue] = value
@@ -159,6 +165,10 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         } else {
             self.rotationDegrees = nil
         }
+        let lw = try c.decodeIfPresent(Int.self, forKey: .logicalWidth)
+        let lh = try c.decodeIfPresent(Int.self, forKey: .logicalHeight)
+        self.logicalWidth = (lw.map { $0 > 0 } == true) ? lw : nil
+        self.logicalHeight = (lh.map { $0 > 0 } == true) ? lh : nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -174,6 +184,12 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         }
         if let rot = rotationDegrees {
             try c.encode(Self.normalizeRotationDegrees(rot), forKey: .rotationDegrees)
+        }
+        if let lw = logicalWidth, lw > 0 {
+            try c.encode(lw, forKey: .logicalWidth)
+        }
+        if let lh = logicalHeight, lh > 0 {
+            try c.encode(lh, forKey: .logicalHeight)
         }
     }
 }
