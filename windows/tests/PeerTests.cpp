@@ -3570,6 +3570,325 @@ namespace
         }
     }
 
+    // 3.5 Strict display custody: Layer-2 (mode) fields on UnifiedDisplayOriginMm — wire round-trip + legacy compat
+    void TestOriginLayer2WireRoundTripAndLegacyCompat()
+    {
+        PeerProtocol::UnifiedDisplayOriginMm full{ 12.5, -30.25, 1234, 597.0, 336.0, 90 };
+        full.logicalWidth = 1080;
+        full.logicalHeight = 1920;
+        full.pixelWidth = 2160;
+        full.pixelHeight = 3840;
+        full.preferHiDPI = 1;
+        full.refreshRateHz = 160;
+        auto const parsed = PeerProtocol::ParseUnifiedDisplayOriginMm(PeerProtocol::ToJson(full));
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_TRUE(*parsed == full);
+
+        // preferHiDPI tri-state: 0 survives, -1 omitted
+        PeerProtocol::UnifiedDisplayOriginMm soft = full;
+        soft.preferHiDPI = 0;
+        auto const softParsed = PeerProtocol::ParseUnifiedDisplayOriginMm(PeerProtocol::ToJson(soft));
+        EXPECT_TRUE(softParsed.has_value());
+        EXPECT_EQ(softParsed->preferHiDPI, 0);
+
+        // omitted when unset
+        PeerProtocol::UnifiedDisplayOriginMm plain{ 1.0, 2.0, 3, 600.0, 340.0, 0 };
+        std::string const plainJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(plain));
+        EXPECT_TRUE(plainJson.find("logicalWidth") == std::string::npos);
+        EXPECT_TRUE(plainJson.find("logicalHeight") == std::string::npos);
+        EXPECT_TRUE(plainJson.find("pixelWidth") == std::string::npos);
+        EXPECT_TRUE(plainJson.find("pixelHeight") == std::string::npos);
+        EXPECT_TRUE(plainJson.find("preferHiDPI") == std::string::npos);
+        EXPECT_TRUE(plainJson.find("refreshRateHz") == std::string::npos);
+        std::string const fullJson = PeerProtocol::Json::Stringify(PeerProtocol::ToJson(full));
+        EXPECT_TRUE(fullJson.find("\"preferHiDPI\":true") != std::string::npos);
+        EXPECT_TRUE(fullJson.find("\"refreshRateHz\":160") != std::string::npos);
+
+        // legacy peer JSON (no Layer-2 keys) parses with unset defaults
+        auto legacyRoot = PeerProtocol::Json::Parse(
+            R"({"xMm":1,"yMm":2,"updatedAtMs":5,"widthMm":600,"heightMm":340,"rotationDegrees":90})");
+        EXPECT_TRUE(legacyRoot.has_value());
+        auto const legacy = PeerProtocol::ParseUnifiedDisplayOriginMm(*legacyRoot);
+        EXPECT_TRUE(legacy.has_value());
+        EXPECT_EQ(legacy->rotationDegrees, 90);
+        EXPECT_EQ(legacy->logicalWidth, 0);
+        EXPECT_EQ(legacy->pixelHeight, 0);
+        EXPECT_EQ(legacy->preferHiDPI, -1);
+        EXPECT_EQ(legacy->refreshRateHz, 0);
+
+        // invalid Layer-2 values are ignored
+        auto badRoot = PeerProtocol::Json::Parse(
+            R"({"xMm":1,"yMm":2,"logicalWidth":-5,"pixelWidth":0,"refreshRateHz":"fast","preferHiDPI":3})");
+        EXPECT_TRUE(badRoot.has_value());
+        auto const bad = PeerProtocol::ParseUnifiedDisplayOriginMm(*badRoot);
+        EXPECT_TRUE(bad.has_value());
+        EXPECT_EQ(bad->logicalWidth, 0);
+        EXPECT_EQ(bad->pixelWidth, 0);
+        EXPECT_EQ(bad->refreshRateHz, 0);
+        EXPECT_EQ(bad->preferHiDPI, -1);
+
+        // full 0x11 layout round trip keeps Layer-2 through canonicalOrigins
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 2000;
+        layout.updatedByHostId = "win-1";
+        PeerProtocol::UnifiedDisplayPlacement p{};
+        p.hostId = "win-1";
+        p.displayKey = "UID4354";
+        layout.displays = { p };
+        layout.canonicalOrigins = std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm>{};
+        (*layout.canonicalOrigins)["win-1#UID4354"] = full;
+        auto const relayout = PeerProtocol::ParseUnifiedWorkspaceLayout(PeerProtocol::SerializeUnifiedWorkspaceLayout(layout));
+        EXPECT_TRUE(relayout.has_value() && relayout->canonicalOrigins.has_value());
+        EXPECT_TRUE(relayout->canonicalOrigins->at("win-1#UID4354") == full);
+
+        // rotation helpers
+        EXPECT_TRUE(PeerProtocol::IsPortraitRotation(90) && PeerProtocol::IsPortraitRotation(270));
+        EXPECT_TRUE(!PeerProtocol::IsPortraitRotation(0) && !PeerProtocol::IsPortraitRotation(180));
+        EXPECT_TRUE(PeerProtocol::IsPortraitRotation(-90)); // normalizes to 270
+        EXPECT_TRUE((PeerProtocol::AlignDimensionsToRotation(3840, 2160, 90) == std::pair<int, int>{ 2160, 3840 }));
+        EXPECT_TRUE((PeerProtocol::AlignDimensionsToRotation(2160, 3840, 90) == std::pair<int, int>{ 2160, 3840 }));
+        EXPECT_TRUE((PeerProtocol::AlignDimensionsToRotation(2160, 3840, 180) == std::pair<int, int>{ 3840, 2160 }));
+        EXPECT_TRUE((PeerProtocol::AlignDimensionsToRotation(1000, 1000, 90) == std::pair<int, int>{ 1000, 1000 }));
+        EXPECT_TRUE((PeerProtocol::AlignDimensionsToRotation(0, 10, 90) == std::pair<int, int>{ 0, 10 }));
+        auto const mm = PeerProtocol::AlignPhysicalSizeToRotation(597.0, 336.0, 270);
+        EXPECT_NEAR(mm.first, 336.0, 1e-9);
+        EXPECT_NEAR(mm.second, 597.0, 1e-9);
+    }
+
+    PeerProtocol::PhysicalTopologyConfig MakeCustodyTopology()
+    {
+        PeerProtocol::PhysicalTopologyConfig cfg{};
+        cfg.revision = 3;
+        PeerProtocol::PhysicalMergedGroup g{};
+        g.groupId = "g-monitor";
+        g.endpointKeys = { "win-1|W1", "mac-1|M1" };
+        cfg.mergedGroups = { g };
+        return cfg;
+    }
+
+    // 3.6 mergedGroup strong consistency on authoritative write: rotation / physical size / center propagate,
+    // sibling keeps its own mode (never mixes the active display's resolution / Hz) but transposes parity.
+    void TestMergedGroupRotationConsistencyAuthoritativeWrite()
+    {
+        using PeerProtocol::UnifiedDisplayOriginMm;
+        auto const topo = MakeCustodyTopology();
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> origins;
+        UnifiedDisplayOriginMm winSib{ 0.0, 0.0, 100, 597.0, 336.0, 0 };
+        winSib.logicalWidth = 3840;
+        winSib.logicalHeight = 2160;
+        winSib.pixelWidth = 3840;
+        winSib.pixelHeight = 2160;
+        winSib.preferHiDPI = 1;
+        winSib.refreshRateHz = 160;
+        origins["win-1#W1"] = winSib;
+        UnifiedDisplayOriginMm macOwn{ 0.0, 0.0, 100, 600.0, 340.0, 0 };
+        macOwn.pixelWidth = 2560;
+        macOwn.pixelHeight = 1440;
+        macOwn.refreshRateHz = 144;
+        origins["mac-1#M1"] = macOwn;
+
+        // mac (active) rotates 0 -> 90 and is moved; reports its own oriented size 340 x 600
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 500;
+        PeerProtocol::UnifiedDisplayPlacement d{};
+        d.hostId = "mac-1";
+        d.hostOs = "macos";
+        d.displayKey = "M1";
+        d.rotationDegrees = 90;
+        d.widthMm = 340.0;
+        d.heightMm = 600.0;
+        d.xMm = 100.0;
+        d.yMm = 50.0;
+        layout.displays = { d };
+
+        std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> hints;
+        PeerProtocol::DisplayModeCustody macMode{};
+        macMode.pixelWidth = 2560; // reported in landscape on purpose; custody aligns it to portrait
+        macMode.pixelHeight = 1440;
+        macMode.refreshRateHz = 144;
+        macMode.preferHiDPI = 0;
+        hints["mac-1#M1"] = macMode;
+        PeerProtocol::RecordAuthoritativeDisplayConstants(origins, layout, &topo, 500, &hints);
+
+        auto const& mac = origins.at("mac-1#M1");
+        EXPECT_EQ(mac.rotationDegrees, 90);
+        EXPECT_EQ(mac.updatedAtMs, 500);
+        EXPECT_EQ(mac.pixelWidth, 1440);
+        EXPECT_EQ(mac.pixelHeight, 2560);
+        EXPECT_EQ(mac.refreshRateHz, 144);
+        EXPECT_EQ(mac.preferHiDPI, 0);
+
+        auto const& sib = origins.at("win-1#W1");
+        EXPECT_EQ(sib.rotationDegrees, 90);
+        EXPECT_EQ(sib.updatedAtMs, 500);
+        EXPECT_NEAR(sib.widthMm, 336.0, 1e-9); // physical size flipped for the new orientation
+        EXPECT_NEAR(sib.heightMm, 597.0, 1e-9);
+        EXPECT_NEAR(sib.xMm, 100.0 + (340.0 - 336.0) * 0.5, 0.06); // center aligned
+        EXPECT_NEAR(sib.yMm, 50.0 + (600.0 - 597.0) * 0.5, 0.06);
+        // sibling keeps its OWN mode, only transposed: 3840x2160 @ 160 -> 2160x3840 @ 160
+        EXPECT_EQ(sib.pixelWidth, 2160);
+        EXPECT_EQ(sib.pixelHeight, 3840);
+        EXPECT_EQ(sib.logicalWidth, 2160);
+        EXPECT_EQ(sib.logicalHeight, 3840);
+        EXPECT_EQ(sib.refreshRateHz, 160);
+        EXPECT_EQ(sib.preferHiDPI, 1);
+
+        // rotate back 90 -> 0: sibling transposes back, still never adopts the peer's mode
+        layout.updatedAtMs = 600;
+        layout.displays[0].rotationDegrees = 0;
+        layout.displays[0].widthMm = 600.0;
+        layout.displays[0].heightMm = 340.0;
+        hints["mac-1#M1"].pixelWidth = 1440;
+        hints["mac-1#M1"].pixelHeight = 2560;
+        PeerProtocol::RecordAuthoritativeDisplayConstants(origins, layout, &topo, 600, &hints);
+        auto const& back = origins.at("win-1#W1");
+        EXPECT_EQ(back.rotationDegrees, 0);
+        EXPECT_EQ(back.pixelWidth, 3840);
+        EXPECT_EQ(back.pixelHeight, 2160);
+        EXPECT_EQ(back.refreshRateHz, 160);
+        EXPECT_NEAR(back.widthMm, 597.0, 1e-9);
+        EXPECT_EQ(origins.at("mac-1#M1").pixelWidth, 2560);
+
+        // a later authoritative write without hints keeps the active display's previously custodied mode
+        layout.updatedAtMs = 700;
+        PeerProtocol::RecordAuthoritativeDisplayConstants(origins, layout, &topo, 700);
+        EXPECT_EQ(origins.at("mac-1#M1").pixelWidth, 2560);
+        EXPECT_EQ(origins.at("mac-1#M1").refreshRateHz, 144);
+        EXPECT_EQ(origins.at("win-1#W1").refreshRateHz, 160);
+    }
+
+    // 3.7 inbound 0x11 (applyToSystem = false) LWW merge: newer endpoint rotation + center propagate to the older
+    // sibling; carried-over local resolution is transposed to the winning rotation.
+    void TestInboundMergePropagatesRotationAndTransposesCarriedMode()
+    {
+        using PeerProtocol::UnifiedDisplayOriginMm;
+        auto const topo = MakeCustodyTopology();
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> local;
+        UnifiedDisplayOriginMm win{ 0.0, 0.0, 100, 597.0, 336.0, 0 };
+        win.pixelWidth = 3840;
+        win.pixelHeight = 2160;
+        win.logicalWidth = 1920;
+        win.logicalHeight = 1080;
+        win.refreshRateHz = 160;
+        win.preferHiDPI = 1;
+        local["win-1#W1"] = win;
+        UnifiedDisplayOriginMm mac{ 0.0, 0.0, 100, 597.0, 336.0, 0 };
+        mac.pixelWidth = 2560;
+        mac.pixelHeight = 1440;
+        mac.refreshRateHz = 144;
+        local["mac-1#M1"] = mac;
+
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> incoming;
+        // newer mac endpoint from a legacy peer: no Layer-2 fields at all
+        incoming["mac-1#M1"] = UnifiedDisplayOriginMm{ 50.0, 60.0, 200, 336.0, 597.0, 90 };
+        EXPECT_TRUE(PeerProtocol::MergeCanonicalDisplayOrigins(local, incoming, &topo));
+
+        auto const& m = local.at("mac-1#M1");
+        EXPECT_EQ(m.updatedAtMs, 200);
+        EXPECT_EQ(m.rotationDegrees, 90);
+        EXPECT_EQ(m.pixelWidth, 1440); // carried-over local mode transposed to the winning rotation
+        EXPECT_EQ(m.pixelHeight, 2560);
+        EXPECT_EQ(m.refreshRateHz, 144);
+
+        auto const& w = local.at("win-1#W1");
+        EXPECT_EQ(w.updatedAtMs, 200);
+        EXPECT_EQ(w.rotationDegrees, 90);
+        EXPECT_NEAR(w.widthMm, 336.0, 1e-9);
+        EXPECT_NEAR(w.heightMm, 597.0, 1e-9);
+        EXPECT_NEAR(w.xMm, 50.0, 0.06);
+        EXPECT_NEAR(w.yMm, 60.0, 0.06);
+        EXPECT_EQ(w.pixelWidth, 2160);
+        EXPECT_EQ(w.pixelHeight, 3840);
+        EXPECT_EQ(w.logicalWidth, 1080);
+        EXPECT_EQ(w.logicalHeight, 1920);
+        EXPECT_EQ(w.refreshRateHz, 160);
+        EXPECT_EQ(w.preferHiDPI, 1);
+
+        // idempotent: merging the same input again changes nothing
+        EXPECT_TRUE(!PeerProtocol::MergeCanonicalDisplayOrigins(local, incoming, &topo));
+
+        // newer incoming that DOES carry its own Layer-2 wins field-by-field
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> inc2;
+        UnifiedDisplayOriginMm rich{ 50.0, 60.0, 300, 336.0, 597.0, 90 };
+        rich.pixelWidth = 1080;
+        rich.pixelHeight = 1920;
+        rich.refreshRateHz = 75;
+        inc2["mac-1#M1"] = rich;
+        EXPECT_TRUE(PeerProtocol::MergeCanonicalDisplayOrigins(local, inc2, &topo));
+        EXPECT_EQ(local.at("mac-1#M1").pixelWidth, 1080);
+        EXPECT_EQ(local.at("mac-1#M1").refreshRateHz, 75);
+        EXPECT_EQ(local.at("win-1#W1").refreshRateHz, 160); // sibling mode untouched
+        EXPECT_EQ(local.at("win-1#W1").pixelWidth, 2160);
+
+        // equal timestamp: keep local fields, only backfill missing Layer-2 aligned to local rotation
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> eq;
+        UnifiedDisplayOriginMm same{ 999.0, 999.0, 300, 336.0, 597.0, 90 };
+        same.logicalWidth = 1920; // landscape on the wire; local rotation is portrait -> 1080x1920
+        same.logicalHeight = 1080;
+        same.pixelWidth = 5;
+        same.pixelHeight = 5;
+        same.refreshRateHz = 30;
+        eq["mac-1#M1"] = same;
+        EXPECT_TRUE(PeerProtocol::MergeCanonicalDisplayOrigins(local, eq, &topo));
+        EXPECT_EQ(local.at("mac-1#M1").pixelWidth, 1080);       // kept
+        EXPECT_EQ(local.at("mac-1#M1").refreshRateHz, 75);      // kept
+        EXPECT_NEAR(local.at("mac-1#M1").xMm, 50.0, 1e-9);      // position never moves on equal stamp
+        EXPECT_EQ(local.at("mac-1#M1").logicalWidth, 1080);     // backfilled + transposed
+        EXPECT_EQ(local.at("mac-1#M1").logicalHeight, 1920);
+    }
+
+    // 3.8 initial seeding with mode hints records native pixel resolution + highest Hz
+    void TestInitialSeedingWithModeHints()
+    {
+        using PeerProtocol::UnifiedDisplayOriginMm;
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> origins;
+        // legacy remembered entry without Layer-2 gets backfilled; stamp / geometry untouched
+        origins["win-1#OLD"] = UnifiedDisplayOriginMm{ 7.0, 8.0, 42, 600.0, 340.0, 0 };
+
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.updatedAtMs = 900;
+        PeerProtocol::UnifiedDisplayPlacement fresh{};
+        fresh.hostId = "win-1";
+        fresh.displayKey = "NEW";
+        fresh.rotationDegrees = 90;
+        fresh.widthMm = 336.0;
+        fresh.heightMm = 597.0;
+        fresh.xMm = 10.0;
+        fresh.yMm = 20.0;
+        PeerProtocol::UnifiedDisplayPlacement old{};
+        old.hostId = "win-1";
+        old.displayKey = "OLD";
+        old.xMm = 999.0;
+        layout.displays = { fresh, old };
+
+        std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> hints;
+        PeerProtocol::DisplayModeCustody nativeMode{};
+        nativeMode.pixelWidth = 3840;
+        nativeMode.pixelHeight = 2160;
+        nativeMode.refreshRateHz = 160;
+        hints["win-1#NEW"] = nativeMode;
+        hints["win-1#OLD"] = nativeMode;
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(origins, layout, nullptr, &hints);
+
+        auto const& seeded = origins.at("win-1#NEW");
+        EXPECT_EQ(seeded.pixelWidth, 2160); // aligned to the portrait seed rotation
+        EXPECT_EQ(seeded.pixelHeight, 3840);
+        EXPECT_EQ(seeded.refreshRateHz, 160);
+        EXPECT_EQ(seeded.rotationDegrees, 90);
+        auto const& old2 = origins.at("win-1#OLD");
+        EXPECT_NEAR(old2.xMm, 7.0, 1e-9);
+        EXPECT_EQ(old2.updatedAtMs, 42);
+        EXPECT_EQ(old2.pixelWidth, 3840);
+        EXPECT_EQ(old2.refreshRateHz, 160);
+
+        // without hints: legacy behaviour (no Layer-2 invented)
+        std::unordered_map<std::string, UnifiedDisplayOriginMm> plain;
+        PeerProtocol::RecordInitialDisplayConstantsIfMissing(plain, layout, nullptr);
+        EXPECT_EQ(plain.at("win-1#NEW").pixelWidth, 0);
+        EXPECT_EQ(plain.at("win-1#NEW").logicalWidth, 0);
+        EXPECT_EQ(plain.at("win-1#NEW").refreshRateHz, 0);
+    }
+
     void TestGhostDisplayKeyAndStatelessAnchoring()
     {
         // Ghost key helpers
@@ -3717,6 +4036,10 @@ int main()
     RunTest("0x16/0x17 DisplayBrightness Wire Codecs & PeerDisplayDescriptor::brightnessPercent", TestDisplayBrightnessWireCodecsAndDescriptorPercent);
     RunTest("PhysicalTopology HardwareSwitchKind, remoteLight, anchoredVcp60 Labels & SoftDisconnect Guards", TestPhysicalTopologySwitchKindRemoteLightAnchoredLabelsAndGuards);
     RunTest("Ghost DisplayKey Sanitization & Stateless Authoritative Anchoring", TestGhostDisplayKeyAndStatelessAnchoring);
+    RunTest("Strict Custody: Origin Layer-2 Mode Fields Wire Round-Trip + Legacy Compat + Rotation Helpers", TestOriginLayer2WireRoundTripAndLegacyCompat);
+    RunTest("Strict Custody: mergedGroup Rotation Consistency on Authoritative Write (sibling mode preserved + transposed)", TestMergedGroupRotationConsistencyAuthoritativeWrite);
+    RunTest("Strict Custody: Inbound 0x11 Merge Propagates Rotation/Center and Transposes Carried Mode", TestInboundMergePropagatesRotationAndTransposesCarriedMode);
+    RunTest("Strict Custody: Initial Seeding With Mode Hints Records Native Resolution + Highest Hz", TestInitialSeedingWithModeHints);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,6 +27,7 @@
 
 #include "PeerProtocol.h"
 #include "PhysicalTopology.h"
+#include "SystemDisplay.h"
 
 namespace DisplayConvergence
 {
@@ -606,7 +608,8 @@ namespace DisplayConvergence
         std::vector<PeerProtocol::UnifiedDisplayPlacement> const& observedLocalPlacements,
         PeerProtocol::UnifiedWorkspaceLayout const& currentLayout,
         PeerProtocol::PhysicalTopologyConfig const* physicalTopology,
-        int64_t stampMs)
+        int64_t stampMs,
+        std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> const* modeHints = nullptr)
     {
         StationaryOsChangeResult result;
         std::unordered_set<std::string> activeKeys;
@@ -648,7 +651,7 @@ namespace DisplayConvergence
         }
         if (staged.displays.empty()) return result;
 
-        PeerProtocol::RecordAuthoritativeDisplayConstants(canonicalOrigins, staged, physicalTopology, stampMs);
+        PeerProtocol::RecordAuthoritativeDisplayConstants(canonicalOrigins, staged, physicalTopology, stampMs, modeHints);
         for (auto const& [k, v] : canonicalOrigins)
         {
             auto it = before.find(k);
@@ -660,6 +663,293 @@ namespace DisplayConvergence
         std::sort(result.updatedKeys.begin(), result.updatedKeys.end());
         result.changed = !result.updatedKeys.empty();
         return result;
+    }
+
+    // =========================================================================
+    // 2b. Windows 严格托管：纯模式选择 / 精选枚举 / 模式 + 旋转失配对账（macOS Clang 可直接单测）
+    // =========================================================================
+
+    struct DisplayModeCandidate
+    {
+        int pixelWidth{ 0 };
+        int pixelHeight{ 0 };
+        int refreshRateHz{ 0 };
+        bool interlaced{ false };
+        int bitsPerPel{ 32 };
+    };
+
+    struct DisplayModeSelectionResult
+    {
+        // 已按目标旋转奇偶定向的像素宽高（可直接写入 DEVMODE.dmPelsWidth / dmPelsHeight）。
+        int pixelWidth{ 0 };
+        int pixelHeight{ 0 };
+        int refreshRateHz{ 0 };
+        bool matchedTargetResolution{ false };
+        bool matchedTargetRefreshRate{ false };
+
+        bool operator==(DisplayModeSelectionResult const&) const = default;
+    };
+
+    namespace Detail
+    {
+        inline bool IsUsableModeCandidate(DisplayModeCandidate const& c) noexcept
+        {
+            return !c.interlaced && c.bitsPerPel >= 32 && c.pixelWidth > 0 && c.pixelHeight > 0 && c.refreshRateHz > 0;
+        }
+
+        inline int AbsInt(int v) noexcept { return v < 0 ? -v : v; }
+    } // namespace Detail
+
+    // 选择最佳 Windows 桌面模式。
+    //  - 过滤隔行 / < 32bpp / 非法尺寸 / 非正刷新率；候选与目标统一按 targetRotationDegrees 奇偶定向（枚举朝向无关）。
+    //  - 优先精确 (W, H)：targetRefreshRateHz > 0 时取 ±1 Hz 内最接近者，否则（或该 Hz 在当前端口 / 线材不可用）取该分辨率最高刷新率。
+    //  - (W, H) 不存在（如双模显示器已切换）：回退原生 / 最大像素面积 + 最高刷新率。
+    inline std::optional<DisplayModeSelectionResult> SelectBestWindowsDisplayMode(
+        std::vector<DisplayModeCandidate> const& candidates,
+        int targetRotationDegrees,
+        int targetPixelWidth,
+        int targetPixelHeight,
+        int targetRefreshRateHz)
+    {
+        struct Oriented { int w; int h; int hz; };
+        std::vector<Oriented> usable;
+        usable.reserve(candidates.size());
+        for (auto const& c : candidates)
+        {
+            if (!Detail::IsUsableModeCandidate(c)) continue;
+            auto const [w, h] = PeerProtocol::AlignDimensionsToRotation(c.pixelWidth, c.pixelHeight, targetRotationDegrees);
+            usable.push_back({ w, h, c.refreshRateHz });
+        }
+        if (usable.empty()) return std::nullopt;
+
+        auto const [tw, th] = PeerProtocol::AlignDimensionsToRotation(targetPixelWidth, targetPixelHeight, targetRotationDegrees);
+        if (tw > 0 && th > 0)
+        {
+            int bestHz = -1;
+            int highestHz = -1;
+            bool within = false;
+            bool any = false;
+            for (auto const& m : usable)
+            {
+                if (m.w != tw || m.h != th) continue;
+                any = true;
+                highestHz = std::max(highestHz, m.hz);
+                if (targetRefreshRateHz > 0 && Detail::AbsInt(m.hz - targetRefreshRateHz) <= 1)
+                {
+                    // ±1 Hz 内取最接近者；距离相同取更高刷新率
+                    if (!within
+                        || Detail::AbsInt(m.hz - targetRefreshRateHz) < Detail::AbsInt(bestHz - targetRefreshRateHz)
+                        || (Detail::AbsInt(m.hz - targetRefreshRateHz) == Detail::AbsInt(bestHz - targetRefreshRateHz) && m.hz > bestHz))
+                    {
+                        bestHz = m.hz;
+                    }
+                    within = true;
+                }
+            }
+            if (any)
+            {
+                DisplayModeSelectionResult r;
+                r.pixelWidth = tw;
+                r.pixelHeight = th;
+                r.matchedTargetResolution = true;
+                r.matchedTargetRefreshRate = within;
+                r.refreshRateHz = within ? bestHz : highestHz;
+                return r;
+            }
+        }
+
+        // 回退：原生 / 最大像素面积（同面积取更宽者），再取该分辨率最高刷新率。
+        Oriented best = usable.front();
+        for (auto const& m : usable)
+        {
+            long long const area = static_cast<long long>(m.w) * m.h;
+            long long const bestArea = static_cast<long long>(best.w) * best.h;
+            if (area > bestArea || (area == bestArea && m.w > best.w)) best = m;
+        }
+        int hz = 0;
+        for (auto const& m : usable)
+        {
+            if (m.w == best.w && m.h == best.h) hz = std::max(hz, m.hz);
+        }
+        DisplayModeSelectionResult r;
+        r.pixelWidth = best.w;
+        r.pixelHeight = best.h;
+        r.refreshRateHz = hz;
+        return r;
+    }
+
+    inline constexpr size_t kMaxCuratedDisplayModes = 24;
+    inline constexpr size_t kMaxCuratedRatesPerMode = 16;
+
+    inline uint32_t PackDisplayModeId(int w, int h, bool hidpi = false) noexcept
+    {
+        return ((static_cast<uint32_t>(w) & 0x7FFFu) << 16) | ((static_cast<uint32_t>(h) & 0x7FFFu) << 1) | (hidpi ? 1u : 0u);
+    }
+
+    // 把桌面模式去重为精选分辨率桶：面积降序（同面积宽者在前），每桶刷新率降序去重；
+    // 始终保留当前活动模式（即使被上限挤出或枚举中缺失）；Windows 下 hidpi 恒为 false。
+    inline std::vector<SystemDisplay::DisplayModeOption> CurateDisplayModeOptions(
+        std::vector<DisplayModeCandidate> const& candidates,
+        int currentW,
+        int currentH,
+        int currentHz,
+        size_t maxModes = kMaxCuratedDisplayModes,
+        size_t maxRatesPerMode = kMaxCuratedRatesPerMode)
+    {
+        if (maxModes == 0) maxModes = 1;
+        if (maxRatesPerMode == 0) maxRatesPerMode = 1;
+
+        std::vector<SystemDisplay::DisplayModeOption> out;
+        auto findBucket = [&out](int w, int h) -> SystemDisplay::DisplayModeOption* {
+            for (auto& m : out)
+            {
+                if (m.w == static_cast<uint32_t>(w) && m.h == static_cast<uint32_t>(h)) return &m;
+            }
+            return nullptr;
+        };
+        auto addRate = [](SystemDisplay::DisplayModeOption& m, int hz) {
+            if (hz <= 0 || hz > 0xFFFF) return;
+            auto const r = static_cast<uint16_t>(hz);
+            if (std::find(m.rates.begin(), m.rates.end(), r) == m.rates.end()) m.rates.push_back(r);
+        };
+        auto addBucket = [&](int w, int h) -> SystemDisplay::DisplayModeOption& {
+            SystemDisplay::DisplayModeOption m;
+            m.w = m.pxW = static_cast<uint32_t>(w);
+            m.h = m.pxH = static_cast<uint32_t>(h);
+            m.hidpi = false;
+            m.id = PackDisplayModeId(w, h, false);
+            out.push_back(std::move(m));
+            return out.back();
+        };
+
+        for (auto const& c : candidates)
+        {
+            if (!Detail::IsUsableModeCandidate(c)) continue;
+            auto* bucket = findBucket(c.pixelWidth, c.pixelHeight);
+            if (bucket == nullptr) bucket = &addBucket(c.pixelWidth, c.pixelHeight);
+            addRate(*bucket, c.refreshRateHz);
+        }
+
+        bool const haveCurrent = currentW > 0 && currentH > 0;
+        if (haveCurrent)
+        {
+            auto* cur = findBucket(currentW, currentH);
+            if (cur == nullptr) cur = &addBucket(currentW, currentH);
+            addRate(*cur, currentHz);
+            cur->active = true;
+        }
+
+        for (auto& m : out)
+        {
+            std::sort(m.rates.begin(), m.rates.end(), std::greater<uint16_t>());
+            if (m.rates.size() > maxRatesPerMode)
+            {
+                m.rates.resize(maxRatesPerMode);
+                if (m.active && currentHz > 0 && currentHz <= 0xFFFF
+                    && std::find(m.rates.begin(), m.rates.end(), static_cast<uint16_t>(currentHz)) == m.rates.end())
+                {
+                    m.rates.back() = static_cast<uint16_t>(currentHz);
+                    std::sort(m.rates.begin(), m.rates.end(), std::greater<uint16_t>());
+                }
+            }
+        }
+
+        std::sort(out.begin(), out.end(), [](auto const& a, auto const& b) {
+            uint64_t const aa = static_cast<uint64_t>(a.w) * a.h;
+            uint64_t const ba = static_cast<uint64_t>(b.w) * b.h;
+            if (aa != ba) return aa > ba;
+            if (a.w != b.w) return a.w > b.w;
+            return a.h > b.h;
+        });
+        if (out.size() > maxModes)
+        {
+            auto activeIt = std::find_if(out.begin(), out.end(), [](auto const& m) { return m.active; });
+            bool const activeCut = activeIt != out.end()
+                && static_cast<size_t>(std::distance(out.begin(), activeIt)) >= maxModes;
+            SystemDisplay::DisplayModeOption keep;
+            if (activeCut) keep = *activeIt;
+            out.resize(maxModes);
+            if (activeCut)
+            {
+                out.back() = std::move(keep);
+            }
+        }
+        return out;
+    }
+
+    // 活跃显示器与规范托管（旋转 / 像素分辨率 / 刷新率）的失配；activeCount >= 1 即生效（单屏同样托管）。
+    struct DisplayModeAndRotationMismatch
+    {
+        std::string displayKey;
+        int targetRotationDegrees{ -1 };
+        int targetPixelWidth{ 0 };
+        int targetPixelHeight{ 0 };
+        int targetRefreshRateHz{ 0 };
+        bool rotationDiffers{ false };
+        bool modeDiffers{ false };
+        bool refreshRateDiffers{ false };
+
+        bool operator==(DisplayModeAndRotationMismatch const&) const = default;
+    };
+
+    inline PeerProtocol::UnifiedDisplayOriginMm const* FindCanonicalOriginNormalized(
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const& canonicalOrigins,
+        std::string const& hostId,
+        std::string const& displayKey)
+    {
+        auto it = canonicalOrigins.find(PeerProtocol::MakeRememberedDisplayOriginKey(hostId, displayKey));
+        if (it != canonicalOrigins.end()) return &it->second;
+        std::string const wanted = NormalizeKey(PeerProtocol::MakeRememberedDisplayOriginKey(hostId, displayKey));
+        for (auto const& [k, v] : canonicalOrigins)
+        {
+            if (NormalizeKey(k) == wanted) return &v;
+        }
+        return nullptr;
+    }
+
+    inline std::vector<DisplayModeAndRotationMismatch> ComputeCanonicalModeAndRotationMismatches(
+        std::string const& localHostId,
+        PeerProtocol::PeerHostTopology const& localTopo,
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> const& canonicalOrigins)
+    {
+        std::vector<DisplayModeAndRotationMismatch> out;
+        for (auto const& d : localTopo.displays)
+        {
+            if (!d.isActive || d.displayKey.empty()) continue;
+            auto const* canon = FindCanonicalOriginNormalized(canonicalOrigins, localHostId, d.displayKey);
+            if (canon == nullptr) continue;
+
+            int const observedRot = PeerProtocol::NormalizeRotationDegrees(d.rotationDegrees);
+            int const expectedRot = canon->rotationDegrees >= 0
+                ? PeerProtocol::NormalizeRotationDegrees(canon->rotationDegrees) : -1;
+            int const targetRot = expectedRot >= 0 ? expectedRot : observedRot;
+
+            DisplayModeAndRotationMismatch m;
+            m.displayKey = d.displayKey;
+            m.targetRotationDegrees = targetRot;
+            m.rotationDiffers = expectedRot >= 0 && expectedRot != observedRot;
+
+            auto const [obsW, obsH] = PeerProtocol::AlignDimensionsToRotation(d.pixelWidth, d.pixelHeight, targetRot);
+            m.targetPixelWidth = obsW;
+            m.targetPixelHeight = obsH;
+            if (Detail::IsUsableModeCandidate({ canon->pixelWidth, canon->pixelHeight, 1, false, 32 }))
+            {
+                auto const [expW, expH] = PeerProtocol::AlignDimensionsToRotation(canon->pixelWidth, canon->pixelHeight, targetRot);
+                m.targetPixelWidth = expW;
+                m.targetPixelHeight = expH;
+                m.modeDiffers = d.pixelWidth > 0 && d.pixelHeight > 0 && (expW != obsW || expH != obsH);
+            }
+
+            m.targetRefreshRateHz = d.refreshRateHz;
+            if (canon->refreshRateHz > 0)
+            {
+                m.targetRefreshRateHz = canon->refreshRateHz;
+                m.refreshRateDiffers = d.refreshRateHz > 0 && Detail::AbsInt(d.refreshRateHz - canon->refreshRateHz) > 1;
+            }
+
+            if (m.rotationDiffers || m.modeDiffers || m.refreshRateDiffers) out.push_back(std::move(m));
+        }
+        return out;
     }
 
     // =========================================================================

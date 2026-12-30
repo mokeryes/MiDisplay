@@ -2747,6 +2747,11 @@ namespace PeerProtocol
 
     // —— 显示器物理常量记录（权威坐标槽位）——
     // rotationDegrees: -1 = 未设置；有效值归一化为 0 / 90 / 180 / 270。
+    //
+    // 第 1 层（mergedGroup 内全局共享）：xMm / yMm / updatedAtMs / widthMm / heightMm / rotationDegrees。
+    // 第 2 层（每台主机端点独立托管，绝不跨主机复制，仅随旋转奇偶转置）：
+    //   logicalWidth/Height（逻辑分辨率，≤0 = 未设置）、pixelWidth/Height（物理像素，≤0 = 未设置）、
+    //   preferHiDPI（-1 未设置 / 0 / 1）、refreshRateHz（≤0 = 未设置）。旧版对端缺失这些字段时 JSON 100% 兼容。
     struct UnifiedDisplayOriginMm
     {
         double xMm{ 0.0 };
@@ -2755,8 +2760,27 @@ namespace PeerProtocol
         double widthMm{ 0.0 };
         double heightMm{ 0.0 };
         int rotationDegrees{ -1 };
+        int logicalWidth{ 0 };
+        int logicalHeight{ 0 };
+        int pixelWidth{ 0 };
+        int pixelHeight{ 0 };
+        int preferHiDPI{ -1 };
+        int refreshRateHz{ 0 };
 
         bool operator==(UnifiedDisplayOriginMm const&) const = default;
+    };
+
+    // 单个端点的显示模式托管（权威写入 / 初始播种时由调用方按 "hostId#displayKey" 提供）。
+    struct DisplayModeCustody
+    {
+        int logicalWidth{ 0 };
+        int logicalHeight{ 0 };
+        int pixelWidth{ 0 };
+        int pixelHeight{ 0 };
+        int preferHiDPI{ -1 };
+        int refreshRateHz{ 0 };
+
+        bool operator==(DisplayModeCustody const&) const = default;
     };
 
     inline constexpr size_t kMaxRememberedDisplayOrigins = 32;
@@ -2845,6 +2869,35 @@ namespace PeerProtocol
         return raw < 0 ? -1 : NormalizeRotationDegrees(raw);
     }
 
+    // 90 / 270（归一化后）为竖屏朝向。
+    inline bool IsPortraitRotation(int deg) noexcept
+    {
+        int const n = NormalizeRotationDegrees(deg);
+        return n == 90 || n == 270;
+    }
+
+    // 按目标旋转的奇偶性对齐 (w, h)：竖屏 → w <= h，横屏 → w >= h；方形 / 非法尺寸 / 未设置旋转（< 0）原样返回。幂等。
+    inline std::pair<int, int> AlignDimensionsToRotation(int w, int h, int targetRot) noexcept
+    {
+        if (w <= 0 || h <= 0 || targetRot < 0) return { w, h };
+        bool const portrait = IsPortraitRotation(targetRot);
+        if (portrait && w > h) return { h, w };
+        if (!portrait && w < h) return { h, w };
+        return { w, h };
+    }
+
+    inline std::pair<double, double> AlignPhysicalSizeToRotation(double wMm, double hMm, int targetRot) noexcept
+    {
+        if (!std::isfinite(wMm) || !std::isfinite(hMm) || wMm <= 0.0 || hMm <= 0.0 || targetRot < 0)
+        {
+            return { wMm, hMm };
+        }
+        bool const portrait = IsPortraitRotation(targetRot);
+        if (portrait && wMm > hMm) return { hMm, wMm };
+        if (!portrait && wMm < hMm) return { hMm, wMm };
+        return { wMm, hMm };
+    }
+
     inline Json::Value ToJson(UnifiedDisplayOriginMm const& v)
     {
         Json::Object pt;
@@ -2854,6 +2907,12 @@ namespace PeerProtocol
         if (std::isfinite(v.widthMm) && v.widthMm > 0.0) pt["widthMm"] = v.widthMm;
         if (std::isfinite(v.heightMm) && v.heightMm > 0.0) pt["heightMm"] = v.heightMm;
         if (v.rotationDegrees >= 0) pt["rotationDegrees"] = NormalizeRotationDegrees(v.rotationDegrees);
+        if (v.logicalWidth > 0) pt["logicalWidth"] = static_cast<int64_t>(v.logicalWidth);
+        if (v.logicalHeight > 0) pt["logicalHeight"] = static_cast<int64_t>(v.logicalHeight);
+        if (v.pixelWidth > 0) pt["pixelWidth"] = static_cast<int64_t>(v.pixelWidth);
+        if (v.pixelHeight > 0) pt["pixelHeight"] = static_cast<int64_t>(v.pixelHeight);
+        if (v.preferHiDPI >= 0) pt["preferHiDPI"] = (v.preferHiDPI != 0);
+        if (v.refreshRateHz > 0) pt["refreshRateHz"] = static_cast<int64_t>(v.refreshRateHz);
         return Json::Value(std::move(pt));
     }
 
@@ -2889,6 +2948,22 @@ namespace PeerProtocol
             {
                 entry.rotationDegrees = NormalizeRotationDegrees(static_cast<int>(std::llround(r)));
             }
+        }
+        auto readPositiveInt = [&val](char const* name, int& dst) {
+            if (auto const* nv = val.Get(name); nv && nv->IsNumber())
+            {
+                double const d = nv->AsDouble(0.0);
+                if (std::isfinite(d) && d >= 1.0 && d <= 1.0e6) dst = static_cast<int>(std::llround(d));
+            }
+        };
+        readPositiveInt("logicalWidth", entry.logicalWidth);
+        readPositiveInt("logicalHeight", entry.logicalHeight);
+        readPositiveInt("pixelWidth", entry.pixelWidth);
+        readPositiveInt("pixelHeight", entry.pixelHeight);
+        readPositiveInt("refreshRateHz", entry.refreshRateHz);
+        if (auto const* hv = val.Get("preferHiDPI"); hv && hv->IsBool())
+        {
+            entry.preferHiDPI = hv->AsBool(false) ? 1 : 0;
         }
         return entry;
     }
@@ -3964,6 +4039,105 @@ namespace PeerProtocol
             return std::isfinite(w) && std::isfinite(h) && w > 0.0 && h > 0.0;
         }
 
+        inline bool HasDimPair(int a, int b) noexcept { return a > 0 && b > 0; }
+
+        // 第 2 层字段随旋转奇偶性自动转置（只转置完整的 (w, h) 对；旋转未设置时不动）。
+        inline void TransposeLayer2ToRotation(UnifiedDisplayOriginMm& o, int rot) noexcept
+        {
+            if (rot < 0) return;
+            if (HasDimPair(o.logicalWidth, o.logicalHeight))
+            {
+                auto const [w, h] = AlignDimensionsToRotation(o.logicalWidth, o.logicalHeight, rot);
+                o.logicalWidth = w;
+                o.logicalHeight = h;
+            }
+            if (HasDimPair(o.pixelWidth, o.pixelHeight))
+            {
+                auto const [w, h] = AlignDimensionsToRotation(o.pixelWidth, o.pixelHeight, rot);
+                o.pixelWidth = w;
+                o.pixelHeight = h;
+            }
+        }
+
+        // 仅回填 dst 缺失的第 2 层字段；被携带的 (w, h) 对按 rot 的奇偶性转置。
+        inline void CarryMissingLayer2(UnifiedDisplayOriginMm& dst, UnifiedDisplayOriginMm const& src, int rot) noexcept
+        {
+            if (!HasDimPair(dst.logicalWidth, dst.logicalHeight) && HasDimPair(src.logicalWidth, src.logicalHeight))
+            {
+                auto const [w, h] = AlignDimensionsToRotation(src.logicalWidth, src.logicalHeight, rot);
+                dst.logicalWidth = w;
+                dst.logicalHeight = h;
+            }
+            if (!HasDimPair(dst.pixelWidth, dst.pixelHeight) && HasDimPair(src.pixelWidth, src.pixelHeight))
+            {
+                auto const [w, h] = AlignDimensionsToRotation(src.pixelWidth, src.pixelHeight, rot);
+                dst.pixelWidth = w;
+                dst.pixelHeight = h;
+            }
+            if (dst.preferHiDPI < 0 && src.preferHiDPI >= 0) dst.preferHiDPI = src.preferHiDPI != 0 ? 1 : 0;
+            if (dst.refreshRateHz <= 0 && src.refreshRateHz > 0) dst.refreshRateHz = src.refreshRateHz;
+        }
+
+        // 把调用方提供的模式托管覆盖到 o（仅覆盖有效字段），随后按 rot 对齐奇偶性。
+        inline void ApplyModeHint(UnifiedDisplayOriginMm& o, DisplayModeCustody const& h, int rot) noexcept
+        {
+            if (HasDimPair(h.logicalWidth, h.logicalHeight))
+            {
+                o.logicalWidth = h.logicalWidth;
+                o.logicalHeight = h.logicalHeight;
+            }
+            if (HasDimPair(h.pixelWidth, h.pixelHeight))
+            {
+                o.pixelWidth = h.pixelWidth;
+                o.pixelHeight = h.pixelHeight;
+            }
+            if (h.preferHiDPI >= 0) o.preferHiDPI = h.preferHiDPI != 0 ? 1 : 0;
+            if (h.refreshRateHz > 0) o.refreshRateHz = h.refreshRateHz;
+            TransposeLayer2ToRotation(o, rot);
+        }
+
+        inline DisplayModeCustody const* FindModeHint(
+            std::unordered_map<std::string, DisplayModeCustody> const* hints, std::string const& key) noexcept
+        {
+            if (hints == nullptr) return nullptr;
+            auto it = hints->find(key);
+            return it == hints->end() ? nullptr : &it->second;
+        }
+
+        // 把 sib 按锚点（权威）旋转 / 物理尺寸 / 中心对齐；保留 sib 独立的第 2 层字段（仅转置奇偶性）。
+        // anchorW/H 为锚点已定向的物理尺寸（无效 = 0）。
+        inline void AlignSiblingToAnchor(
+            UnifiedDisplayOriginMm& sib, double anchorX, double anchorY, double anchorW, double anchorH,
+            int anchorRot, int64_t stamp) noexcept
+        {
+            if (anchorRot >= 0) sib.rotationDegrees = NormalizeRotationDegrees(anchorRot);
+            int const rot = sib.rotationDegrees;
+            if (HasValidSize(sib.widthMm, sib.heightMm))
+            {
+                auto const [w, h] = AlignPhysicalSizeToRotation(sib.widthMm, sib.heightMm, rot);
+                sib.widthMm = w;
+                sib.heightMm = h;
+            }
+            else if (HasValidSize(anchorW, anchorH))
+            {
+                auto const [w, h] = AlignPhysicalSizeToRotation(anchorW, anchorH, rot);
+                sib.widthMm = w;
+                sib.heightMm = h;
+            }
+            if (HasValidSize(anchorW, anchorH) && HasValidSize(sib.widthMm, sib.heightMm))
+            {
+                sib.xMm = Round1(anchorX + (anchorW - sib.widthMm) * 0.5);
+                sib.yMm = Round1(anchorY + (anchorH - sib.heightMm) * 0.5);
+            }
+            else
+            {
+                sib.xMm = anchorX;
+                sib.yMm = anchorY;
+            }
+            if (stamp > 0) sib.updatedAtMs = stamp;
+            TransposeLayer2ToRotation(sib, rot);
+        }
+
         inline PhysicalMergedGroup const* FindGroupContainingEndpoint(
             PhysicalTopologyConfig const* topology,
             std::string_view hostId,
@@ -4096,6 +4270,8 @@ namespace PeerProtocol
                 {
                     next.rotationDegrees = NormalizeRotationDegrees(local.rotationDegrees);
                 }
+                // 第 2 层：incoming 未提供的字段沿用本地，并把沿用的 (w, h) 对转置到 incoming 获胜旋转的奇偶性。
+                DisplayConstantsDetail::CarryMissingLayer2(next, local, next.rotationDegrees);
                 if (!(next == local))
                 {
                     local = next;
@@ -4116,6 +4292,54 @@ namespace PeerProtocol
                     local.widthMm = cand.widthMm;
                     local.heightMm = cand.heightMm;
                     changed = true;
+                }
+                {
+                    UnifiedDisplayOriginMm const before = local;
+                    DisplayConstantsDetail::CarryMissingLayer2(local, cand, local.rotationDegrees);
+                    if (!(before == local)) changed = true;
+                }
+            }
+        }
+        // 合并组物理联动：每组取 updatedAtMs 最新的端点为锚点，把更旧的兄弟对齐到锚点的旋转 / 物理尺寸奇偶 / 中心，
+        // 并保留兄弟独立的第 2 层字段（仅转置奇偶性）。
+        if (physicalTopology != nullptr)
+        {
+            for (auto const& g : physicalTopology->mergedGroups)
+            {
+                std::vector<std::string> keys;
+                keys.reserve(g.endpointKeys.size());
+                for (auto const& ep : g.endpointKeys)
+                {
+                    std::string const ok = DisplayConstantsDetail::EndpointToOriginKey(ep);
+                    if (ok.empty() || localOrigins.find(ok) == localOrigins.end()) continue;
+                    if (std::find(keys.begin(), keys.end(), ok) == keys.end()) keys.push_back(ok);
+                }
+                if (keys.size() < 2) continue;
+                std::sort(keys.begin(), keys.end());
+                std::string anchorKey;
+                int64_t anchorStamp = 0;
+                for (auto const& k : keys)
+                {
+                    int64_t const ts = localOrigins[k].updatedAtMs;
+                    if (ts > anchorStamp)
+                    {
+                        anchorStamp = ts;
+                        anchorKey = k;
+                    }
+                }
+                if (anchorKey.empty()) continue;
+                UnifiedDisplayOriginMm const anchor = localOrigins[anchorKey];
+                if (!std::isfinite(anchor.xMm) || !std::isfinite(anchor.yMm)) continue;
+                for (auto const& k : keys)
+                {
+                    if (k == anchorKey) continue;
+                    auto& sib = localOrigins[k];
+                    if (sib.updatedAtMs >= anchor.updatedAtMs) continue;
+                    UnifiedDisplayOriginMm const before = sib;
+                    DisplayConstantsDetail::AlignSiblingToAnchor(
+                        sib, anchor.xMm, anchor.yMm, anchor.widthMm, anchor.heightMm,
+                        anchor.rotationDegrees, anchor.updatedAtMs);
+                    if (!(before == sib)) changed = true;
                 }
             }
         }
@@ -4150,7 +4374,8 @@ namespace PeerProtocol
         std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
         UnifiedWorkspaceLayout const& layout,
         PhysicalTopologyConfig const* fallbackTopology = nullptr,
-        int64_t authoritativeStampMs = 0)
+        int64_t authoritativeStampMs = 0,
+        std::unordered_map<std::string, DisplayModeCustody> const* modeHints = nullptr)
     {
         PhysicalTopologyConfig const* effectiveTopology =
             DisplayConstantsDetail::PickTopology(layout, fallbackTopology);
@@ -4207,8 +4432,27 @@ namespace PeerProtocol
                     h = it->second.heightMm;
                 }
             }
-            origins[key] = UnifiedDisplayOriginMm{
+            UnifiedDisplayOriginMm own{
                 d.xMm, d.yMm, effectiveStamp, w, h, NormalizeRotationDegrees(d.rotationDegrees) };
+            int const ownRot = own.rotationDegrees;
+            if (auto prevIt = origins.find(key); prevIt != origins.end())
+            {
+                // 保留自己上一次托管的第 2 层字段（再由 modeHints 覆盖）。
+                DisplayConstantsDetail::CarryMissingLayer2(own, prevIt->second, ownRot);
+            }
+            if (auto const* hint = DisplayConstantsDetail::FindModeHint(modeHints, key))
+            {
+                DisplayConstantsDetail::ApplyModeHint(own, *hint, ownRot);
+            }
+            if (modeHints != nullptr
+                && !DisplayConstantsDetail::HasDimPair(own.logicalWidth, own.logicalHeight)
+                && std::isfinite(d.logicalW) && std::isfinite(d.logicalH) && d.logicalW >= 1.0 && d.logicalH >= 1.0)
+            {
+                own.logicalWidth = static_cast<int>(std::llround(d.logicalW));
+                own.logicalHeight = static_cast<int>(std::llround(d.logicalH));
+            }
+            DisplayConstantsDetail::TransposeLayer2ToRotation(own, ownRot);
+            origins[key] = own;
             recorded.push_back(Recorded{ &d, effectiveStamp });
         }
 
@@ -4230,24 +4474,21 @@ namespace PeerProtocol
                     protectedKeys.insert(sibKey);
                     if (activeKeys.find(sibKey) != activeKeys.end()) continue;
 
-                    auto sibIt = origins.find(sibKey);
-                    if (sibIt != origins.end()
-                        && std::isfinite(sibIt->second.xMm) && std::isfinite(sibIt->second.yMm)
-                        && dispHasSize
-                        && DisplayConstantsDetail::HasValidSize(sibIt->second.widthMm, sibIt->second.heightMm))
+                    // 兄弟端点（未活跃）：强制同步旋转、按旋转奇偶对齐物理尺寸、按权威中心对齐；
+                    // 兄弟自己的第 2 层字段（逻辑 / 像素分辨率、HiDPI、刷新率）绝不被活跃屏覆盖，仅转置奇偶性。
+                    UnifiedDisplayOriginMm sib{};
+                    if (auto sibIt = origins.find(sibKey); sibIt != origins.end()) sib = sibIt->second;
+                    if (!std::isfinite(sib.xMm) || !std::isfinite(sib.yMm))
                     {
-                        auto& sib = sibIt->second;
-                        sib.xMm = DisplayConstantsDetail::Round1(d.xMm + (d.widthMm - sib.widthMm) * 0.5);
-                        sib.yMm = DisplayConstantsDetail::Round1(d.yMm + (d.heightMm - sib.heightMm) * 0.5);
-                        if (rec.stamp > 0) sib.updatedAtMs = rec.stamp;
-                        continue;
+                        sib.xMm = d.xMm;
+                        sib.yMm = d.yMm;
                     }
-                    UnifiedDisplayOriginMm seeded{};
-                    if (sibIt != origins.end()) seeded = sibIt->second;
-                    seeded.xMm = d.xMm;
-                    seeded.yMm = d.yMm;
-                    if (rec.stamp > 0) seeded.updatedAtMs = rec.stamp;
-                    origins[sibKey] = seeded;
+                    auto const [anchorW, anchorH] = dispHasSize
+                        ? AlignPhysicalSizeToRotation(d.widthMm, d.heightMm, NormalizeRotationDegrees(d.rotationDegrees))
+                        : std::pair<double, double>{ 0.0, 0.0 };
+                    DisplayConstantsDetail::AlignSiblingToAnchor(
+                        sib, d.xMm, d.yMm, anchorW, anchorH, NormalizeRotationDegrees(d.rotationDegrees), rec.stamp);
+                    origins[sibKey] = sib;
                 }
             }
         }
@@ -4266,7 +4507,8 @@ namespace PeerProtocol
     inline void RecordInitialDisplayConstantsIfMissing(
         std::unordered_map<std::string, UnifiedDisplayOriginMm>& origins,
         UnifiedWorkspaceLayout const& layout,
-        PhysicalTopologyConfig const* fallbackTopology = nullptr)
+        PhysicalTopologyConfig const* fallbackTopology = nullptr,
+        std::unordered_map<std::string, DisplayModeCustody> const* modeHints = nullptr)
     {
         PhysicalTopologyConfig const* effectiveTopology =
             DisplayConstantsDetail::PickTopology(layout, fallbackTopology);
@@ -4303,12 +4545,38 @@ namespace PeerProtocol
                     if (!sibKey.empty() && sibKey != key) protectedKeys.insert(sibKey);
                 }
             }
-            if (origins.find(key) != origins.end()) continue;
+            if (auto existing = origins.find(key); existing != origins.end())
+            {
+                // 只读路径不覆盖已有记录；仅为旧版记录回填缺失的第 2 层字段（不动时间戳 / 坐标 / 尺寸 / 旋转）。
+                if (auto const* hint = DisplayConstantsDetail::FindModeHint(modeHints, key))
+                {
+                    UnifiedDisplayOriginMm filler{};
+                    DisplayConstantsDetail::ApplyModeHint(
+                        filler, *hint, existing->second.rotationDegrees >= 0
+                            ? existing->second.rotationDegrees : NormalizeRotationDegrees(d.rotationDegrees));
+                    DisplayConstantsDetail::CarryMissingLayer2(
+                        existing->second, filler, existing->second.rotationDegrees);
+                }
+                continue;
+            }
 
             double const w = (std::isfinite(d.widthMm) && d.widthMm > 0.0) ? d.widthMm : 0.0;
             double const h = (std::isfinite(d.heightMm) && d.heightMm > 0.0) ? d.heightMm : 0.0;
             UnifiedDisplayOriginMm seed{
                 d.xMm, d.yMm, incomingStamp, w, h, NormalizeRotationDegrees(d.rotationDegrees) };
+            // 播种该端点自己的第 2 层：优先采用调用方提供的原生 / 最优像素分辨率 + 最高刷新率。
+            if (auto const* hint = DisplayConstantsDetail::FindModeHint(modeHints, key))
+            {
+                DisplayConstantsDetail::ApplyModeHint(seed, *hint, seed.rotationDegrees);
+            }
+            if (modeHints != nullptr
+                && !DisplayConstantsDetail::HasDimPair(seed.logicalWidth, seed.logicalHeight)
+                && std::isfinite(d.logicalW) && std::isfinite(d.logicalH) && d.logicalW >= 1.0 && d.logicalH >= 1.0)
+            {
+                seed.logicalWidth = static_cast<int>(std::llround(d.logicalW));
+                seed.logicalHeight = static_cast<int>(std::llround(d.logicalH));
+                DisplayConstantsDetail::TransposeLayer2ToRotation(seed, seed.rotationDegrees);
+            }
 
             if (group != nullptr)
             {
