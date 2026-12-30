@@ -1649,6 +1649,517 @@ enum DisplayModeSelectionPolicy {
     }
 }
 
+/// Topology- and mode-signature-versioned cache key for display mode enumeration,
+/// custody hints, and VRR refresh-rate fallback queries.
+public struct DisplayModeCacheKey: Equatable, Hashable, Sendable {
+    public var topologyEpoch: UInt64
+    public var displayId: CGDirectDisplayID
+    public var displayUUID: String
+    public var vendorId: UInt32
+    public var modelId: UInt32
+    public var isActive: Bool
+    public var isOnline: Bool
+    public var normalizedRotation: Int
+    public var width: Int
+    public var height: Int
+    public var nativePixelWidth: Int
+    public var nativePixelHeight: Int
+    public var refreshRateMillihz: Int
+
+    public init(
+        topologyEpoch: UInt64,
+        displayId: CGDirectDisplayID,
+        displayUUID: String,
+        vendorId: UInt32,
+        modelId: UInt32,
+        isActive: Bool,
+        isOnline: Bool,
+        normalizedRotation: Int,
+        width: Int,
+        height: Int,
+        nativePixelWidth: Int,
+        nativePixelHeight: Int,
+        refreshRateMillihz: Int
+    ) {
+        self.topologyEpoch = topologyEpoch
+        self.displayId = displayId
+        self.displayUUID = displayUUID
+        self.vendorId = vendorId
+        self.modelId = modelId
+        self.isActive = isActive
+        self.isOnline = isOnline
+        self.normalizedRotation = normalizedRotation
+        self.width = width
+        self.height = height
+        self.nativePixelWidth = nativePixelWidth
+        self.nativePixelHeight = nativePixelHeight
+        self.refreshRateMillihz = refreshRateMillihz
+    }
+}
+
+/// Low-overhead performance telemetry snapshot for `SystemDisplayManager`
+/// rotation capability probing and display mode caching.
+public struct DisplayPowerPerfSnapshot: Equatable, Sendable {
+    public var canRotateCalls: Int
+    public var canRotateCacheHits: Int
+    public var canRotateHwProbes: Int
+    public var canRotateMainThreadMaxMs: Double
+    public var mpDisplayMgrInitCount: Int
+    public var mpDisplayMgrInitLastMs: Double
+    public var mpDisplayMgrInitMaxMs: Double
+    public var modeEnumCalls: Int
+    public var modeEnumCacheHits: Int
+    public var modeEnumHwCalls: Int
+    public var modeEnumHwDurationP50Ms: Double
+    public var modeEnumHwDurationP95Ms: Double
+    public var modeEnumHwDurationMaxMs: Double
+    public var topologyEpoch: UInt64
+
+    public init(
+        canRotateCalls: Int = 0,
+        canRotateCacheHits: Int = 0,
+        canRotateHwProbes: Int = 0,
+        canRotateMainThreadMaxMs: Double = 0.0,
+        mpDisplayMgrInitCount: Int = 0,
+        mpDisplayMgrInitLastMs: Double = 0.0,
+        mpDisplayMgrInitMaxMs: Double = 0.0,
+        modeEnumCalls: Int = 0,
+        modeEnumCacheHits: Int = 0,
+        modeEnumHwCalls: Int = 0,
+        modeEnumHwDurationP50Ms: Double = 0.0,
+        modeEnumHwDurationP95Ms: Double = 0.0,
+        modeEnumHwDurationMaxMs: Double = 0.0,
+        topologyEpoch: UInt64 = 1
+    ) {
+        self.canRotateCalls = canRotateCalls
+        self.canRotateCacheHits = canRotateCacheHits
+        self.canRotateHwProbes = canRotateHwProbes
+        self.canRotateMainThreadMaxMs = canRotateMainThreadMaxMs
+        self.mpDisplayMgrInitCount = mpDisplayMgrInitCount
+        self.mpDisplayMgrInitLastMs = mpDisplayMgrInitLastMs
+        self.mpDisplayMgrInitMaxMs = mpDisplayMgrInitMaxMs
+        self.modeEnumCalls = modeEnumCalls
+        self.modeEnumCacheHits = modeEnumCacheHits
+        self.modeEnumHwCalls = modeEnumHwCalls
+        self.modeEnumHwDurationP50Ms = modeEnumHwDurationP50Ms
+        self.modeEnumHwDurationP95Ms = modeEnumHwDurationP95Ms
+        self.modeEnumHwDurationMaxMs = modeEnumHwDurationMaxMs
+        self.topologyEpoch = topologyEpoch
+    }
+
+    /// Computes counter deltas and active-window latency stats relative to an earlier baseline.
+    public func delta(since baseline: DisplayPowerPerfSnapshot) -> DisplayPowerPerfSnapshot {
+        let dCanRotateCalls = max(0, canRotateCalls - baseline.canRotateCalls)
+        let dCanRotateCacheHits = max(0, canRotateCacheHits - baseline.canRotateCacheHits)
+        let dCanRotateHwProbes = max(0, canRotateHwProbes - baseline.canRotateHwProbes)
+        let dMpInitCount = max(0, mpDisplayMgrInitCount - baseline.mpDisplayMgrInitCount)
+        let dModeEnumCalls = max(0, modeEnumCalls - baseline.modeEnumCalls)
+        let dModeEnumCacheHits = max(0, modeEnumCacheHits - baseline.modeEnumCacheHits)
+        let dModeEnumHwCalls = max(0, modeEnumHwCalls - baseline.modeEnumHwCalls)
+        let dTopologyEpoch = topologyEpoch >= baseline.topologyEpoch
+            ? (topologyEpoch - baseline.topologyEpoch)
+            : 0
+        return DisplayPowerPerfSnapshot(
+            canRotateCalls: dCanRotateCalls,
+            canRotateCacheHits: dCanRotateCacheHits,
+            canRotateHwProbes: dCanRotateHwProbes,
+            canRotateMainThreadMaxMs: dCanRotateCalls > 0 ? canRotateMainThreadMaxMs : 0.0,
+            mpDisplayMgrInitCount: dMpInitCount,
+            mpDisplayMgrInitLastMs: dMpInitCount > 0 ? mpDisplayMgrInitLastMs : 0.0,
+            mpDisplayMgrInitMaxMs: dMpInitCount > 0 ? mpDisplayMgrInitMaxMs : 0.0,
+            modeEnumCalls: dModeEnumCalls,
+            modeEnumCacheHits: dModeEnumCacheHits,
+            modeEnumHwCalls: dModeEnumHwCalls,
+            modeEnumHwDurationP50Ms: dModeEnumHwCalls > 0 ? modeEnumHwDurationP50Ms : 0.0,
+            modeEnumHwDurationP95Ms: dModeEnumHwCalls > 0 ? modeEnumHwDurationP95Ms : 0.0,
+            modeEnumHwDurationMaxMs: dModeEnumHwCalls > 0 ? modeEnumHwDurationMaxMs : 0.0,
+            topologyEpoch: dTopologyEpoch
+        )
+    }
+}
+
+/// Hardware identity tuple for rotation capability caching (protects against CGDirectDisplayID reuse).
+struct DisplayRotationIdentity: Equatable, Hashable, Sendable {
+    let displayId: CGDirectDisplayID
+    let vendorId: UInt32
+    let modelId: UInt32
+    let serialNumber: UInt32
+}
+
+/// Thread-safe, topology-versioned display capability & mode cache coordinator with bounded telemetry.
+/// Used directly by `SystemDisplayManager` and unit-tested deterministically without physical monitors.
+final class DisplayCapabilityCacheStore {
+    enum RotationLookupResult: Equatable, Sendable {
+        case hit(Bool)
+        case missNoProbe(Bool)
+        case missOptimistic(canRotate: Bool, shouldScheduleProbe: Bool, epoch: UInt64)
+    }
+
+    enum RefreshRateLookupResult: Equatable, Sendable {
+        case hit(Int?)
+        case miss
+    }
+
+    private struct RotationCapabilityEntry {
+        let epoch: UInt64
+        let identity: DisplayRotationIdentity
+        let canRotate: Bool
+        let isOptimistic: Bool
+    }
+
+    private struct InFlightProbeKey: Hashable {
+        let displayId: CGDirectDisplayID
+        let epoch: UInt64
+        let identity: DisplayRotationIdentity
+    }
+
+    private static let durationRingCapacity = 256
+
+    private let capabilityCacheLock = NSLock()
+    private var topologyEpoch: UInt64 = 1
+
+    private var rotationCapabilityCache: [CGDirectDisplayID: RotationCapabilityEntry] = [:]
+    private var inFlightRotationProbes: Set<InFlightProbeKey> = []
+    private var curatedModesCache: [CGDirectDisplayID: (key: DisplayModeCacheKey, value: [DisplayModeOptionSnapshot])] = [:]
+    private var modeCustodyHintCache: [CGDirectDisplayID: (key: DisplayModeCacheKey, value: DisplayModeCustody)] = [:]
+    private var refreshRateCache: [CGDirectDisplayID: (key: DisplayModeCacheKey, value: Int?)] = [:]
+    private var panelMaxPixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
+    private var _onCapabilityCacheUpdated: (() -> Void)?
+
+    // Telemetry state (guarded by capabilityCacheLock)
+    private var canRotateCalls: Int = 0
+    private var canRotateCacheHits: Int = 0
+    private var canRotateHwProbes: Int = 0
+    private var canRotateMainThreadMaxMs: Double = 0.0
+    private var mpDisplayMgrInitCount: Int = 0
+    private var mpDisplayMgrInitLastMs: Double = 0.0
+    private var mpDisplayMgrInitMaxMs: Double = 0.0
+    private var modeEnumCalls: Int = 0
+    private var modeEnumCacheHits: Int = 0
+    private var modeEnumHwCalls: Int = 0
+    private var modeEnumHwDurationMaxMs: Double = 0.0
+    private var modeEnumHwDurationRing: [Double] = [Double](repeating: 0.0, count: durationRingCapacity)
+    private var modeEnumHwDurationRingWriteIndex: Int = 0
+    private var modeEnumHwDurationRingCount: Int = 0
+
+    var currentTopologyEpoch: UInt64 {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        return topologyEpoch
+    }
+
+    var onCapabilityCacheUpdated: (() -> Void)? {
+        get {
+            capabilityCacheLock.lock()
+            defer { capabilityCacheLock.unlock() }
+            return _onCapabilityCacheUpdated
+        }
+        set {
+            capabilityCacheLock.lock()
+            _onCapabilityCacheUpdated = newValue
+            capabilityCacheLock.unlock()
+        }
+    }
+
+    func invalidate(for displayId: CGDirectDisplayID? = nil, bumpEpoch: Bool = true) {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        if bumpEpoch {
+            topologyEpoch &+= 1
+        }
+        if let id = displayId {
+            rotationCapabilityCache.removeValue(forKey: id)
+            curatedModesCache.removeValue(forKey: id)
+            modeCustodyHintCache.removeValue(forKey: id)
+            refreshRateCache.removeValue(forKey: id)
+            panelMaxPixelSizes.removeValue(forKey: id)
+        } else {
+            rotationCapabilityCache.removeAll()
+            inFlightRotationProbes.removeAll()
+            curatedModesCache.removeAll()
+            modeCustodyHintCache.removeAll()
+            refreshRateCache.removeAll()
+            panelMaxPixelSizes.removeAll()
+        }
+    }
+
+    func recordCanRotateEarlyReturn() {
+        capabilityCacheLock.lock()
+        canRotateCalls += 1
+        capabilityCacheLock.unlock()
+    }
+
+    func recordCanRotateMainThreadDuration(ms: Double) {
+        guard ms.isFinite, ms >= 0 else { return }
+        capabilityCacheLock.lock()
+        if ms > canRotateMainThreadMaxMs {
+            canRotateMainThreadMaxMs = ms
+        }
+        capabilityCacheLock.unlock()
+    }
+
+    func recordMpDisplayMgrInit(durationMs: Double) {
+        let clamped = (durationMs.isFinite && durationMs >= 0) ? durationMs : 0.0
+        capabilityCacheLock.lock()
+        mpDisplayMgrInitCount += 1
+        mpDisplayMgrInitLastMs = clamped
+        if clamped > mpDisplayMgrInitMaxMs {
+            mpDisplayMgrInitMaxMs = clamped
+        }
+        capabilityCacheLock.unlock()
+    }
+
+    func beginRotationLookup(
+        identity: DisplayRotationIdentity,
+        isMonitorPanelAvailable: () -> Bool
+    ) -> RotationLookupResult {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        canRotateCalls += 1
+        let capturedEpoch = topologyEpoch
+        if let cached = rotationCapabilityCache[identity.displayId],
+           cached.epoch == capturedEpoch,
+           cached.identity == identity {
+            canRotateCacheHits += 1
+            return .hit(cached.canRotate)
+        }
+
+        if !isMonitorPanelAvailable() {
+            rotationCapabilityCache[identity.displayId] = RotationCapabilityEntry(
+                epoch: capturedEpoch,
+                identity: identity,
+                canRotate: false,
+                isOptimistic: false
+            )
+            return .missNoProbe(false)
+        }
+
+        rotationCapabilityCache[identity.displayId] = RotationCapabilityEntry(
+            epoch: capturedEpoch,
+            identity: identity,
+            canRotate: true,
+            isOptimistic: true
+        )
+        let flightKey = InFlightProbeKey(
+            displayId: identity.displayId,
+            epoch: capturedEpoch,
+            identity: identity
+        )
+        let inserted = inFlightRotationProbes.insert(flightKey).inserted
+        return .missOptimistic(canRotate: true, shouldScheduleProbe: inserted, epoch: capturedEpoch)
+    }
+
+    /// Commits a completed background rotation probe result.
+    /// Returns `true` ONLY when `topologyEpoch` and cached display identity still match AND
+    /// the real probed capability differs from the optimistic cached value (`true`).
+    @discardableResult
+    func completeRotationProbe(
+        identity: DisplayRotationIdentity,
+        capturedEpoch: UInt64,
+        actualCanRotate: Bool
+    ) -> Bool {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        let flightKey = InFlightProbeKey(
+            displayId: identity.displayId,
+            epoch: capturedEpoch,
+            identity: identity
+        )
+        inFlightRotationProbes.remove(flightKey)
+        canRotateHwProbes += 1
+
+        guard topologyEpoch == capturedEpoch else {
+            return false
+        }
+        guard let existing = rotationCapabilityCache[identity.displayId],
+              existing.epoch == capturedEpoch,
+              existing.identity == identity else {
+            return false
+        }
+
+        let previousValue = existing.canRotate
+        rotationCapabilityCache[identity.displayId] = RotationCapabilityEntry(
+            epoch: capturedEpoch,
+            identity: identity,
+            canRotate: actualCanRotate,
+            isOptimistic: false
+        )
+        return actualCanRotate != previousValue
+    }
+
+    func lookupCuratedModes(for key: DisplayModeCacheKey) -> [DisplayModeOptionSnapshot]? {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        modeEnumCalls += 1
+        if let entry = curatedModesCache[key.displayId],
+           entry.key == key,
+           key.topologyEpoch == topologyEpoch {
+            modeEnumCacheHits += 1
+            return entry.value
+        }
+        return nil
+    }
+
+    func storeCuratedModes(
+        _ modes: [DisplayModeOptionSnapshot],
+        for key: DisplayModeCacheKey,
+        hwDurationMs: Double
+    ) {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        recordModeEnumHwSampleLocked(durationMs: hwDurationMs)
+        if topologyEpoch == key.topologyEpoch {
+            curatedModesCache[key.displayId] = (key: key, value: modes)
+        }
+    }
+
+    func lookupModeCustodyHint(for key: DisplayModeCacheKey) -> DisplayModeCustody? {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        modeEnumCalls += 1
+        if let entry = modeCustodyHintCache[key.displayId],
+           entry.key == key,
+           key.topologyEpoch == topologyEpoch {
+            modeEnumCacheHits += 1
+            return entry.value
+        }
+        return nil
+    }
+
+    func storeModeCustodyHint(
+        _ custody: DisplayModeCustody,
+        for key: DisplayModeCacheKey,
+        hwDurationMs: Double
+    ) {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        recordModeEnumHwSampleLocked(durationMs: hwDurationMs)
+        if topologyEpoch == key.topologyEpoch {
+            modeCustodyHintCache[key.displayId] = (key: key, value: custody)
+        }
+    }
+
+    func lookupRefreshRate(for key: DisplayModeCacheKey) -> RefreshRateLookupResult {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        modeEnumCalls += 1
+        if let entry = refreshRateCache[key.displayId],
+           entry.key == key,
+           key.topologyEpoch == topologyEpoch {
+            modeEnumCacheHits += 1
+            return .hit(entry.value)
+        }
+        return .miss
+    }
+
+    func storeRefreshRate(
+        _ hz: Int?,
+        for key: DisplayModeCacheKey,
+        hwDurationMs: Double
+    ) {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        recordModeEnumHwSampleLocked(durationMs: hwDurationMs)
+        if topologyEpoch == key.topologyEpoch {
+            refreshRateCache[key.displayId] = (key: key, value: hz)
+        }
+    }
+
+    func panelMaxPixelSize(for displayId: CGDirectDisplayID) -> (width: Int, height: Int)? {
+        capabilityCacheLock.lock()
+        defer { capabilityCacheLock.unlock() }
+        return panelMaxPixelSizes[displayId]
+    }
+
+    func setPanelMaxPixelSize(_ size: (width: Int, height: Int), for displayId: CGDirectDisplayID) {
+        capabilityCacheLock.lock()
+        panelMaxPixelSizes[displayId] = size
+        capabilityCacheLock.unlock()
+    }
+
+    func retainPanelMaxPixelSizes(for retainedIds: Set<CGDirectDisplayID>) {
+        capabilityCacheLock.lock()
+        panelMaxPixelSizes = panelMaxPixelSizes.filter { retainedIds.contains($0.key) }
+        capabilityCacheLock.unlock()
+    }
+
+    func perfTelemetrySnapshot() -> DisplayPowerPerfSnapshot {
+        capabilityCacheLock.lock()
+        let count = modeEnumHwDurationRingCount
+        var samples: [Double] = []
+        if count > 0 {
+            samples.reserveCapacity(count)
+            for idx in 0..<count {
+                samples.append(modeEnumHwDurationRing[idx])
+            }
+        }
+        let snapshot = DisplayPowerPerfSnapshot(
+            canRotateCalls: canRotateCalls,
+            canRotateCacheHits: canRotateCacheHits,
+            canRotateHwProbes: canRotateHwProbes,
+            canRotateMainThreadMaxMs: canRotateMainThreadMaxMs,
+            mpDisplayMgrInitCount: mpDisplayMgrInitCount,
+            mpDisplayMgrInitLastMs: mpDisplayMgrInitLastMs,
+            mpDisplayMgrInitMaxMs: mpDisplayMgrInitMaxMs,
+            modeEnumCalls: modeEnumCalls,
+            modeEnumCacheHits: modeEnumCacheHits,
+            modeEnumHwCalls: modeEnumHwCalls,
+            modeEnumHwDurationP50Ms: 0.0,
+            modeEnumHwDurationP95Ms: 0.0,
+            modeEnumHwDurationMaxMs: modeEnumHwDurationMaxMs,
+            topologyEpoch: topologyEpoch
+        )
+        capabilityCacheLock.unlock()
+
+        if samples.isEmpty {
+            return snapshot
+        }
+        samples.sort()
+        var completed = snapshot
+        completed.modeEnumHwDurationP50Ms = Self.percentile(sorted: samples, p: 0.50)
+        completed.modeEnumHwDurationP95Ms = Self.percentile(sorted: samples, p: 0.95)
+        return completed
+    }
+
+    func resetPerfTelemetry() {
+        capabilityCacheLock.lock()
+        canRotateCalls = 0
+        canRotateCacheHits = 0
+        canRotateHwProbes = 0
+        canRotateMainThreadMaxMs = 0.0
+        mpDisplayMgrInitCount = 0
+        mpDisplayMgrInitLastMs = 0.0
+        mpDisplayMgrInitMaxMs = 0.0
+        modeEnumCalls = 0
+        modeEnumCacheHits = 0
+        modeEnumHwCalls = 0
+        modeEnumHwDurationMaxMs = 0.0
+        modeEnumHwDurationRingWriteIndex = 0
+        modeEnumHwDurationRingCount = 0
+        capabilityCacheLock.unlock()
+    }
+
+    private func recordModeEnumHwSampleLocked(durationMs: Double) {
+        let clamped = (durationMs.isFinite && durationMs >= 0) ? durationMs : 0.0
+        modeEnumHwCalls += 1
+        if clamped > modeEnumHwDurationMaxMs {
+            modeEnumHwDurationMaxMs = clamped
+        }
+        modeEnumHwDurationRing[modeEnumHwDurationRingWriteIndex] = clamped
+        modeEnumHwDurationRingWriteIndex = (modeEnumHwDurationRingWriteIndex + 1) % Self.durationRingCapacity
+        if modeEnumHwDurationRingCount < Self.durationRingCapacity {
+            modeEnumHwDurationRingCount += 1
+        }
+    }
+
+    private static func percentile(sorted: [Double], p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0.0 }
+        let rank = Int(ceil(p * Double(sorted.count))) - 1
+        let idx = min(max(rank, 0), sorted.count - 1)
+        return sorted[idx]
+    }
+}
+
 /// 基于 SkyLight / CoreGraphics 的独立显示器软开关（类似 BetterDisplay 的 Disconnect / Connect，支持外接屏与内置屏）
 final class SystemDisplayManager {
     private typealias CGSConfigureDisplayEnabledFn = @convention(c) (
@@ -1677,7 +2188,12 @@ final class SystemDisplayManager {
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
     private var cachedScreenSizesMm: [CGDirectDisplayID: CGSize] = [:]
     private var cachedNativePixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
-    private var cachedPanelMaxPixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
+    /// Dedicated serial queue for all `MonitorPanel.framework` (`MPDisplayMgr`) lifecycle and queries.
+    /// `cachedMonitorPanelMgr` MUST ONLY be accessed on `monitorPanelQueue` (never instantiated on main thread).
+    private let monitorPanelQueue = DispatchQueue(label: "com.midisplay.monitorpanel", qos: .utility)
+    private var cachedMonitorPanelMgr: NSObject?
+    /// Thread-safe topology-versioned capability/mode cache & low-overhead perf telemetry coordinator.
+    private let capabilityCache = DisplayCapabilityCacheStore()
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
@@ -2009,15 +2525,15 @@ final class SystemDisplayManager {
 
             let panelMaxSize: (width: Int, height: Int)? = {
                 if isActive {
-                    if let cached = cachedPanelMaxPixelSizes[id], cached.width > 0, cached.height > 0 {
+                    if let cached = capabilityCache.panelMaxPixelSize(for: id), cached.width > 0, cached.height > 0 {
                         return cached
                     }
                     if let computed = computePanelMaxPixelSize(for: id) {
-                        cachedPanelMaxPixelSizes[id] = computed
+                        capabilityCache.setPanelMaxPixelSize(computed, for: id)
                         return computed
                     }
                 }
-                return cachedPanelMaxPixelSizes[id]
+                return capabilityCache.panelMaxPixelSize(for: id)
             }()
 
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames, infoDict: infoDict)
@@ -2063,7 +2579,7 @@ final class SystemDisplayManager {
         cachedBounds = cachedBounds.filter { retainedIds.contains($0.key) }
         cachedScreenSizesMm = cachedScreenSizesMm.filter { retainedIds.contains($0.key) }
         cachedNativePixelSizes = cachedNativePixelSizes.filter { retainedIds.contains($0.key) }
-        cachedPanelMaxPixelSizes = cachedPanelMaxPixelSizes.filter { retainedIds.contains($0.key) }
+        capabilityCache.retainPanelMaxPixelSizes(for: retainedIds)
         cachedUUIDs = cachedUUIDs.filter { retainedIds.contains($0.key) }
         cachedTransports = cachedTransports.filter { retainedIds.contains($0.key) }
         cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }
@@ -2107,6 +2623,7 @@ final class SystemDisplayManager {
             } else {
                 trackedDisabledIds.insert(displayId)
             }
+            invalidateDisplayCaches(for: displayId, bumpEpoch: true)
             AppLogger.shared.info("setDisplayEnabled 成功: displayId=\(displayId) enabled=\(enabled)", category: .displayPower)
             return true
         }
@@ -2748,6 +3265,10 @@ final class SystemDisplayManager {
     private static var monitorPanelLoaded = false
     private static var monitorPanelHandle: UnsafeMutableRawPointer?
 
+    private static func monotonicNowNs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds
+    }
+
     private static func loadMonitorPanelFramework() -> Bool {
         monitorPanelLock.lock()
         defer { monitorPanelLock.unlock() }
@@ -2761,93 +3282,128 @@ final class SystemDisplayManager {
         return monitorPanelHandle != nil
     }
 
-    /// 通过动态加载 `MonitorPanel.framework` (`MPDisplayMgr` / `MPDisplay`) 安全恢复外接屏旋转角度（0/90/180/270）；
-    /// 任意私有符号/类缺失时安全返回 `false`，绝不崩溃。
-    @discardableResult
-    func setDisplayRotation(_ displayId: CGDirectDisplayID, degrees: Int) -> Bool {
-        guard displayId != 0 else { return false }
-        let normalized = SystemDisplayInfo.normalizeRotation(Double(degrees))
-        if SystemDisplayInfo.normalizeRotation(CGDisplayRotation(displayId)) == normalized {
-            return true
-        }
-        guard Self.loadMonitorPanelFramework() else {
-            AppLogger.shared.warning("setDisplayRotation: MonitorPanel.framework 加载失败", category: .displayPower)
-            return false
-        }
-        guard let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
-            AppLogger.shared.warning("setDisplayRotation: 未找到 MPDisplayMgr", category: .displayPower)
-            return false
-        }
-        let mgr = mgrClass.init()
-        let displayWithIDSel = NSSelectorFromString("displayWithID:")
-        guard let mgrCls = object_getClass(mgr),
-              let displayWithIDMethod = class_getInstanceMethod(mgrCls, displayWithIDSel) else {
-            AppLogger.shared.warning("setDisplayRotation: MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
-            return false
-        }
-        typealias DisplayWithIDFn = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
-        let displayWithIDImp = unsafeBitCast(
-            method_getImplementation(displayWithIDMethod),
-            to: DisplayWithIDFn.self
-        )
-        guard let mpDisplay = displayWithIDImp(mgr, displayWithIDSel, Int32(bitPattern: displayId)) else {
-            AppLogger.shared.warning("setDisplayRotation: displayWithID(\(displayId)) 返回 nil", category: .displayPower)
-            return false
-        }
-        guard let dispCls = object_getClass(mpDisplay) else {
-            return false
-        }
-        let canChangeSel = NSSelectorFromString("canChangeOrientation")
-        if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
-            typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
-            let canChangeImp = unsafeBitCast(
-                method_getImplementation(canChangeMethod),
-                to: CanChangeFn.self
-            )
-            if !canChangeImp(mpDisplay, canChangeSel) {
-                AppLogger.shared.warning("setDisplayRotation: display=\(displayId) 不支持旋转 (canChangeOrientation=false)", category: .displayPower)
-                return false
-            }
-        }
-        let setOrientationSel = NSSelectorFromString("setOrientation:")
-        guard let setOrientationMethod = class_getInstanceMethod(dispCls, setOrientationSel) else {
-            AppLogger.shared.warning("setDisplayRotation: MPDisplay 不支持 setOrientation:", category: .displayPower)
-            return false
-        }
-        typealias SetOrientationFn = @convention(c) (AnyObject, Selector, Int32) -> Void
-        let setOrientationImp = unsafeBitCast(
-            method_getImplementation(setOrientationMethod),
-            to: SetOrientationFn.self
-        )
-        setOrientationImp(mpDisplay, setOrientationSel, Int32(normalized))
-        AppLogger.shared.info("setDisplayRotation: display=\(displayId) 已设置旋转角 \(normalized)°", category: .displayPower)
-        return true
+    /// Current monotonically increasing topology cache epoch (thread-safe read).
+    var currentTopologyEpoch: UInt64 {
+        capabilityCache.currentTopologyEpoch
     }
 
-    /// 检测指定外接在线物理屏是否支持通过 `MonitorPanel.framework` 旋转方向。
-    func canRotateDisplay(_ displayId: CGDirectDisplayID) -> Bool {
-        guard displayId != 0,
-              !DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(displayId)),
-              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(displayId)),
-              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(displayId)) else {
-            return false
+    /// Optional callback fired on `DispatchQueue.main.async` ONLY when an asynchronous background
+    /// `canRotateDisplay` probe completes for the current `topologyEpoch` and corrects the optimistic value.
+    var onDisplayCapabilityCacheUpdated: (() -> Void)? {
+        get { capabilityCache.onCapabilityCacheUpdated }
+        set { capabilityCache.onCapabilityCacheUpdated = newValue }
+    }
+
+    /// Invalidates cached rotation capabilities and display mode/custody/refresh-rate entries.
+    /// - Parameters:
+    ///   - displayId: Target display to evict, or `nil` to clear all entries and in-flight probes.
+    ///   - bumpEpoch: When `true`, advances `topologyEpoch` so any older in-flight async probes are discarded.
+    func invalidateDisplayCaches(for displayId: CGDirectDisplayID? = nil, bumpEpoch: Bool = true) {
+        capabilityCache.invalidate(for: displayId, bumpEpoch: bumpEpoch)
+    }
+
+    /// Returns a low-overhead snapshot of display capability/mode caching & probing telemetry.
+    func perfTelemetrySnapshot() -> DisplayPowerPerfSnapshot {
+        capabilityCache.perfTelemetrySnapshot()
+    }
+
+    /// Resets telemetry counters and latency samples without clearing cached entries or `topologyEpoch`.
+    func resetPerfTelemetry() {
+        capabilityCache.resetPerfTelemetry()
+    }
+
+    private enum DisplayWithIDLookupResult {
+        case found(AnyObject)
+        case notFound
+        case selectorUnsupported
+    }
+
+    /// Lazily creates or recreates the reused `MPDisplayMgr` instance strictly on `monitorPanelQueue`.
+    private func acquireMonitorPanelManagerOnQueue(forceRecreate: Bool = false) -> NSObject? {
+        dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
+        if !forceRecreate, let existing = cachedMonitorPanelMgr {
+            return existing
         }
         guard Self.loadMonitorPanelFramework(),
               let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
-            return false
+            return nil
         }
+        let startNs = Self.monotonicNowNs()
         let mgr = mgrClass.init()
+        let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
+        cachedMonitorPanelMgr = mgr
+        capabilityCache.recordMpDisplayMgrInit(durationMs: elapsedMs)
+        return mgr
+    }
+
+    private func invokeDisplayWithIDOnQueue(
+        mgr: NSObject,
+        displayId: CGDirectDisplayID
+    ) -> DisplayWithIDLookupResult {
+        dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
         let displayWithIDSel = NSSelectorFromString("displayWithID:")
         guard let mgrCls = object_getClass(mgr),
               let displayWithIDMethod = class_getInstanceMethod(mgrCls, displayWithIDSel) else {
-            return false
+            return .selectorUnsupported
         }
         typealias DisplayWithIDFn = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
         let displayWithIDImp = unsafeBitCast(
             method_getImplementation(displayWithIDMethod),
             to: DisplayWithIDFn.self
         )
-        guard let mpDisplay = displayWithIDImp(mgr, displayWithIDSel, Int32(bitPattern: displayId)),
+        if let mpDisplay = displayWithIDImp(mgr, displayWithIDSel, Int32(bitPattern: displayId)) {
+            return .found(mpDisplay)
+        }
+        return .notFound
+    }
+
+    /// Resolves `MPDisplay` for `displayId` on `monitorPanelQueue`, recreating `cachedMonitorPanelMgr` once if stale.
+    private func lookupMPDisplayOnQueue(
+        _ displayId: CGDirectDisplayID,
+        logContext: String? = nil
+    ) -> AnyObject? {
+        dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
+        guard let mgr = acquireMonitorPanelManagerOnQueue(forceRecreate: false) else {
+            if let logContext {
+                AppLogger.shared.warning("\(logContext): 未找到 MPDisplayMgr", category: .displayPower)
+            }
+            return nil
+        }
+        switch invokeDisplayWithIDOnQueue(mgr: mgr, displayId: displayId) {
+        case .found(let mpDisplay):
+            return mpDisplay
+        case .selectorUnsupported:
+            if let logContext {
+                AppLogger.shared.warning("\(logContext): MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
+            }
+            return nil
+        case .notFound:
+            guard let rebuiltMgr = acquireMonitorPanelManagerOnQueue(forceRecreate: true) else {
+                if let logContext {
+                    AppLogger.shared.warning("\(logContext): 重建 MPDisplayMgr 失败", category: .displayPower)
+                }
+                return nil
+            }
+            switch invokeDisplayWithIDOnQueue(mgr: rebuiltMgr, displayId: displayId) {
+            case .found(let mpDisplay):
+                return mpDisplay
+            case .selectorUnsupported:
+                if let logContext {
+                    AppLogger.shared.warning("\(logContext): MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
+                }
+                return nil
+            case .notFound:
+                if let logContext {
+                    AppLogger.shared.warning("\(logContext): displayWithID(\(displayId)) 返回 nil", category: .displayPower)
+                }
+                return nil
+            }
+        }
+    }
+
+    private func probeCanRotateOnQueue(_ displayId: CGDirectDisplayID) -> Bool {
+        dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
+        guard let mpDisplay = lookupMPDisplayOnQueue(displayId),
               let dispCls = object_getClass(mpDisplay) else {
             return false
         }
@@ -2867,6 +3423,112 @@ final class SystemDisplayManager {
         return true
     }
 
+    /// 通过动态加载 `MonitorPanel.framework` (`MPDisplayMgr` / `MPDisplay`) 安全恢复外接屏旋转角度（0/90/180/270）；
+    /// 任意私有符号/类缺失时安全返回 `false`，绝不崩溃。
+    @discardableResult
+    func setDisplayRotation(_ displayId: CGDirectDisplayID, degrees: Int) -> Bool {
+        guard displayId != 0 else { return false }
+        let normalized = SystemDisplayInfo.normalizeRotation(Double(degrees))
+        if SystemDisplayInfo.normalizeRotation(CGDisplayRotation(displayId)) == normalized {
+            return true
+        }
+        guard Self.loadMonitorPanelFramework() else {
+            AppLogger.shared.warning("setDisplayRotation: MonitorPanel.framework 加载失败", category: .displayPower)
+            return false
+        }
+        let succeeded: Bool = monitorPanelQueue.sync {
+            guard let mpDisplay = self.lookupMPDisplayOnQueue(displayId, logContext: "setDisplayRotation"),
+                  let dispCls = object_getClass(mpDisplay) else {
+                return false
+            }
+            let canChangeSel = NSSelectorFromString("canChangeOrientation")
+            if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
+                typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
+                let canChangeImp = unsafeBitCast(
+                    method_getImplementation(canChangeMethod),
+                    to: CanChangeFn.self
+                )
+                if !canChangeImp(mpDisplay, canChangeSel) {
+                    AppLogger.shared.warning("setDisplayRotation: display=\(displayId) 不支持旋转 (canChangeOrientation=false)", category: .displayPower)
+                    return false
+                }
+            }
+            let setOrientationSel = NSSelectorFromString("setOrientation:")
+            guard let setOrientationMethod = class_getInstanceMethod(dispCls, setOrientationSel) else {
+                AppLogger.shared.warning("setDisplayRotation: MPDisplay 不支持 setOrientation:", category: .displayPower)
+                return false
+            }
+            typealias SetOrientationFn = @convention(c) (AnyObject, Selector, Int32) -> Void
+            let setOrientationImp = unsafeBitCast(
+                method_getImplementation(setOrientationMethod),
+                to: SetOrientationFn.self
+            )
+            setOrientationImp(mpDisplay, setOrientationSel, Int32(normalized))
+            return true
+        }
+        if succeeded {
+            invalidateDisplayCaches(for: displayId, bumpEpoch: true)
+            AppLogger.shared.info("setDisplayRotation: display=\(displayId) 已设置旋转角 \(normalized)°", category: .displayPower)
+        }
+        return succeeded
+    }
+
+    /// O(1) non-blocking rotation capability check for an active online external display.
+    /// Never instantiates `MPDisplayMgr` on the main thread: on cache miss returns optimistic `true`
+    /// and dispatches a deduplicated background probe on `monitorPanelQueue`.
+    func canRotateDisplay(_ displayId: CGDirectDisplayID) -> Bool {
+        let onMain = Thread.isMainThread
+        let startNs = onMain ? Self.monotonicNowNs() : 0
+        defer {
+            if onMain {
+                let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
+                capabilityCache.recordCanRotateMainThreadDuration(ms: elapsedMs)
+            }
+        }
+
+        guard displayId != 0,
+              !DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(displayId)),
+              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(displayId)),
+              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(displayId)) else {
+            capabilityCache.recordCanRotateEarlyReturn()
+            return false
+        }
+
+        let identity = DisplayRotationIdentity(
+            displayId: displayId,
+            vendorId: CGDisplayVendorNumber(displayId),
+            modelId: CGDisplayModelNumber(displayId),
+            serialNumber: CGDisplaySerialNumber(displayId)
+        )
+        let lookup = capabilityCache.beginRotationLookup(identity: identity) {
+            Self.loadMonitorPanelFramework()
+        }
+        switch lookup {
+        case .hit(let cached):
+            return cached
+        case .missNoProbe(let value):
+            return value
+        case .missOptimistic(let optimisticValue, let shouldScheduleProbe, let capturedEpoch):
+            if shouldScheduleProbe {
+                monitorPanelQueue.async { [weak self] in
+                    guard let self else { return }
+                    let actualCanRotate = self.probeCanRotateOnQueue(displayId)
+                    let shouldNotify = self.capabilityCache.completeRotationProbe(
+                        identity: identity,
+                        capturedEpoch: capturedEpoch,
+                        actualCanRotate: actualCanRotate
+                    )
+                    if shouldNotify, let callback = self.capabilityCache.onCapabilityCacheUpdated {
+                        DispatchQueue.main.async {
+                            callback()
+                        }
+                    }
+                }
+            }
+            return optimisticValue
+        }
+    }
+
     /// 校验 WindowServer 是否已经为目标旋转方向刷新出对应横/竖屏可用桌面模式（Stage 1 异步就绪探测）。
     func hasAvailableModeWithOrientation(_ displayId: CGDirectDisplayID, portrait: Bool) -> Bool {
         guard displayId != 0 else { return false }
@@ -2884,40 +3546,83 @@ final class SystemDisplayManager {
 
     /// 枚举当前方向下精简去重的桌面可用显示模式（`<= 24` 项，每项 `<= 16` 个降序整数 Hz），供 GPUI Inspector 展示与切换。
     func enumerateCuratedDisplayModes(for displayId: CGDirectDisplayID) -> [DisplayModeOptionSnapshot] {
-        guard displayId != 0,
-              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(displayId)),
-              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(displayId)) else {
+        guard displayId != 0 else { return [] }
+        let isActive = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(displayId))
+        let isOnline = DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(displayId))
+        guard isActive, isOnline else {
             return []
         }
+
+        let currentMode = CGDisplayCopyDisplayMode(displayId)
+        let vendorId = CGDisplayVendorNumber(displayId)
+        let modelId = CGDisplayModelNumber(displayId)
+        let serialNumber = CGDisplaySerialNumber(displayId)
+        let normalizedRotation = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(displayId))
+        let width = currentMode?.width ?? Int(CGDisplayPixelsWide(displayId))
+        let height = currentMode?.height ?? Int(CGDisplayPixelsHigh(displayId))
+        let nativePixelWidth = currentMode?.pixelWidth ?? width
+        let nativePixelHeight = currentMode?.pixelHeight ?? height
+        let refreshRateMillihz: Int = {
+            guard let rate = currentMode?.refreshRate, rate.isFinite, rate > 0 else { return 0 }
+            return Int((rate * 1000.0).rounded())
+        }()
+        let key = DisplayModeCacheKey(
+            topologyEpoch: capabilityCache.currentTopologyEpoch,
+            displayId: displayId,
+            displayUUID: String(format: "%04X:%04X:%08X", vendorId, modelId, serialNumber),
+            vendorId: vendorId,
+            modelId: modelId,
+            isActive: isActive,
+            isOnline: isOnline,
+            normalizedRotation: normalizedRotation,
+            width: width,
+            height: height,
+            nativePixelWidth: nativePixelWidth,
+            nativePixelHeight: nativePixelHeight,
+            refreshRateMillihz: refreshRateMillihz
+        )
+        if let cached = capabilityCache.lookupCuratedModes(for: key) {
+            return cached
+        }
+
+        let startNs = Self.monotonicNowNs()
         let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         let allModes = (CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode]) ?? []
-        guard !allModes.isEmpty else { return [] }
-        let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
-            DisplayModeCandidate(
-                index: idx,
-                width: mode.width,
-                height: mode.height,
-                pixelWidth: mode.pixelWidth,
-                pixelHeight: mode.pixelHeight,
-                refreshRate: mode.refreshRate,
-                isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+        let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
+
+        let curated: [DisplayModeOptionSnapshot]
+        if allModes.isEmpty {
+            curated = []
+        } else {
+            let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
+                DisplayModeCandidate(
+                    index: idx,
+                    width: mode.width,
+                    height: mode.height,
+                    pixelWidth: mode.pixelWidth,
+                    pixelHeight: mode.pixelHeight,
+                    refreshRate: mode.refreshRate,
+                    isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+                )
+            }
+            let activeCandidate: DisplayModeCandidate? = currentMode.map { mode in
+                DisplayModeCandidate(
+                    index: -1,
+                    width: mode.width,
+                    height: mode.height,
+                    pixelWidth: mode.pixelWidth,
+                    pixelHeight: mode.pixelHeight,
+                    refreshRate: mode.refreshRate,
+                    isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+                )
+            }
+            curated = DisplayModeSelectionPolicy.curateDisplayModes(
+                from: candidates,
+                activeMode: activeCandidate
             )
         }
-        let activeCandidate: DisplayModeCandidate? = CGDisplayCopyDisplayMode(displayId).map { mode in
-            DisplayModeCandidate(
-                index: -1,
-                width: mode.width,
-                height: mode.height,
-                pixelWidth: mode.pixelWidth,
-                pixelHeight: mode.pixelHeight,
-                refreshRate: mode.refreshRate,
-                isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
-            )
-        }
-        return DisplayModeSelectionPolicy.curateDisplayModes(
-            from: candidates,
-            activeMode: activeCandidate
-        )
+        capabilityCache.storeCuratedModes(curated, for: key, hwDurationMs: elapsedMs)
+        return curated
     }
 
     /// 为缺失端点初次补种构造完整 `DisplayModeCustody`（附带面板最大原生像素与防塌缩最优默认 Hz）。
@@ -2936,39 +3641,74 @@ final class SystemDisplayManager {
         var maxNativeH = display.panelMaxPixelHeight ?? ph
         var fallbackHz: Int? = nil
 
-        if display.isActive && !display.isBuiltin && display.id != 0 {
-            let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-            if let allModes = CGDisplayCopyAllDisplayModes(display.id, options) as? [CGDisplayMode], !allModes.isEmpty {
-                let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
-                    DisplayModeCandidate(
-                        index: idx,
-                        width: mode.width,
-                        height: mode.height,
-                        pixelWidth: mode.pixelWidth,
-                        pixelHeight: mode.pixelHeight,
-                        refreshRate: mode.refreshRate,
-                        isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
-                    )
-                }
-                if let maxMode = candidates.filter(\.isUsableForDesktopGUI).max(by: {
-                    $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight
-                }) {
-                    maxNativeW = max(maxNativeW, maxMode.pixelWidth)
-                    maxNativeH = max(maxNativeH, maxMode.pixelHeight)
-                }
-                if let optIdx = DisplayModeSelectionPolicy.selectOptimalDefaultMode(
-                    from: candidates,
-                    effectiveRotationDegrees: display.normalizedRotation
-                ) {
-                    let opt = candidates[optIdx]
-                    if opt.refreshRate.isFinite && opt.refreshRate > 0.5 {
-                        fallbackHz = Int(opt.refreshRate.rounded())
-                    }
+        guard display.isActive && !display.isBuiltin && display.id != 0 else {
+            return DisplayModeCustody(
+                logicalWidth: lw > 0 ? lw : nil,
+                logicalHeight: lh > 0 ? lh : nil,
+                pixelWidth: pw > 0 ? pw : nil,
+                pixelHeight: ph > 0 ? ph : nil,
+                preferHiDPI: isHiDPI,
+                refreshRateHz: display.refreshRateHz,
+                nativePixelWidth: maxNativeW > 0 ? maxNativeW : nil,
+                nativePixelHeight: maxNativeH > 0 ? maxNativeH : nil,
+                fallbackRefreshRateHz: fallbackHz
+            )
+        }
+
+        let key = DisplayModeCacheKey(
+            topologyEpoch: capabilityCache.currentTopologyEpoch,
+            displayId: display.id,
+            displayUUID: display.displayUUID ?? display.edidDisplayKey,
+            vendorId: display.vendorId,
+            modelId: display.modelId,
+            isActive: display.isActive,
+            isOnline: display.isOnline,
+            normalizedRotation: display.normalizedRotation,
+            width: lw,
+            height: lh,
+            nativePixelWidth: pw,
+            nativePixelHeight: ph,
+            refreshRateMillihz: (display.refreshRateHz ?? 0) * 1000
+        )
+        if let cached = capabilityCache.lookupModeCustodyHint(for: key) {
+            return cached
+        }
+
+        let startNs = Self.monotonicNowNs()
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let allModes = (CGDisplayCopyAllDisplayModes(display.id, options) as? [CGDisplayMode]) ?? []
+        let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
+
+        if !allModes.isEmpty {
+            let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
+                DisplayModeCandidate(
+                    index: idx,
+                    width: mode.width,
+                    height: mode.height,
+                    pixelWidth: mode.pixelWidth,
+                    pixelHeight: mode.pixelHeight,
+                    refreshRate: mode.refreshRate,
+                    isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+                )
+            }
+            if let maxMode = candidates.filter(\.isUsableForDesktopGUI).max(by: {
+                $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight
+            }) {
+                maxNativeW = max(maxNativeW, maxMode.pixelWidth)
+                maxNativeH = max(maxNativeH, maxMode.pixelHeight)
+            }
+            if let optIdx = DisplayModeSelectionPolicy.selectOptimalDefaultMode(
+                from: candidates,
+                effectiveRotationDegrees: display.normalizedRotation
+            ) {
+                let opt = candidates[optIdx]
+                if opt.refreshRate.isFinite && opt.refreshRate > 0.5 {
+                    fallbackHz = Int(opt.refreshRate.rounded())
                 }
             }
         }
 
-        return DisplayModeCustody(
+        let result = DisplayModeCustody(
             logicalWidth: lw > 0 ? lw : nil,
             logicalHeight: lh > 0 ? lh : nil,
             pixelWidth: pw > 0 ? pw : nil,
@@ -2979,6 +3719,8 @@ final class SystemDisplayManager {
             nativePixelHeight: maxNativeH > 0 ? maxNativeH : nil,
             fallbackRefreshRateHz: fallbackHz
         )
+        capabilityCache.storeModeCustodyHint(result, for: key, hwDurationMs: elapsedMs)
+        return result
     }
 
     private func computePanelMaxPixelSize(for displayId: CGDirectDisplayID) -> (width: Int, height: Int)? {
@@ -3112,6 +3854,7 @@ final class SystemDisplayManager {
         }
         let commitStatus = CGCompleteDisplayConfiguration(config, configureOption)
         if commitStatus == .success {
+            invalidateDisplayCaches(for: displayId, bumpEpoch: true)
             AppLogger.shared.info(
                 "restoreDisplayMode: display=\(displayId) 已切换至 \(chosenMode.width)×\(chosenMode.height) (px \(chosenMode.pixelWidth)×\(chosenMode.pixelHeight) @ \(Int(chosenMode.refreshRate.rounded()))Hz, opt=\(configureOption == .permanently ? "permanently" : "forSession"))",
                 category: .displayPower
@@ -3154,31 +3897,63 @@ final class SystemDisplayManager {
             return rounded > 0 ? rounded : nil
         }
 
-        // 可变刷新率（VRR/ProMotion）导致当前模式返回 0Hz 时，尝试在全部显示模式中匹配当前模式或唯一刷新率
-        guard let allModes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] else {
-            return nil
-        }
-        if let exact = allModes.first(where: {
-            $0.ioDisplayModeID == mode.ioDisplayModeID && $0.refreshRate.isFinite && $0.refreshRate > 0.5
-        }) {
-            let rounded = Int(exact.refreshRate.rounded())
-            return rounded > 0 ? rounded : nil
-        }
-        let matchingGeometryRates = Set(
-            allModes.compactMap { candidate -> Int? in
-                guard candidate.pixelWidth == mode.pixelWidth,
-                      candidate.pixelHeight == mode.pixelHeight,
-                      candidate.width == mode.width,
-                      candidate.height == mode.height,
-                      candidate.refreshRate.isFinite,
-                      candidate.refreshRate > 0.5 else {
-                    return nil
-                }
-                let rounded = Int(candidate.refreshRate.rounded())
-                return rounded > 0 ? rounded : nil
-            }
+        let vendorId = CGDisplayVendorNumber(id)
+        let modelId = CGDisplayModelNumber(id)
+        let normalizedRotation = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(id))
+        let key = DisplayModeCacheKey(
+            topologyEpoch: capabilityCache.currentTopologyEpoch,
+            displayId: id,
+            displayUUID: "mode:\(mode.ioDisplayModeID)",
+            vendorId: vendorId,
+            modelId: modelId,
+            isActive: true,
+            isOnline: true,
+            normalizedRotation: normalizedRotation,
+            width: mode.width,
+            height: mode.height,
+            nativePixelWidth: mode.pixelWidth,
+            nativePixelHeight: mode.pixelHeight,
+            refreshRateMillihz: 0
         )
-        return matchingGeometryRates.count == 1 ? matchingGeometryRates.first : nil
+        if case .hit(let cachedHz) = capabilityCache.lookupRefreshRate(for: key) {
+            return cachedHz
+        }
+
+        // 可变刷新率（VRR/ProMotion）导致当前模式返回 0Hz 时，尝试在全部显示模式中匹配当前模式或唯一刷新率
+        let startNs = Self.monotonicNowNs()
+        let allModes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode]
+        let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
+
+        let resolvedHz: Int?
+        if let allModes {
+            if let exact = allModes.first(where: {
+                $0.ioDisplayModeID == mode.ioDisplayModeID && $0.refreshRate.isFinite && $0.refreshRate > 0.5
+            }) {
+                let rounded = Int(exact.refreshRate.rounded())
+                resolvedHz = rounded > 0 ? rounded : nil
+            } else {
+                let matchingGeometryRates = Set(
+                    allModes.compactMap { candidate -> Int? in
+                        guard candidate.pixelWidth == mode.pixelWidth,
+                              candidate.pixelHeight == mode.pixelHeight,
+                              candidate.width == mode.width,
+                              candidate.height == mode.height,
+                              candidate.refreshRate.isFinite,
+                              candidate.refreshRate > 0.5 else {
+                            return nil
+                        }
+                        let rounded = Int(candidate.refreshRate.rounded())
+                        return rounded > 0 ? rounded : nil
+                    }
+                )
+                resolvedHz = matchingGeometryRates.count == 1 ? matchingGeometryRates.first : nil
+            }
+        } else {
+            resolvedHz = nil
+        }
+
+        capabilityCache.storeRefreshRate(resolvedHz, for: key, hwDurationMs: elapsedMs)
+        return resolvedHz
     }
 
     private func copyDisplayInfoDictionary(for id: CGDirectDisplayID) -> [String: Any]? {
