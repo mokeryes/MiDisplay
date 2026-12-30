@@ -27,7 +27,7 @@ impl Kit {
                 let active = self.m.mic == i;
                 self.segment("tray-kind", id, Mic(i), active)
                     .gap(ui(3.))
-                    .child(icon(glyph, 15.).text_color(if active { self.accent } else { self.sub }))
+                    .child(icon(glyph, 15.).text_color(if active { self.ink } else { self.sub }))
                     .child(bold(title, if cfg!(windows) { 14. } else { 13. }))
             }),
         )
@@ -70,12 +70,13 @@ impl Kit {
         let header = header
             .when(master.get() == Some(id), |b| {
                 b.bg(self.surface(Finish::Highlight))
+                    .text_color(self.accent)
             })
             .child(
                 row()
                     .gap(ui(2.))
                     .child(txt(format!("{level}%"), 12.5).text_color(self.sub))
-                    .child(icon("chevron-down", 12.).text_color(self.accent)),
+                    .child(icon("chevron-down", 12.).text_color(self.ink)),
             )
             .cursor_pointer()
             .focusable()
@@ -215,7 +216,7 @@ impl Kit {
                                 .w(ui(3.))
                                 .h(ui(32.))
                                 .rounded_full()
-                                .bg(self.accent),
+                                .bg(self.jade),
                         )
                     })
                     .child(self.tray_device(i, t))

@@ -484,7 +484,7 @@ impl Kit {
         } else {
             ("选择当前输入", "")
         };
-        let accent = self.accent;
+        let indicator = if pending { self.accent } else { self.ink };
         let hover = self.surface(Finish::Pressed);
         let material = if expanded && self.m.soft {
             self.surface(Finish::Highlight)
@@ -512,7 +512,7 @@ impl Kit {
                 self.line
             })
             .when(!self.m.soft && !self.liquid(), |d| {
-                d.shadow(vec![shade(2., 6., 0x102d241c)])
+                d.shadow(vec![shade(2., 6., 0x14202b1c)])
             })
             .when_else(
                 self.liquid() && !pending,
@@ -531,7 +531,7 @@ impl Kit {
             .when(!port.is_empty(), |d| {
                 d.child(txt(port.to_owned(), 12.).flex_none().text_color(self.sub))
             })
-            .child(icon(if pending { "reset" } else { "swap" }, 16.).text_color(accent))
+            .child(icon(if pending { "reset" } else { "swap" }, 16.).text_color(indicator))
             .child(picker.measure(id.clone()));
         if pending {
             return button;
@@ -564,13 +564,7 @@ impl Kit {
         for (i, item) in m.items.iter().enumerate() {
             let id = format!("desk-{}", item.id);
             let enabled = item.active || item.action.is_some();
-            let ink = if item.active {
-                self.accent
-            } else if enabled {
-                self.ink
-            } else {
-                self.sub
-            };
+            let ink = if enabled { self.ink } else { self.sub };
             list = list.child(
                 row()
                     .id(SharedString::from(id.clone()))
@@ -629,7 +623,7 @@ impl Kit {
                                         .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
                                 })
-                                .text_color(if item.active { self.accent } else { self.sub }),
+                                .text_color(if item.active { self.ink } else { self.sub }),
                         )
                     })
                     .when(tray, |d| {

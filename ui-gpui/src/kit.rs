@@ -4,6 +4,7 @@ use super::{
 };
 pub(crate) use crate::material::Finish;
 use crate::{
+    gallery::ControlKind,
     gesture::{Gestures, Kind},
     layout::ui,
     material::{Comfort, Theme},
@@ -57,11 +58,11 @@ pub fn logo(h: usize, w: f32) -> Svg {
 }
 fn asset_bytes(i: usize) -> &'static [u8] {
     match i {
-        0 => include_bytes!("../assets/wall0.png"),
-        1 => include_bytes!("../assets/wall1.png"),
-        2 => include_bytes!("../assets/wall2.png"),
-        3 => include_bytes!("../assets/wall3.png"),
-        4 => include_bytes!("../assets/wall4.png"),
+        0 => include_bytes!(concat!(env!("OUT_DIR"), "/wall0.png")),
+        1 => include_bytes!(concat!(env!("OUT_DIR"), "/wall1.png")),
+        2 => include_bytes!(concat!(env!("OUT_DIR"), "/wall2.png")),
+        3 => include_bytes!(concat!(env!("OUT_DIR"), "/wall3.png")),
+        4 => include_bytes!(concat!(env!("OUT_DIR"), "/wall4.png")),
         #[cfg(target_os = "macos")]
         5 => include_bytes!("../assets/AppLogo-Mac.png"),
         #[cfg(not(target_os = "macos"))]
@@ -71,7 +72,7 @@ fn asset_bytes(i: usize) -> &'static [u8] {
         8 => include_bytes!("../assets/v2-bg.png"),
         9 => include_bytes!("../assets/stand.png"),
         10 => include_bytes!("../assets/dial-metal.png"),
-        11 => include_bytes!("../assets/panorama.png"),
+        11 => include_bytes!(concat!(env!("OUT_DIR"), "/panorama.png")),
         _ => panic!("image slot out of bounds: {i}"),
     }
 }
@@ -205,7 +206,7 @@ impl Kit {
         if self.quick_panel {
             // The tray is one compact sheet. Its inset buttons only rise a
             // point so their penumbra never runs into the next display row.
-            let mut edge = shade(1., if lift { 2. } else { 1.5 }, 0x0c20262b);
+            let mut edge = shade(1., if lift { 2. } else { 1.5 }, 0x141c262b);
             edge.color = edge.color.opacity(z);
             edge.inset = inset;
             return vec![edge];
@@ -215,13 +216,13 @@ impl Kit {
         let (low, high, y, sigma) = if self.m.dark {
             (
                 rgb(0x000000).opacity(0.94),
-                rgb(0x536064).opacity(0.22),
+                rgb(0x6c7481).opacity(0.22),
                 5.,
                 5.5,
             )
         } else {
             (
-                rgb(0x0c2429).opacity(0.22),
+                rgb(0x15202b).opacity(0.22),
                 rgb(0xffffff).opacity(0.94),
                 4.,
                 5.,
@@ -253,7 +254,7 @@ impl Kit {
             return vec![shade(1., 2., 0x070e1af0)];
         }
         vec![
-            shade(9., 15., if self.m.dark { 0x00000085 } else { 0x0c242931 }),
+            shade(9., 15., if self.m.dark { 0x00000085 } else { 0x15202b31 }),
             shade(1., 3., 0x1324211f),
         ]
     }
@@ -432,7 +433,7 @@ impl Kit {
         let primary = self.primary_ink();
         let tab = matches!(a, Action::Tab(_));
         let fg = if active {
-            if tab { self.accent } else { primary }
+            if tab { self.ink } else { primary }
         } else {
             self.ink
         };
@@ -559,11 +560,7 @@ impl Kit {
             .flex_1()
             .h_full()
             .rounded_full()
-            .text_color(if self.m.soft {
-                crate::motion::mix(self.sub, self.ink, t)
-            } else {
-                crate::motion::mix(self.ink, self.accent, t)
-            });
+            .text_color(crate::motion::mix(self.sub, self.ink, t));
         let b = if a.is_some() || on {
             self.gestures.bind(b, group, id, a, Kind::Choice).when_else(
                 self.liquid(),
@@ -588,7 +585,13 @@ impl Kit {
     }
     /// A single GPUI gesture layer sits over either rendering path. No native
     /// view owns keyboard focus or dispatches the associated business action.
-    fn gallery_control(&self, id: &str, toggle: bool, target: f32, pressed: bool) -> Option<Div> {
+    fn gallery_control(
+        &self,
+        id: &str,
+        kind: ControlKind,
+        target: f32,
+        pressed: bool,
+    ) -> Option<Div> {
         if !self.liquid() || self.still() {
             return None;
         }
@@ -596,7 +599,7 @@ impl Kit {
             .motion
             .borrow_mut()
             .native_pressed(pressed, self.gestures.take_native_pulse(id));
-        self.native_control(id, toggle, target, down)
+        self.native_control(id, kind, target, down)
     }
 
     pub fn toggle(&self, id: &str, on: bool, a: Action) -> Button {
@@ -605,7 +608,7 @@ impl Kit {
         let target = if desired { 1. } else { 0. };
         let pressed = held.is_some();
         let visual = self
-            .gallery_control(id, true, target, pressed)
+            .gallery_control(id, ControlKind::Toggle, target, pressed)
             .unwrap_or_else(|| self.toggle_track(id, desired, target, pressed));
         let b = row()
             .id(SharedString::from(id.to_owned()))
@@ -629,23 +632,22 @@ impl Kit {
             .when(!self.liquid(), |b| b.hover(|s| s.opacity(0.88)))
     }
 
-    fn soft_track(&self) -> Rgba {
+    pub(crate) fn level_track(&self) -> Rgba {
         if self.comfort.contrast {
             self.pad
         } else if self.m.dark {
-            rgb(0x505957)
+            rgb(0x454950)
         } else {
-            rgb(0xdce1e2)
+            rgb(0xd3d7dc)
         }
     }
 
     fn switch_well(&self, well: f32) -> Rgba {
         if self.m.soft && self.quick_panel && !self.comfort.contrast {
-            let on = rgb(if self.m.dark { 0x35c389 } else { 0x16855f });
-            return crate::motion::mix(rgb(0x85888c), on, well);
+            return crate::motion::mix(rgb(0x85888c), self.jade, well);
         }
         let off = if self.m.soft {
-            self.soft_track()
+            self.level_track()
         } else if self.liquid() {
             // UiUi's tertiaryLabel composited on the Gallery card. The
             // shared path must also tint what the lifted lens samples.
@@ -765,13 +767,7 @@ impl Kit {
 
     fn slider_track(&self, t: f32, fill: Rgba) -> Div {
         let track = div().absolute().left(ui(7.)).right(ui(7.)).rounded_full();
-        let groove = if self.m.soft {
-            self.soft_track()
-        } else if self.m.dark {
-            rgb(0x525c5c)
-        } else {
-            rgb(0xcdd5d4)
-        };
+        let groove = self.level_track();
         if !self.liquid() {
             return track
                 .h(ui(if self.m.soft { 6. } else { 5. }))
@@ -780,18 +776,13 @@ impl Kit {
         }
         // Gallery paints the full 26/34-scaled track. Its filled
         // end is a round cap at the pointer's 14pt center inset.
-        let rail = if self.m.dark {
-            rgb(0x5d6062)
-        } else {
-            rgb(0xd4d4d4)
-        };
         div()
             .absolute()
             .left_0()
             .right_0()
             .rounded_full()
             .h(ui(6. * 26. / 34.))
-            .bg(rail)
+            .bg(groove)
             .child(
                 div()
                     .absolute()
@@ -806,7 +797,7 @@ impl Kit {
                                 .right_0()
                                 .h_full()
                                 .rounded_full()
-                                .bg(self.jade),
+                                .bg(fill),
                         ),
                     ),
             )
@@ -818,7 +809,7 @@ impl Kit {
         v: u32,
         f: impl Fn(u32) -> Action + Copy + 'static,
     ) -> Button {
-        self.slider_with_fill(id.into(), v, self.jade, f)
+        self.slider_with_fill(id.into(), v, false, f)
     }
 
     pub fn audio_slider(
@@ -828,19 +819,14 @@ impl Kit {
         muted: bool,
         f: impl Fn(u32) -> Action + Copy + 'static,
     ) -> Button {
-        let fill = if self.m.soft && muted {
-            self.sub
-        } else {
-            self.jade
-        };
-        self.slider_with_fill(id.into(), v, fill, f)
+        self.slider_with_fill(id.into(), v, muted, f)
     }
 
     fn slider_with_fill(
         &self,
         id: SharedString,
         v: u32,
-        fill: Rgba,
+        muted: bool,
         f: impl Fn(u32) -> Action + Copy + 'static,
     ) -> Button {
         let hold = self.gestures.active(&id);
@@ -852,7 +838,12 @@ impl Kit {
             .min_w(ui(46.))
             .relative()
             .flex_1();
-        let b = if let Some(control) = self.gallery_control(&id, false, target, pressed) {
+        let kind = if muted {
+            ControlKind::MutedSlider
+        } else {
+            ControlKind::Slider
+        };
+        let b = if let Some(control) = self.gallery_control(&id, kind, target, pressed) {
             b.child(control)
         } else {
             let t = if !self.liquid() || self.still() {
@@ -864,13 +855,14 @@ impl Kit {
             };
             let lift = self.lift(&id, Control::Thumb, pressed);
             let (w, h) = self.thumb_size(false, pressed, lift.expansion);
-            b.child(self.slider_track(t, fill)).child(
-                self.handle(false, pressed, lift)
-                    .left(relative(t))
-                    .ml(ui(14. - 28. * t - w * 0.5))
-                    .w(ui(w))
-                    .h(ui(h)),
-            )
+            b.child(self.slider_track(t, if muted { self.sub } else { self.jade }))
+                .child(
+                    self.handle(false, pressed, lift)
+                        .left(relative(t))
+                        .ml(ui(14. - 28. * t - w * 0.5))
+                        .w(ui(w))
+                        .h(ui(h)),
+                )
         };
         self.gestures
             .bind(b, &id, &id, Some(f(0)), Kind::Range(Rc::new(f)))
@@ -935,27 +927,38 @@ impl Kit {
         let id = format!("gain-dial-{mic}-{endpoint}-{track:?}");
         let pressed = self.gestures.active(&id).is_some() && (self.m.soft || !self.still());
         let press = self.lift(&id, Control::Button, pressed).expansion;
-        let mut ticks = String::new();
+        let mut active = String::new();
+        let mut inactive = String::new();
         let muted = self.m.cut(endpoint + 2);
         for i in 0..=70 {
             let a = i * 4 - 140;
             let (len, weight) = if i % 5 == 0 { (11, 2.2) } else { (6, 1.4) };
-            let alpha = if !muted && i * 10 <= v as i32 * 7 {
+            let lit = !muted && i * 10 <= v as i32 * 7;
+            let ticks = if lit { &mut active } else { &mut inactive };
+            let alpha = if lit {
                 1.
             } else if muted {
                 0.14
             } else {
                 0.22
             };
-            ticks += &format!(
+            ticks.push_str(&format!(
                 r#"<path transform="rotate({a} 87 87)" d="M87 3v{len}" opacity="{alpha}" stroke-width="{weight}"/>"#
-            );
+            ));
         }
         let a = -140. + 2.8 * v as f32;
         let needle_alpha = if muted { 0.28 } else { 1.0 };
-        let path = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="174" height="174" viewBox="0 0 174 174" stroke="white" stroke-linecap="round">{ticks}<path transform="rotate({a} 87 87)" opacity="{needle_alpha}" stroke-width="3" d="M87 29v8"/></svg>"#
-        );
+        active.push_str(&format!(r#"<path transform="rotate({a} 87 87)" opacity="{needle_alpha}" stroke-width="3" d="M87 29v8"/>"#));
+        let scale = |ticks: &str, tint: Rgba| {
+            let path = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="174" height="174" viewBox="0 0 174 174" stroke="white" stroke-linecap="round">{ticks}</svg>"#
+            );
+            svg()
+                .data(path.as_bytes())
+                .text_color(tint)
+                .absolute()
+                .size_full()
+        };
         let dial = row()
             .id("gain-dial")
             .size(ui(174.))
@@ -1000,13 +1003,10 @@ impl Kit {
                             .truncate(),
                     ),
             )
-            .child(
-                svg()
-                    .data(path.as_bytes())
-                    .text_color(if muted { self.sub } else { self.accent })
-                    .absolute()
-                    .size_full(),
-            );
+            .when(!inactive.is_empty(), |d| {
+                d.child(scale(&inactive, self.ink))
+            })
+            .child(scale(&active, if muted { self.sub } else { self.jade }));
         self.gestures
             .bind(
                 dial,
@@ -1043,8 +1043,8 @@ mod tests {
     fn gallery_controls_follow_the_active_material() {
         use super::{Comfort, Kit, Model, rgb};
         for (dark, glass_off, soft_off, panel_on) in [
-            (false, 0xc5c5c7, 0xdce1e2, 0x16855f),
-            (true, 0x616469, 0x505957, 0x35c389),
+            (false, 0xc5c5c7, 0xd3d7dc, 0x11865f),
+            (true, 0x616469, 0x454950, 0x22ac7c),
         ] {
             for soft in [false, true] {
                 let mut kit = Kit::new(Model {

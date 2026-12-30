@@ -85,9 +85,9 @@ impl Kit {
                             .gap(ui(5.))
                             .min_w_0()
                             .child(icon(symbol, 17.).text_color(if self.m.tab == tab {
-                                self.accent
-                            } else {
                                 self.ink
+                            } else {
+                                self.sub
                             }))
                             .child(bold(label, 14.))
                     }),
@@ -137,8 +137,8 @@ impl Kit {
             .w(ui(w))
             .h(ui(h))
             .rounded(ui(2.5))
-            .bg(rgb(0x141819))
-            .shadow(vec![shade(1., 4., 0x0b282740)])
+            .bg(rgb(0x20252a))
+            .shadow(vec![shade(1., 4., 0x141d2940)])
             .when(!panel.card.asleep, |d| {
                 d.child(
                     art(11)
@@ -152,8 +152,8 @@ impl Kit {
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(rgba(0x00181566))
-                        .when(self.liquid(), |d| d.rounded(ui(3.)).bg(rgba(0x00181533))),
+                        .bg(rgba(0x12182066))
+                        .when(self.liquid(), |d| d.rounded(ui(3.)).bg(rgba(0x12182033))),
                 )
             })
             .child(
@@ -161,7 +161,7 @@ impl Kit {
                     .absolute()
                     .inset_0()
                     .border_1()
-                    .border_color(rgb(0x111718))
+                    .border_color(rgb(0x22262a))
                     .rounded(ui(2.5))
                     .when(self.liquid(), |d| d.rounded(ui(3.)).border(ui(1.5))),
             )
@@ -270,7 +270,7 @@ impl Kit {
             s if s.contains("MacBook") || s.contains("Mac mini") => "Mac",
             _ => host,
         };
-        let color = if can_open { self.accent } else { self.sub };
+        let color = if can_open { self.ink } else { self.sub };
         let button = button
             .when(!host.is_empty(), |b| {
                 b.child(
@@ -541,6 +541,7 @@ impl Kit {
                         open: self.gestures.tray_output.clone(),
                         trigger: self.panel_tip(trigger, format!("选择要调节的输出设备 · {name}")),
                         outputs,
+                        ink: self.ink,
                         accent: self.accent,
                         sheet: self.surface(Finish::Popover),
                         selected: self.surface(Finish::Highlight),
@@ -681,6 +682,7 @@ struct Output {
 struct OutputPicker {
     open: std::rc::Rc<std::cell::Cell<bool>>,
     outputs: Vec<Output>,
+    ink: Rgba,
     accent: Rgba,
     trigger: Button,
     sheet: Hsla,
@@ -753,8 +755,8 @@ impl RenderOnce for OutputPicker {
                         .gap(ui(8.))
                         .rounded(ui(12.))
                         .when(t.active, |d| d.bg(self.selected))
-                        .hover(|d| d.bg(rgba(0x0db27920)))
-                        .child(icon("sound", 16.).text_color(self.accent))
+                        .hover(|d| d.bg(self.ink.opacity(0.06)))
+                        .child(icon("sound", 16.).text_color(self.ink))
                         .child(bold(t.name, 13.).min_w_0().flex_1().truncate())
                         .when(!t.hint.is_empty(), |b| {
                             b.child(txt(t.hint, 13.).max_w(ui(64.)).truncate())

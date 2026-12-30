@@ -821,10 +821,10 @@ pub fn run() {
                             if role == CENTER && page == 0 {
                                 let paper = frame.get_pixel(frame.width() / 2, frame.height() / 24);
                                 let expected: [u8; 3] = match (soft, dark) {
-                                    (false, false) => [240, 244, 245],
-                                    (false, true) => [20, 24, 27],
-                                    (true, false) => [246, 247, 248],
-                                    (true, true) => [24, 26, 29],
+                                    (false, false) => [241, 243, 245],
+                                    (false, true) => [22, 24, 27],
+                                    (true, false) => [246, 247, 249],
+                                    (true, true) => [26, 28, 32],
                                 };
                                 println!("Window sample: {name} {:?}", paper.0);
                                 assert!(

@@ -364,7 +364,7 @@ impl Kit {
                             Finish::Control
                         }))
                         .child(icon(glyph, 36.).text_color(if local || linked {
-                            self.accent
+                            self.ink
                         } else {
                             self.sub
                         })),
@@ -392,7 +392,7 @@ impl Kit {
                     .items_center()
                     .gap(ui(8.))
                     .child(icon("transfer", 24.).text_color(if linked {
-                        self.accent
+                        self.jade
                     } else {
                         self.sub
                     }))

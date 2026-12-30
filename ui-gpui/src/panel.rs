@@ -389,7 +389,11 @@ impl Kit {
             .h_full()
             .w(relative(value as f32 / 100.))
             .rounded(ui(12.))
-            .bg(self.jade.opacity(if muted { 0.03 } else { 0.18 }));
+            .bg(if muted {
+                self.sub.opacity(0.08)
+            } else {
+                self.jade.opacity(0.15)
+            });
         let instruction = match (i, m.mic, m.dial) {
             (0..=1, _, true) => "点按切换路由，左右拖动调节音量",
             (0..=1, _, false) => "左右拖动调节主机音量",
@@ -474,30 +478,27 @@ impl Kit {
             let on = routed;
             let connected = m.routes[m.mic][m.endpoint] & (1 << i) != 0;
             let t = self.selection(&format!("dial-host-{i}"), on);
-            let fg = motion::mix(self.ink, self.accent, t);
+            let indicator = motion::mix(self.sub, self.jade, t);
             return pad(button
                 .flex_1()
                 .h_full()
                 .px(ui(10.))
                 .gap(ui(8.))
-                .text_color(fg)
+                .text_color(self.ink)
                 .when(!self.liquid(), |b| {
                     b.bg(self.surface(if on { Finish::Highlight } else { Finish::Track }))
                 })
-                .when(on, |d| d.child(self.signal(fg)))
+                .when(on, |d| d.child(self.signal(indicator)))
                 .when(!on, |d| {
-                    d.child(
-                        self.icon(if wide && !connected { "plus" } else { "silent" }, 18.)
-                            .text_color(fg),
-                    )
+                    d.child(self.icon(if wide && !connected { "plus" } else { "silent" }, 18.))
                 })
                 .when_else(
                     wide,
                     |d| {
-                        d.child(self.icon(ic, 18.).text_color(fg))
+                        d.child(self.icon(ic, 18.))
                             .child(bold(name.to_owned(), 13.).min_w_0().truncate())
                     },
-                    |d| d.child(self.logo(i, 24.).text_color(fg)),
+                    |d| d.child(self.logo(i, 24.)),
                 )
                 .child(div().flex_1())
                 .child(bold(format!("{value}%"), 15.)));

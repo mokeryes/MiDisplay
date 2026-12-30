@@ -120,7 +120,7 @@ impl Kit {
             .relative()
             .rounded(ui(11.))
             .flex_none()
-            .text_color(self.accent);
+            .text_color(self.ink);
         if let Some(thumb) = &e.thumbnail {
             tile = tile.child(
                 img(thumb.clone())
@@ -240,7 +240,7 @@ impl Kit {
                     d.child(
                         row()
                             .h(ui(54.))
-                            .child(self.icon("transfer", 19.).text_color(self.accent))
+                            .child(self.icon("transfer", 19.).text_color(self.ink))
                             .child(bold(s.title.clone(), 14.).flex_1())
                             .children(self.peer_control(s, "sync")),
                     )

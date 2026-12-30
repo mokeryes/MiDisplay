@@ -72,8 +72,8 @@ impl Kit {
             .px(ui(13.))
             .h(ui(34.))
             .gap(ui(7.))
-            .text_color(if open { self.accent } else { self.ink })
-            .child(icon("settings", 16.).text_color(if open { self.accent } else { self.ink }))
+            .text_color(self.ink)
+            .child(icon("settings", 16.).text_color(self.ink))
             .child(bold("音频设置", 12.5))
     }
 
@@ -96,7 +96,7 @@ impl Kit {
                             .px(ui(16.))
                             .gap(ui(7.))
                             .child(icon(sym, 16.).text_color(if self.m.mic == i {
-                                self.accent
+                                self.ink
                             } else {
                                 self.sub
                             }))
@@ -117,7 +117,7 @@ impl Kit {
                                 .flex_none()
                                 .w(ui(41.))
                                 .child(icon(sym, 16.).text_color(if active {
-                                    self.accent
+                                    self.ink
                                 } else {
                                     self.sub
                                 })),
@@ -179,7 +179,7 @@ impl Kit {
                     .opacity(0.36)
             } else {
                 self.mixer_button(id, First(target))
-                    .hover(|d| d.bg(self.pad).text_color(self.accent))
+                    .hover(|d| d.bg(self.pad).text_color(self.ink))
             };
             b.rounded_full()
                 .size(ui(26.))
@@ -254,7 +254,7 @@ impl Kit {
                 d.child(txt("本机", 11.).flex_none().text_color(self.sub))
             })
             .when(capture, |d| {
-                d.child(self.icon("info", 14.).text_color(self.accent))
+                d.child(self.icon("info", 14.).text_color(self.sub))
             });
         col()
             .w(ui(w))
@@ -274,7 +274,11 @@ impl Kit {
         let active = i == self.m.endpoint;
         let id = format!("audio-mute-{i}");
         let label = if t.muted { "取消静音" } else { "静音" };
-        let color = if active { self.accent } else { self.sub };
+        let color = if active && !t.muted {
+            self.ink
+        } else {
+            self.sub
+        };
         let base = if active {
             self.surface(Finish::Highlight)
         } else {
@@ -289,7 +293,7 @@ impl Kit {
             self.pressable(b.bg(base), t.muted)
         } else {
             b.bg(base)
-                .hover(|s| s.border_1().border_color(self.jade))
+                .hover(|s| s.border_1().border_color(self.line))
                 .active(|s| s.opacity(0.75))
         };
         self.panel_tip(
@@ -309,7 +313,7 @@ impl Kit {
             .rounded_full()
             .text_color(self.sub)
             .when(open, |d| d.bg(self.pad))
-            .hover(|d| d.bg(self.pad).text_color(self.accent))
+            .hover(|d| d.bg(self.pad).text_color(self.ink))
             .gap(ui(3.))
             .children((0..3).map(|_| div().size(ui(2.5)).rounded_full().bg(self.sub)));
         let mut body = div()
@@ -418,7 +422,7 @@ impl Kit {
                         .max_w(ui(if guard { 85. } else { (w * 0.26).min(132.) }))
                         .flex_none()
                         .truncate()
-                        .text_color(if guard { self.accent } else { self.sub }),
+                        .text_color(if guard { self.ink } else { self.sub }),
                 )
             });
         row()
@@ -456,14 +460,36 @@ impl Kit {
         };
         let hint = format!("{}  {from} → {to}", if on { "断开" } else { "连接" });
         let t = self.selection(&id, on && (tray || !silent));
-        let fg = motion::mix(self.sub, self.accent, t);
+        // Keep the label neutral. Only the live glyph and a light wash of
+        // color track the existing connection transition.
+        let fg = motion::mix(self.sub, self.ink, t);
+        let indicator = if tray || self.comfort.contrast {
+            self.accent
+        } else {
+            self.jade
+        };
+        let glyph = motion::mix(self.sub, indicator, t);
         let rest = if self.m.soft {
             self.surface(Finish::Control).into()
         } else {
             motion::mix(self.face, self.pad, if on { 0.68 } else { 0.38 })
         };
-        let bg = motion::mix(rest, self.jade, t * if self.m.dark { 0.20 } else { 0.12 });
-        let edge = motion::mix(self.line, self.jade.opacity(0.32), t);
+        let tint = match (tray, self.m.dark) {
+            (false, false) => 0.06,
+            (false, true) => 0.09,
+            (true, false) => 0.10,
+            (true, true) => 0.14,
+        };
+        let bg = motion::mix(rest, motion::mix(self.face, self.jade, tint), t);
+        let edge = if self.comfort.contrast {
+            self.line
+        } else {
+            motion::mix(
+                self.line,
+                self.jade.opacity(if tray { 0.29 } else { 0.22 }),
+                t,
+            )
+        };
         let b = self
             .mixer_button(&id, Route(i, h))
             .w(ui(w))
@@ -504,7 +530,7 @@ impl Kit {
                     },
                     18.,
                 )
-                .text_color(fg),
+                .text_color(glyph),
             )
             .when(w >= 112., |d| {
                 d.child(txt(state, 12.5).font_weight(FontWeight::MEDIUM))
@@ -634,7 +660,7 @@ impl Kit {
                             .gap(ui(2.))
                             .rounded(ui(13.))
                             .child(icon(symbol(device, mic), 18.).text_color(if i == j {
-                                self.accent
+                                self.ink
                             } else {
                                 self.sub
                             }))

@@ -267,14 +267,14 @@ impl Kit {
             .rounded_full()
             .justify_center()
             .bg(self.surface(Finish::Highlight))
-            .text_color(self.accent);
+            .text_color(self.ink);
         row()
             .flex_none()
             .gap(ui(6.))
             .px(ui(3.))
             .py(ui(4.))
             .child(if r.number == 0 {
-                badge.child(icon("monitor", 15.).text_color(self.accent))
+                badge.child(icon("monitor", 15.).text_color(self.ink))
             } else {
                 badge.child(bold(r.number.to_string(), 13.))
             })
