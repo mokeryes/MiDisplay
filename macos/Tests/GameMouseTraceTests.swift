@@ -132,4 +132,49 @@ private func checkGameMouseTrace() throws {
     tiny.pollOnce(now: 16)
     let malformed = try Data(contentsOf: output(50))
     precondition(!tiny.isActive && malformed == Data([1]))
+
+    // Verify per-index 1:1 tapID linking (e.g. single pending move co-flushed with a button click)
+    // and ensure legacy single `direct` never duplicates tapID across identical events in one batch.
+    let multiTrace = Trace(directory: dir)
+    try Data("60\n".utf8).write(to: command)
+    multiTrace.pollOnce(now: 17)
+    let activeTime = multiTrace.tapTime()!
+    let pendingMoveTap = multiTrace.capture(move, session: 77, time: activeTime, eventNs: activeTime.uptimeNs - 800_000, clock: clock)!
+    let coClickTap = multiTrace.capture(button, session: 77, time: activeTime, eventNs: activeTime.uptimeNs - 100_000, clock: clock)!
+    let coFlushedBatch = KvmInputBatch(
+        sessionId: 77,
+        events: [move, wheel, button],
+        timingTrailer: KvmInputTimingTrailer(baseUnifiedTsUs: 1_000, firstSourceSeq: 10, relOffsetUs: [0, 200, 700])
+    )
+    let coDelivery = multiTrace.enqueue(
+        coFlushedBatch,
+        clock: clock,
+        buildStartUs: 25,
+        directByIndex: [pendingMoveTap, nil, coClickTap]
+    )!
+    coDelivery.willSend()
+    coDelivery.didSend(durationUs: 12, success: true)
+
+    let dupTap = multiTrace.capture(move, session: 77, time: activeTime, eventNs: activeTime.uptimeNs - 50_000, clock: clock)!
+    let dupBatch = KvmInputBatch(
+        sessionId: 77,
+        events: [move, move],
+        timingTrailer: KvmInputTimingTrailer(baseUnifiedTsUs: 2_000, firstSourceSeq: 20, relOffsetUs: [0, 500])
+    )
+    let dupDelivery = multiTrace.enqueue(dupBatch, clock: clock, buildStartUs: 30, direct: dupTap)!
+    dupDelivery.willSend()
+    dupDelivery.didSend(durationUs: 9, success: true)
+    multiTrace.stopMonitoring()
+
+    let multiRows = try read(60)
+    // [90, tap(move#1), tap(btn#2), q(move#1), q(btn#2), send(move#1), send(btn#2), sent(move#1), sent(btn#2),
+    //  tap(move#3), q(dup0=#3), q(dup1=0), send(dup0=#3), send(dup1=0), sent(dup0=#3), sent(dup1=0), 91]
+    precondition(multiRows.map { $0[4] } == [90, 1, 1, 2, 2, 3, 3, 4, 4, 1, 2, 2, 3, 3, 4, 4, 91])
+    let tap1Id = number(multiRows[1], 60)
+    let tap2Id = number(multiRows[2], 60)
+    let tap3Id = number(multiRows[9], 60)
+    precondition(tap1Id == 1 && tap2Id == 2 && tap3Id == 3)
+    precondition(number(multiRows[3], 60) == tap1Id && number(multiRows[3], 12) == 10)
+    precondition(number(multiRows[4], 60) == tap2Id && number(multiRows[4], 12) == 12)
+    precondition(number(multiRows[10], 60) == tap3Id && number(multiRows[11], 60) == 0)
 }

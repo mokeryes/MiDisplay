@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os.lock
 
 /// Local MGT1 diagnostics only. No fields here are sent to the peer.
 /// Mac is the reference clock for a Mac/Windows pair.
@@ -114,7 +115,7 @@ final class GameMouseTrace: @unchecked Sendable {
 
     private let directory: URL
     private let capacity: Int
-    private let lock = NSLock()
+    private let lockPtr: UnsafeMutablePointer<os_unfair_lock>
     // Producers only hold lock for scalar updates and appending to preallocated
     // storage. Never serialize, perform I/O, or dispatch a block per sample here.
     private var enabled = false
@@ -136,78 +137,110 @@ final class GameMouseTrace: @unchecked Sendable {
         .appendingPathComponent("Library/Logs/MiDisplay/GameMouse"), capacity: Int = 4096) {
         self.directory = directory
         self.capacity = max(1, capacity)
+        let ptr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        ptr.initialize(to: os_unfair_lock())
+        self.lockPtr = ptr
+    }
+
+    deinit {
+        lockPtr.deinitialize(count: 1)
+        lockPtr.deallocate()
+    }
+
+    @inline(__always)
+    private func withLock<R>(_ body: () -> R) -> R {
+        os_unfair_lock_lock(lockPtr)
+        defer { os_unfair_lock_unlock(lockPtr) }
+        return body()
     }
 
     var isActive: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return enabled
+        withLock { enabled }
     }
 
     func tapTime() -> TapTime? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard enabled else { return nil }
+        let (active, currentGen) = withLock { (enabled, generation) }
+        guard active else { return nil }
         return TapTime(monoUs: PeerClockSync.monotonicNowUs(), uptimeNs: DispatchTime.now().uptimeNanoseconds,
-                       generation: generation)
+                       generation: currentGen)
     }
 
     func capture(_ event: KvmInputEvent, session: UInt32, time: TapTime,
                  eventNs: UInt64, clock: PeerClockSync) -> Tap? {
         guard var sample = Sample.mouse(event, session: session, monoUs: time.monoUs, clock: clock) else { return nil }
         sample.auxUs = time.eventMonoUs(eventNs)
-        lock.lock()
-        defer { lock.unlock() }
-        guard enabled, time.generation == generation else { return nil }
-        sample.tapID = nextTap == UInt32.max ? 1 : nextTap + 1
-        guard append(sample) else { return nil }
-        nextTap = sample.tapID
-        return Tap(generation: generation, id: nextTap, session: session, event: event)
+        return withLock {
+            guard enabled, time.generation == generation else { return nil }
+            sample.tapID = nextTap == UInt32.max ? 1 : nextTap + 1
+            guard append(sample) else { return nil }
+            nextTap = sample.tapID
+            return Tap(generation: generation, id: nextTap, session: session, event: event)
+        }
     }
 
-    func enqueue(_ batch: KvmInputBatch, clock: PeerClockSync, buildStartUs: Int64, direct: Tap?) -> Delivery? {
+    func enqueue(_ batch: KvmInputBatch, clock: PeerClockSync, buildStartUs: Int64,
+                 direct: Tap? = nil, directByIndex: [Tap?]? = nil) -> Delivery? {
         var samples: [Sample] = []
+        var matchedGenerations: [UInt64?] = []
+        samples.reserveCapacity(batch.events.count)
+        matchedGenerations.reserveCapacity(batch.events.count)
+        var remainingDirect = direct
         for (index, event) in batch.events.enumerated() {
             guard var sample = Sample.mouse(event, session: batch.sessionId, monoUs: 0,
                                             clock: clock, seq: batch.timingTrailer?.eventSourceSeq(at: index)) else { continue }
             sample.stage = .queued
             sample.auxUs = buildStartUs
-            if let direct, direct.session == batch.sessionId, direct.event == event {
-                sample.tapID = direct.id
+            var matchedGen: UInt64?
+            if let directByIndex, index < directByIndex.count {
+                if let indexedTap = directByIndex[index],
+                   indexedTap.session == batch.sessionId,
+                   indexedTap.event == event {
+                    sample.tapID = indexedTap.id
+                    matchedGen = indexedTap.generation
+                }
+            } else if let candidate = remainingDirect,
+                      candidate.session == batch.sessionId,
+                      candidate.event == event {
+                sample.tapID = candidate.id
+                matchedGen = candidate.generation
+                remainingDirect = nil
             }
             samples.append(sample)
+            matchedGenerations.append(matchedGen)
         }
         guard !samples.isEmpty else { return nil }
         let now = PeerClockSync.monotonicNowUs()
-        lock.lock()
-        defer { lock.unlock() }
-        guard enabled else { return nil }
-        // A blocked TCP send must not cause unbounded trace allocations.
-        guard inFlight + samples.count <= capacity else {
-            dropped &+= UInt32(clamping: samples.count * 3)
-            return nil
+        return withLock {
+            guard enabled else { return nil }
+            // A blocked TCP send must not cause unbounded trace allocations.
+            guard inFlight + samples.count <= capacity else {
+                dropped &+= UInt32(clamping: samples.count * 3)
+                return nil
+            }
+            inFlight += samples.count
+            for i in samples.indices {
+                samples[i].monoUs = now
+                if let gen = matchedGenerations[i], gen != generation {
+                    samples[i].tapID = 0
+                }
+                append(samples[i])
+            }
+            return Delivery(owner: self, generation: generation, samples: samples)
         }
-        inFlight += samples.count
-        for i in samples.indices {
-            samples[i].monoUs = now
-            if direct?.generation != generation { samples[i].tapID = 0 }
-            append(samples[i])
-        }
-        return Delivery(owner: self, generation: generation, samples: samples)
     }
 
     private func record(_ delivery: Delivery, stage: Stage, at monoUs: Int64,
                         auxUs: Int64 = 0, failed: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        if stage == .sent { inFlight -= delivery.samples.count }
-        guard enabled, delivery.generation == generation else { return }
-        for var sample in delivery.samples {
-            sample.stage = stage
-            sample.monoUs = monoUs
-            sample.auxUs = auxUs
-            if failed { sample.flags |= Flag.failed }
-            append(sample)
+        withLock {
+            if stage == .sent { inFlight -= delivery.samples.count }
+            guard enabled, delivery.generation == generation else { return }
+            for var sample in delivery.samples {
+                sample.stage = stage
+                sample.monoUs = monoUs
+                sample.auxUs = auxUs
+                if failed { sample.flags |= Flag.failed }
+                append(sample)
+            }
         }
     }
 
@@ -287,16 +320,21 @@ final class GameMouseTrace: @unchecked Sendable {
         output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         runID = requested
         spare.reserveCapacity(capacity + 2)
-        pending.reserveCapacity(capacity + 2)
-        pending.append(Sample(stage: .start, monoUs: PeerClockSync.monotonicNowUs()))
+        let startMonoUs = PeerClockSync.monotonicNowUs()
+        withLock {
+            pending.removeAll(keepingCapacity: true)
+            pending.reserveCapacity(capacity + 2)
+            dropped = 0
+            pending.append(Sample(stage: .start, monoUs: startMonoUs))
+        }
         flush()
         guard runID != nil else { return }
-        lock.lock()
-        generation &+= 1
-        // Appending after an app restart must not reuse IDs from this file.
-        nextTap = UInt32(clamping: st.st_size / 64)
-        enabled = true
-        lock.unlock()
+        withLock {
+            generation &+= 1
+            // Appending after an app restart must not reuse IDs from this file.
+            nextTap = UInt32(clamping: st.st_size / 64)
+            enabled = true
+        }
         guard pollTimer != nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: writer)
         timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(20))
@@ -307,12 +345,13 @@ final class GameMouseTrace: @unchecked Sendable {
 
     private func flush(stopping: Bool = false) {
         guard let output else { return }
-        lock.lock()
-        if stopping { enabled = false }
-        swap(&pending, &spare)
-        let lost = dropped
-        dropped = 0
-        lock.unlock()
+        let lost: UInt32 = withLock {
+            if stopping { enabled = false }
+            swap(&pending, &spare)
+            let count = dropped
+            dropped = 0
+            return count
+        }
         if lost > 0 {
             spare.append(Sample(stage: .lost, count: lost, monoUs: PeerClockSync.monotonicNowUs()))
         }
@@ -325,10 +364,11 @@ final class GameMouseTrace: @unchecked Sendable {
             try output.write(contentsOf: data)
         } catch {
             // No retries on the input path or appending beyond a partial record.
-            lock.lock()
-            enabled = false
-            pending.removeAll(keepingCapacity: true)
-            lock.unlock()
+            withLock {
+                enabled = false
+                dropped = 0
+                pending.removeAll(keepingCapacity: true)
+            }
             detachOutput()
         }
     }

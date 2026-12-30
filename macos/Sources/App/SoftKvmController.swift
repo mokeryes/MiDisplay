@@ -408,6 +408,8 @@ final class SoftKvmController: ObservableObject {
     private var nextOutboundEventSeq: UInt32 = 1
     private var lastOutboundUnifiedTsUs: Int64 = 0
     private var pendingMouseCoalesceUnifiedTsUs: Int64?
+    private var pendingMouseCoalesceTrace: GameMouseTrace.Tap?
+    private var pendingMouseCoalesceSampleCount: Int = 0
     private var pendingWheelCoalesceUnifiedTsUs: Int64?
     private var nativePassthroughDownSet: Set<UInt16> = []
     private var isLocalCursorDissociatedForPeerLease: Bool = false
@@ -3221,8 +3223,9 @@ final class SoftKvmController: ObservableObject {
         let nowMs = currentStateMachineNowMs()
         let nowMsDouble = currentUptimeMsDouble()
         let nowMonoUs = PeerClockSync.monotonicNowUs()
+        let clockSnap = peerLink.clockSyncSnapshot
         let eventMonoUs = PeerClockSync.cgEventTimestampToMonoUs(event.timestamp, nowMonoUs: nowMonoUs)
-        let eventUnifiedTsUs = localMonoToUnifiedUs(eventMonoUs)
+        let eventUnifiedTsUs = localMonoToUnifiedUs(eventMonoUs, clockSnap: clockSnap)
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -3230,7 +3233,7 @@ final class SoftKvmController: ObservableObject {
             reconcileModifiersFromHardwareMouseEvent(event, cursor: capturedAnchorCenter, fromEventTap: true)
             let eventNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
                 rawTimestamp: event.timestamp,
-                nowNs: nowNs
+                nowNs: traceTime?.uptimeNs ?? nowNs
             )
             if let queueDelayMs = telemetryTracker.recordMouseMoveEvent(eventTimestampNs: eventNs, nowNs: nowNs),
                queueDelayMs >= 30.0,
@@ -3313,11 +3316,6 @@ final class SoftKvmController: ObservableObject {
 
             let dx = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
             let dy = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
-            let moveTrace = traceTime.flatMap { time -> GameMouseTrace.Tap? in
-                guard peerOsTag == "windows", let sid = stateMachine.activeSessionId else { return nil }
-                return gameMouseTrace.capture(.mouseMove(dx: dx, dy: dy), session: sid, time: time,
-                                              eventNs: eventNs, clock: peerLink.clockSyncSnapshot)
-            }
             if !firstFrameSamplesLogged,
                case .crossedToPeer(let expectedSid) = stateMachine.state,
                firstFrameSamplesSessionId == expectedSid,
@@ -3372,22 +3370,32 @@ final class SoftKvmController: ObservableObject {
                         syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: true, fromEventTap: true)
                     }
                 }
+                let moveTrace = traceTime.flatMap { time -> GameMouseTrace.Tap? in
+                    guard peerOsTag == "windows", let sid = stateMachine.activeSessionId else { return nil }
+                    return gameMouseTrace.capture(.mouseMove(dx: dx, dy: dy), session: sid, time: time,
+                                                  eventNs: eventNs, clock: clockSnap)
+                }
                 if pollingController.recordMouseActivity(atMs: nowMs) != nil {
                     applyActivePollingWindow(fromEventTap: true)
                 }
-                // Only a single, immediately emitted sample can be linked to this tap.
-                // A pending coalescer may even have a zero sum after a reversal.
-                let direct = pendingMouseCoalesceUnifiedTsUs == nil && !mouseCoalescer.hasPending ? moveTrace : nil
+                // Preserve 1:1 tapID only when exactly one unmerged sample contributed
+                // to the emitted delta (including a single sample flushed later by timer/click),
+                // while rejecting multi-sample windows and net-zero reversal windows.
+                recordPendingMouseCoalesceTrace(moveTrace)
                 if pollingController.activeWindowMs == 0.0 {
                     var outEvents: [(event: KvmInputEvent, unifiedTsUs: Int64)] = []
+                    var directTraces: [GameMouseTrace.Tap?] = []
+                    let emittedMoveTrace = consumePendingMouseCoalesceTrace()
                     if let pendingMove = mouseCoalescer.flush(atMs: nowMsDouble) {
                         let sumDx = Int32(clamping: Int64(pendingMove.dx) + Int64(dx))
                         let sumDy = Int32(clamping: Int64(pendingMove.dy) + Int64(dy))
                         let ts = pendingMouseCoalesceUnifiedTsUs ?? eventUnifiedTsUs
                         pendingMouseCoalesceUnifiedTsUs = nil
                         outEvents.append((.mouseMove(dx: sumDx, dy: sumDy), ts))
+                        directTraces.append(nil)
                     } else {
                         outEvents.append((.mouseMove(dx: dx, dy: dy), eventUnifiedTsUs))
+                        directTraces.append(emittedMoveTrace)
                     }
                     if let coalescedWheel = wheelCoalescer.flushIfDue(atMs: nowMsDouble) {
                         let ts = pendingWheelCoalesceUnifiedTsUs ?? eventUnifiedTsUs
@@ -3397,9 +3405,10 @@ final class SoftKvmController: ObservableObject {
                             dy: coalescedWheel.wireY,
                             isContinuous: coalescedWheel.isContinuous
                         ), ts))
+                        directTraces.append(nil)
                     }
                     transmitTimedInputEvents(outEvents, nowMs: nowMs, nowMsDouble: nowMsDouble,
-                                             mouseFlushSource: .push, directTrace: direct)
+                                             mouseFlushSource: .push, directTraces: directTraces)
                     if wheelCoalescer.hasPending {
                         scheduleCoalescedFlushIfNeeded(nowMsDouble: nowMsDouble)
                     } else {
@@ -3412,7 +3421,9 @@ final class SoftKvmController: ObservableObject {
                     if let coalesced = mouseCoalescer.push(dx: dx, dy: dy, atMs: nowMsDouble) {
                         let moveTs = pendingMouseCoalesceUnifiedTsUs ?? eventUnifiedTsUs
                         pendingMouseCoalesceUnifiedTsUs = nil
+                        let emittedMoveTrace = consumePendingMouseCoalesceTrace()
                         var outEvents: [(event: KvmInputEvent, unifiedTsUs: Int64)] = [(.mouseMove(dx: coalesced.dx, dy: coalesced.dy), moveTs)]
+                        var directTraces: [GameMouseTrace.Tap?] = [emittedMoveTrace]
                         if let coalescedWheel = wheelCoalescer.flushIfDue(atMs: nowMsDouble) {
                             let wheelTs = pendingWheelCoalesceUnifiedTsUs ?? eventUnifiedTsUs
                             pendingWheelCoalesceUnifiedTsUs = nil
@@ -3421,9 +3432,10 @@ final class SoftKvmController: ObservableObject {
                                 dy: coalescedWheel.wireY,
                                 isContinuous: coalescedWheel.isContinuous
                             ), wheelTs))
+                            directTraces.append(nil)
                         }
                         transmitTimedInputEvents(outEvents, nowMs: nowMs, nowMsDouble: nowMsDouble,
-                                                 mouseFlushSource: .push, directTrace: direct)
+                                                 mouseFlushSource: .push, directTraces: directTraces)
                         scheduleCoalescedFlushIfNeeded(nowMsDouble: nowMsDouble)
                     } else {
                         scheduleCoalescedFlushIfNeeded(nowMsDouble: nowMsDouble)
@@ -3450,14 +3462,6 @@ final class SoftKvmController: ObservableObject {
             telemetryTracker.recordButtonEvent()
             let (button, isDown) = decodeMouseButtonEvent(type: type, event: event)
             if let button {
-                let buttonTrace = traceTime.flatMap { time -> GameMouseTrace.Tap? in
-                    guard peerOsTag == "windows", let sid = stateMachine.activeSessionId else { return nil }
-                    let eventNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
-                        rawTimestamp: event.timestamp, nowNs: time.uptimeNs
-                    )
-                    return gameMouseTrace.capture(.mouseButton(button, isDown: isDown), session: sid, time: time,
-                                                  eventNs: eventNs, clock: peerLink.clockSyncSnapshot)
-                }
                 var candidateHeld = localHeldMouseButtons
                 if isDown {
                     candidateHeld.insert(button)
@@ -3507,12 +3511,14 @@ final class SoftKvmController: ObservableObject {
                            let pendingMove = mouseCoalescer.flush(atMs: nowMsDouble) {
                             let moveTs = pendingMouseCoalesceUnifiedTsUs ?? eventUnifiedTsUs
                             pendingMouseCoalesceUnifiedTsUs = nil
+                            let emittedMoveTrace = consumePendingMouseCoalesceTrace()
                             disarmCoalesceTimer()
                             transmitTimedInputEvents(
                                 [(.mouseMove(dx: pendingMove.dx, dy: pendingMove.dy), moveTs)],
                                 nowMs: nowMs,
                                 nowMsDouble: nowMsDouble,
-                                mouseFlushSource: .immediate
+                                mouseFlushSource: .immediate,
+                                directTraces: [emittedMoveTrace]
                             )
                         }
                         let (consumedByDrag, dragEffects) = deferredDragSM.handlePhysicalLeftMouseUpWhileCrossed(
@@ -3542,6 +3548,14 @@ final class SoftKvmController: ObservableObject {
                 }
                 if button == .left && isDown && deferredDragSM.hasActiveSession {
                     return nil
+                }
+                let buttonTrace = traceTime.flatMap { time -> GameMouseTrace.Tap? in
+                    guard peerOsTag == "windows", let sid = stateMachine.activeSessionId else { return nil }
+                    let eventNs = KvmMachTimebase.normalizeCGEventTimestampToNanoseconds(
+                        rawTimestamp: event.timestamp, nowNs: time.uptimeNs
+                    )
+                    return gameMouseTrace.capture(.mouseButton(button, isDown: isDown), session: sid, time: time,
+                                                  eventNs: eventNs, clock: clockSnap)
                 }
                 flushPendingMouseDeltaAndTransmit(
                     additional: [(.mouseButton(button, isDown: isDown), eventUnifiedTsUs)],
@@ -3598,11 +3612,13 @@ final class SoftKvmController: ObservableObject {
                     atMs: nowMsDouble
                 ) {
                     var outEvents: [(event: KvmInputEvent, unifiedTsUs: Int64)] = []
+                    var directTraces: [GameMouseTrace.Tap?] = []
                     var flushedMouse = false
                     if let pendingMove = mouseCoalescer.flush(atMs: nowMsDouble) {
                         let moveTs = pendingMouseCoalesceUnifiedTsUs ?? eventUnifiedTsUs
                         pendingMouseCoalesceUnifiedTsUs = nil
                         outEvents.append((.mouseMove(dx: pendingMove.dx, dy: pendingMove.dy), moveTs))
+                        directTraces.append(consumePendingMouseCoalesceTrace())
                         flushedMouse = true
                     }
                     let wheelTs = pendingWheelCoalesceUnifiedTsUs ?? eventUnifiedTsUs
@@ -3612,11 +3628,13 @@ final class SoftKvmController: ObservableObject {
                         dy: coalescedWheel.wireY,
                         isContinuous: coalescedWheel.isContinuous
                     ), wheelTs))
+                    directTraces.append(nil)
                     transmitTimedInputEvents(
                         outEvents,
                         nowMs: nowMs,
                         nowMsDouble: nowMsDouble,
-                        mouseFlushSource: flushedMouse ? .immediate : nil
+                        mouseFlushSource: flushedMouse ? .immediate : nil,
+                        directTraces: directTraces
                     )
                     scheduleCoalescedFlushIfNeeded(nowMsDouble: nowMsDouble)
                 } else {
@@ -3729,8 +3747,8 @@ final class SoftKvmController: ObservableObject {
         )
     }
 
-    private func localMonoToUnifiedUs(_ monoUs: Int64) -> Int64 {
-        peerLink.clockSyncSnapshot.localToUnifiedUs(
+    private func localMonoToUnifiedUs(_ monoUs: Int64, clockSnap: PeerClockSync? = nil) -> Int64 {
+        (clockSnap ?? peerLink.clockSyncSnapshot).localToUnifiedUs(
             monoUs,
             localOs: "macos",
             peerOs: peerOsTag,
@@ -5488,6 +5506,7 @@ final class SoftKvmController: ObservableObject {
                 physicalLeftHeldInRemoteSession = false
                 isLocalCursorDissociatedForPeerLease = false
                 pendingMouseCoalesceUnifiedTsUs = nil
+                resetPendingMouseCoalesceTrace()
                 pendingWheelCoalesceUnifiedTsUs = nil
                 if isMouseDissociated {
                     restoreLocalCursorSafely(warpTo: nil)
@@ -5934,6 +5953,7 @@ final class SoftKvmController: ObservableObject {
         capturedAnchorCenter = safeAnchor
         lastLocalCursorPoint = safeAnchor
         mouseCoalescer.reset()
+        resetPendingMouseCoalesceTrace()
         wheelCoalescer.reset()
         wheelAccumulator.reset()
         disarmCoalesceTimer()
@@ -6081,6 +6101,7 @@ final class SoftKvmController: ObservableObject {
         loggedPostEnterSpikeDropCountInSession = 0
 
         mouseCoalescer.reset()
+        resetPendingMouseCoalesceTrace()
         wheelCoalescer.reset()
         wheelAccumulator.reset()
         disarmCoalesceTimer()
@@ -6640,11 +6661,13 @@ final class SoftKvmController: ObservableObject {
         let nowDouble = currentUptimeMsDouble()
         let fallbackTsUs = localMonoToUnifiedUs(PeerClockSync.monotonicNowUs())
         var outEvents: [(event: KvmInputEvent, unifiedTsUs: Int64)] = []
+        var directTraces: [GameMouseTrace.Tap?] = []
         var flushedMouse = false
         if let coalescedMove = mouseCoalescer.flushIfDue(atMs: nowDouble) {
             let moveTs = pendingMouseCoalesceUnifiedTsUs ?? fallbackTsUs
             pendingMouseCoalesceUnifiedTsUs = nil
             outEvents.append((.mouseMove(dx: coalescedMove.dx, dy: coalescedMove.dy), moveTs))
+            directTraces.append(consumePendingMouseCoalesceTrace())
             flushedMouse = true
         }
         if let coalescedWheel = wheelCoalescer.flushIfDue(atMs: nowDouble) {
@@ -6655,13 +6678,15 @@ final class SoftKvmController: ObservableObject {
                 dy: coalescedWheel.wireY,
                 isContinuous: coalescedWheel.isContinuous
             ), wheelTs))
+            directTraces.append(nil)
         }
         if !outEvents.isEmpty {
             transmitTimedInputEvents(
                 outEvents,
                 nowMs: currentStateMachineNowMs(),
                 nowMsDouble: nowDouble,
-                mouseFlushSource: flushedMouse ? .timer : nil
+                mouseFlushSource: flushedMouse ? .timer : nil,
+                directTraces: directTraces
             )
         }
         scheduleCoalescedFlushIfNeeded(nowMsDouble: nowDouble)
@@ -7169,6 +7194,28 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
+    private func resetPendingMouseCoalesceTrace() {
+        pendingMouseCoalesceTrace = nil
+        pendingMouseCoalesceSampleCount = 0
+    }
+
+    private func recordPendingMouseCoalesceTrace(_ trace: GameMouseTrace.Tap?) {
+        if pendingMouseCoalesceSampleCount == 0 && !mouseCoalescer.hasPending {
+            pendingMouseCoalesceSampleCount = 1
+            pendingMouseCoalesceTrace = trace
+        } else {
+            pendingMouseCoalesceSampleCount += 1
+            pendingMouseCoalesceTrace = nil
+        }
+    }
+
+    private func consumePendingMouseCoalesceTrace() -> GameMouseTrace.Tap? {
+        let direct = pendingMouseCoalesceSampleCount == 1 ? pendingMouseCoalesceTrace : nil
+        pendingMouseCoalesceTrace = nil
+        pendingMouseCoalesceSampleCount = 0
+        return direct
+    }
+
     private func flushPendingMouseDeltaAndTransmit(
         additional: [(event: KvmInputEvent, unifiedTsUs: Int64)],
         nowMs: Int64,
@@ -7178,11 +7225,13 @@ final class SoftKvmController: ObservableObject {
         let effectiveNowDouble = nowMsDouble ?? currentUptimeMsDouble()
         let fallbackTs = additional.first?.unifiedTsUs ?? localMonoToUnifiedUs(PeerClockSync.monotonicNowUs())
         var events: [(event: KvmInputEvent, unifiedTsUs: Int64)] = []
+        var directTraces: [GameMouseTrace.Tap?] = []
         var flushedMouse = false
         if let pendingMove = mouseCoalescer.flush(atMs: effectiveNowDouble) {
             let moveTs = pendingMouseCoalesceUnifiedTsUs ?? fallbackTs
             pendingMouseCoalesceUnifiedTsUs = nil
             events.append((.mouseMove(dx: pendingMove.dx, dy: pendingMove.dy), moveTs))
+            directTraces.append(consumePendingMouseCoalesceTrace())
             flushedMouse = true
         }
         if let pendingWheel = wheelCoalescer.flush() {
@@ -7193,15 +7242,19 @@ final class SoftKvmController: ObservableObject {
                 dy: pendingWheel.wireY,
                 isContinuous: pendingWheel.isContinuous
             ), wheelTs))
+            directTraces.append(nil)
         }
         disarmCoalesceTimer()
-        events.append(contentsOf: additional)
+        for (idx, item) in additional.enumerated() {
+            events.append(item)
+            directTraces.append(additional.count == 1 && idx == 0 ? directTrace : nil)
+        }
         transmitTimedInputEvents(
             events,
             nowMs: nowMs,
             nowMsDouble: effectiveNowDouble,
             mouseFlushSource: flushedMouse ? .immediate : nil,
-            directTrace: directTrace
+            directTraces: directTraces
         )
     }
 
@@ -7210,16 +7263,19 @@ final class SoftKvmController: ObservableObject {
         nowMs: Int64,
         nowMsDouble: Double? = nil,
         mouseFlushSource: KvmMouseFlushSource? = nil,
-        directTrace: GameMouseTrace.Tap? = nil
+        directTrace: GameMouseTrace.Tap? = nil,
+        directTraces: [GameMouseTrace.Tap?]? = nil
     ) {
         let buildStartUs = gameMouseTrace.isActive ? PeerClockSync.monotonicNowUs() : nil
         let rawEvents = timedEvents.map(\.event)
         let timingTrailer: KvmInputTimingTrailer?
         let motionLeaseClaim: Bool
         let senderClockSynced: Bool
+        var sampledClockSnap: PeerClockSync?
 
         if peerLink.peerSupportsSymmetricV2 {
             let clockSnap = peerLink.clockSyncSnapshot
+            sampledClockSnap = clockSnap
             senderClockSynced = clockSnap.isSynchronized
             let nowMonoUs = PeerClockSync.monotonicNowUs()
 
@@ -7238,7 +7294,7 @@ final class SoftKvmController: ObservableObject {
             if let first = clampedTsList.first {
                 baseTs = first
             } else {
-                let rawNowTs = localMonoToUnifiedUs(nowMonoUs)
+                let rawNowTs = localMonoToUnifiedUs(nowMonoUs, clockSnap: clockSnap)
                 if lastOutboundUnifiedTsUs > 0 && rawNowTs + 1_000_000 < lastOutboundUnifiedTsUs {
                     lastOutboundUnifiedTsUs = rawNowTs
                 }
@@ -7312,16 +7368,35 @@ final class SoftKvmController: ObservableObject {
             }
         }
         if let encoded = try? KvmInputBatchCodec.encode(batch) {
-            enqueueOutboundControlBinary(batch, payload: encoded, buildStartUs: buildStartUs, direct: directTrace)
+            enqueueOutboundControlBinary(
+                batch,
+                payload: encoded,
+                buildStartUs: buildStartUs,
+                clockSnap: sampledClockSnap,
+                direct: directTrace,
+                directByIndex: directTraces
+            )
         }
     }
 
-    private func enqueueOutboundControlBinary(_ batch: KvmInputBatch, payload: Data,
-                                              buildStartUs: Int64?, direct: GameMouseTrace.Tap? = nil) {
+    private func enqueueOutboundControlBinary(
+        _ batch: KvmInputBatch,
+        payload: Data,
+        buildStartUs: Int64?,
+        clockSnap: PeerClockSync? = nil,
+        direct: GameMouseTrace.Tap? = nil,
+        directByIndex: [GameMouseTrace.Tap?]? = nil
+    ) {
         let pumpBox = keepalivePumpBox
         let trace = buildStartUs.flatMap { start -> GameMouseTrace.Delivery? in
             guard peerOsTag == "windows" else { return nil }
-            return gameMouseTrace.enqueue(batch, clock: peerLink.clockSyncSnapshot, buildStartUs: start, direct: direct)
+            return gameMouseTrace.enqueue(
+                batch,
+                clock: clockSnap ?? peerLink.clockSyncSnapshot,
+                buildStartUs: start,
+                direct: direct,
+                directByIndex: directByIndex
+            )
         }
         let enqueuedNs = DispatchTime.now().uptimeNanoseconds
         keepalivePumpQueue.async {
