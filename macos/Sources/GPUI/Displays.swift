@@ -96,6 +96,7 @@ import Combine
         state.peerLink.participatesInDisplayIdentify(panel) else { return false }
       if stable.hasPrefix("grp:") {
         guard state.peerLink.renameSharedMonitor(panel, name: name) else { return false }
+        perfTelemetry.recordTrigger(source: .force)
         publish(force: true)
         return true
       }
@@ -105,6 +106,7 @@ import Combine
         aliases["topology:" + stable] = nil
         aliases[token] = name
         UserDefaults.standard.set(aliases, forKey: "g3-display-aliases")
+        perfTelemetry.recordTrigger(source: .force)
         publish(force: true)
         return true
       }
@@ -129,6 +131,7 @@ import Combine
       aliases[token] = name
     }
     UserDefaults.standard.set(aliases, forKey: "g3-display-aliases")
+    perfTelemetry.recordTrigger(source: .force)
     publish(force: true)
     return true
   }
@@ -180,6 +183,7 @@ import Combine
   private var hardwareIdentity: [HandoffPanel] = []
   private var hardwareBusy = false
   private var rebuildOffer: RebuildProxyOffer?
+  let perfTelemetry = GpuiPerfTelemetryTracker()
   private(set) var openWindowRoles: UInt32 = 0
   private var needsPublishOnPresent = false
   private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool)?
@@ -195,6 +199,7 @@ import Combine
   func publishIfPending() {
     guard needsPublishOnPresent, !stopped else { return }
     needsPublishOnPresent = false
+    perfTelemetry.recordTrigger(source: .windowPresent)
     publish(force: true)
   }
 
@@ -232,6 +237,44 @@ import Combine
       return center.isKeyWindow && center.isVisible && !center.isMiniaturized
         && center.occlusionState.contains(.visible)
     }
+    state.displayManager.onDisplayCapabilityCacheUpdated = { [weak self] in
+      MainActor.assumeIsolated { self?.schedule(source: .capabilityCache) }
+    }
+    state.audioMixer.isMicLevelUiVisibleProvider = { [weak self] in
+      guard let self else { return false }
+      let panelShowingMixer = (self.openWindowRoles & (1 << 1)) != 0 && self.state.showAudioMixerInPanel
+      let centerShowingAudio = (self.openWindowRoles & (1 << 2)) != 0
+        && host.activeCenterPage == 7
+        && host.center?.isVisible == true
+        && host.center?.isMiniaturized == false
+      return panelShowingMixer || centerShowingAudio
+    }
+    state.peerLink.isLinkDiagnosticsUiVisibleProvider = { [weak self] in
+      guard let self else { return false }
+      guard (self.openWindowRoles & (1 << 2)) != 0,
+            let center = host.center,
+            center.isVisible, !center.isMiniaturized else { return false }
+      return host.activeCenterPage == 3 || host.activeCenterPage == 4
+        || host.activeCenterPage == 10 || host.activeCenterPage == 11
+    }
+    state.softKvm.onCrossedSessionTelemetryStarted = { [weak self] in
+      guard let self else { return }
+      self.perfTelemetry.beginSessionWindow(
+        displayBaseline: self.state.displayManager.perfTelemetrySnapshot()
+      )
+    }
+    state.softKvm.onBuildGpuiPerfSessionDeltaLine = { [weak self] in
+      guard let self else { return nil }
+      return self.perfTelemetry.buildSessionDeltaLine(
+        currentDisplay: self.state.displayManager.perfTelemetrySnapshot()
+      )
+    }
+    state.gpuiPerfTelemetrySummaryProvider = { [weak self] in
+      guard let self else { return "" }
+      return self.perfTelemetry.formatDiagnosticHeaderBlock(
+        display: self.state.displayManager.perfTelemetrySnapshot()
+      )
+    }
     bindCollaboration()
     for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
       let token = DistributedNotificationCenter.default().addObserver(
@@ -248,7 +291,7 @@ import Combine
             send(8)
             send(7)
           }
-          self.schedule()
+          self.schedule(source: .appState)
         }
       }
       lockObservers.append(token)
@@ -261,6 +304,7 @@ import Combine
       signals.append(channel)
     }
     state.refreshBuiltinDisplayBrightness()
+    perfTelemetry.recordTrigger(source: .force)
     publish(force: true)
   }
 
@@ -271,25 +315,30 @@ import Combine
     if observed == objects && !observers.isEmpty { return }
     observed = objects
     observers.removeAll()
-    let watch: (ObservableObjectPublisher) -> Void = { [weak self] pub in
+    state.objectWillChange.sink { [weak self] in
+      guard let self, !self.state.isForwardingSubcontrollerChange else { return }
+      DispatchQueue.main.async { self.schedule(source: .appState) }
+    }.store(in: &self.observers)
+    let watch: (ObservableObjectPublisher, GpuiPublishTriggerSource) -> Void = { [weak self] pub, source in
       guard let self else { return }
       pub.sink { [weak self] in
-        DispatchQueue.main.async { self?.schedule() }
+        DispatchQueue.main.async { self?.schedule(source: source) }
       }.store(in: &self.observers)
     }
-    watch(state.objectWillChange)
-    watch(state.audioMixer.objectWillChange)
-    watch(state.peerLink.objectWillChange)
-    watch(state.softKvm.objectWillChange)
-    watch(state.clipboardSync.objectWillChange)
-    for item in state.controllers { watch(item.objectWillChange) }
-    for item in state.externalControllers { watch(item.objectWillChange) }
+    watch(state.audioMixer.objectWillChange, .audioMixer)
+    watch(state.peerLink.objectWillChange, .peerLink)
+    watch(state.softKvm.objectWillChange, .softKvm)
+    watch(state.clipboardSync.objectWillChange, .clipboardSync)
+    for item in state.controllers { watch(item.objectWillChange, .monitor) }
+    for item in state.externalControllers { watch(item.objectWillChange, .externalDisplay) }
   }
-  func schedule() {
+  func schedule(source: GpuiPublishTriggerSource = .command) {
     guard !stopped else { return }
+    perfTelemetry.recordTrigger(source: source)
     syncOwner()
     updateMenuBarIconIfNeeded()
     if openWindowRoles == 0 && level == nil && banner == nil {
+      perfTelemetry.recordDeferredNoWindow()
       needsPublishOnPresent = true
       return
     }
@@ -393,10 +442,17 @@ import Combine
     observe()
     updateMenuBarIconIfNeeded()
     if openWindowRoles == 0 && level == nil && banner == nil && !force && ack == 0 {
+      perfTelemetry.recordDeferredNoWindow()
       needsPublishOnPresent = true
       return
     }
     needsPublishOnPresent = false
+    let publishStartNs = DispatchTime.now().uptimeNanoseconds
+    var emittedSnapshot = false
+    defer {
+      let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- publishStartNs) / 1_000_000.0
+      perfTelemetry.recordPublish(durationMs: elapsedMs, emitted: emittedSnapshot)
+    }
     // DisplayPowerPolicy already removes empty pipelines and disconnected displays.
     // Keep physical screens it retained for recovery even when there is no active mode.
     let all = state.systemDisplays.filter(\.isPhysical).sorted { a, b in
@@ -496,6 +552,7 @@ import Combine
     lastAudio = audio
     lastCollaboration = peers
     guard let data = try? JSONEncoder().encode(snapshot) else { return }
+    emittedSnapshot = true
     let sent = data.withUnsafeBytes { raw in
       md_live_snapshot(raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
     }
@@ -522,6 +579,7 @@ import Combine
       c.version == 1, c.session == session, c.request > (lastRequest[c.key] ?? 0)
     else { return }
     lastRequest[c.key] = c.request
+    perfTelemetry.recordTrigger(source: .command)
     publish()
     if c.op == "refresh" {
       readback.removeAll()
