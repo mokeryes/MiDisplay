@@ -1646,7 +1646,8 @@ final class PeerLinkController: ObservableObject {
             localTransport: isConnected ? linkDiagnostics.transport.rawValue : nil,
             localLinkLocal: isConnected ? linkDiagnostics.isLinkLocal : nil,
             advertisedEndpoints: buildLocalAdvertisedEndpoints(),
-            smartPortClaims: PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims)
+            smartPortClaims: PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims),
+            systemMouseSpeedScale: KvmSystemMouseSpeed.readMacSystemMouseSpeedScale()
         )
     }
 
@@ -3417,6 +3418,7 @@ final class PeerLinkController: ObservableObject {
         let transportStr = isConnected ? linkDiagnostics.transport.rawValue : nil
         let linkLocalFlag = isConnected ? linkDiagnostics.isLinkLocal : nil
         let endpoints = buildLocalAdvertisedEndpoints()
+        let currentMouseSpeedScale = KvmSystemMouseSpeed.readMacSystemMouseSpeedScale()
         let updated = PeerHostTopology(
             hostId: current.hostId,
             hostName: current.hostName,
@@ -3426,7 +3428,8 @@ final class PeerLinkController: ObservableObject {
             localTransport: transportStr,
             localLinkLocal: linkLocalFlag,
             advertisedEndpoints: endpoints,
-            smartPortClaims: current.smartPortClaims
+            smartPortClaims: current.smartPortClaims,
+            systemMouseSpeedScale: currentMouseSpeedScale
         )
         if updated != localTopology {
             localTopology = updated
@@ -3436,6 +3439,7 @@ final class PeerLinkController: ObservableObject {
             hello.supportsDisplayIdentify = true
             hello.supportsDisplayHandoff = true
             hello.supportsRebuildProxy = true
+            hello.systemMouseSpeedScale = currentMouseSpeedScale
             hello.clipboardClock = clipboardClockProvider?()
             hello.clipboardClockRequest = clipboardClockRequest
             hello.clipboardClockReply = clipboardClockReply
