@@ -2,6 +2,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit
 
 // MARK: - Soft KVM Wire Contract v1 常量与消息载荷（0x30..0x34）
 
@@ -288,7 +289,7 @@ enum SoftKvmRoleSyncResolver {
 
 struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let sessionId: UInt32
-    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject" | "polling_rate_sync" | "motion_lease_sync"
+    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject" | "polling_rate_sync" | "motion_lease_sync" | "mouse_speed_sync"
     let targetDisplayKey: String
     let controllerHostId: String?
     let roleUpdatedAtMs: Int64?
@@ -306,6 +307,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let initiatorOs: String?
     let cancelledItems: [String]?
     let senderIdleMs: Int64?
+    var crossMouseSpeedScale: Double?
 
     static let actionEmergencyReclaim = "emergency_reclaim"
     static let actionSwitchFocusHandoff = "switch_focus_handoff"
@@ -314,6 +316,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     static let actionCrossingModeReject = "crossing_mode_reject"
     static let actionPollingRateSync = "polling_rate_sync"
     static let actionMotionLeaseSync = "motion_lease_sync"
+    static let actionMouseSpeedSync = "mouse_speed_sync"
 
     static let cancelledCrossing = "crossing"
     static let cancelledCursorLock = "cursor_lock"
@@ -339,7 +342,8 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         leaseStartUnifiedTsUs: Int64? = nil,
         initiatorOs: String? = nil,
         cancelledItems: [String]? = nil,
-        senderIdleMs: Int64? = nil
+        senderIdleMs: Int64? = nil,
+        crossMouseSpeedScale: Double? = nil
     ) {
         self.sessionId = sessionId
         self.action = action
@@ -360,6 +364,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.initiatorOs = initiatorOs
         self.cancelledItems = cancelledItems
         self.senderIdleMs = senderIdleMs
+        self.crossMouseSpeedScale = crossMouseSpeedScale
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -382,6 +387,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         case initiatorOs
         case cancelledItems
         case senderIdleMs
+        case crossMouseSpeedScale
     }
 
     init(from decoder: Decoder) throws {
@@ -405,6 +411,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.initiatorOs = try c.decodeIfPresent(String.self, forKey: .initiatorOs)
         self.cancelledItems = try c.decodeIfPresent([String].self, forKey: .cancelledItems)
         self.senderIdleMs = try c.decodeIfPresent(Int64.self, forKey: .senderIdleMs)
+        self.crossMouseSpeedScale = try c.decodeIfPresent(Double.self, forKey: .crossMouseSpeedScale)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -428,6 +435,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         try c.encodeIfPresent(initiatorOs, forKey: .initiatorOs)
         try c.encodeIfPresent(cancelledItems, forKey: .cancelledItems)
         try c.encodeIfPresent(senderIdleMs, forKey: .senderIdleMs)
+        try c.encodeIfPresent(crossMouseSpeedScale, forKey: .crossMouseSpeedScale)
     }
 }
 
@@ -532,6 +540,125 @@ struct KvmBatchFlags: OptionSet, Equatable, Hashable, Sendable {
     static let motionLeaseClaim = KvmBatchFlags(rawValue: 0x0010)
     /// v2 新增：发送端已完成 `0x35` 时钟校准，`baseUnifiedTsUs` / `leaseStartUnifiedTsUs` 已处于权威统一时间轴
     static let senderClockSynced = KvmBatchFlags(rawValue: 0x0020)
+    /// 发送端原始未缩放鼠标相对位移；仅置位时接收端按 `KvmRelativeMouseScaler` 缩放，避免旧版二次缩放
+    static let rawUnscaledMouseDelta = KvmBatchFlags(rawValue: 0x0040)
+}
+
+public struct KvmRelativeMouseScaler: Equatable, Sendable {
+    public static let minScale: Double = 0.25
+    public static let maxScale: Double = 2.00
+    public static let idleResetMs: UInt64 = 250
+
+    public private(set) var scale: Double
+    public private(set) var remX: Double = 0.0
+    public private(set) var remY: Double = 0.0
+    public private(set) var lastMoveMs: UInt64? = nil
+
+    public init(scale: Double = 1.0) {
+        self.scale = Self.clampScale(scale)
+    }
+
+    public static func clampScale(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 1.0 }
+        return min(maxScale, max(minScale, raw))
+    }
+
+    public mutating func setScale(_ newScale: Double) {
+        let clamped = Self.clampScale(newScale)
+        if abs(clamped - scale) >= 1e-9 {
+            scale = clamped
+            reset()
+        }
+    }
+
+    public mutating func reset() {
+        remX = 0.0
+        remY = 0.0
+        lastMoveMs = nil
+    }
+
+    public mutating func scaleDelta(
+        dx: Int32,
+        dy: Int32,
+        isRawUnscaled: Bool,
+        nowMs: UInt64
+    ) -> (dx: Int32, dy: Int32) {
+        guard isRawUnscaled, abs(scale - 1.0) >= 1e-6 else {
+            reset()
+            return (dx, dy)
+        }
+        if let last = lastMoveMs, nowMs > last, (nowMs - last) > Self.idleResetMs {
+            remX = 0.0
+            remY = 0.0
+        }
+        lastMoveMs = nowMs
+        let outX = Self.accumulate(delta: dx, scale: scale, remainder: &remX)
+        let outY = Self.accumulate(delta: dy, scale: scale, remainder: &remY)
+        return (outX, outY)
+    }
+
+    private static func accumulate(delta: Int32, scale: Double, remainder: inout Double) -> Int32 {
+        let total = Double(delta) * scale + remainder
+        guard total.isFinite else {
+            remainder = 0.0
+            return delta
+        }
+        let trunc = total.rounded(.towardZero)
+        if trunc > Double(Int32.max) {
+            remainder = 0.0
+            return Int32.max
+        }
+        if trunc < Double(Int32.min) {
+            remainder = 0.0
+            return Int32.min
+        }
+        let out = Int32(trunc)
+        remainder = total - Double(out)
+        return out
+    }
+}
+
+public enum KvmSystemMouseSpeed {
+    public static func normalizeScale(_ raw: Double?) -> Double {
+        guard let raw, raw.isFinite, raw > 0 else { return 1.0 }
+        return KvmRelativeMouseScaler.clampScale(raw)
+    }
+
+    public static func readMacSystemMouseSpeedScale() -> Double {
+        if let matching = IOServiceMatching("IOHIDSystem") {
+            let service: io_service_t
+            if #available(macOS 12.0, *) {
+                service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+            } else {
+                service = IOServiceGetMatchingService(0, matching)
+            }
+            if service != 0 {
+                defer { IOObjectRelease(service) }
+                if let cfProps = IORegistryEntryCreateCFProperty(
+                    service,
+                    "HIDParameters" as CFString,
+                    kCFAllocatorDefault,
+                    0
+                )?.takeRetainedValue() as? NSDictionary {
+                    let rawNumber = (cfProps["HIDMouseAcceleration"] as? NSNumber)
+                        ?? (cfProps["HIDPointerAcceleration"] as? NSNumber)
+                    if let rawNumber {
+                        let speed = Double(rawNumber.int64Value) / 65536.0
+                        return speed > 0 ? normalizeScale(speed) : 1.0
+                    }
+                }
+            }
+        }
+        if let pref = CFPreferencesCopyValue(
+            "com.apple.mouse.scaling" as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? NSNumber {
+            return normalizeScale(pref.doubleValue)
+        }
+        return 1.0
+    }
 }
 
 enum KvmInputEventKind: UInt8, Equatable, Hashable, Sendable {
