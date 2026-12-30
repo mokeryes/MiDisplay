@@ -677,6 +677,123 @@ func runDisplayIdentityRotationTests() {
         }
     }
 
+    check("P0 旋转能力缓存：首次乐观返回 true 仅排 1 次探测、命中零重复、in-flight 去重与身份切换重探") {
+        let store = DisplayCapabilityCacheStore()
+        let idA = DisplayRotationIdentity(displayId: 2, vendorId: 0x61A9, modelId: 0x27B3, serialNumber: 101)
+        let idB = DisplayRotationIdentity(displayId: 2, vendorId: 0x10AC, modelId: 0x4123, serialNumber: 202)
+
+        // 1. 首次未命中：返回乐观 true 且仅调度 1 次后台探测
+        let r1 = store.beginRotationLookup(identity: idA, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(r1, .missOptimistic(canRotate: true, shouldScheduleProbe: true, epoch: 1))
+
+        // 2. 第二次立即命中缓存：canRotateCacheHits == 1，不再触发探测
+        let r2 = store.beginRotationLookup(identity: idA, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(r2, .hit(true))
+        let snapAfterHit = store.perfTelemetrySnapshot()
+        try dirExpectEqual(snapAfterHit.canRotateCalls, 2)
+        try dirExpectEqual(snapAfterHit.canRotateCacheHits, 1)
+        try dirExpectEqual(snapAfterHit.canRotateHwProbes, 0)
+
+        // 3. 同 epoch 下缓存项被局部清理但探测仍在途：in-flight 去重禁止重复调度
+        store.invalidate(for: idA.displayId, bumpEpoch: false)
+        let r3 = store.beginRotationLookup(identity: idA, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(r3, .missOptimistic(canRotate: true, shouldScheduleProbe: false, epoch: 1))
+
+        // 4. 真实探测返回 true（与乐观值一致）：不触发回调，后续命中 true
+        let notifyTrue = store.completeRotationProbe(identity: idA, capturedEpoch: 1, actualCanRotate: true)
+        try dirExpectEqual(notifyTrue, false, "探测结果与乐观值一致时不得触发异步纠偏回调")
+        let r4 = store.beginRotationLookup(identity: idA, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(r4, .hit(true))
+
+        // 5. 同一 displayId 被不同物理显示器身份（vendor/model/serial）复用：必须未命中并重新探测
+        let rIdentityChange = store.beginRotationLookup(identity: idB, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(rIdentityChange, .missOptimistic(canRotate: true, shouldScheduleProbe: true, epoch: 1))
+        // 旧身份的延迟回包不得覆盖新身份缓存
+        let staleIdentityNotify = store.completeRotationProbe(identity: idA, capturedEpoch: 1, actualCanRotate: false)
+        try dirExpectEqual(staleIdentityNotify, false, "旧物理身份的回包必须丢弃")
+        try dirExpectEqual(store.beginRotationLookup(identity: idB, isMonitorPanelAvailable: { true }), .hit(true))
+
+        // 6. MonitorPanel 不可用时直接缓存 false 且不排探测
+        let idC = DisplayRotationIdentity(displayId: 3, vendorId: 0x61A9, modelId: 0x27B3, serialNumber: 303)
+        let rUnavailable = store.beginRotationLookup(identity: idC, isMonitorPanelAvailable: { false })
+        try dirExpectEqual(rUnavailable, .missNoProbe(false))
+        try dirExpectEqual(store.beginRotationLookup(identity: idC, isMonitorPanelAvailable: { false }), .hit(false))
+    }
+
+    check("P0 旋转能力异步回填纠偏与陈旧 topologyEpoch 强丢弃保护") {
+        let store = DisplayCapabilityCacheStore()
+        let id = DisplayRotationIdentity(displayId: 7, vendorId: 0x61A9, modelId: 0x27B3, serialNumber: 77)
+
+        // 1. 乐观返回 true，随后后台探测返回 false -> 更新缓存为 false 且通知纠偏一次
+        let first = store.beginRotationLookup(identity: id, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(first, .missOptimistic(canRotate: true, shouldScheduleProbe: true, epoch: 1))
+        let shouldNotify = store.completeRotationProbe(identity: id, capturedEpoch: 1, actualCanRotate: false)
+        try dirExpectEqual(shouldNotify, true, "探测结果 false 与乐观值 true 不同，必须触发回调")
+        let afterCorrection = store.beginRotationLookup(identity: id, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(afterCorrection, .hit(false), "纠偏后后续查询必须直接命中 false")
+
+        // 2. 陈旧 topologyEpoch 丢弃：在 epoch 2 发起探测 -> 失效推进至 epoch 3 -> epoch 2 的 false 回包必须丢弃
+        store.invalidate(for: id.displayId, bumpEpoch: true)
+        try dirExpectEqual(store.currentTopologyEpoch, 2)
+        let epoch2Lookup = store.beginRotationLookup(identity: id, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(epoch2Lookup, .missOptimistic(canRotate: true, shouldScheduleProbe: true, epoch: 2))
+
+        store.invalidate(for: id.displayId, bumpEpoch: true)
+        try dirExpectEqual(store.currentTopologyEpoch, 3)
+
+        // epoch 2 探测此时才返回 false：绝不得污染 epoch 3 缓存，绝不得触发回调
+        let staleNotify = store.completeRotationProbe(identity: id, capturedEpoch: 2, actualCanRotate: false)
+        try dirExpectEqual(staleNotify, false, "陈旧 epoch 探测回包不得触发回调")
+
+        // epoch 3 重新查询仍应未命中并乐观返回 true（证明未被陈旧 false 污染）
+        let epoch3Lookup = store.beginRotationLookup(identity: id, isMonitorPanelAvailable: { true })
+        try dirExpectEqual(epoch3Lookup, .missOptimistic(canRotate: true, shouldScheduleProbe: true, epoch: 3))
+
+        // 即使 epoch 3 已写入乐观条目，再次到来的陈旧 epoch 2 false 回包依然必须丢弃
+        let staleLateNotify = store.completeRotationProbe(identity: id, capturedEpoch: 2, actualCanRotate: false)
+        try dirExpectEqual(staleLateNotify, false)
+        try dirExpectEqual(store.beginRotationLookup(identity: id, isMonitorPanelAvailable: { true }), .hit(true))
+
+        // epoch 3 自身探测返回 true：确认并静默完成
+        let epoch3Notify = store.completeRotationProbe(identity: id, capturedEpoch: 3, actualCanRotate: true)
+        try dirExpectEqual(epoch3Notify, false)
+        try dirExpectEqual(store.beginRotationLookup(identity: id, isMonitorPanelAvailable: { true }), .hit(true))
+    }
+
+    check("P0 SystemDisplayManager 缓存失效、epoch 推进与低开销遥测 API 联调") {
+        let suiteName = "midisplay-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mgr = SystemDisplayManager(defaults: defaults)
+        try dirExpectEqual(mgr.currentTopologyEpoch, 1)
+
+        var callbackRegistered = false
+        mgr.onDisplayCapabilityCacheUpdated = { callbackRegistered = true }
+        try dirExpect(mgr.onDisplayCapabilityCacheUpdated != nil, "onDisplayCapabilityCacheUpdated 回调应成功注册")
+        try dirExpectEqual(callbackRegistered, false)
+
+        // displayId == 0 立即返回 false 并计入 canRotateCalls，绝不阻塞
+        try dirExpectEqual(mgr.canRotateDisplay(0), false)
+        let s1 = mgr.perfTelemetrySnapshot()
+        try dirExpectEqual(s1.canRotateCalls, 1)
+        try dirExpectEqual(s1.mpDisplayMgrInitCount, 0)
+        try dirExpectEqual(s1.topologyEpoch, 1)
+
+        mgr.invalidateDisplayCaches(for: 2, bumpEpoch: false)
+        try dirExpectEqual(mgr.currentTopologyEpoch, 1)
+        mgr.invalidateDisplayCaches(for: 2, bumpEpoch: true)
+        try dirExpectEqual(mgr.currentTopologyEpoch, 2)
+        mgr.invalidateDisplayCaches(for: nil, bumpEpoch: true)
+        try dirExpectEqual(mgr.currentTopologyEpoch, 3)
+
+        // resetPerfTelemetry 仅清零遥测计数，保留 topologyEpoch
+        mgr.resetPerfTelemetry()
+        let sReset = mgr.perfTelemetrySnapshot()
+        try dirExpectEqual(sReset.canRotateCalls, 0)
+        try dirExpectEqual(sReset.topologyEpoch, 3)
+    }
+
     if failed > 0 {
         fputs("❌ DisplayIdentityRotationTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

@@ -1572,6 +1572,185 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectEqual(updated.refreshRateHz, 144)
     }
 
+    test("9. P0 显示模式/Custody/VRR 刷新率三层缓存：签名命中、维度变化立即穿透、nil 命中与陈旧 epoch 防污染") {
+        let store = DisplayCapabilityCacheStore()
+        func makeKey(
+            epoch: UInt64? = nil,
+            displayId: CGDirectDisplayID = 42,
+            rotation: Int = 0,
+            width: Int = 2560,
+            height: Int = 1440,
+            nativeW: Int = 5120,
+            nativeH: Int = 2880,
+            millihz: Int = 144_000
+        ) -> DisplayModeCacheKey {
+            DisplayModeCacheKey(
+                topologyEpoch: epoch ?? store.currentTopologyEpoch,
+                displayId: displayId,
+                displayUUID: "61A9:27B3:00000042",
+                vendorId: 0x61A9,
+                modelId: 0x27B3,
+                isActive: true,
+                isOnline: true,
+                normalizedRotation: rotation,
+                width: width,
+                height: height,
+                nativePixelWidth: nativeW,
+                nativePixelHeight: nativeH,
+                refreshRateMillihz: millihz
+            )
+        }
+
+        // 9a. curatedModesCache: miss -> store -> hit -> rotation/resolution/refresh/invalidate miss
+        let modeA = [
+            DisplayModeOptionSnapshot(
+                id: DisplayModeOptionSnapshot.packId(width: 2560, height: 1440, hidpi: true),
+                w: 2560,
+                h: 1440,
+                pxW: 5120,
+                pxH: 2880,
+                hidpi: true,
+                rates: [144, 120, 60],
+                active: true
+            ),
+        ]
+        let key1 = makeKey()
+        try convExpectEqual(store.lookupCuratedModes(for: key1), nil)
+        store.storeCuratedModes(modeA, for: key1, hwDurationMs: 4.5)
+        try convExpectEqual(store.lookupCuratedModes(for: key1), modeA)
+        try convExpectEqual(store.lookupCuratedModes(for: key1), modeA)
+
+        let s1 = store.perfTelemetrySnapshot()
+        try convExpectEqual(s1.modeEnumCalls, 3)
+        try convExpectEqual(s1.modeEnumCacheHits, 2)
+        try convExpectEqual(s1.modeEnumHwCalls, 1)
+        try convExpectEqual(s1.modeEnumCalls, s1.modeEnumCacheHits + s1.modeEnumHwCalls)
+
+        // Rotation change -> miss
+        try convExpectEqual(store.lookupCuratedModes(for: makeKey(rotation: 90)), nil)
+        // Resolution change -> miss
+        try convExpectEqual(store.lookupCuratedModes(for: makeKey(width: 3008, height: 1692)), nil)
+        // Refresh rate change -> miss
+        try convExpectEqual(store.lookupCuratedModes(for: makeKey(millihz: 160_000)), nil)
+
+        // 9b. modeCustodyHintCache: miss -> store -> hit -> invalidate miss
+        let custody = DisplayModeCustody(
+            logicalWidth: 2560, logicalHeight: 1440,
+            pixelWidth: 5120, pixelHeight: 2880,
+            preferHiDPI: true, refreshRateHz: 144,
+            nativePixelWidth: 3840, nativePixelHeight: 2160,
+            fallbackRefreshRateHz: 144
+        )
+        try convExpectEqual(store.lookupModeCustodyHint(for: key1), nil)
+        store.storeModeCustodyHint(custody, for: key1, hwDurationMs: 5.2)
+        try convExpectEqual(store.lookupModeCustodyHint(for: key1), custody)
+
+        // 9c. refreshRateCache: caches both non-nil AND nil values so nil also hits!
+        let rrKey = makeKey(millihz: 0)
+        try convExpectEqual(store.lookupRefreshRate(for: rrKey), .miss)
+        store.storeRefreshRate(nil, for: rrKey, hwDurationMs: 3.1)
+        try convExpectEqual(store.lookupRefreshRate(for: rrKey), .hit(nil), "缓存的 nil 刷新率同样必须命中")
+
+        let rrKey120 = makeKey(displayId: 43, millihz: 0)
+        try convExpectEqual(store.lookupRefreshRate(for: rrKey120), .miss)
+        store.storeRefreshRate(120, for: rrKey120, hwDurationMs: 2.8)
+        try convExpectEqual(store.lookupRefreshRate(for: rrKey120), .hit(120))
+
+        // 9d. invalidate(for: displayId, bumpEpoch: true) immediately invalidates target & rejects stale store
+        let staleEpochKey = makeKey(epoch: store.currentTopologyEpoch)
+        store.invalidate(for: 42, bumpEpoch: true)
+        try convExpectEqual(store.currentTopologyEpoch, 2)
+        try convExpectEqual(store.lookupCuratedModes(for: makeKey()), nil)
+        try convExpectEqual(store.lookupModeCustodyHint(for: makeKey()), nil)
+        try convExpectEqual(store.lookupRefreshRate(for: makeKey(millihz: 0)), .miss)
+
+        // Stale epoch store MUST NOT pollute cache
+        store.storeCuratedModes(modeA, for: staleEpochKey, hwDurationMs: 6.0)
+        try convExpectEqual(store.lookupCuratedModes(for: makeKey()), nil)
+    }
+
+    test("10. P0 DisplayPowerPerfSnapshot 与 delta(since:)：P50/P95/Max 环形缓冲、MPDisplayMgr 初始化统计与零增量归零") {
+        let store = DisplayCapabilityCacheStore()
+        let key = DisplayModeCacheKey(
+            topologyEpoch: 1,
+            displayId: 9,
+            displayUUID: "UUID-9",
+            vendorId: 0x61A9,
+            modelId: 0x27B3,
+            isActive: true,
+            isOnline: true,
+            normalizedRotation: 0,
+            width: 2560,
+            height: 1440,
+            nativePixelWidth: 5120,
+            nativePixelHeight: 2880,
+            refreshRateMillihz: 144_000
+        )
+
+        // Record 10 hardware durations [1.0 .. 10.0] -> p50 = 5.0, p95 = 10.0, max = 10.0
+        for sample in 1...10 {
+            _ = store.lookupCuratedModes(for: key)
+            store.invalidate(for: 9, bumpEpoch: false)
+            store.storeCuratedModes([], for: key, hwDurationMs: Double(sample))
+        }
+        store.recordCanRotateMainThreadDuration(ms: 0.42)
+        store.recordMpDisplayMgrInit(durationMs: 142.5)
+        store.recordMpDisplayMgrInit(durationMs: 98.0)
+
+        let baseline = store.perfTelemetrySnapshot()
+        try convExpectEqual(baseline.modeEnumHwCalls, 10)
+        try convExpectClose(baseline.modeEnumHwDurationP50Ms, 5.0, tolerance: 0.001)
+        try convExpectClose(baseline.modeEnumHwDurationP95Ms, 10.0, tolerance: 0.001)
+        try convExpectClose(baseline.modeEnumHwDurationMaxMs, 10.0, tolerance: 0.001)
+        try convExpectClose(baseline.canRotateMainThreadMaxMs, 0.42, tolerance: 0.001)
+        try convExpectEqual(baseline.mpDisplayMgrInitCount, 2)
+        try convExpectClose(baseline.mpDisplayMgrInitLastMs, 98.0, tolerance: 0.001)
+        try convExpectClose(baseline.mpDisplayMgrInitMaxMs, 142.5, tolerance: 0.001)
+
+        // Zero-activity delta zeroes out counters AND latency stats
+        let zeroDelta = baseline.delta(since: baseline)
+        try convExpectEqual(zeroDelta.modeEnumCalls, 0)
+        try convExpectEqual(zeroDelta.modeEnumHwCalls, 0)
+        try convExpectEqual(zeroDelta.mpDisplayMgrInitCount, 0)
+        try convExpectEqual(zeroDelta.topologyEpoch, 0)
+        try convExpectClose(zeroDelta.modeEnumHwDurationP50Ms, 0.0, tolerance: 0.001)
+        try convExpectClose(zeroDelta.modeEnumHwDurationP95Ms, 0.0, tolerance: 0.001)
+        try convExpectClose(zeroDelta.modeEnumHwDurationMaxMs, 0.0, tolerance: 0.001)
+        try convExpectClose(zeroDelta.mpDisplayMgrInitLastMs, 0.0, tolerance: 0.001)
+        try convExpectClose(zeroDelta.mpDisplayMgrInitMaxMs, 0.0, tolerance: 0.001)
+
+        // Add 2 cache hits + 1 invalidation bump -> delta shows 2 hits, 0 hw calls (so hw latency stats = 0.0), topologyEpoch delta = 1
+        _ = store.lookupCuratedModes(for: key)
+        _ = store.lookupCuratedModes(for: key)
+        store.invalidate(for: 9, bumpEpoch: true)
+        let afterHits = store.perfTelemetrySnapshot()
+        let hitDelta = afterHits.delta(since: baseline)
+        try convExpectEqual(hitDelta.modeEnumCalls, 2)
+        try convExpectEqual(hitDelta.modeEnumCacheHits, 2)
+        try convExpectEqual(hitDelta.modeEnumHwCalls, 0)
+        try convExpectClose(hitDelta.modeEnumHwDurationP50Ms, 0.0, tolerance: 0.001)
+        try convExpectEqual(hitDelta.topologyEpoch, 1)
+
+        // Ring buffer wraparound (> 256 samples): push 300 samples of 2.0ms + 1 outlier 50.0ms -> stays bounded and accurate
+        store.resetPerfTelemetry()
+        try convExpectEqual(store.currentTopologyEpoch, 2, "resetPerfTelemetry 不得重置 topologyEpoch")
+        let keyEpoch2 = DisplayModeCacheKey(
+            topologyEpoch: 2, displayId: 9, displayUUID: "UUID-9",
+            vendorId: 0x61A9, modelId: 0x27B3, isActive: true, isOnline: true,
+            normalizedRotation: 0, width: 2560, height: 1440,
+            nativePixelWidth: 5120, nativePixelHeight: 2880, refreshRateMillihz: 144_000
+        )
+        store.storeCuratedModes([], for: keyEpoch2, hwDurationMs: 50.0)
+        for _ in 0..<260 {
+            store.storeCuratedModes([], for: keyEpoch2, hwDurationMs: 2.0)
+        }
+        let wrapped = store.perfTelemetrySnapshot()
+        try convExpectEqual(wrapped.modeEnumHwCalls, 261)
+        try convExpectClose(wrapped.modeEnumHwDurationP50Ms, 2.0, tolerance: 0.001)
+        try convExpectClose(wrapped.modeEnumHwDurationP95Ms, 2.0, tolerance: 0.001)
+        try convExpectClose(wrapped.modeEnumHwDurationMaxMs, 50.0, tolerance: 0.001)
+    }
+
     print("DisplayConstantsConvergence summary: \(passed) passed, \(failed) failed")
     if failed > 0 {
         fputs("❌ DisplayConstantsConvergence 单元测试失败: \(failed)/\(passed + failed)\n", stderr)
