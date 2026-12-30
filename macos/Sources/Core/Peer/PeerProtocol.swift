@@ -2046,6 +2046,27 @@ struct SeamFixedMovingResolution: Equatable, Sendable {
 enum PeerLayoutEngine {
     static let seamTouchGapMaxMm: Double = 15.0
     static let seamMinOverlapMm: Double = 20.0
+
+    /// 统一非法幽灵 `displayKey` 判定（空串、全零 UUID、全零 EDID）。
+    static func isInvalidDisplayKey(_ raw: String) -> Bool {
+        DisplayIdentityMapper.isInvalidDisplayKey(raw)
+    }
+
+    /// 判定复合原点键 `hostId#displayKey` 是否非法（缺少 `#`、`hostId` 为空或 `displayKey` 为非法幽灵键）。
+    static func isInvalidCompositeOriginKey(_ compositeKey: String) -> Bool {
+        guard let hashIdx = compositeKey.firstIndex(of: "#") else { return true }
+        let hostId = compositeKey[..<hashIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayKey = String(compositeKey[compositeKey.index(after: hashIdx)...])
+        return hostId.isEmpty || isInvalidDisplayKey(displayKey)
+    }
+
+    /// 判定端点键 `hostId|displayKey` 是否非法（缺少 `|`、`hostId` 为空或 `displayKey` 为非法幽灵键）。
+    static func isInvalidEndpointKey(_ endpointKey: String) -> Bool {
+        guard let pipeIdx = endpointKey.firstIndex(of: "|") else { return true }
+        let hostId = endpointKey[..<pipeIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayKey = String(endpointKey[endpointKey.index(after: pipeIdx)...])
+        return hostId.isEmpty || isInvalidDisplayKey(displayKey)
+    }
     /// 首次默认布局（用于单屏对回退）：对端主屏放在本机主屏右侧，并在物理毫米上垂直居中对齐。
     static func defaultAdjacency(
         anchorHostId: String,
@@ -2111,7 +2132,7 @@ enum PeerLayoutEngine {
         topology: PeerHostTopology,
         anchorOriginMm: CGPoint = .zero
     ) -> [UnifiedDisplayPlacement] {
-        let active = topology.displays.filter(\.isActive)
+        let active = topology.displays.filter { $0.isActive && !PeerLayoutEngine.isInvalidDisplayKey($0.displayKey) }
         guard !active.isEmpty else { return [] }
 
         let primary = active.first(where: \.isPrimary)
@@ -2352,7 +2373,8 @@ enum PeerLayoutEngine {
         guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { return nil }
         let wantLandscape = itemWidthMm >= itemHeightMm
         var bestSame: (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)?
-        var bestCross: (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)?
+        var bestCrossWithSize: (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)?
+        var bestSizeless: (origin: CGPoint, updatedAtMs: Int64, sameOrientation: Bool, center: CGPoint?)?
 
         for candidateEp in group.endpointKeys {
             guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
@@ -2368,7 +2390,7 @@ enum PeerLayoutEngine {
                 hasSize = true
                 center = CGPoint(x: rem.xMm + w * 0.5, y: rem.yMm + h * 0.5)
             } else {
-                isSameOrientation = true
+                isSameOrientation = false
                 hasSize = false
                 center = nil
             }
@@ -2388,13 +2410,36 @@ enum PeerLayoutEngine {
                 if bestSame == nil || stamp > bestSame!.updatedAtMs {
                     bestSame = (origin: resolvedOrigin, updatedAtMs: stamp, sameOrientation: true, center: center)
                 }
+            } else if hasSize {
+                if bestCrossWithSize == nil || stamp > bestCrossWithSize!.updatedAtMs {
+                    bestCrossWithSize = (origin: resolvedOrigin, updatedAtMs: stamp, sameOrientation: false, center: center)
+                }
             } else {
-                if bestCross == nil || stamp > bestCross!.updatedAtMs {
-                    bestCross = (origin: resolvedOrigin, updatedAtMs: stamp, sameOrientation: false, center: center)
+                if bestSizeless == nil || stamp > bestSizeless!.updatedAtMs {
+                    bestSizeless = (origin: resolvedOrigin, updatedAtMs: stamp, sameOrientation: false, center: nil)
                 }
             }
         }
-        return bestSame ?? bestCross
+        return bestSame ?? bestCrossWithSize ?? bestSizeless
+    }
+
+    private static func hasAuthoritativeRememberedRecord(
+        for item: UnifiedDisplayPlacement,
+        rememberedOriginRecords: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig?
+    ) -> Bool {
+        if let own = rememberedOriginRecords["\(item.hostId)#\(item.displayKey)"],
+           own.xMm.isFinite, own.yMm.isFinite {
+            return true
+        }
+        return findRememberedSiblingOrigin(
+            hostId: item.hostId,
+            displayKey: item.displayKey,
+            itemWidthMm: item.widthMm,
+            itemHeightMm: item.heightMm,
+            rememberedOriginRecords: rememberedOriginRecords,
+            physicalTopology: physicalTopology
+        ) != nil
     }
 
     static func resolveReturningOrigin(
@@ -2445,8 +2490,8 @@ enum PeerLayoutEngine {
         }()
 
         if let ownRem {
-            // 若返回显示器的瞬时 OS 方向/旋转角与自身权威记录冲突（例如唤醒瞬间短暂上报 0° 横屏），
-            // 优先保持锚定在自身权威槽位原点（除非同组同方向或更新兄弟证明物理槽位已迁移 > 15mm）。
+            // 若返回显示器的瞬时 OS 方向/旋转角与自身权威记录冲突（例如唤醒/插拔瞬间短暂上报 0° 横屏），
+            // 仅在同组同方向或更新兄弟证明物理槽位已迁移 > 15mm 时采用兄弟；否则无状态单步中心对齐自身权威记录。
             if let liveSib {
                 let displacedFromOwn: Bool
                 if liveSib.sameOrientation {
@@ -2479,7 +2524,18 @@ enum PeerLayoutEngine {
                     return remSib.origin
                 }
             }
-            return CGPoint(x: ownRem.xMm, y: ownRem.yMm)
+            if ownOrientationMismatched {
+                if let ownW = ownRem.widthMm, let ownH = ownRem.heightMm,
+                   ownW.isFinite, ownH.isFinite, ownW > 0, ownH > 0,
+                   item.widthMm.isFinite, item.heightMm.isFinite,
+                   item.widthMm > 0, item.heightMm > 0 {
+                    return CGPoint(
+                        x: round1(ownRem.xMm + (ownW - item.widthMm) * 0.5),
+                        y: round1(ownRem.yMm + (ownH - item.heightMm) * 0.5)
+                    )
+                }
+            }
+            return CGPoint(x: round1(ownRem.xMm), y: round1(ownRem.yMm))
         }
         if let liveSib { return liveSib.origin }
         return remSib?.origin
@@ -2559,7 +2615,27 @@ enum PeerLayoutEngine {
         tiers.reserveCapacity(raw.count)
 
         let aligned = raw.map { item -> UnifiedDisplayPlacement in
-            if preserveExistingCoordinates, let prev = existingByKey[item.displayKey] {
+            let prev = existingByKey[item.displayKey]
+            let resolvedSmartId = item.smartMonitorId ?? prev?.smartMonitorId
+            if preserveExistingCoordinates,
+               hasAuthoritativeRememberedRecord(
+                   for: item,
+                   rememberedOriginRecords: rememberedOriginRecords,
+                   physicalTopology: physicalTopology
+               ),
+               let remOrigin = returningOrigin(for: item) {
+                tiers.append(.calibrated)
+                return UnifiedDisplayPlacement(
+                    hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
+                    displayKey: item.displayKey, pnpId: item.pnpId, serialNumber: item.serialNumber,
+                    name: item.name, isBuiltin: item.isBuiltin, isPrimary: item.isPrimary,
+                    rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
+                    logicalW: item.logicalW, logicalH: item.logicalH,
+                    xMm: round1(Double(remOrigin.x)), yMm: round1(Double(remOrigin.y)),
+                    smartMonitorId: resolvedSmartId
+                )
+            }
+            if preserveExistingCoordinates, let prev {
                 tiers.append(.existing)
                 return UnifiedDisplayPlacement(
                     hostId: item.hostId, hostOs: item.hostOs, hostName: item.hostName,
@@ -2568,7 +2644,7 @@ enum PeerLayoutEngine {
                     rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
                     logicalW: item.logicalW, logicalH: item.logicalH,
                     xMm: prev.xMm, yMm: prev.yMm,
-                    smartMonitorId: item.smartMonitorId
+                    smartMonitorId: resolvedSmartId
                 )
             }
             if preserveExistingCoordinates, let remOrigin = returningOrigin(for: item) {
@@ -2580,7 +2656,7 @@ enum PeerLayoutEngine {
                     rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
                     logicalW: item.logicalW, logicalH: item.logicalH,
                     xMm: round1(Double(remOrigin.x)), yMm: round1(Double(remOrigin.y)),
-                    smartMonitorId: item.smartMonitorId
+                    smartMonitorId: resolvedSmartId
                 )
             }
             tiers.append(.osInferred)
@@ -2591,7 +2667,7 @@ enum PeerLayoutEngine {
                 rotationDegrees: item.rotationDegrees, widthMm: item.widthMm, heightMm: item.heightMm,
                 logicalW: item.logicalW, logicalH: item.logicalH,
                 xMm: round1(item.xMm + dx), yMm: round1(item.yMm + dy),
-                smartMonitorId: item.smartMonitorId
+                smartMonitorId: resolvedSmartId
             )
         }
 
@@ -2653,8 +2729,8 @@ enum PeerLayoutEngine {
         let existingDisplays = existingLayout?.displays ?? []
         let effectivePhysicalTopology = physicalTopology ?? existingLayout?.physicalTopology
 
-        // 1. 构建本机活跃屏幕集合（若旧布局中已有全部本机屏幕则保留坐标并更新元数据，否则以存活参考屏/历史记忆坐标平移对齐）
-        let localActive = localTopology.displays.filter(\.isActive)
+        // 1. 构建本机活跃屏幕集合（始终经 alignClusterToExistingReference 无状态锚定权威记录，杜绝继承陈旧/棘轮 existing 坐标）
+        let localActive = localTopology.displays.filter { $0.isActive && !PeerLayoutEngine.isInvalidDisplayKey($0.displayKey) }
         let existingLocalByKey = Dictionary(
             existingDisplays.filter { $0.hostId == localTopology.hostId }.map { ($0.displayKey, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -2662,26 +2738,18 @@ enum PeerLayoutEngine {
 
         var localPlacements: [UnifiedDisplayPlacement] = []
         if !localActive.isEmpty {
-            let allLocalsExisted = localActive.allSatisfy { existingLocalByKey[$0.displayKey] != nil }
-            if allLocalsExisted {
-                localPlacements = localActive.map { desc in
-                    let prev = existingLocalByKey[desc.displayKey]!
-                    return updatedPlacement(from: prev, descriptor: desc, topology: localTopology)
-                }
-            } else {
-                let fallbackAnchor = existingDisplays
-                    .first(where: { $0.hostId == localTopology.hostId })
-                    .map { CGPoint(x: $0.xMm, y: $0.yMm) }
-                localPlacements = alignClusterToExistingReference(
-                    topology: localTopology,
-                    existingByKey: existingLocalByKey,
-                    fallbackAnchor: fallbackAnchor,
-                    preserveExistingCoordinates: true,
-                    rememberedOriginRecords: rememberedOriginRecords,
-                    existingDisplays: existingDisplays,
-                    physicalTopology: effectivePhysicalTopology
-                )
-            }
+            let fallbackAnchor = existingDisplays
+                .first(where: { $0.hostId == localTopology.hostId })
+                .map { CGPoint(x: $0.xMm, y: $0.yMm) }
+            localPlacements = alignClusterToExistingReference(
+                topology: localTopology,
+                existingByKey: existingLocalByKey,
+                fallbackAnchor: fallbackAnchor,
+                preserveExistingCoordinates: true,
+                rememberedOriginRecords: rememberedOriginRecords,
+                existingDisplays: existingDisplays,
+                physicalTopology: effectivePhysicalTopology
+            )
         }
 
         // 2. 构建对端活跃屏幕集合
@@ -2854,7 +2922,7 @@ enum PeerLayoutEngine {
             // 对端暂离线：保留旧布局中的对端条目，避免在断线重连瞬间丢失用户排布
             return existingDisplays.filter { $0.hostId != localHostId }
         }
-        let peerActive = peerTopo.displays.filter(\.isActive)
+        let peerActive = peerTopo.displays.filter { $0.isActive && !PeerLayoutEngine.isInvalidDisplayKey($0.displayKey) }
         guard !peerActive.isEmpty else { return [] }
 
         let existingPeerByKey = Dictionary(
@@ -2872,13 +2940,6 @@ enum PeerLayoutEngine {
             ) != nil
         }
         if anyPeerExisted || anyPeerRestorable {
-            let allPeersExisted = peerActive.allSatisfy { existingPeerByKey[$0.displayKey] != nil }
-            if allPeersExisted {
-                return peerActive.map { desc in
-                    let prev = existingPeerByKey[desc.displayKey]!
-                    return updatedPlacement(from: prev, descriptor: desc, topology: peerTopo)
-                }
-            }
             return alignClusterToExistingReference(
                 topology: peerTopo,
                 existingByKey: existingPeerByKey,
@@ -2891,32 +2952,6 @@ enum PeerLayoutEngine {
         }
         // 对端集群尚未出现在布局中且无历史记忆坐标 -> 整体放在本机集群右侧并物理毫米垂直居中
         return placeClusterToRight(cluster: rawPeers, existing: localPlacements)
-    }
-
-    private static func updatedPlacement(
-        from prev: UnifiedDisplayPlacement,
-        descriptor desc: PeerDisplayDescriptor,
-        topology: PeerHostTopology
-    ) -> UnifiedDisplayPlacement {
-        UnifiedDisplayPlacement(
-            hostId: topology.hostId,
-            hostOs: topology.os,
-            hostName: topology.hostName,
-            displayKey: desc.displayKey,
-            pnpId: desc.pnpId,
-            serialNumber: desc.serialNumber,
-            name: desc.name,
-            isBuiltin: desc.isBuiltin,
-            isPrimary: desc.isPrimary,
-            rotationDegrees: desc.rotationDegrees,
-            widthMm: round1(max(desc.orientedWidthMm, 10.0)),
-            heightMm: round1(max(desc.orientedHeightMm, 10.0)),
-            logicalW: max(desc.boundsW, 1.0),
-            logicalH: max(desc.boundsH, 1.0),
-            xMm: prev.xMm,
-            yMm: prev.yMm,
-            smartMonitorId: desc.smartMonitorId ?? prev.smartMonitorId
-        )
     }
 
     private static func placeClusterToRight(

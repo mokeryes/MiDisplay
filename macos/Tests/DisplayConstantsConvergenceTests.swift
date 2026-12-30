@@ -286,10 +286,19 @@ func runDisplayConstantsConvergenceTests() {
             )
 
             // Verify ZERO kick-fly: every active display remains anchored at its exact canonical slot!
+            // On transient orientation-mismatch frames (winPortraitTransientWrongRot), Loop 3 stateless center-alignment
+            // around ownRem produces (-423.5, 130.5) and snaps back to exact (-293.0, 0.0) on settled 90°.
             for disp in reconciled.displays {
                 let expected = baselineOrigins[disp.id]!
-                try convExpectClose(disp.xMm, expected.xMm, tolerance: 0.01, "Step \(step.label): \(disp.id) xMm 不得漂移或被踢飞")
-                try convExpectClose(disp.yMm, expected.yMm, tolerance: 0.01, "Step \(step.label): \(disp.id) yMm 不得漂移或被踢飞")
+                if step.winPortraitTransientWrongRot && disp.id == "\(winId)#win-portrait" {
+                    let expectedX = PeerLayoutEngine.round1(expected.xMm + ((expected.widthMm ?? 0) - disp.widthMm) * 0.5)
+                    let expectedY = PeerLayoutEngine.round1(expected.yMm + ((expected.heightMm ?? 0) - disp.heightMm) * 0.5)
+                    try convExpectClose(disp.xMm, expectedX, tolerance: 0.01, "Step \(step.label): 瞬态 0° 必须无状态居中对齐 ownRem X")
+                    try convExpectClose(disp.yMm, expectedY, tolerance: 0.01, "Step \(step.label): 瞬态 0° 必须无状态居中对齐 ownRem Y")
+                } else {
+                    try convExpectClose(disp.xMm, expected.xMm, tolerance: 0.01, "Step \(step.label): \(disp.id) xMm 不得漂移或被踢飞")
+                    try convExpectClose(disp.yMm, expected.yMm, tolerance: 0.01, "Step \(step.label): \(disp.id) yMm 不得漂移或被踢飞")
+                }
             }
 
             // Verify deterministic Mac OS projection for every repeated host combination
@@ -1181,6 +1190,132 @@ func runDisplayConstantsConvergenceTests() {
         let restoredMacMid = afterSwitch.displays.first { $0.displayKey == "mac-mid" }!
         try convExpectClose(restoredMacMid.xMm, 2.0, tolerance: 0.2, "切源后应 100% 保留校准后的 X 坐标")
         try convExpectClose(restoredMacMid.yMm, 53.0, tolerance: 0.2, "切源后应 100% 保留校准后的 Y 坐标")
+    }
+
+    test("6. Loop 2B: DisplayConvergenceEvaluator.planRotationAndModeRecovery 检测三屏 1920x1080@0° 塌缩并忽略内置屏与幽灵屏") {
+        let macId = "mac-recover"
+        let canonical: [String: PeerRememberedOrigin] = [
+            "\(macId)#REDMI-PORTRAIT": PeerRememberedOrigin(
+                xMm: 5.0, yMm: 574.4, updatedAtMs: 1000,
+                widthMm: 340.2, heightMm: 599.3, rotationDegrees: 90,
+                logicalWidth: 1440, logicalHeight: 2560
+            ),
+            "\(macId)#REDMI-LAND": PeerRememberedOrigin(
+                xMm: 345.2, yMm: 700.0, updatedAtMs: 1000,
+                widthMm: 598.4, heightMm: 340.7, rotationDegrees: 0,
+                logicalWidth: 2560, logicalHeight: 1440
+            ),
+            "\(macId)#MAC-BUILTIN": PeerRememberedOrigin(
+                xMm: 943.6, yMm: 840.0, updatedAtMs: 1000,
+                widthMm: 302.0, heightMm: 196.0, rotationDegrees: 0,
+                logicalWidth: 1512, logicalHeight: 982
+            ),
+            // Case 2: rotation remembered (90°), logicalWidth/Height absent yet
+            "\(macId)#LEGACY-2K-PORTRAIT": PeerRememberedOrigin(
+                xMm: -350.0, yMm: 0.0, updatedAtMs: 1000,
+                widthMm: 340.2, heightMm: 599.3, rotationDegrees: 90
+            ),
+        ]
+
+        let displays: [SystemDisplayInfo] = [
+            // Builtin screen: MUST be ignored even if bounds differ from canonical
+            SystemDisplayInfo(
+                id: 1, name: "Built-in", isBuiltin: true, isActive: true, isOnline: true, isMain: true,
+                width: 1440, height: 900, rotationDegrees: 0,
+                bounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                displayUUID: "MAC-BUILTIN"
+            ),
+            // RedMi Portrait collapsed to 1920x1080 @ 0° -> needs BOTH rotation 90° and mode 1440x2560
+            SystemDisplayInfo(
+                id: 2, name: "RedMi竖屏", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1920, height: 1080, rotationDegrees: 0,
+                bounds: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+                vendorId: 0x61A9, modelId: 0x27B3,
+                displayUUID: "REDMI-PORTRAIT",
+                nativePixelWidth: 2560, nativePixelHeight: 1440
+            ),
+            // RedMi Landscape collapsed to 1920x1080 @ 0° -> rotation already 0° (nil), needs mode 2560x1440
+            SystemDisplayInfo(
+                id: 3, name: "RedMi横屏", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1920, height: 1080, rotationDegrees: 0,
+                bounds: CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+                vendorId: 0x61A9, modelId: 0x27B3,
+                displayUUID: "REDMI-LAND",
+                nativePixelWidth: 2560, nativePixelHeight: 1440
+            ),
+            // Case 2: No remembered logicalWidth/Height, native 2560x1440 collapsed to 1920x1080 @ 0°, canon rot 90° -> 90° + 1440x2560
+            SystemDisplayInfo(
+                id: 4, name: "Legacy 2K Portrait", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1920, height: 1080, rotationDegrees: 0,
+                bounds: CGRect(x: -3840, y: 0, width: 1920, height: 1080),
+                vendorId: 0x61A9, modelId: 0x27B2,
+                displayUUID: "LEGACY-2K-PORTRAIT",
+                nativePixelWidth: 2560, nativePixelHeight: 1440
+            ),
+            // Case 2 Landscape: No canonical entry at all, native 2560x1440 collapsed to 1920x1080 @ 0° -> nil rot + 2560x1440
+            SystemDisplayInfo(
+                id: 5, name: "Unrecorded 2K Land", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1920, height: 1080, rotationDegrees: 0,
+                bounds: CGRect(x: 3432, y: 0, width: 1920, height: 1080),
+                vendorId: 0x61A9, modelId: 0x27B2,
+                displayUUID: "UNRECORDED-2K-LAND",
+                nativePixelWidth: 2560, nativePixelHeight: 1440
+            ),
+            // Ghost zero-UUID + zero-EDID display: MUST be ignored
+            SystemDisplayInfo(
+                id: 6, name: "Ghost", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 1920, height: 1080, rotationDegrees: 0,
+                bounds: CGRect(x: 5352, y: 0, width: 1920, height: 1080),
+                vendorId: 0, modelId: 0, serialNumber: 0,
+                displayUUID: "00000000-0000-0000-0000-000000000000",
+                nativePixelWidth: 2560, nativePixelHeight: 1440
+            ),
+            // Healthy display already at 2560x1440 @ 0°: MUST NOT emit action
+            SystemDisplayInfo(
+                id: 7, name: "Healthy 2K", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+                width: 2560, height: 1440, rotationDegrees: 0,
+                bounds: CGRect(x: 7272, y: 0, width: 2560, height: 1440),
+                vendorId: 0x61A9, modelId: 0x27B2,
+                displayUUID: "HEALTHY-2K",
+                nativePixelWidth: 2560, nativePixelHeight: 1440
+            ),
+        ]
+
+        let actions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: macId,
+            activeDisplays: displays,
+            canonicalOrigins: canonical
+        )
+
+        try convExpectEqual(actions.count, 4, "应仅对 4 块发生塌缩/旋转丢失的外接实屏产出恢复动作")
+        try convExpectEqual(
+            actions[0],
+            DisplayRotationModeRecoveryAction(
+                displayId: 2, displayKey: "REDMI-PORTRAIT",
+                targetRotationDegrees: 90, targetLogicalWidth: 1440, targetLogicalHeight: 2560
+            )
+        )
+        try convExpectEqual(
+            actions[1],
+            DisplayRotationModeRecoveryAction(
+                displayId: 3, displayKey: "REDMI-LAND",
+                targetRotationDegrees: nil, targetLogicalWidth: 2560, targetLogicalHeight: 1440
+            )
+        )
+        try convExpectEqual(
+            actions[2],
+            DisplayRotationModeRecoveryAction(
+                displayId: 4, displayKey: "LEGACY-2K-PORTRAIT",
+                targetRotationDegrees: 90, targetLogicalWidth: 1440, targetLogicalHeight: 2560
+            )
+        )
+        try convExpectEqual(
+            actions[3],
+            DisplayRotationModeRecoveryAction(
+                displayId: 5, displayKey: "UNRECORDED-2K-LAND",
+                targetRotationDegrees: nil, targetLogicalWidth: 2560, targetLogicalHeight: 1440
+            )
+        )
     }
 
     print("DisplayConstantsConvergence summary: \(passed) passed, \(failed) failed")

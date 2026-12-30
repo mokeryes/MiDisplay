@@ -488,6 +488,76 @@ func runDisplayIdentityRotationTests() {
         )
     }
 
+    check("Loop 4 幽灵 displayKey 判定与 normalizeUUID：全零 UUID 归一化为 nil 并安全回退至 edidDisplayKey") {
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey(""), true)
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey("   \n\t "), true)
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey("00000000-0000-0000-0000-000000000000"), true)
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey("{00000000-0000-0000-0000-000000000000}"), true)
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey("0000:0000:00000000"), true)
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey("61A9:27B3:00000001"), false)
+        try dirExpectEqual(DisplayIdentityMapper.isInvalidDisplayKey("12345678-1234-1234-1234-1234567890AB"), false)
+
+        try dirExpectEqual(DisplayIdentityMapper.normalizeUUID("00000000-0000-0000-0000-000000000000"), nil)
+        try dirExpectEqual(DisplayIdentityMapper.normalizeUUID(" {00000000-0000-0000-0000-000000000000} "), nil)
+        try dirExpectEqual(DisplayIdentityMapper.normalizeUUID("0000:0000:00000000"), nil)
+        try dirExpectEqual(DisplayIdentityMapper.normalizeUUID("abcd-1234"), "ABCD-1234")
+
+        let ghostUuidDisplay = SystemDisplayInfo(
+            id: 10, name: "Redmi G Pro", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 2560, height: 1440, vendorId: 0x61A9, modelId: 0x27B3, serialNumber: 42,
+            displayUUID: "00000000-0000-0000-0000-000000000000"
+        )
+        try dirExpectEqual(ghostUuidDisplay.displayUUID, nil, "全零 UUID 不得写入 SystemDisplayInfo.displayUUID")
+        try dirExpectEqual(ghostUuidDisplay.stableSettingsKey, "61A9:27B3:0000002A", "全零 UUID 必须回退至 edidDisplayKey")
+    }
+
+    check("Loop 2B DisplayModeSelectionPolicy：优先 HiDPI > 缩放 > 1x，其次最高刷新率与最高像素总数") {
+        let candidates: [DisplayModeCandidate] = [
+            // index 0: 1x 160Hz
+            DisplayModeCandidate(index: 0, width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 160.0, isUsableForDesktopGUI: true),
+            // index 1: scaled 1.5x 144Hz
+            DisplayModeCandidate(index: 1, width: 2560, height: 1440, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 144.0, isUsableForDesktopGUI: true),
+            // index 2: HiDPI 2x 60Hz
+            DisplayModeCandidate(index: 2, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60.0, isUsableForDesktopGUI: true),
+            // index 3: HiDPI 2x 144Hz -> WINNER
+            DisplayModeCandidate(index: 3, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 144.0, isUsableForDesktopGUI: true),
+            // index 4: HiDPI 2x 240Hz but NOT usable for desktop GUI -> must skip
+            DisplayModeCandidate(index: 4, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 240.0, isUsableForDesktopGUI: false),
+            // index 5: wrong logical dimensions
+            DisplayModeCandidate(index: 5, width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 160.0, isUsableForDesktopGUI: true),
+        ]
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(from: candidates, targetLogicalWidth: 2560, targetLogicalHeight: 1440),
+            3,
+            "应优先选 HiDPI 2x 且刷新率最高的可用桌面模式"
+        )
+
+        // Without HiDPI modes, scaled beats 1x even at slightly lower Hz
+        let noHiDPI = Array(candidates.prefix(2))
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(from: noHiDPI, targetLogicalWidth: 2560, targetLogicalHeight: 1440),
+            1,
+            "无 2x HiDPI 时应优先选缩放模式而非 1x"
+        )
+
+        // Tie-break on refresh rate -> highest pixel count wins
+        let tieRate: [DisplayModeCandidate] = [
+            DisplayModeCandidate(index: 10, width: 1440, height: 2560, pixelWidth: 2880, pixelHeight: 5120, refreshRate: 0.0, isUsableForDesktopGUI: true),
+            DisplayModeCandidate(index: 11, width: 1440, height: 2560, pixelWidth: 3000, pixelHeight: 5333, refreshRate: -1.0, isUsableForDesktopGUI: true),
+        ]
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(from: tieRate, targetLogicalWidth: 1440, targetLogicalHeight: 2560),
+            11,
+            "刷新率均 <= 0 时应按像素总数最高者胜出"
+        )
+
+        // No match -> nil
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(from: candidates, targetLogicalWidth: 3840, targetLogicalHeight: 2160),
+            nil
+        )
+    }
+
     if failed > 0 {
         fputs("❌ DisplayIdentityRotationTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)
