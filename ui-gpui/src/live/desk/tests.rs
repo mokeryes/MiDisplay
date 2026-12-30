@@ -505,3 +505,293 @@ fn unmerged_paired_smart_monitor_exposes_direct_hardware_inputs_in_workbench_and
         assert_eq!(ports[2].action, Some(Device(Op::QuickInput(44, 24))));
     }
 }
+
+fn direct_control_screen(key: u32, builtin: bool, can_rotate: bool) -> super::super::Screen {
+    serde_json::from_value(json!({
+        "key": key, "name": "Studio", "builtin": builtin,
+        "width": 2560, "height": 1440, "hz": 144,
+        "mmW": 598, "mmH": 336, "channel": "DDC", "light": 60,
+        "off": false, "canOff": true, "ports": [], "input": 15, "writable": true,
+        "rotation": 90, "canRotate": can_rotate,
+        "modes": [
+            {"id": 101, "w": 2560, "h": 1440, "pxW": 5120, "pxH": 2880, "hidpi": true, "rates": [160, 144, 120, 60], "active": true},
+            {"id": 102, "w": 3840, "h": 2160, "pxW": 3840, "pxH": 2160, "hidpi": false, "rates": [120, 60], "active": false},
+            {"id": 103, "w": 1920, "h": 1080, "pxW": 3840, "pxH": 2160, "hidpi": false, "rates": [60], "active": false}
+        ]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn snapshot_display_mode_and_rotation_deserialize_and_validate() {
+    let base_display = || {
+        json!({
+            "key": 11, "name": "Panel", "builtin": false, "width": 2560, "height": 1440,
+            "hz": 60, "mmW": 598, "mmH": 336, "channel": "DDC", "light": 50,
+            "off": false, "canOff": false, "ports": [], "input": 0, "writable": true
+        })
+    };
+    let snap = |display: Value| -> super::super::Snapshot {
+        serde_json::from_value(json!({
+            "version": 1, "session": 1, "generation": 1,
+            "displays": [display], "overflow": false, "ack": 0, "result": ""
+        }))
+        .unwrap()
+    };
+
+    // Legacy snapshot without rotation/canRotate/modes defaults cleanly.
+    let legacy = snap(base_display());
+    assert!(legacy.valid());
+    assert_eq!(legacy.displays[0].rotation, 0);
+    assert!(!legacy.displays[0].can_rotate);
+    assert!(legacy.displays[0].modes.is_empty());
+
+    // Valid snapshot with rotation, canRotate, and modes.
+    let mut rich = base_display();
+    rich["rotation"] = json!(90);
+    rich["canRotate"] = json!(true);
+    rich["modes"] = json!([
+        {"id": 1, "w": 2560, "h": 1440, "pxW": 5120, "pxH": 2880, "hidpi": true, "rates": [144, 60], "active": true}
+    ]);
+    let valid_rich = snap(rich.clone());
+    assert!(valid_rich.valid());
+    assert_eq!(valid_rich.displays[0].rotation, 90);
+    assert!(valid_rich.displays[0].can_rotate);
+    assert_eq!(valid_rich.displays[0].modes.len(), 1);
+
+    // Invalid rotation angle.
+    let mut bad_rot = rich.clone();
+    bad_rot["rotation"] = json!(45);
+    assert!(!snap(bad_rot).valid());
+
+    // Too many modes (> 24).
+    let mut too_many = rich.clone();
+    too_many["modes"] = json!(
+        (1..=25)
+            .map(|id| json!({"id": id, "w": 1920, "h": 1080, "rates": [60]}))
+            .collect::<Vec<_>>()
+    );
+    assert!(!snap(too_many).valid());
+
+    // Invalid mode dimensions / id / rate count.
+    let mut zero_id = rich.clone();
+    zero_id["modes"] = json!([{"id": 0, "w": 1920, "h": 1080, "rates": [60]}]);
+    assert!(!snap(zero_id).valid());
+    let mut zero_dim = rich.clone();
+    zero_dim["modes"] = json!([{"id": 2, "w": 0, "h": 1080, "rates": [60]}]);
+    assert!(!snap(zero_dim).valid());
+    let mut too_many_rates = rich;
+    too_many_rates["modes"] = json!([{"id": 2, "w": 1920, "h": 1080, "rates": (1..=17).collect::<Vec<_>>()}]);
+    assert!(!snap(too_many_rates).valid());
+}
+
+#[test]
+fn inspector_direct_controls_respect_eligibility_and_emit_expected_routes() {
+    let mut l = state(json!([{
+        "id": 1, "name": "Studio", "displayKey": 11, "activeOnLocal": true
+    }]));
+    let ext = direct_control_screen(11, false, true);
+    l.snapshot.displays.push(ext.clone());
+    let mon = l.topo_monitor(1);
+
+    let [rot, mode, hz] = super::manager::inspector_direct_controls(&l, mon, Some(&ext));
+    let rot = rot.expect("external rotatable display exposes rotation");
+    assert_eq!(rot.id, "inspector-11-rotation");
+    assert_eq!(rot.label, "90°");
+    assert!(!rot.pending && !rot.disabled);
+    assert_eq!(
+        rot.routes
+            .iter()
+            .map(|r| (r.id.as_str(), r.host.as_str(), r.active, r.action))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "inspector-11-rot-0",
+                "标准 (0°)",
+                false,
+                Some(Device(Op::Setting(11, "rotation", 0))),
+            ),
+            ("inspector-11-rot-90", "90°", true, None),
+            (
+                "inspector-11-rot-180",
+                "180°",
+                false,
+                Some(Device(Op::Setting(11, "rotation", 180))),
+            ),
+            (
+                "inspector-11-rot-270",
+                "270°",
+                false,
+                Some(Device(Op::Setting(11, "rotation", 270))),
+            ),
+        ]
+    );
+
+    let mode = mode.expect("modes expose resolution dropdown");
+    assert_eq!(mode.id, "inspector-11-mode");
+    assert_eq!(mode.label, "2560 × 1440 (HiDPI)");
+    assert_eq!(mode.routes[0].id, "inspector-11-mode-101");
+    assert_eq!(mode.routes[0].label, "HiDPI");
+    assert!(mode.routes[0].active && mode.routes[0].action.is_none());
+    assert_eq!(mode.routes[1].id, "inspector-11-mode-102");
+    assert_eq!(mode.routes[1].label, "");
+    assert_eq!(
+        mode.routes[1].action,
+        Some(Device(Op::Setting(11, "displayMode", 102)))
+    );
+    assert_eq!(mode.routes[2].label, "3840×2160");
+
+    let hz = hz.expect("rates expose refresh rate dropdown");
+    assert_eq!(hz.id, "inspector-11-hz");
+    assert_eq!(hz.label, "144 Hz");
+    assert_eq!(
+        hz.routes
+            .iter()
+            .map(|r| (r.id.as_str(), r.host.as_str(), r.active, r.action))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "inspector-11-hz-160",
+                "160 Hz",
+                false,
+                Some(Device(Op::Setting(11, "refreshRate", 160))),
+            ),
+            ("inspector-11-hz-144", "144 Hz", true, None),
+            (
+                "inspector-11-hz-120",
+                "120 Hz",
+                false,
+                Some(Device(Op::Setting(11, "refreshRate", 120))),
+            ),
+            (
+                "inspector-11-hz-60",
+                "60 Hz",
+                false,
+                Some(Device(Op::Setting(11, "refreshRate", 60))),
+            ),
+        ]
+    );
+
+    // Builtin display hides rotation while keeping resolution and refresh rate.
+    let builtin = direct_control_screen(12, true, true);
+    let [rot_b, mode_b, hz_b] = super::manager::inspector_direct_controls(&l, None, Some(&builtin));
+    assert!(rot_b.is_none());
+    assert!(mode_b.is_some());
+    assert!(hz_b.is_some());
+
+    // can_rotate == false hides rotation.
+    let no_rot = direct_control_screen(13, false, false);
+    assert!(super::manager::inspector_direct_controls(&l, None, Some(&no_rot))[0].is_none());
+
+    // Remote-active monitor stays strictly read-only.
+    let mut remote_state = state(json!([{
+        "id": 2, "name": "Studio", "displayKey": 11, "activeOnLocal": false
+    }]));
+    remote_state.snapshot.displays.push(ext.clone());
+    assert!(
+        super::manager::inspector_direct_controls(&remote_state, remote_state.topo_monitor(2), Some(&ext))
+            .iter()
+            .all(Option::is_none)
+    );
+
+    // Soft-off, offline, and virtual screens stay strictly read-only.
+    for mutate in [
+        (|s: &mut super::super::Screen| s.off = true) as fn(&mut super::super::Screen),
+        |s| s.detail.kind = "offline".into(),
+        |s| s.detail.kind = "virtual".into(),
+    ] {
+        let mut s = ext.clone();
+        mutate(&mut s);
+        assert!(
+            super::manager::inspector_direct_controls(&l, None, Some(&s))
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+}
+
+#[test]
+fn direct_control_requests_bypass_confirm_enforce_single_flight_and_guard_targets() {
+    let mut l = state(json!([
+        {"id": 1, "name": "Studio", "displayKey": 11, "activeOnLocal": true},
+        {"id": 2, "name": "Remote", "displayKey": 12, "activeOnLocal": false}
+    ]));
+    l.snapshot.displays.push(direct_control_screen(11, false, true));
+    l.snapshot.displays.push(direct_control_screen(12, false, true));
+    l.snapshot.displays.push(direct_control_screen(13, true, false));
+    let mut off = direct_control_screen(14, false, true);
+    off.off = true;
+    l.snapshot.displays.push(off);
+    let mut virt = direct_control_screen(15, false, true);
+    virt.detail.kind = "virtual".into();
+    l.snapshot.displays.push(virt);
+
+    // Reject invalid angle, remote-active, builtin rotation, off, and virtual.
+    assert!(
+        l.resolve_device_request(11, "rotation", 45, Op::Setting(11, "rotation", 45), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(12, "rotation", 90, Op::Setting(12, "rotation", 90), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(12, "displayMode", 102, Op::Setting(12, "displayMode", 102), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(13, "rotation", 90, Op::Setting(13, "rotation", 90), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(14, "displayMode", 102, Op::Setting(14, "displayMode", 102), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(15, "refreshRate", 120, Op::Setting(15, "refreshRate", 120), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(11, "displayMode", 999, Op::Setting(11, "displayMode", 999), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(11, "refreshRate", 65696, Op::Setting(11, "refreshRate", 65696), false)
+            .is_none()
+    );
+    assert!(
+        l.resolve_device_request(0, "rotation", 90, Op::Setting(0, "rotation", 90), false)
+            .is_none()
+    );
+
+    // Valid rotation passes straight through without confirmation and blocks sibling ops.
+    let req = l
+        .resolve_device_request(11, "rotation", 180, Op::Setting(11, "rotation", 180), false)
+        .expect("rotation request dispatched directly");
+    assert_eq!(req.op, "rotation");
+    assert_eq!(req.value, 180);
+    assert!(!req.debounced());
+    assert!(l.confirm.is_none());
+    let [rot, mode, hz] = super::manager::inspector_direct_controls(&l, l.topo_monitor(1), l.screen(11));
+    assert!(rot.unwrap().pending);
+    assert!(mode.unwrap().disabled);
+    assert!(hz.unwrap().disabled);
+    assert!(
+        l.resolve_device_request(11, "displayMode", 102, Op::Setting(11, "displayMode", 102), false)
+            .is_none()
+    );
+
+    // Clearing pending allows displayMode and refreshRate directly without confirmation.
+    l.pending.clear();
+    let mode_req = l
+        .resolve_device_request(11, "displayMode", 102, Op::Setting(11, "displayMode", 102), false)
+        .expect("displayMode request dispatched directly");
+    assert_eq!((mode_req.op, mode_req.value), ("displayMode", 102));
+    assert!(l.confirm.is_none());
+    l.pending.clear();
+    let hz_req = l
+        .resolve_device_request(11, "refreshRate", 120, Op::Setting(11, "refreshRate", 120), false)
+        .expect("refreshRate request dispatched directly");
+    assert_eq!((hz_req.op, hz_req.value), ("refreshRate", 120));
+    assert!(l.confirm.is_none());
+}
