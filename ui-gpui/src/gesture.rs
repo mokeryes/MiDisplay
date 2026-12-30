@@ -698,8 +698,8 @@ mod tests {
             Some(Action::Gain(100))
         );
         // out-of-bounds right clamps to 200
-        assert_eq!(s.update(pos(500., 14.), 1., true), Some(Action::Gain(200)));
+        assert_eq!(s.update(pos(500., 14.), 1., false), Some(Action::Gain(200)));
         // out-of-bounds left clamps to 25
-        assert_eq!(s.down("spd", "spd", pos(-50., 14.)), Some(Action::Gain(25)));
+        assert_eq!(s.update(pos(-50., 14.), 1., true), Some(Action::Gain(25)));
     }
 }

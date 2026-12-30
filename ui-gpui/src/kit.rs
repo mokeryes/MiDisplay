@@ -881,6 +881,123 @@ impl Kit {
                 cx.stop_propagation();
             })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn speed_slider(
+        &self,
+        id: impl Into<SharedString>,
+        value: u32,
+        min: u32,
+        max: u32,
+        marker: Option<u32>,
+        enabled: bool,
+        snap: impl Fn(u32) -> u32 + 'static,
+        f: impl Fn(u32) -> Action + Copy + 'static,
+    ) -> Button {
+        let id: SharedString = id.into();
+        let hi = max.max(min);
+        let span = (hi - min).max(1) as f32;
+        let current = value.clamp(min, hi);
+        let hold = if enabled {
+            self.gestures.active(&id)
+        } else {
+            None
+        };
+        let shown = hold
+            .as_ref()
+            .and_then(|(_, v)| *v)
+            .unwrap_or(current)
+            .clamp(min, hi);
+        let target = (shown - min) as f32 / span;
+        let pressed = hold.is_some();
+        let muted = !enabled;
+        let b = row()
+            .id(id.clone())
+            .h(ui(28.))
+            .min_w(ui(46.))
+            .relative()
+            .flex_1();
+        let kind = if muted {
+            ControlKind::MutedSlider
+        } else {
+            ControlKind::Slider
+        };
+        let mut b = if let Some(control) = self.gallery_control(&id, kind, target, pressed) {
+            b.child(control)
+        } else {
+            let t = if !self.liquid() || self.still() {
+                target
+            } else {
+                self.motion
+                    .borrow_mut()
+                    .slider(&id, target, pressed, self.now)
+            };
+            let lift = self.lift(&id, Control::Thumb, pressed);
+            let (w, h) = self.thumb_size(false, pressed, lift.expansion);
+            b.child(self.slider_track(t, if muted { self.sub } else { self.jade }))
+                .child(
+                    self.handle(false, pressed, lift)
+                        .left(relative(t))
+                        .ml(ui(14. - 28. * t - w * 0.5))
+                        .w(ui(w))
+                        .h(ui(h)),
+                )
+        };
+        if let Some(m) = marker {
+            let mt = (m.clamp(min, hi) - min) as f32 / span;
+            let inset = if self.liquid() { 14. } else { 7. };
+            b = b.child(
+                div()
+                    .absolute()
+                    .top(ui(7.))
+                    .left(relative(mt))
+                    .ml(ui(inset - 2. * inset * mt - 2.5))
+                    .w(ui(5.))
+                    .h(ui(14.))
+                    .rounded_full()
+                    .bg(self.jade)
+                    .border_1()
+                    .border_color(self.face.opacity(0.92))
+                    .shadow(vec![shade(
+                        0.5,
+                        2.,
+                        if self.m.dark { 0x00000066 } else { 0x10182028 },
+                    )]),
+            );
+        }
+        if !enabled {
+            return b.opacity(0.42).rounded_full();
+        }
+        let snap = Rc::new(snap);
+        let action = Rc::new(f);
+        self.gestures
+            .bind(
+                b,
+                &id,
+                &id,
+                Some(f(current)),
+                Kind::BoundedRange {
+                    min,
+                    max: hi,
+                    snap: Some(snap),
+                    action,
+                },
+            )
+            .rounded_full()
+            .when(!self.liquid(), |b| b.hover(|s| s.bg(rgba(0x0ac5940a))))
+            .on_key_down(move |e, _, cx| {
+                let delta = if e.keystroke.modifiers.shift { 5 } else { 1 };
+                let next = match e.keystroke.key.as_str() {
+                    "left" | "down" => current.saturating_sub(delta).max(min),
+                    "right" | "up" => current.saturating_add(delta).min(hi),
+                    "home" => min,
+                    "end" => hi,
+                    _ => return,
+                };
+                dispatch(f(next));
+                cx.stop_propagation();
+            })
+    }
 }
 
 fn lens_size(toggle: bool, expansion: f32) -> (f32, f32) {
