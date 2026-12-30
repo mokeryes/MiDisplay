@@ -2523,8 +2523,8 @@ func runSoftKvmTests() {
             return false
         })
 
-        // 自由滑向边界直接跨入 Win，且首帧 keepalive 自动带 crossingArmedOnRemote=true
-        let crossFx = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 1010)
+        // 校准期贴边需顶边外推 >= 36pt 穿过阻尼墙后自由跨入 Win，且首帧 keepalive 自动带 crossingArmedOnRemote=true
+        let crossFx = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 40, dy: 0), context: macCtx, nowMs: 1010)
         guard case .crossedToPeer(let sid) = macSM.state else {
             throw SoftKvmTestError(description: "calibration-free mode must cross without trigger key")
         }
@@ -2727,7 +2727,7 @@ func runSoftKvmTests() {
 
         var sm = SoftKvmStateMachine()
         _ = sm.setCalibrationFreeCrossActive(true, context: macCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1000)
-        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 10, dy: 0), context: macCtx, nowMs: 1010)
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2559.5, y: 720), delta: CGVector(dx: 40, dy: 0), context: macCtx, nowMs: 1010)
         try kvmExpect(sm.state.isCrossedToPeer, "entered .crossedToPeer during calibration")
 
         let preserveOffFx = sm.setCalibrationFreeCrossActive(false, context: macCtx, cursor: CGPoint(x: 2559.5, y: 720), nowMs: 1200)
@@ -2745,14 +2745,14 @@ func runSoftKvmTests() {
         try kvmExpectEqual(sm.state, .locked)
         try kvmExpectEqual(sm.lastEmergencyReclaimAtMs, 2000)
 
-        // < 600ms 内撞边必须静默抑制，绝不重跨
-        let storm1 = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: freeCtx, nowMs: 2100)
+        // < 600ms 内撞边即使推满 >= 36pt 也必须静默抑制，绝不重跨
+        let storm1 = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 40, dy: 0), context: freeCtx, nowMs: 2100)
         try kvmExpect(storm1.isEmpty && sm.state == .locked, "must suppress free-cross at +100ms (<600ms) after emergency_reclaim")
-        let storm2 = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: freeCtx, nowMs: 2599)
+        let storm2 = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 40, dy: 0), context: freeCtx, nowMs: 2599)
         try kvmExpect(storm2.isEmpty && sm.state == .locked, "must suppress free-cross at +599ms (<600ms) after emergency_reclaim")
 
-        // >= 600ms 后自动恢复可跨
-        let recovered = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: freeCtx, nowMs: 2600)
+        // >= 600ms 后推满 >= 36pt 自动恢复可跨
+        let recovered = sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 40, dy: 0), context: freeCtx, nowMs: 2600)
         try kvmExpect(sm.state.isCrossedToPeer && !recovered.isEmpty, "free-cross must recover once 600ms backoff elapses")
 
         // 5) 复合蓝边热区：[0..32pt] 全边核心轨 ∪ [0..64pt]×[mid-52, mid+52] 胶囊热区 + 短缝按比例收窄
@@ -3086,15 +3086,15 @@ func runSoftKvmTests() {
         try kvmExpectNear(Double(vMove.visualPoint.x), 2558.0, tolerance: 1e-6)
         try kvmExpectNear(Double(vMove.visualPoint.y), 820.0, tolerance: 1e-6)
 
-        // 4) 松手安全落点距物理屏边内缩 6.0pt（安全避开 edgeHitTolerancePt = 3.0pt）
+        // 4) 松手安全落点默认距物理屏边内缩 calibrationSeamReleaseInsetPt = 12.0pt（落于蓝带热区内便于微调，且受阻尼墙保护不误跨屏）
         let relTop = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 1200, y: 1442), display: ipadDisp, edge: .top)
-        try kvmExpectNear(Double(relTop.y), ipadDisp.boundsY + 6.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(relTop.y), ipadDisp.boundsY + 12.0, tolerance: 1e-6)
         let relBottom = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 1200, y: 1438), display: macDisp, edge: .bottom)
-        try kvmExpectNear(Double(relBottom.y), macDisp.boundsY + macDisp.boundsH - 6.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(relBottom.y), macDisp.boundsY + macDisp.boundsH - 12.0, tolerance: 1e-6)
         let relLeft = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 2, y: 500), display: macDisp, edge: .left)
-        try kvmExpectNear(Double(relLeft.x), macDisp.boundsX + 6.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(relLeft.x), macDisp.boundsX + 12.0, tolerance: 1e-6)
         let relRight = SoftKvmCalibrationPolicy.safeReleasePoint(dragCursorCGPoint: CGPoint(x: 2558, y: 500), display: macDisp, edge: .right)
-        try kvmExpectNear(Double(relRight.x), macDisp.boundsX + macDisp.boundsW - 6.0, tolerance: 1e-6)
+        try kvmExpectNear(Double(relRight.x), macDisp.boundsX + macDisp.boundsW - 12.0, tolerance: 1e-6)
     }
 
     test("双向跨设备拖拽线协议 0x2B 四种 action 编解码与空字段容错") {
@@ -8546,6 +8546,384 @@ func runSoftKvmTests() {
             }
             return false
         })
+    }
+
+    // MARK: - 校准期贴边防误跨阻尼墙、DPI 感知深落点与 180ms 防反弹驻留全套回归
+
+    test("校准阻尼墙 1: 蓝轨 [1..32pt] 与滑块 [0..64pt] 悬停/微调/贴近至 1.0pt 均 100% 不误跨") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macDisp, peerHostId: "WIN", peerDisplay: winDisp, updatedAtMs: 1000)
+        let calCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setCalibrationFreeCrossActive(true, context: calCtx, cursor: CGPoint(x: 2480, y: 720), nowMs: 1000)
+        try kvmExpectEqual(sm.state, .armedLocal)
+
+        // 在中点滑块 [0..64pt] 与蓝轨 [1..32pt] 内反复悬停、微调并贴近至 1.0pt，即使单帧外推 50pt 也绝不跨屏
+        let probeDistances: [Double] = [64.0, 48.0, 32.0, 16.0, 6.0, 3.0, 2.0, 1.0]
+        var now: Int64 = 1010
+        for dist in probeDistances {
+            let x = 2560.0 - dist
+            let fx = sm.handleLocalCursorMove(
+                to: CGPoint(x: x, y: 720),
+                delta: CGVector(dx: 50, dy: 0),
+                context: calCtx,
+                nowMs: now
+            )
+            try kvmExpect(fx.isEmpty, "calibration mode at dPerp=\(dist)pt (>0.5pt) must NOT cross")
+            try kvmExpectEqual(sm.state, .armedLocal)
+            try kvmExpect(sm.calibrationEdgeDamping.pushSamples.isEmpty, "dPerp=\(dist)pt must not accumulate push samples")
+            now += 10
+        }
+    }
+
+    test("校准阻尼墙 2: 顶边外推 <36pt 不跨、向内退回 >4pt 清零、超 250ms 过期失效、250ms 内满 36pt 顺利跨屏") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macDisp, peerHostId: "WIN", peerDisplay: winDisp, updatedAtMs: 1000)
+        let calCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setCalibrationFreeCrossActive(true, context: calCtx, cursor: CGPoint(x: 2550, y: 720), nowMs: 1000)
+
+        // (a) 顶死物理边 (dPerp = 0.2 <= 0.5pt)，250ms 内累积外推 12 + 12 + 10 = 34pt (< 36pt) -> 不跨屏
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 12, dy: 0), context: calCtx, nowMs: 1010).isEmpty)
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 12, dy: 0), context: calCtx, nowMs: 1050).isEmpty)
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 10, dy: 0), context: calCtx, nowMs: 1100).isEmpty)
+        try kvmExpectEqual(sm.state, .armedLocal)
+        try kvmExpectEqual(sm.calibrationEdgeDamping.pushSamples.count, 3)
+
+        // (b) 轻微回退 2.0pt (<= 4.0pt) 保留累积，再向内退回 4.5pt (> 4.0pt) 立即清零
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2558.0, y: 720), delta: CGVector(dx: -1.8, dy: 0), context: calCtx, nowMs: 1110).isEmpty)
+        try kvmExpectEqual(sm.calibrationEdgeDamping.pushSamples.count, 3, "retreat 2pt (<=4pt) must retain push samples")
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2555.5, y: 720), delta: CGVector(dx: -2.5, dy: 0), context: calCtx, nowMs: 1120).isEmpty)
+        try kvmExpect(sm.calibrationEdgeDamping.pushSamples.isEmpty, "retreat 4.5pt (>4pt) must reset damping accumulator")
+        try kvmExpect(sm.calibrationEdgeDamping.activeSeamKey == nil)
+
+        // (c) 退回清零后重推 20pt (< 36pt) 不会继承旧累积
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 20, dy: 0), context: calCtx, nowMs: 1140).isEmpty)
+        try kvmExpectEqual(sm.state, .armedLocal)
+
+        // (d) 超过 250ms 窗口后（t=1400 时 1140 < 1150）旧推力自动失效，再推 20pt 仍 < 36pt 不跨屏
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2559.8, y: 720), delta: CGVector(dx: 20, dy: 0), context: calCtx, nowMs: 1400).isEmpty)
+        try kvmExpectEqual(sm.state, .armedLocal)
+        try kvmExpectEqual(sm.calibrationEdgeDamping.pushSamples.count, 1)
+
+        // (e) 250ms 窗口内连续补推 16pt（20 + 16 = 36pt >= 36pt）-> 顺利跨屏并清零阻尼墙
+        let crossFx = sm.handleLocalCursorMove(to: CGPoint(x: 2559.9, y: 720), delta: CGVector(dx: 16, dy: 0), context: calCtx, nowMs: 1500)
+        try kvmExpect(sm.state.isCrossedToPeer, "accumulated 36pt push within 250ms must cross")
+        try kvmExpect(sm.calibrationEdgeDamping.pushSamples.isEmpty, "crossing must reset calibrationEdgeDamping")
+        try kvmExpect(crossFx.contains {
+            if case .sendCrossEnter = $0 { return true }
+            return false
+        })
+    }
+
+    test("校准阻尼墙 3: 夹心内接缝轻微越界 <36pt 吸收不误跨、超时/退回清零、推满 >=36pt 顺利跨屏") {
+        let macVert = makeDisplay(key: "mac-vert", name: "Mac Vertical", boundsX: -1440, boundsY: 0, boundsW: 1440, boundsH: 2560, widthMm: 336, heightMm: 597)
+        let macBuiltin = makeDisplay(key: "mac-builtin", name: "Built-in", boundsX: 0, boundsY: 800, boundsW: 1512, boundsH: 982, widthMm: 302, heightMm: 196)
+        let winCenter = makeDisplay(key: "win-center", name: "Win Horizontal", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC-1", hostName: "Mac", os: "macos", activeDisplayCount: 2, displays: [macVert, macBuiltin])
+        let winTopo = PeerHostTopology(hostId: "WIN-1", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winCenter])
+        let unified = UnifiedWorkspaceLayout(
+            updatedAtMs: 7000,
+            updatedByHostId: "MAC-1",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-vert", name: "Mac Vertical", isBuiltin: false, isPrimary: false, rotationDegrees: 90, widthMm: 336, heightMm: 597, logicalW: 1440, logicalH: 2560, xMm: -336, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "WIN-1", hostOs: "windows", hostName: "Win", displayKey: "win-center", name: "Win Horizontal", isBuiltin: false, isPrimary: true, rotationDegrees: 0, widthMm: 597, heightMm: 336, logicalW: 2560, logicalH: 1440, xMm: 0, yMm: 130.5),
+                UnifiedDisplayPlacement(hostId: "MAC-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-builtin", name: "Built-in", isBuiltin: true, isPrimary: true, rotationDegrees: 0, widthMm: 302, heightMm: 196, logicalW: 1512, logicalH: 982, xMm: 597, yMm: 270.5),
+            ]
+        )
+        let sandwichCalCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC-1", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified,
+            isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.setCalibrationFreeCrossActive(true, context: sandwichCalCtx, cursor: CGPoint(x: -5, y: 1280), nowMs: 2000)
+
+        // (a) 轻微越界 +10pt (delta=+15 < 36pt) -> 吸收挂起不误跨
+        let step1 = sm.handleLocalCursorMove(to: CGPoint(x: 10.0, y: 1280), delta: CGVector(dx: 15, dy: 0), context: sandwichCalCtx, nowMs: 2010)
+        try kvmExpect(step1.isEmpty && sm.state == .armedLocal, "sandwich inner seam overshoot 10pt (<36pt) must be absorbed")
+        try kvmExpectEqual(sm.calibrationEdgeDamping.pendingInnerSeamKey, "mac-vert|right|win-center")
+
+        // (b) 超过 250ms 后挂起自动过期清零，继续在 mac-builtin 内右移绝不误跨
+        let expiredMove = sm.handleLocalCursorMove(to: CGPoint(x: 60.0, y: 1280), delta: CGVector(dx: 50, dy: 0), context: sandwichCalCtx, nowMs: 2280)
+        try kvmExpect(expiredMove.isEmpty && sm.state == .armedLocal, "expired inner seam (>250ms) must NOT cross when moving inside adjacent local display")
+        try kvmExpect(sm.calibrationEdgeDamping.pendingInnerSeamKey == nil)
+        try kvmExpect(sm.calibrationEdgeDamping.pushSamples.isEmpty)
+
+        // (c) 同步回到 mac-vert 后轻微越界 +10pt (delta=+15)，再退回至 x=-5.0 (dPerp=5.0>4.0) 清零 mac-vert|right 累积
+        sm.syncLocalCursorPosition(CGPoint(x: -5.0, y: 1280))
+        let step2 = sm.handleLocalCursorMove(to: CGPoint(x: 10.0, y: 1280), delta: CGVector(dx: 15, dy: 0), context: sandwichCalCtx, nowMs: 2400)
+        try kvmExpect(step2.isEmpty && sm.calibrationEdgeDamping.pendingInnerSeamKey == "mac-vert|right|win-center")
+        let retreat = sm.handleLocalCursorMove(to: CGPoint(x: -5.0, y: 1280), delta: CGVector(dx: -15, dy: 0), context: sandwichCalCtx, nowMs: 2420)
+        try kvmExpect(retreat.isEmpty && sm.state == .armedLocal)
+        try kvmExpect(sm.calibrationEdgeDamping.pendingInnerSeamKey != "mac-vert|right|win-center", "retreating >4pt must clear mac-vert|right pending seam")
+
+        // (d) 再次从 mac-vert 越界 +12pt (delta=+17)，在 250ms 内继续推至累计 >= 36pt -> 精准跨入 win-center
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 12.0, y: 1280), delta: CGVector(dx: 17, dy: 0), context: sandwichCalCtx, nowMs: 2450).isEmpty)
+        try kvmExpectEqual(sm.calibrationEdgeDamping.pendingInnerSeamKey, "mac-vert|right|win-center")
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 24.0, y: 1280), delta: CGVector(dx: 12, dy: 0), context: sandwichCalCtx, nowMs: 2480).isEmpty)
+        try kvmExpectEqual(sm.state, .armedLocal)
+        let crossFx = sm.handleLocalCursorMove(to: CGPoint(x: 34.0, y: 1280), delta: CGVector(dx: 10, dy: 0), context: sandwichCalCtx, nowMs: 2510)
+        try kvmExpect(sm.state.isCrossedToPeer, "sandwich inner seam cumulative push 39pt (>=36pt) must cross")
+        try kvmExpect(crossFx.contains {
+            if case .sendCrossEnter(let p) = $0 { return p.targetDisplayKey == "win-center" }
+            return false
+        })
+    }
+
+    test("校准深落点 4: DPI 感知计算（Mac Retina 40pt / Win 4K 150% 60px / 200% 80px / 极小屏 25% 钳位）") {
+        let macRetina = PeerDisplayDescriptor(
+            displayKey: "mac-retina", name: "MacBook Pro", pnpId: "APP0001", serialNumber: 1,
+            boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0,
+            rotationDegrees: 0, orientedWidthMm: 302, orientedHeightMm: 196,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let win4k150 = PeerDisplayDescriptor(
+            displayKey: "win-4k-150", name: "Win 4K 150%", pnpId: "DEL4001", serialNumber: 2,
+            boundsX: 0, boundsY: 0, boundsW: 3840, boundsH: 2160,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5,
+            rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 0x0F
+        )
+        let win4k200 = PeerDisplayDescriptor(
+            displayKey: "win-4k-200", name: "Win 4K 200%", pnpId: "DEL4002", serialNumber: 3,
+            boundsX: 0, boundsY: 0, boundsW: 3840, boundsH: 2160,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 2.0,
+            rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 0x0F
+        )
+        let tinyDisp = PeerDisplayDescriptor(
+            displayKey: "tiny", name: "Tiny", pnpId: "TIN0001", serialNumber: 4,
+            boundsX: 0, boundsY: 0, boundsW: 100, boundsH: 80,
+            pixelWidth: 100, pixelHeight: 80, scaleFactor: 1.0,
+            rotationDegrees: 0, orientedWidthMm: 50, orientedHeightMm: 40,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+
+        // 1) 有效 DPI 缩放因子与内缩深度公式精确验证
+        try kvmExpectNear(SoftKvmResolvedSeam.effectiveBoundsDpiScale(macRetina), 1.0, tolerance: 1e-6)
+        try kvmExpectNear(SoftKvmResolvedSeam.calibrationEntryInset(for: macRetina, enteringEdge: .left), 40.0, tolerance: 1e-6)
+
+        try kvmExpectNear(SoftKvmResolvedSeam.effectiveBoundsDpiScale(win4k150), 1.5, tolerance: 1e-6)
+        try kvmExpectNear(SoftKvmResolvedSeam.calibrationEntryInset(for: win4k150, enteringEdge: .left), 60.0, tolerance: 1e-6)
+
+        try kvmExpectNear(SoftKvmResolvedSeam.effectiveBoundsDpiScale(win4k200), 2.0, tolerance: 1e-6)
+        try kvmExpectNear(SoftKvmResolvedSeam.calibrationEntryInset(for: win4k200, enteringEdge: .right), 80.0, tolerance: 1e-6)
+
+        try kvmExpectNear(SoftKvmResolvedSeam.calibrationEntryInset(for: tinyDisp, enteringEdge: .left), 25.0, tolerance: 1e-6)
+        try kvmExpectNear(SoftKvmResolvedSeam.calibrationEntryInset(for: tinyDisp, enteringEdge: .top), 20.0, tolerance: 1e-6)
+
+        // 2) 端到端出站映射验证：Mac Retina -> Win 4K 150% (entryX=60px) / Win 4K 200% (entryX=80px)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macRetina])
+        for (peerDisp, expectedInset) in [(win4k150, 60.0), (win4k200, 80.0)] {
+            let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [peerDisp])
+            let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macRetina, peerHostId: "WIN", peerDisplay: peerDisp, updatedAtMs: 1000)
+            let calCtx = SoftKvmContext(
+                isEnabled: true, isPeerConnected: true, role: .controller,
+                localHostId: "MAC", peerHostName: "Win",
+                localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+                isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+            )
+            var sm = SoftKvmStateMachine()
+            _ = sm.setCalibrationFreeCrossActive(true, context: calCtx, cursor: CGPoint(x: 1500, y: 490), nowMs: 1000)
+            let fx = sm.handleLocalCursorMove(to: CGPoint(x: 1511.8, y: 490), delta: CGVector(dx: 40, dy: 0), context: calCtx, nowMs: 1020)
+            var enterPayload: KvmCrossEnterPayload?
+            for e in fx { if case .sendCrossEnter(let p) = e { enterPayload = p } }
+            try kvmExpect(enterPayload != nil, "expected sendCrossEnter for \(peerDisp.displayKey)")
+            try kvmExpectNear(enterPayload!.entryX, expectedInset, tolerance: 1e-6, "entryX for \(peerDisp.displayKey)")
+        }
+
+        // 3) 端到端入站兜底钳位验证：旧版/浅落点 (entryX = 1506, 距右边 6pt) 跨入 Mac Retina 校准期时被兜底推深至 40pt (x = 1472)
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [win4k150])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macRetina, peerHostId: "WIN", peerDisplay: win4k150, updatedAtMs: 1000)
+        let macCalCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+        )
+        var macReceiver = SoftKvmStateMachine()
+        let enterFx = macReceiver.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 9, fromHostId: "WIN", targetDisplayKey: "mac-retina", entryX: 1506.0, entryY: 490.0, swapCmdCtrl: true, tsMs: 2000),
+            context: macCalCtx,
+            nowMs: 2000
+        )
+        var warpedPt: CGPoint?
+        for e in enterFx { if case .warpLocalCursor(let pt) = e { warpedPt = pt } }
+        try kvmExpect(warpedPt != nil)
+        try kvmExpectNear(Double(warpedPt!.x), 1512.0 - 40.0, tolerance: 1e-6, "inbound calibration clamp on Mac Retina must be 40pt deep")
+    }
+
+    test("校准防反弹 5: 180ms 最小驻留窗口在 108ms/170ms 拦截推满回弹，>=180ms 推满 >=36pt 正常跨回") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macDisp, peerHostId: "WIN", peerDisplay: winDisp, updatedAtMs: 1000)
+        let macCalCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+        )
+
+        var macSM = SoftKvmStateMachine()
+        _ = macSM.setCalibrationFreeCrossActive(true, context: macCalCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1000)
+        _ = macSM.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 11, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 2520.0, entryY: 720.0, swapCmdCtrl: true, tsMs: 2000, unifiedTsUs: 2_000_000, leaseOwnerHostId: "WIN"),
+            context: macCalCtx,
+            nowMs: 2000
+        )
+        // 深落点 40pt >= 14pt，spatialCleared == true，但 180ms 硬驻留依然武装保护！
+        try kvmExpect(macSM.entryBounceGuard != nil)
+        try kvmExpectEqual(macSM.entryBounceGuard?.spatialCleared, true)
+
+        // +108ms 顶边推满 50pt -> 严格拦截
+        let bounce108 = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.9, y: 720), delta: CGVector(dx: 50, dy: 0), context: macCalCtx, nowMs: 2108)
+        try kvmExpect(bounce108.isEmpty && macSM.state.isPooledLocalFocus, "108ms (<180ms) bounce push must be blocked")
+
+        // +170ms 顶边推满 50pt -> 依然严格拦截
+        let bounce170 = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.9, y: 720), delta: CGVector(dx: 50, dy: 0), context: macCalCtx, nowMs: 2170)
+        try kvmExpect(bounce170.isEmpty && macSM.state.isPooledLocalFocus, "170ms (<180ms) bounce push must be blocked")
+
+        // +180ms 后顶边推满 40pt (>=36pt) -> 正常跨回！
+        let cross180 = macSM.handleLocalCursorMove(to: CGPoint(x: 2559.9, y: 720), delta: CGVector(dx: 40, dy: 0), context: macCalCtx, nowMs: 2180)
+        try kvmExpect(macSM.state.isCrossedToPeer && !cross180.isEmpty, ">=180ms with >=36pt push must cross back cleanly")
+    }
+
+    test("校准非发起端 6: PooledOpen 非发起端 (isCalibrationSessionActive=true, freeCross=false) 同步启用阻尼墙/深落点/180ms 驻留") {
+        let macRetina = PeerDisplayDescriptor(
+            displayKey: "mac-retina", name: "Mac", pnpId: "APP0001", serialNumber: 1,
+            boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0,
+            rotationDegrees: 0, orientedWidthMm: 302, orientedHeightMm: 196,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let win4k150 = PeerDisplayDescriptor(
+            displayKey: "win-4k-150", name: "Win 4K", pnpId: "DEL4001", serialNumber: 2,
+            boundsX: 0, boundsY: 0, boundsW: 3840, boundsH: 2160,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5,
+            rotationDegrees: 0, orientedWidthMm: 597, orientedHeightMm: 336,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 0x0F
+        )
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macRetina])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [win4k150])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macRetina, peerHostId: "WIN", peerDisplay: win4k150, updatedAtMs: 1000)
+
+        let nonDriverCalCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: false, isCalibrationSessionActive: true
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.toggleCrossingMode(context: nonDriverCalCtx, cursor: CGPoint(x: 1400, y: 490), nowMs: 1000)
+        try kvmExpectEqual(sm.ledger.poolMode, .pooledOpen)
+        try kvmExpectEqual(sm.isCalibrationFreeCrossActive, false)
+        try kvmExpectEqual(sm.isCalibrationDampingActive(context: nonDriverCalCtx), true)
+
+        // 1) 入站 0x30 跨入：即使对端传来 6pt 浅落点，也兜底钳位至 40pt 深落点
+        let enterFx = sm.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 21, fromHostId: "WIN", targetDisplayKey: "mac-retina", entryX: 1506.0, entryY: 490.0, swapCmdCtrl: true, tsMs: 1500, unifiedTsUs: 1_500_000, leaseOwnerHostId: "WIN"),
+            context: nonDriverCalCtx,
+            nowMs: 1500
+        )
+        var warpedPt: CGPoint?
+        for e in enterFx { if case .warpLocalCursor(let pt) = e { warpedPt = pt } }
+        try kvmExpect(warpedPt != nil)
+        try kvmExpectNear(Double(warpedPt!.x), 1512.0 - 40.0, tolerance: 1e-6)
+
+        // 2) 180ms 驻留窗内 (+150ms) 顶边推满 50pt 仍被拦截
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 1511.9, y: 490), delta: CGVector(dx: 50, dy: 0), context: nonDriverCalCtx, nowMs: 1650).isEmpty)
+
+        // 3) 过 180ms 后 (+200ms)，在 1.0pt 蓝轨或顶边推 20pt (<36pt) 仍被阻尼墙吸收
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 1511.0, y: 490), delta: CGVector(dx: 50, dy: 0), context: nonDriverCalCtx, nowMs: 1700).isEmpty)
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 1511.9, y: 490), delta: CGVector(dx: 20, dy: 0), context: nonDriverCalCtx, nowMs: 1720).isEmpty)
+        try kvmExpectEqual(sm.state, .pooledLocalFocus)
+
+        // 4) 补推 20pt (累计 40pt >= 36pt) 跨向 Win 4K 150%，且落点深度为 60.0px
+        let outFx = sm.handleLocalCursorMove(to: CGPoint(x: 1511.9, y: 490), delta: CGVector(dx: 20, dy: 0), context: nonDriverCalCtx, nowMs: 1750)
+        try kvmExpect(sm.state.isCrossedToPeer)
+        var enterOut: KvmCrossEnterPayload?
+        for e in outFx { if case .sendCrossEnter(let p) = e { enterOut = p } }
+        try kvmExpect(enterOut != nil)
+        try kvmExpectNear(enterOut!.entryX, 60.0, tolerance: 1e-6)
+    }
+
+    test("校准退出零回归 7: 退出校准立即 100% 恢复日常 3.0pt 轻触即跨、6.0pt 落点与 28ms 驻留") {
+        let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let winDisp = makeDisplay(key: "win-1", name: "Win", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 1, displays: [macDisp])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "Win", os: "windows", activeDisplayCount: 1, displays: [winDisp])
+        let layout = PeerLayoutEngine.defaultLayout(anchorHostId: "MAC", anchorDisplay: macDisp, peerHostId: "WIN", peerDisplay: winDisp, updatedAtMs: 1000)
+
+        let calCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: true, isCalibrationSessionActive: true
+        )
+        let normalCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "Win",
+            localTopology: macTopo, peerTopology: winTopo, sharedLayout: layout,
+            isCalibrationFreeCrossActive: false, isCalibrationSessionActive: false
+        )
+
+        var sm = SoftKvmStateMachine()
+        _ = sm.toggleCrossingMode(context: normalCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1000)
+        _ = sm.setCalibrationFreeCrossActive(true, context: calCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1010)
+        // 校准期 2.5pt 轻触被阻尼墙拦截
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2557.5, y: 720), delta: CGVector(dx: 2, dy: 0), context: calCtx, nowMs: 1020).isEmpty)
+
+        // 退出校准
+        _ = sm.setCalibrationFreeCrossActive(false, context: normalCtx, cursor: CGPoint(x: 2500, y: 720), nowMs: 1050)
+        try kvmExpectEqual(sm.isCalibrationDampingActive(context: normalCtx), false)
+
+        // 1) 非校准态在距边 2.5pt (<= 3.0pt) 仅轻推 1.0pt 立即 0ms 秒跨，落点回落为 6.0pt！
+        let fastCrossFx = sm.handleLocalCursorMove(to: CGPoint(x: 2557.5, y: 720), delta: CGVector(dx: 1, dy: 0), context: normalCtx, nowMs: 1060)
+        try kvmExpect(sm.state.isCrossedToPeer, "normal mode must cross immediately at dPerp=2.5pt (<=3.0pt) with dx=1")
+        var enterPayload: KvmCrossEnterPayload?
+        for e in fastCrossFx { if case .sendCrossEnter(let p) = e { enterPayload = p } }
+        try kvmExpect(enterPayload != nil)
+        try kvmExpectNear(enterPayload!.entryX, SoftKvmWireConstants.edgeEntryInsetPt, tolerance: 1e-6)
+
+        // 2) 非校准态跨回驻留窗恢复为 28ms：+20ms 拦截，脱离 >=14pt 后在 +30ms (<180ms!) 立即秒跨！
+        _ = sm.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 33, fromHostId: "WIN", targetDisplayKey: "mac-1", entryX: 2554.0, entryY: 720.0, swapCmdCtrl: true, tsMs: 2000, unifiedTsUs: 2_000_000, leaseOwnerHostId: "WIN"),
+            context: normalCtx,
+            nowMs: 2000
+        )
+        // 先向内脱离 >= 14pt 使 spatialCleared = true
+        _ = sm.handleLocalCursorMove(to: CGPoint(x: 2530.0, y: 720), delta: CGVector(dx: -24, dy: 0), context: normalCtx, nowMs: 2010)
+        try kvmExpectEqual(sm.entryBounceGuard?.spatialCleared, true)
+        // +20ms (<28ms) 拦截
+        try kvmExpect(sm.handleLocalCursorMove(to: CGPoint(x: 2558.5, y: 720), delta: CGVector(dx: 5, dy: 0), context: normalCtx, nowMs: 2020).isEmpty)
+        // +30ms (>=28ms, 远小于 180ms) 轻触即跨！
+        let reCross30 = sm.handleLocalCursorMove(to: CGPoint(x: 2558.5, y: 720), delta: CGVector(dx: 2, dy: 0), context: normalCtx, nowMs: 2030)
+        try kvmExpect(sm.state.isCrossedToPeer && !reCross30.isEmpty, "normal mode must restore 28ms dwell (not 180ms)")
     }
 
     if failed > 0 {
