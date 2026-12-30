@@ -16,6 +16,7 @@ final class GameMouseTrace: @unchecked Sendable {
         static let failed: UInt16 = 4
         static let button: UInt16 = 8
         static let down: UInt16 = 16
+        static let rawMove: UInt16 = 32
     }
 
     struct Sample: Sendable {
@@ -53,12 +54,16 @@ final class GameMouseTrace: @unchecked Sendable {
         }
 
         static func mouse(_ event: KvmInputEvent, session: UInt32, monoUs: Int64,
-                          clock: PeerClockSync, seq: UInt32? = nil) -> Sample? {
+                          clock: PeerClockSync, seq: UInt32? = nil,
+                          rawUnscaledMouseDelta: Bool = false) -> Sample? {
             var sample = Sample(stage: .tap, session: session, monoUs: monoUs)
             switch event.kind {
             case .mouseMoveRelative:
                 sample.dx = event.valX
                 sample.dy = event.valY
+                if rawUnscaledMouseDelta {
+                    sample.flags |= Flag.rawMove
+                }
             case .mouseButton:
                 sample.flags = Flag.button | (event.isMouseButtonDown ? Flag.down : 0)
                 sample.dx = Int32(event.code)
@@ -166,8 +171,10 @@ final class GameMouseTrace: @unchecked Sendable {
     }
 
     func capture(_ event: KvmInputEvent, session: UInt32, time: TapTime,
-                 eventNs: UInt64, clock: PeerClockSync) -> Tap? {
-        guard var sample = Sample.mouse(event, session: session, monoUs: time.monoUs, clock: clock) else { return nil }
+                 eventNs: UInt64, clock: PeerClockSync,
+                 rawUnscaledMouseDelta: Bool = false) -> Tap? {
+        guard var sample = Sample.mouse(event, session: session, monoUs: time.monoUs,
+                                        clock: clock, rawUnscaledMouseDelta: rawUnscaledMouseDelta) else { return nil }
         sample.auxUs = time.eventMonoUs(eventNs)
         return withLock {
             guard enabled, time.generation == generation else { return nil }
@@ -185,9 +192,11 @@ final class GameMouseTrace: @unchecked Sendable {
         samples.reserveCapacity(batch.events.count)
         matchedGenerations.reserveCapacity(batch.events.count)
         var remainingDirect = direct
+        let rawMove = batch.flags.contains(.rawUnscaledMouseDelta)
         for (index, event) in batch.events.enumerated() {
             guard var sample = Sample.mouse(event, session: batch.sessionId, monoUs: 0,
-                                            clock: clock, seq: batch.timingTrailer?.eventSourceSeq(at: index)) else { continue }
+                                            clock: clock, seq: batch.timingTrailer?.eventSourceSeq(at: index),
+                                            rawUnscaledMouseDelta: rawMove) else { continue }
             sample.stage = .queued
             sample.auxUs = buildStartUs
             var matchedGen: UInt64?

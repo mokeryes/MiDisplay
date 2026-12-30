@@ -1121,6 +1121,63 @@ struct PeerSmartPortClaim: Codable, Equatable, Sendable {
     }
 }
 
+/// 配对共享跨屏鼠标速度倍率（带 LWW 版本，严格对齐 `SYMMETRIC_KVM_SPEC.md` §5.2.1）
+public struct CrossMouseSpeed: Equatable, Sendable {
+    public static let minPercent: Int = 25
+    public static let maxPercent: Int = 200
+    public static let maxUpdatedAtMs: Int64 = 9_007_199_254_740_991
+    public static let unedited = CrossMouseSpeed()
+
+    public var percent: Int
+    public var updatedAtMs: Int64
+    public var updatedBy: String
+
+    public init(percent: Int = 100, updatedAtMs: Int64 = 0, updatedBy: String = "") {
+        self.percent = percent
+        self.updatedAtMs = updatedAtMs
+        self.updatedBy = updatedBy
+    }
+
+    public var scale: Double {
+        Double(percent) / 100.0
+    }
+
+    public var isValid: Bool {
+        (Self.minPercent...Self.maxPercent).contains(percent)
+            && updatedAtMs > 0
+            && updatedAtMs < Self.maxUpdatedAtMs
+            && !updatedBy.isEmpty
+            && updatedBy.utf8.count <= 128
+    }
+
+    public func shouldReplace(_ current: CrossMouseSpeed, localHostId: String, peerHostId: String) -> Bool {
+        guard isValid, !localHostId.isEmpty, !peerHostId.isEmpty else { return false }
+        guard updatedBy == localHostId || updatedBy == peerHostId else { return false }
+        return updatedAtMs > current.updatedAtMs
+            || (updatedAtMs == current.updatedAtMs && updatedBy > current.updatedBy)
+    }
+
+    public static func fromWire(scale: Double?, updatedAtMs: Int64?, updatedBy: String?) -> CrossMouseSpeed? {
+        guard let scale, scale.isFinite, scale >= 0.25, scale <= 2.0,
+              let updatedAtMs, let updatedBy else {
+            return nil
+        }
+        let speed = CrossMouseSpeed(
+            percent: Int((scale * 100.0).rounded()),
+            updatedAtMs: updatedAtMs,
+            updatedBy: updatedBy
+        )
+        return speed.isValid ? speed : nil
+    }
+
+    /// 将正有限系统鼠标倍率换算为 GPUI 标记节点百分整数（`25...200`），对齐 `PeerProtocol::MouseSpeedMarker`。
+    public static func mouseSpeedMarker(_ scale: Double?) -> Int? {
+        guard let scale, scale.isFinite, scale > 0.0 else { return nil }
+        let clamped = min(2.0, max(0.25, scale))
+        return Int((clamped * 100.0).rounded())
+    }
+}
+
 struct PeerHostTopology: Codable, Equatable, Sendable {
     let hostId: String
     let hostName: String
@@ -1138,7 +1195,9 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
     var supportsDisplayIdentify: Bool? = nil
     var supportsDisplayHandoff: Bool? = nil
     var supportsRebuildProxy: Bool? = nil
+    var rawUnscaledMouseDeltaSupported: Bool = false
     var systemMouseSpeedScale: Double? = nil
+    var crossMouseSpeed: CrossMouseSpeed? = nil
 
     /// 过滤非法项、按 `(smartMonitorId, port)` 去重（保留最后一条）并按 `(smartMonitorId, port)` 升序排序。
     static func canonicalizeSmartPortClaims(_ claims: [PeerSmartPortClaim]?) -> [PeerSmartPortClaim]? {
@@ -1186,7 +1245,11 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         case supportsDisplayIdentify
         case supportsDisplayHandoff
         case supportsRebuildProxy
+        case rawUnscaledMouseDeltaSupported
         case systemMouseSpeedScale
+        case crossMouseSpeedScale
+        case crossMouseSpeedUpdatedAtMs
+        case crossMouseSpeedUpdatedBy
     }
 
     init(
@@ -1199,7 +1262,9 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         localLinkLocal: Bool? = nil,
         advertisedEndpoints: [PeerAdvertisedEndpoint]? = nil,
         smartPortClaims: [PeerSmartPortClaim]? = nil,
-        systemMouseSpeedScale: Double? = nil
+        rawUnscaledMouseDeltaSupported: Bool = false,
+        systemMouseSpeedScale: Double? = nil,
+        crossMouseSpeed: CrossMouseSpeed? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
@@ -1210,7 +1275,17 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         self.localLinkLocal = localLinkLocal
         self.advertisedEndpoints = advertisedEndpoints
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(smartPortClaims)
-        self.systemMouseSpeedScale = systemMouseSpeedScale
+        self.rawUnscaledMouseDeltaSupported = rawUnscaledMouseDeltaSupported
+        if let systemMouseSpeedScale, systemMouseSpeedScale.isFinite, systemMouseSpeedScale > 0.0 {
+            self.systemMouseSpeedScale = systemMouseSpeedScale
+        } else {
+            self.systemMouseSpeedScale = nil
+        }
+        if let crossMouseSpeed, crossMouseSpeed.isValid {
+            self.crossMouseSpeed = crossMouseSpeed
+        } else {
+            self.crossMouseSpeed = nil
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -1233,7 +1308,21 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         supportsDisplayIdentify = try? c.decode(Bool.self, forKey: .supportsDisplayIdentify)
         supportsDisplayHandoff = try? c.decode(Bool.self, forKey: .supportsDisplayHandoff)
         supportsRebuildProxy = try? c.decode(Bool.self, forKey: .supportsRebuildProxy)
-        self.systemMouseSpeedScale = try c.decodeIfPresent(Double.self, forKey: .systemMouseSpeedScale)
+        rawUnscaledMouseDeltaSupported = (try? c.decode(Bool.self, forKey: .rawUnscaledMouseDeltaSupported)) ?? false
+        if let rawScale = try? c.decodeIfPresent(Double.self, forKey: .systemMouseSpeedScale),
+           rawScale.isFinite, rawScale > 0.0 {
+            self.systemMouseSpeedScale = rawScale
+        } else {
+            self.systemMouseSpeedScale = nil
+        }
+        let wireSpeedScale = try? c.decodeIfPresent(Double.self, forKey: .crossMouseSpeedScale)
+        let wireSpeedUpdatedAtMs = try? c.decodeIfPresent(Int64.self, forKey: .crossMouseSpeedUpdatedAtMs)
+        let wireSpeedUpdatedBy = try? c.decodeIfPresent(String.self, forKey: .crossMouseSpeedUpdatedBy)
+        self.crossMouseSpeed = CrossMouseSpeed.fromWire(
+            scale: wireSpeedScale,
+            updatedAtMs: wireSpeedUpdatedAtMs,
+            updatedBy: wireSpeedUpdatedBy
+        )
         self.advertisedEndpoints = try c.decodeIfPresent([PeerAdvertisedEndpoint].self, forKey: .advertisedEndpoints)
         let rawClaims = try c.decodeIfPresent([PeerSmartPortClaim].self, forKey: .smartPortClaims)
         self.smartPortClaims = Self.canonicalizeSmartPortClaims(rawClaims)
@@ -1251,7 +1340,17 @@ struct PeerHostTopology: Codable, Equatable, Sendable {
         try c.encodeIfPresent(supportsDisplayIdentify, forKey: .supportsDisplayIdentify)
         try c.encodeIfPresent(supportsDisplayHandoff, forKey: .supportsDisplayHandoff)
         try c.encodeIfPresent(supportsRebuildProxy, forKey: .supportsRebuildProxy)
-        try c.encodeIfPresent(systemMouseSpeedScale, forKey: .systemMouseSpeedScale)
+        if rawUnscaledMouseDeltaSupported {
+            try c.encode(true, forKey: .rawUnscaledMouseDeltaSupported)
+        }
+        if let systemMouseSpeedScale, systemMouseSpeedScale.isFinite, systemMouseSpeedScale > 0.0 {
+            try c.encode(systemMouseSpeedScale, forKey: .systemMouseSpeedScale)
+        }
+        if let crossMouseSpeed, crossMouseSpeed.isValid {
+            try c.encode(crossMouseSpeed.scale, forKey: .crossMouseSpeedScale)
+            try c.encode(crossMouseSpeed.updatedAtMs, forKey: .crossMouseSpeedUpdatedAtMs)
+            try c.encode(crossMouseSpeed.updatedBy, forKey: .crossMouseSpeedUpdatedBy)
+        }
         if let clipboardClock, clipboardClock <= Self.maxClipboardClock {
             try c.encode(clipboardClock, forKey: .clipboardClock)
         }

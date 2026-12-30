@@ -23,7 +23,7 @@ extension DisplaySession {
     var keyboard = [PeerRow](), sharing = [PeerRow](), pending = [PeerRow]()
     var clipboard = [PeerRow](), transfers = [PeerRow](), directory = [PeerRow]()
     var scanning = false, status = ""
-    var mouseSpeed: Int = 100
+    var mouseSpeed: Int? = nil
     var sourceMouseSpeed: Int? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -181,12 +181,16 @@ extension DisplaySession {
     let k = state.softKvm
     let c = state.clipboardSync
     var model = Collaboration()
-    model.mouseSpeed = Config.mouseSpeedPercent(from: k.crossMouseSpeedScale)
-    let isPeerControllingLocal = k.currentState.isControlledByPeer || k.isPeerLeaseHoldingLocalCursor
-    if isPeerControllingLocal, let peerScale = p.peerTopology?.systemMouseSpeedScale {
-      model.sourceMouseSpeed = Config.mouseSpeedPercent(from: peerScale)
+    model.mouseSpeed = p.isPeerRawUnscaledMouseDeltaSupported ? p.crossMouseSpeed.percent : nil
+    let isPeerMouseSource = p.isConnected && (k.currentState.isControlledByPeer || k.isPeerLeaseHoldingLocalCursor)
+    if isPeerMouseSource {
+      if let peerTopo = p.peerTopology, peerTopo.hostId == p.pairedPeer?.peerHostId {
+        model.sourceMouseSpeed = CrossMouseSpeed.mouseSpeedMarker(peerTopo.systemMouseSpeedScale)
+      } else {
+        model.sourceMouseSpeed = nil
+      }
     } else {
-      model.sourceMouseSpeed = Config.mouseSpeedPercent(from: cachedLocalMouseSpeedScale())
+      model.sourceMouseSpeed = CrossMouseSpeed.mouseSpeedMarker(cachedLocalMouseSpeedScale())
     }
     func row(
       _ token: String, _ title: String, _ detail: String, _ actions: [String], _ os: String = "",
@@ -377,9 +381,8 @@ extension DisplaySession {
     let c = state.clipboardSync
     let op = String(cmd.op.dropFirst(5))
     if op == "mouse_speed" {
-      guard !stopped else { return false }
-      k.setCrossMouseSpeedScaleFromUI(percent: Int(cmd.value))
-      return true
+      guard !stopped, cmd.key == 0, (25...200).contains(cmd.value) else { return false }
+      return k.setCrossMouseSpeedPercentFromUI(Int(cmd.value))
     }
     func allowed() -> Bool {
       guard !stopped, let m = lastCollaboration else { return false }

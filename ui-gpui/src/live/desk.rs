@@ -1103,8 +1103,7 @@ pub(crate) fn kvm_speed_enabled(l: &State) -> bool {
     l.snapshot
         .collaboration
         .as_ref()
-        .and_then(|p| p.quick_kvm())
-        .is_some_and(|(_, on, _)| on)
+        .is_some_and(|p| p.mouse_speed.is_some() && p.quick_kvm().is_some_and(|(_, on, _)| on))
 }
 
 impl Kit {

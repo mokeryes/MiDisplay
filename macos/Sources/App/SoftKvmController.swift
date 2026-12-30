@@ -87,7 +87,6 @@ final class SoftKvmController: ObservableObject {
             withTapStateLock { cachedRustSynergyBridge = rustSynergyBridge }
         }
     }
-    private var lastLoadedMouseSpeedPeerId: String?
     private var lastSecureEventInputEnabled: Bool = false
     private var lastSyncedRustPoolMode: UInt8 = KvmPoolModeCode.locked
     private var lastSyncedRustFocusHostId: String = ""
@@ -345,6 +344,7 @@ final class SoftKvmController: ObservableObject {
     private nonisolated(unsafe) var cachedPeerHostId: String = ""
     private nonisolated(unsafe) var cachedPeerOsTag: String = "windows"
     private nonisolated(unsafe) var cachedPeerIsConnected: Bool = false
+    private nonisolated(unsafe) var cachedPeerSupportsRawUnscaledMouseDelta: Bool = false
     private nonisolated(unsafe) var cachedKvmContext: SoftKvmContext? = nil
     private nonisolated(unsafe) var cachedCanonicalEpochOffsetMs: Int64 = 0
 
@@ -764,11 +764,9 @@ final class SoftKvmController: ObservableObject {
         self.toggleHotkey = Config.softKvmToggleHotkey
         self.swapCmdCtrl = true
         self.switchFocusFollow = Config.softKvmSwitchFocusFollow
-        let initialPeerId = peerLink.pairedPeer?.peerHostId
-        let initialScale = Config.crossMouseSpeedScale(forPeerId: initialPeerId)
+        let initialScale = peerLink.crossMouseSpeed.scale
         self.crossMouseSpeedScale = initialScale
         self.inboundMouseScaler = KvmRelativeMouseScaler(scale: initialScale)
-        self.lastLoadedMouseSpeedPeerId = initialPeerId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? initialPeerId?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         self.isAccessibilityTrusted = AXIsProcessTrusted()
 
         self.cachedIsEnabled = self.isEnabled
@@ -778,6 +776,7 @@ final class SoftKvmController: ObservableObject {
         self.cachedPeerHostId = peerLink.peerTopology?.hostId ?? peerLink.pairedPeer?.peerHostId ?? ""
         self.cachedPeerOsTag = PeerWireConstants.normalizeOsTag(peerLink.peerTopology?.os ?? peerLink.pairedPeer?.peerOs) ?? "windows"
         self.cachedPeerIsConnected = peerLink.isConnected
+        self.cachedPeerSupportsRawUnscaledMouseDelta = peerLink.isPeerRawUnscaledMouseDeltaSupported
 
         let resolvedBackend = KvmEngineBackend.resolve()
         if resolvedBackend == .rustCoreV3,
@@ -1507,53 +1506,19 @@ final class SoftKvmController: ObservableObject {
 
     // MARK: - 生命周期与权限
 
-    private var activePeerIdForSpeedStorage: String? {
-        let trimmed = peerHostId.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    /// 供 GPUI / UI 设置跨屏鼠标相对速度倍率（`25...200` 对应 `0.25x...2.00x`），
+    /// 经 `PeerLinkController` 按 §5.2.1 校验能力与 LWW 版本后走 `0x10 TopologyHello` 同步并落盘。
+    func setCrossMouseSpeedPercentFromUI(_ percent: Int) -> Bool {
+        peerLink.updateCrossMouseSpeedFromUI(percent: percent, kvmCrossingActive: isCrossingActive)
     }
 
-    /// 供 GPUI / UI 设置跨屏鼠标相对速度倍率（`25...200` 对应 `0.25x...2.00x`），
-    /// 同步更新本地 `inboundMouseScaler`、按 `peerId` 持久化并经 `0x34` 广播给对端。
-    func setCrossMouseSpeedScaleFromUI(percent: Int) {
-        let scale = Config.mouseSpeedScale(fromPercent: percent)
+    private func applyCrossMouseSpeed(_ speed: CrossMouseSpeed) {
+        let scale = KvmRelativeMouseScaler.clampScale(speed.scale)
         if abs(crossMouseSpeedScale - scale) >= 1e-6 {
             crossMouseSpeedScale = scale
         }
         withTapStateLock {
             inboundMouseScaler.setScale(scale)
-        }
-        Config.setCrossMouseSpeedScale(scale, forPeerId: activePeerIdForSpeedStorage)
-        sendCrossMouseSpeedSyncIfConnected(scale: scale)
-    }
-
-    private func sendCrossMouseSpeedSyncIfConnected(scale: Double) {
-        guard peerLink.isConnected else { return }
-        let sid = withTapStateLock { stateMachine.activeSessionId ?? 0 }
-        enqueueOutboundControlJSONOffMain(
-            msgType: .kvmControlSync,
-            value: KvmControlSyncPayload(
-                sessionId: sid,
-                action: KvmControlSyncPayload.actionMouseSpeedSync,
-                targetDisplayKey: "",
-                crossMouseSpeedScale: scale
-            )
-        )
-    }
-
-    private func syncCrossMouseSpeedForCurrentPeerIfNeeded(forceSendOnConnect: Bool) {
-        let peerId = activePeerIdForSpeedStorage
-        let peerChanged = (peerId != lastLoadedMouseSpeedPeerId)
-        guard peerChanged || forceSendOnConnect else { return }
-        lastLoadedMouseSpeedPeerId = peerId
-        let persisted = Config.crossMouseSpeedScale(forPeerId: peerId)
-        if abs(crossMouseSpeedScale - persisted) >= 1e-6 {
-            crossMouseSpeedScale = persisted
-        }
-        withTapStateLock {
-            inboundMouseScaler.setScale(persisted)
-        }
-        if peerLink.isConnected {
-            sendCrossMouseSpeedSyncIfConnected(scale: persisted)
         }
     }
 
@@ -1563,6 +1528,7 @@ final class SoftKvmController: ObservableObject {
         let pId = peerHostId
         let pOs = peerOsTag
         let connected = peerLink.isConnected
+        let peerSupportsRaw = peerLink.isPeerRawUnscaledMouseDeltaSupported
         let passBrightness = shouldPassThroughCrossedBrightnessFunctionKeys()
         let directAppKit = calibrationController?.usesDirectAppKitCapture ?? false
         let localEpoch = PeerLayoutEngine.currentEpochMs()
@@ -1573,6 +1539,7 @@ final class SoftKvmController: ObservableObject {
             cachedPeerHostId = pId
             cachedPeerOsTag = pOs
             cachedPeerIsConnected = connected
+            cachedPeerSupportsRawUnscaledMouseDelta = peerSupportsRaw
             cachedPassThroughCrossedBrightnessKeys = passBrightness
             cachedCalibrationUsesDirectAppKit = directAppKit
             cachedCanonicalEpochOffsetMs = epochOffset
@@ -2072,6 +2039,10 @@ final class SoftKvmController: ObservableObject {
     }
 
     private func wirePeerLinkObservers() {
+        peerLink.onCrossMouseSpeedChanged = { [weak self] speed in
+            self?.applyCrossMouseSpeed(speed)
+        }
+        applyCrossMouseSpeed(peerLink.crossMouseSpeed)
         peerLinkCancellable = peerLink.$linkStatus.sink { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2088,10 +2059,7 @@ final class SoftKvmController: ObservableObject {
                         self.autoPoolBackoffUntilMs = 0
                         self.calibrationAbortCooldownUntilMs = 0
                         self.syncPeerRegistrationToRustBridge(connected: true)
-                        self.syncCrossMouseSpeedForCurrentPeerIfNeeded(forceSendOnConnect: true)
                         self.syncEffectivePollingHzAndBroadcastIfNeeded(forceBroadcast: false, fromEventTap: false)
-                    } else {
-                        self.syncCrossMouseSpeedForCurrentPeerIfNeeded(forceSendOnConnect: false)
                     }
                     self.evaluateAutoPoolIfNeeded(trigger: newlyConnected ? "peer_connected" : "peer_status")
                 } else {
@@ -2133,7 +2101,6 @@ final class SoftKvmController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshCachedKvmContext()
-                self.syncCrossMouseSpeedForCurrentPeerIfNeeded(forceSendOnConnect: false)
                 let exited = self.reconcileActiveSessionForTopologyChange(trigger: "peer_topology")
                 self.refreshCachedSeamsAndEdgeGlowIfNeeded()
                 if !exited {
@@ -3812,15 +3779,20 @@ final class SoftKvmController: ObservableObject {
                 }
             }
 
-            // 原生 1:1 未缩放脉冲采集（CGEventField 170/171），触控板安全回退到 .mouseEventDeltaX/Y
+            // 原生 1:1 未缩放脉冲采集（CGEventField 170/171），严格遵守 §5.2.1 能力门禁：
+            // 仅在对端本次连接已声明支持 rawUnscaledMouseDeltaSupported 且使用原生 v2 时发送未缩放增量并置 0x0040；
+            // 旧版对端或触控板一律安全回退 .mouseEventDeltaX/Y 且不置 0x0040。
             let rawDX = Int32(clamping: event.getIntegerValueField(Self.cgEventUnacceleratedPointerMovementX))
             let rawDY = Int32(clamping: event.getIntegerValueField(Self.cgEventUnacceleratedPointerMovementY))
             let scaledDX = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaX))
             let scaledDY = Int32(clamping: event.getIntegerValueField(.mouseEventDeltaY))
+            let canSendRawUnscaled = cachedPeerIsConnected
+                && peerConnection.peerSupportsSymmetricV2
+                && cachedPeerSupportsRawUnscaledMouseDelta
             let dx: Int32
             let dy: Int32
             let isRawUnscaled: Bool
-            if rawDX != 0 || rawDY != 0 {
+            if canSendRawUnscaled && (rawDX != 0 || rawDY != 0) {
                 dx = rawDX
                 dy = rawDY
                 isRawUnscaled = true
@@ -3893,7 +3865,8 @@ final class SoftKvmController: ObservableObject {
                 let moveTrace = traceTime.flatMap { time -> GameMouseTrace.Tap? in
                     guard cachedPeerOsTag == "windows", let sid = stateMachine.activeSessionId else { return nil }
                     return gameMouseTrace.capture(.mouseMove(dx: dx, dy: dy), session: sid, time: time,
-                                                  eventNs: eventNs, clock: clockSnap)
+                                                  eventNs: eventNs, clock: clockSnap,
+                                                  rawUnscaledMouseDelta: isRawUnscaled)
                 }
                 if pollingController.recordMouseActivity(atMs: nowMs) != nil {
                     applyActivePollingWindowOffMain()
@@ -6233,10 +6206,11 @@ final class SoftKvmController: ObservableObject {
                 if ev.kind == .mouseMoveRelative {
                     let scaled = withTapStateLock {
                         inboundMouseScaler.scaleDelta(
+                            sessionId: batch.sessionId,
                             dx: ev.valX,
                             dy: ev.valY,
                             isRawUnscaled: isRawUnscaled,
-                            nowMs: UInt64(max(0, nowMs))
+                            nowUs: UInt64(max(0, nowMonoUs))
                         )
                     }
                     if scaled.dx == 0 && scaled.dy == 0 {
@@ -6318,22 +6292,6 @@ final class SoftKvmController: ObservableObject {
         }
         if payload.action == KvmControlSyncPayload.actionRoleSync {
             // Soft KVM v2 彻底废除主从角色：收到旧端 role_sync 静默忽略保兼容
-            return
-        }
-        if let remoteScale = payload.crossMouseSpeedScale {
-            let clamped = KvmRelativeMouseScaler.clampScale(remoteScale)
-            if abs(crossMouseSpeedScale - clamped) >= 1e-6 {
-                crossMouseSpeedScale = clamped
-            }
-            withTapStateLock {
-                inboundMouseScaler.setScale(clamped)
-            }
-            Config.setCrossMouseSpeedScale(clamped, forPeerId: activePeerIdForSpeedStorage)
-            if payload.action == KvmControlSyncPayload.actionMouseSpeedSync {
-                return
-            }
-        }
-        if payload.action == KvmControlSyncPayload.actionMouseSpeedSync {
             return
         }
         if payload.action == KvmControlSyncPayload.actionMotionLeaseSync {
@@ -7233,6 +7191,7 @@ final class SoftKvmController: ObservableObject {
                 restoreLocalCursorSafely(warpTo: warpTo, preservingActiveLocalDrag: preserveDrag)
 
             case .warpLocalCursor(let target):
+                withTapStateLock { inboundMouseScaler.reset() }
                 let clamped = clampToActiveLocalDisplays(target)
                 injectedCursorPos = clamped
                 lastLocalCursorPoint = clamped

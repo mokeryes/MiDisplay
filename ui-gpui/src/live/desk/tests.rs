@@ -879,30 +879,42 @@ fn effective_mouse_speed_prefers_pending_and_debounces_peer_command() {
 }
 
 #[test]
-fn kvm_speed_slider_disabled_when_disconnected_or_cross_off() {
+fn kvm_speed_slider_disabled_when_disconnected_legacy_peer_or_cross_off() {
     use super::kvm_speed_enabled;
-    let peers_with = |link: &str, actions: Value, enabled: bool| -> center::collaboration::Peers {
-        serde_json::from_value(json!({
-            "active": [{"id": 1, "title": "Win", "detail": "", "host": 0, "link": link, "actions": []}],
-            "keyboard": [{"id": 42, "title": "跨屏", "detail": "", "host": 0, "link": "", "actions": actions, "enabled": enabled}],
-            "nearby": [], "trusted": [], "relay": [], "sharing": [], "pending": [],
-            "clipboard": [], "transfers": [], "directory": [], "scanning": false, "status": ""
-        }))
-        .unwrap()
-    };
+    let peers_with =
+        |link: &str, actions: Value, enabled: bool, mouse_speed: Option<u32>| -> center::collaboration::Peers {
+            let mut val = json!({
+                "active": [{"id": 1, "title": "Win", "detail": "", "host": 0, "link": link, "actions": []}],
+                "keyboard": [{"id": 42, "title": "跨屏", "detail": "", "host": 0, "link": "", "actions": actions, "enabled": enabled}],
+                "nearby": [], "trusted": [], "relay": [], "sharing": [], "pending": [],
+                "clipboard": [], "transfers": [], "directory": [], "scanning": false, "status": ""
+            });
+            if let Some(speed) = mouse_speed {
+                val["mouse_speed"] = json!(speed);
+            }
+            serde_json::from_value(val).unwrap()
+        };
 
     let mut l = state(json!([]));
     assert!(!kvm_speed_enabled(&l));
 
-    l.snapshot.collaboration = Some(peers_with("", json!(["cross"]), true));
+    // Disconnected
+    l.snapshot.collaboration = Some(peers_with("", json!(["cross"]), true, Some(100)));
     assert!(!kvm_speed_enabled(&l));
 
-    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), false));
+    // Connected + KVM off
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), false, Some(100)));
     assert!(!kvm_speed_enabled(&l));
 
-    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["follow"]), true));
+    // Connected + missing cross action
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["follow"]), true, Some(100)));
     assert!(!kvm_speed_enabled(&l));
 
-    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), true));
+    // Connected + KVM on + legacy peer (mouse_speed omitted / None) -> disabled
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), true, None));
+    assert!(!kvm_speed_enabled(&l));
+
+    // Connected + KVM on + capable peer (mouse_speed Some) -> enabled
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), true, Some(100)));
     assert!(kvm_speed_enabled(&l));
 }

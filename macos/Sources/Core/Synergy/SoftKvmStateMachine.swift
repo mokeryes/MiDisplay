@@ -289,7 +289,7 @@ enum SoftKvmRoleSyncResolver {
 
 struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let sessionId: UInt32
-    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject" | "polling_rate_sync" | "motion_lease_sync" | "mouse_speed_sync"
+    let action: String // "emergency_reclaim" | "switch_focus_handoff" | "role_sync" | "crossing_mode_sync" | "crossing_mode_reject" | "polling_rate_sync" | "motion_lease_sync"
     let targetDisplayKey: String
     let controllerHostId: String?
     let roleUpdatedAtMs: Int64?
@@ -307,7 +307,6 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     let initiatorOs: String?
     let cancelledItems: [String]?
     let senderIdleMs: Int64?
-    var crossMouseSpeedScale: Double?
 
     static let actionEmergencyReclaim = "emergency_reclaim"
     static let actionSwitchFocusHandoff = "switch_focus_handoff"
@@ -316,7 +315,6 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
     static let actionCrossingModeReject = "crossing_mode_reject"
     static let actionPollingRateSync = "polling_rate_sync"
     static let actionMotionLeaseSync = "motion_lease_sync"
-    static let actionMouseSpeedSync = "mouse_speed_sync"
 
     static let cancelledCrossing = "crossing"
     static let cancelledCursorLock = "cursor_lock"
@@ -342,8 +340,7 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         leaseStartUnifiedTsUs: Int64? = nil,
         initiatorOs: String? = nil,
         cancelledItems: [String]? = nil,
-        senderIdleMs: Int64? = nil,
-        crossMouseSpeedScale: Double? = nil
+        senderIdleMs: Int64? = nil
     ) {
         self.sessionId = sessionId
         self.action = action
@@ -364,7 +361,6 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.initiatorOs = initiatorOs
         self.cancelledItems = cancelledItems
         self.senderIdleMs = senderIdleMs
-        self.crossMouseSpeedScale = crossMouseSpeedScale
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -387,7 +383,6 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         case initiatorOs
         case cancelledItems
         case senderIdleMs
-        case crossMouseSpeedScale
     }
 
     init(from decoder: Decoder) throws {
@@ -411,7 +406,6 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         self.initiatorOs = try c.decodeIfPresent(String.self, forKey: .initiatorOs)
         self.cancelledItems = try c.decodeIfPresent([String].self, forKey: .cancelledItems)
         self.senderIdleMs = try c.decodeIfPresent(Int64.self, forKey: .senderIdleMs)
-        self.crossMouseSpeedScale = try c.decodeIfPresent(Double.self, forKey: .crossMouseSpeedScale)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -435,7 +429,6 @@ struct KvmControlSyncPayload: Codable, Equatable, Sendable {
         try c.encodeIfPresent(initiatorOs, forKey: .initiatorOs)
         try c.encodeIfPresent(cancelledItems, forKey: .cancelledItems)
         try c.encodeIfPresent(senderIdleMs, forKey: .senderIdleMs)
-        try c.encodeIfPresent(crossMouseSpeedScale, forKey: .crossMouseSpeedScale)
     }
 }
 
@@ -547,12 +540,13 @@ struct KvmBatchFlags: OptionSet, Equatable, Hashable, Sendable {
 public struct KvmRelativeMouseScaler: Equatable, Sendable {
     public static let minScale: Double = 0.25
     public static let maxScale: Double = 2.00
-    public static let idleResetMs: UInt64 = 250
+    public static let idleResetUs: UInt64 = 250_000
 
     public private(set) var scale: Double
+    public private(set) var sessionId: UInt32 = 0
     public private(set) var remX: Double = 0.0
     public private(set) var remY: Double = 0.0
-    public private(set) var lastMoveMs: UInt64? = nil
+    public private(set) var lastMoveUs: UInt64? = nil
 
     public init(scale: Double = 1.0) {
         self.scale = Self.clampScale(scale)
@@ -565,63 +559,76 @@ public struct KvmRelativeMouseScaler: Equatable, Sendable {
 
     public mutating func setScale(_ newScale: Double) {
         let clamped = Self.clampScale(newScale)
-        if abs(clamped - scale) >= 1e-9 {
+        if clamped != scale {
             scale = clamped
             reset()
         }
     }
 
     public mutating func reset() {
+        sessionId = 0
         remX = 0.0
         remY = 0.0
-        lastMoveMs = nil
+        lastMoveUs = nil
     }
 
+    /// 严格对齐 `windows/SoftKvmProtocol.h` `CrossMouseScaler`：
+    /// - 未置 `0x0040` 的旧式增量直接重置余数池并原样返回；
+    /// - `sessionId` 变更、时间回退或静止间隔 `>= 250_000 µs` 时清零余数；
+    /// - 静止轴（`delta == 0`）直接返回 `0` 且不修改该轴余数；
+    /// - 非零轴使用最近整数舍入（`.toNearestOrAwayFromZero`，等价 C++ `std::round`），将累计误差严格约束在 `<= 0.5`。
     public mutating func scaleDelta(
+        sessionId: UInt32,
         dx: Int32,
         dy: Int32,
         isRawUnscaled: Bool,
-        nowMs: UInt64
+        nowUs: UInt64
     ) -> (dx: Int32, dy: Int32) {
-        guard isRawUnscaled, abs(scale - 1.0) >= 1e-6 else {
+        guard isRawUnscaled else {
             reset()
             return (dx, dy)
         }
-        if let last = lastMoveMs, nowMs > last, (nowMs - last) > Self.idleResetMs {
+        let normalizedScale = Self.clampScale(scale)
+        if normalizedScale != scale {
+            scale = normalizedScale
             remX = 0.0
             remY = 0.0
         }
-        lastMoveMs = nowMs
-        let outX = Self.accumulate(delta: dx, scale: scale, remainder: &remX)
-        let outY = Self.accumulate(delta: dy, scale: scale, remainder: &remY)
+        if sessionId != self.sessionId {
+            remX = 0.0
+            remY = 0.0
+        } else if let last = lastMoveUs, nowUs < last || (nowUs - last) >= Self.idleResetUs {
+            remX = 0.0
+            remY = 0.0
+        }
+        self.sessionId = sessionId
+        self.lastMoveUs = nowUs
+        let outX = Self.step(delta: dx, scale: normalizedScale, remainder: &remX)
+        let outY = Self.step(delta: dy, scale: normalizedScale, remainder: &remY)
         return (outX, outY)
     }
 
-    private static func accumulate(delta: Int32, scale: Double, remainder: inout Double) -> Int32 {
-        let total = Double(delta) * scale + remainder
-        guard total.isFinite else {
+    private static func step(delta: Int32, scale: Double, remainder: inout Double) -> Int32 {
+        if delta == 0 {
+            return 0
+        }
+        let value = Double(delta) * scale + remainder
+        guard value.isFinite else {
             remainder = 0.0
             return delta
         }
-        let trunc = total.rounded(.towardZero)
-        if trunc > Double(Int32.max) {
-            remainder = 0.0
-            return Int32.max
-        }
-        if trunc < Double(Int32.min) {
-            remainder = 0.0
-            return Int32.min
-        }
-        let out = Int32(trunc)
-        remainder = total - Double(out)
-        return out
+        let rounded = value.rounded(.toNearestOrAwayFromZero)
+        let clamped = min(Double(Int32.max), max(Double(Int32.min), rounded))
+        remainder = (rounded == clamped) ? (value - rounded) : 0.0
+        return Int32(clamped)
     }
 }
 
 public enum KvmSystemMouseSpeed {
-    public static func normalizeScale(_ raw: Double?) -> Double {
-        guard let raw, raw.isFinite, raw > 0 else { return 1.0 }
-        return KvmRelativeMouseScaler.clampScale(raw)
+    /// 线协议允许任意正有限浮点数，不在此处预钳制到 `0.25...2.00`；负值/零/非有限视为 `1.0`。
+    public static func normalizeRawScale(_ raw: Double?) -> Double {
+        guard let raw, raw.isFinite, raw > 0.0 else { return 1.0 }
+        return raw
     }
 
     public static func readMacSystemMouseSpeedScale() -> Double {
@@ -644,7 +651,7 @@ public enum KvmSystemMouseSpeed {
                         ?? (cfProps["HIDPointerAcceleration"] as? NSNumber)
                     if let rawNumber {
                         let speed = Double(rawNumber.int64Value) / 65536.0
-                        return speed > 0 ? normalizeScale(speed) : 1.0
+                        return normalizeRawScale(speed)
                     }
                 }
             }
@@ -655,7 +662,7 @@ public enum KvmSystemMouseSpeed {
             kCFPreferencesCurrentUser,
             kCFPreferencesAnyHost
         ) as? NSNumber {
-            return normalizeScale(pref.doubleValue)
+            return normalizeRawScale(pref.doubleValue)
         }
         return 1.0
     }
