@@ -122,22 +122,22 @@ impl Theme {
         if soft { Self::Relief } else { Self::Glass }
     }
 
-    // Gallery's studio.css and settings.css in sRGB. Both renderers use
-    // the same ink and jade. Only the surfaces and their optical depth differ.
+    // The two materials share neutral ink and a jade feedback channel.
+    // Keep the accessibility palette independent of the normal surfaces.
     // ink, secondary ink, window, recessed surface, content, separator, accent, fill
     pub fn colors(self, dark: bool, contrast: bool) -> [u32; 8] {
         match (self, dark, contrast) {
             (Self::Relief, false, false) => [
-                0x171b1d, 0x596268, 0xf6f7f8, 0xe9eeee, 0xf4f6f7, 0xe1e4e6, 0x08664b, 0x11865f,
+                0x1a1d21, 0x4f565e, 0xf6f7f9, 0xe4e8eb, 0xf3f5f7, 0xdadddf, 0x0b644a, 0x11865f,
             ],
             (Self::Relief, true, false) => [
-                0xf2f6f6, 0xadb9bc, 0x181a1d, 0x2d3436, 0x25292b, 0x3a3f42, 0x69efbf, 0x22ac7c,
+                0xf4f5f7, 0xb8bfc7, 0x1a1c20, 0x1c1e22, 0x25282d, 0x41454a, 0x72e1b9, 0x22ac7c,
             ],
             (Self::Glass, false, false) => [
-                0x171b1d, 0x596268, 0xf0f4f5, 0xeaf0ef, 0xffffff, 0xe1e8e6, 0x08664b, 0x11865f,
+                0x1a1d21, 0x4f565e, 0xf1f3f5, 0xe6e9ec, 0xfefefe, 0xe1e4e6, 0x0b644a, 0x11865f,
             ],
             (Self::Glass, true, false) => [
-                0xf2f6f6, 0xadb9bc, 0x14181b, 0x32393c, 0x272a2e, 0x3c4145, 0x69efbf, 0x22ac7c,
+                0xf4f5f7, 0xb8bfc7, 0x16181b, 0x191b20, 0x27292d, 0x434549, 0x72e1b9, 0x22ac7c,
             ],
             (_, false, true) => [
                 0x111114, 0x30383a, 0xeef1f2, 0xdce4e3, 0xffffff, 0x697575, 0x004a31, 0x076648,
@@ -157,27 +157,22 @@ impl Theme {
         let [_, _, canvas, pad, face, _, _, _] = self.colors(dark, comfort.contrast);
         let tone = |light, night| if dark { night } else { light };
         rgb(match kind {
-            Finish::Control => {
-                if comfort.contrast {
-                    face
-                } else {
-                    pad
-                }
-            }
+            Finish::Control if comfort.contrast => face,
+            Finish::Control => tone(0xedf0f3, 0x2d3035),
             Finish::Track => pad,
             Finish::Selection => face,
-            Finish::Highlight => tone(0xdff4ea, 0x193c35),
-            Finish::Pressed => tone(0xdfe6e5, 0x202426),
+            Finish::Highlight => tone(0xe8ebef, 0x30343a),
+            Finish::Pressed => tone(0xe0e4e9, 0x202327),
             Finish::Sidebar => {
                 if comfort.contrast {
                     canvas
                 } else {
-                    tone(0xf6f7f8, 0x1c2222)
+                    tone(0xedf0f3, 0x202327)
                 }
             }
             Finish::Toolbar => canvas,
             Finish::Popover | Finish::Overlay => face,
-            Finish::Badge => 0x10191a,
+            Finish::Badge => 0x121820,
             Finish::Primary => tone(0x076648, 0x67edbc),
         })
         .into()
@@ -196,13 +191,13 @@ fn glass_surface(kind: Finish, dark: bool, opaque: bool) -> Hsla {
     // and remain stable through GPUI opacity multiplication and clipping.
     if opaque {
         let (light, night) = match kind {
-            Finish::Track => (0xe2e9e7, 0x13181a),
-            Finish::Selection | Finish::Pressed => (0xffffff, 0x41534e),
-            Finish::Sidebar | Finish::Toolbar => (0xeaf2f0, 0x20292a),
-            Finish::Badge => (0x11372e, 0x0a2822),
+            Finish::Track => (0xe6e9ec, 0x191b20),
+            Finish::Selection | Finish::Pressed => (0xffffff, 0x42454b),
+            Finish::Sidebar | Finish::Toolbar => (0xedf1f5, 0x272a30),
+            Finish::Badge => (0x182029, 0x121820),
             Finish::Primary => (0x076648, 0x67edbc),
-            Finish::Highlight => (0xd5f5e9, 0x1b4538),
-            Finish::Control | Finish::Popover | Finish::Overlay => (0xffffff, 0x303638),
+            Finish::Highlight => (0xf0f2f4, 0x31353b),
+            Finish::Control | Finish::Popover | Finish::Overlay => (0xfefefe, 0x303339),
         };
         return rgb(if dark { night } else { light }).into();
     }
@@ -249,11 +244,11 @@ impl Kit {
     pub(crate) fn native_control(
         &self,
         id: &str,
-        toggle: bool,
+        kind: crate::gallery::ControlKind,
         value: f32,
         pressed: bool,
     ) -> Option<Div> {
-        self.gallery.control(id, toggle, value, pressed)
+        self.gallery.control(id, kind, value, pressed)
     }
     // The quick panel has its own opaque sheet and track in Gallery.
     // Set these once per render so its menus and secondary tabs agree too.
@@ -263,9 +258,9 @@ impl Kit {
         }
         self.quick_panel = true;
         let [bg, face, pad, sub, line] = if self.m.dark {
-            [0x292c2d, 0x2a2d2f, 0x202325, 0xc4cdcd, 0x3f4243]
+            [0x25282d, 0x25282d, 0x3a3f46, 0xb8bfc7, 0x41454a]
         } else {
-            [0xf3f6f6, 0xffffff, 0xeef0f1, 0x5c6267, 0xedeeee]
+            [0xf3f5f7, 0xf3f5f7, 0xe3e6e9, 0x4f565e, 0xdadddf]
         }
         .map(rgb);
         self.bg = bg;
@@ -281,7 +276,7 @@ impl Kit {
                 Finish::Control | Finish::Track => return self.pad.into(),
                 Finish::Toolbar => return self.bg.into(),
                 Finish::Selection => {
-                    return rgb(if self.m.dark { 0x3b4143 } else { 0xffffff }).into();
+                    return rgb(if self.m.dark { 0x373a40 } else { 0xf9fafc }).into();
                 }
                 _ => {}
             }
@@ -330,64 +325,70 @@ impl Kit {
     }
 }
 
+// Normalized radial lights, sampled once. Only the window background is
+// tinted here. Text, feedback and user thumbnails retain their own colors.
+fn ambient_pixel(dark: bool, panel: bool, x: f32, y: f32) -> [u8; 3] {
+    let [_, _, bg, ..] = Theme::Glass.colors(dark, false);
+    let channels = |c: u32| [(c >> 16) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
+    let mut pixel = channels(bg);
+    let mut light = |cx: f32, cy: f32, rx: f32, ry: f32, tint, strength| {
+        let distance = ((x - cx) / rx).hypot((y - cy) / ry);
+        let alpha = (1. - distance).max(0.) * strength;
+        for (p, c) in pixel.iter_mut().zip(channels(tint)) {
+            *p += (c - *p) * alpha;
+        }
+    };
+    if panel {
+        light(
+            0.14,
+            0.,
+            0.75,
+            0.60,
+            if dark { 0x72839f } else { 0xacc0d1 },
+            if dark { 0.11 } else { 0.19 },
+        );
+        light(
+            0.92,
+            1.,
+            0.80,
+            0.56,
+            if dark { 0x649986 } else { 0x8acbb1 },
+            0.12,
+        );
+    } else {
+        let top = if dark { 0x202b2b } else { 0xe2eee9 };
+        light(0.87, 1.13, 0.464, 0.384, top, 1.);
+        light(
+            0.03,
+            0.98,
+            0.3034,
+            0.7844,
+            if dark { 0x1e2a2b } else { 0xdce9e7 },
+            1.,
+        );
+        light(0.85, 0., 0.315, 0.3225, top, 1.);
+        light(
+            0.08,
+            0.07,
+            0.315,
+            0.525,
+            if dark { 0x30353e } else { 0xd4dbe4 },
+            1.,
+        );
+    }
+    pixel.map(|n| n.round() as u8)
+}
+
 // A small continuous field in normalized view coordinates provides an actual
 // backdrop on Windows and macOS. This never samples other windows or the desktop.
 fn ambient(dark: bool, panel: bool) -> Arc<Image> {
     static IMAGES: [OnceLock<Arc<Image>>; 4] = [const { OnceLock::new() }; 4];
     IMAGES[dark as usize + 2 * panel as usize]
         .get_or_init(|| {
-            // Swift Gallery's four radial layers at its reference sizes.
-            // The upper-right light is 600 × 414 points, so it covers much
-            // more of a tray than a desktop. Keep one bitmap per appearance
-            // and window kind. Scaling and repainting never regenerate it.
-            let (w, h, edge) = if panel {
-                (392., 616., 392.)
-            } else {
-                (1216., 802., 265.)
-            };
-            let jade = if dark {
-                [0.01, 0.50, 0.37]
-            } else {
-                [0.05, 0.80, 0.59]
-            };
-            // Center and radii in points, peak alpha, RGB.
-            let lights = [
-                (0.14 * edge, 0.83 * h, 1.33 * edge, 0.61 * h, 0.44, jade),
-                (
-                    0.425 * edge,
-                    0.145 * h,
-                    1.285 * edge,
-                    0.565 * h,
-                    0.36,
-                    [0.39, 0.55, 0.65],
-                ),
-                (w - 168., -7., 300., 207., 0.31, jade),
-                (0.91 * w, 1.055 * h, 0.73 * w, 0.405 * h, 0.24, jade),
-            ];
             let mut data = Vec::with_capacity(288 * 208 * 3);
             for y in 0..208 {
                 for x in 0..288 {
-                    let u = w * x as f32 / 287.;
-                    let v = h * y as f32 / 207.;
-                    let mut pixel = if dark {
-                        [0.079, 0.093, 0.105]
-                    } else {
-                        [0.94, 0.955, 0.96]
-                    };
-                    for (cx, cy, rx, ry, peak, color) in lights {
-                        let d = (((u - cx) / rx).powi(2) + ((v - cy) / ry).powi(2)).sqrt();
-                        // Three opacity stops at 0, 0.5, 1 with strengths 1, 0.64, 0.
-                        let falloff = if d < 0.5 {
-                            1. - 0.72 * d
-                        } else {
-                            1.28 * (1. - d).max(0.)
-                        };
-                        let alpha = peak * falloff * if dark { 1. } else { 0.82 };
-                        for (p, c) in pixel.iter_mut().zip(color) {
-                            *p += alpha * (c - *p);
-                        }
-                    }
-                    data.extend(pixel.map(|n| (n * 255.).round() as u8));
+                    data.extend(ambient_pixel(dark, panel, x as f32 / 287., y as f32 / 207.));
                 }
             }
             let mut buf = Vec::new();
@@ -485,8 +486,8 @@ mod tests {
     #[test]
     fn gallery_light_and_dark_have_distinct_papers_but_share_ink_and_jade() {
         for (dark, window, paper, glass_window, glass_paper, fill) in [
-            (false, 0xf6f7f8, 0xf4f6f7, 0xf0f4f5, 0xffffff, 0x11865f),
-            (true, 0x181a1d, 0x25292b, 0x14181b, 0x272a2e, 0x22ac7c),
+            (false, 0xf6f7f9, 0xf3f5f7, 0xf1f3f5, 0xfefefe, 0x11865f),
+            (true, 0x1a1c20, 0x25282d, 0x16181b, 0x27292d, 0x22ac7c),
         ] {
             let relief = Theme::Relief.colors(dark, false);
             let glass = Theme::Glass.colors(dark, false);
@@ -495,6 +496,31 @@ mod tests {
             assert_eq!(relief[7], fill);
             for role in [0, 1, 6, 7] {
                 assert_eq!(glass[role], relief[role]);
+            }
+        }
+    }
+
+    #[test]
+    fn window_and_panel_light_stay_neutral_while_feedback_stays_green() {
+        let spread = |[r, g, b]: [u8; 3]| r.max(g).max(b) - r.min(g).min(b);
+        for dark in [false, true] {
+            for panel in [false, true] {
+                for y in 0..=20 {
+                    for x in 0..=20 {
+                        let light =
+                            super::ambient_pixel(dark, panel, x as f32 / 20., y as f32 / 20.);
+                        assert!(spread(light) <= 18, "{light:?}");
+                    }
+                }
+            }
+            for theme in [Theme::Glass, Theme::Relief] {
+                let colors = theme.colors(dark, false);
+                for c in &colors[..6] {
+                    let [_, r, g, b] = c.to_be_bytes();
+                    assert!(spread([r, g, b]) <= 18);
+                }
+                let [_, r, g, b] = colors[7].to_be_bytes();
+                assert!(g > b && b > r && g - r > 90);
             }
         }
     }
@@ -534,13 +560,10 @@ mod tests {
         for (fg, bg) in [
             (0xffffff, 0x076648),
             (0x042a1c, 0x67edbc),
-            (0x08664b, 0xdff4ea),
-            (0x69efbf, 0x193c35),
-            // Resolved Gallery tints behind the selected host and socket.
-            (0xf2f6f6, 0x235a4b),
-            (0xf2f6f6, 0x32695a),
-            (0x5c6267, 0xeef0f1),
-            (0xc4cdcd, 0x3b4143),
+            (0x0b644a, 0xe6f2ee),
+            (0x72e1b9, 0x253b36),
+            (0x4f565e, 0xe3e6e9),
+            (0xb8bfc7, 0x3a3f46),
         ] {
             verify(fg, bg);
         }

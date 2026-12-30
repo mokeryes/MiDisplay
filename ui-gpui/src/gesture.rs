@@ -214,11 +214,21 @@ pub struct Gestures {
     pub(crate) audio: Option<crate::center::AudioFocus>,
     session: Rc<RefCell<Session>>,
     pub(crate) sources: crate::live::SourcePicker,
+    // Local to this tray window. Never write open/closed state to audio preferences.
+    pub(crate) tray_master: Rc<std::cell::Cell<Option<u32>>>,
+    pub(crate) tray_output: Rc<std::cell::Cell<bool>>,
+    pub(crate) tray_filter: Rc<std::cell::Cell<bool>>,
 }
 pub(crate) fn epoch() -> u64 {
     CANCEL.get()
 }
 impl Gestures {
+    pub(crate) fn dismiss_popup(&self) -> bool {
+        self.sources.dismiss()
+            | self.tray_master.take().is_some()
+            | self.tray_output.take()
+            | self.tray_filter.take()
+    }
     #[cfg(feature = "snapshots")]
     pub fn test_target(&self, id: &str) -> Option<Bounds<Pixels>> {
         self.session
@@ -322,6 +332,9 @@ impl Gestures {
         };
         let down = self.clone();
         let g = group.clone();
+        // These standalone groups stay adjacent and mounted as their content
+        // changes. Keep keyboard focus in step with the selected segment.
+        let follow_focus = matches!(group.as_ref(), "layout-view" | "tray-tabs" | "tray-kind");
         let k = key.clone();
         let keys = self.clone();
         let keyboard_action = if matches!(kind, Kind::Range(_) | Kind::Dial) {
@@ -355,9 +368,7 @@ impl Gestures {
                     dispatch(a);
                 }
                 w.refresh();
-                // Keep GPUI's default mouse-to-keyboard focus transfer for
-                // the standalone view switcher. Nested controls still capture.
-                if g.as_ref() != "layout-view" {
+                if !follow_focus {
                     cx.stop_propagation();
                 }
             })
@@ -386,9 +397,7 @@ impl Gestures {
                             let mut j = i as i32 + direction;
                             while let Some(entry) = group_items.get(j as usize) {
                                 if let Some(a) = entry.action {
-                                    // The always-enabled workbench tabs stay adjacent
-                                    // in the focus chain and persist across pages.
-                                    if group.as_ref() == "layout-view" {
+                                    if follow_focus {
                                         if direction > 0 {
                                             w.focus_next(cx);
                                         } else {
@@ -488,6 +497,23 @@ mod tests {
         s.down("g", "0", pos(30., 10.));
         s
     }
+    #[test]
+    fn audio_picker_dismissal_is_scoped_to_the_window() {
+        let tray = super::Gestures::default();
+        let center = super::Gestures::default();
+        tray.tray_output.set(true);
+        assert!(!center.dismiss_popup());
+        assert!(tray.tray_output.get());
+        assert!(tray.dismiss_popup());
+        assert!(!tray.dismiss_popup());
+        tray.tray_filter.set(true);
+        assert!(tray.dismiss_popup());
+        assert!(!tray.dismiss_popup());
+        tray.tray_master.set(Some(12));
+        assert!(tray.dismiss_popup());
+        assert!(!tray.dismiss_popup());
+    }
+
     #[test]
     fn a_native_press_is_seen_once_per_click_even_after_a_slow_frame() {
         let gestures = super::Gestures::default();

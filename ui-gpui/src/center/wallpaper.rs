@@ -7,11 +7,11 @@ fn color(x: f32, y: f32) -> [u8; 3] {
     // The IPR layer goes from (0.28, -0.45) to (1.20, 1.23).
     let t = ((x - 0.28) / 0.92).hypot((y + 0.45) / 1.68).min(1.);
     const STOPS: [(f32, [f32; 3]); 5] = [
-        (0., [0.07, 0.20, 0.19]),
-        (0.38, [0.06, 0.38, 0.31]),
-        (0.56, [0.36, 0.90, 0.68]),
-        (0.70, [0.045, 0.19, 0.17]),
-        (1., [0.025, 0.10, 0.12]),
+        (0., [0.14, 0.16, 0.18]),
+        (0.38, [0.29, 0.34, 0.35]),
+        (0.56, [0.78, 0.86, 0.86]),
+        (0.70, [0.14, 0.17, 0.18]),
+        (1., [0.08, 0.10, 0.12]),
     ];
     let i = STOPS
         .partition_point(|&(p, _)| p < t)
@@ -51,9 +51,9 @@ pub(super) fn background() -> Arc<Image> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn preview_gradient_keeps_the_jade_band_above_the_hud() {
-        assert_eq!(super::color(0.28, 0.56 * 1.68 - 0.45), [92, 230, 173]);
-        assert_eq!(super::color(1., 1.), [6, 26, 31]);
+    fn preview_gradient_keeps_the_silver_band_above_the_hud() {
+        assert_eq!(super::color(0.28, 0.56 * 1.68 - 0.45), [199, 219, 219]);
+        assert_eq!(super::color(1., 1.), [20, 26, 31]);
         let first = super::background();
         assert!(std::sync::Arc::ptr_eq(&first, &super::background()));
     }

@@ -111,7 +111,7 @@ impl Mixer {
     fn restore(&self, m: &mut Model, s: &State) {
         m.dial = self.dial;
         m.modules = (m.modules & !2) | ((self.visible as u32) << 1);
-        if !self.visible && m.tab == 2 {
+        if !self.visible && m.tab == model::MIXER_PANEL {
             m.tab = 0
         }
         m.muted_tracks = 0;

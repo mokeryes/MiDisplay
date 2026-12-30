@@ -5,6 +5,15 @@
 #[cfg(target_os = "macos")]
 pub(crate) use apple::{Frame, Host};
 
+/// Shared with GalleryControls.h. Both slider tints reuse one native control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum ControlKind {
+    Toggle = 6,
+    Slider = 7,
+    MutedSlider = 8,
+}
+
 #[cfg(not(target_os = "macos"))]
 #[derive(Default, Clone)]
 pub(crate) struct Frame;
@@ -15,13 +24,14 @@ impl Frame {
     pub fn begin(&mut self, _: &crate::kit::Kit, _: f32) -> Frame {
         Frame
     }
-    pub fn control(&self, _: &str, _: bool, _: f32, _: bool) -> Option<gpui::Div> {
+    pub fn control(&self, _: &str, _: ControlKind, _: f32, _: bool) -> Option<gpui::Div> {
         None
     }
 }
 
 #[cfg(target_os = "macos")]
 mod apple {
+    use super::ControlKind;
     use crate::kit::Kit;
     use gpui::{prelude::*, *};
     use objc2_core_foundation::CFRetained;
@@ -243,7 +253,13 @@ mod apple {
         }
     }
     impl Frame {
-        pub fn control(&self, id: &str, toggle: bool, value: f32, pressed: bool) -> Option<Div> {
+        pub fn control(
+            &self,
+            id: &str,
+            kind: ControlKind,
+            value: f32,
+            pressed: bool,
+        ) -> Option<Div> {
             let batch = self.0.clone()?;
             // Only allocate an IPR renderer for windows that actually use
             // a live control. Rulers, notices and HUDs never need one.
@@ -255,7 +271,7 @@ mod apple {
                 }
             }
             let mut hasher = DefaultHasher::new();
-            (id, toggle).hash(&mut hasher);
+            (id, kind == ControlKind::Toggle).hash(&mut hasher);
             let key = hasher.finish();
             // GPUI prepaints all visible controls before paint. Pack those
             // rectangles only, with guard pixels for the lifted thumb/shadow.
@@ -281,7 +297,7 @@ mod apple {
                         width: width as f64 / s,
                         height: height as f64 / s,
                         value: value.clamp(0., 1.).into(),
-                        kind: if toggle { 6 } else { 7 },
+                        kind: kind as i32,
                         pressed: pressed.into(),
                     });
                     a.width = a.width.max(width + 2 * pad);

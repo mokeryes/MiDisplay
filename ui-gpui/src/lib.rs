@@ -57,12 +57,12 @@ fn inspector_keystroke(stroke: &Keystroke, w: &mut Window, cx: &mut App) -> bool
         return false;
     };
     let surface = view.read(cx);
-    if surface.role != CENTER {
-        return false;
-    }
-    if escape && surface.gestures.sources.dismiss() {
+    if escape && surface.gestures.dismiss_popup() {
         w.refresh();
         return true;
+    }
+    if surface.role != CENTER {
+        return false;
     }
     if surface.model.modal != 0 || surface.model.topo_menu.is_some() || live::has_overlay() {
         return false;
@@ -414,7 +414,7 @@ fn md_run_inner(callback: Event) {
             }
             if e.keystroke.key == "tab" {
                 if let Some(view) = w.root::<Surface>().flatten()
-                    && view.read(cx).gestures.sources.dismiss()
+                    && view.read(cx).gestures.dismiss_popup()
                 {
                     w.refresh();
                 }
@@ -760,9 +760,9 @@ fn md_run_inner(callback: Event) {
                                 });
                             }
                             cx.new(|cx: &mut Context<Surface>| {
-                                if role == CENTER {
+                                if matches!(role, CENTER | PANEL) {
                                     cx.observe_window_activation(w, |s, w, cx| {
-                                        if !w.is_window_active() && s.gestures.sources.dismiss() {
+                                        if !w.is_window_active() && s.gestures.dismiss_popup() {
                                             cx.notify();
                                         }
                                     })

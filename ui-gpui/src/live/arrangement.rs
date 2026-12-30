@@ -1105,7 +1105,7 @@ impl Kit {
                 let rim = (w.min(h) * 0.05).min(4.);
                 let trim = rim * 0.8;
                 tile.rounded(ui(radius))
-                    .bg(rgb(0x122421))
+                    .bg(rgb(desk::SCREEN_BEZEL))
                     .child(
                         div()
                             .absolute()
@@ -1133,11 +1133,15 @@ impl Kit {
                             .size_full()
                             .rounded(ui(radius))
                             .border(ui(rim))
-                            .border_color(if moving { self.jade } else { rgb(0x222a29) }),
+                            .border_color(if moving {
+                                self.jade
+                            } else {
+                                rgb(desk::SCREEN_BEZEL)
+                            }),
                     )
                     .when(!l.active, |d| {
-                        d.shadow(vec![shade(3., 8., 0x0d171630)])
-                            .hover(|s| s.shadow(vec![shade(3., 14., 0x03b08050)]))
+                        d.shadow(vec![shade(3., 8., 0x0d131a30)])
+                            .hover(|s| s.shadow(vec![shade(3., 14., desk::SCREEN_SHADOW)]))
                     })
             } else {
                 let badge = if host.is_empty() || w < 56. || h < 68. {
@@ -1200,11 +1204,7 @@ impl Kit {
             );
         }
         for seam_geom in cross_host_seams(&tiles) {
-            let seam = div().absolute().rounded_full().when_else(
-                self.m.soft,
-                |d| d.bg(self.jade),
-                |d| d.bg(rgb(0x34d399)).shadow(vec![shade(0., 8., 0x34d399aa)]),
-            );
+            let seam = div().absolute().rounded_full().bg(self.jade);
             stage = stage.child(match seam_geom {
                 Seam::Vertical { x, top, height } => seam
                     .left(relative(x / width))
@@ -1343,11 +1343,7 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(ui(14.)).h(ui(4.)).bg(if self.m.soft {
-                                self.jade
-                            } else {
-                                rgb(0x34d399)
-                            }))
+                            .child(div().w(ui(14.)).h(ui(4.)).bg(self.jade))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(

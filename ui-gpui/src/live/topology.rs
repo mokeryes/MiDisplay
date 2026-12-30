@@ -634,6 +634,10 @@ fn current_input(mon: &TopoMonitor, port: &TopoPort) -> bool {
 }
 
 impl Kit {
+    fn layout_tab_icon_ink(&self, selected: bool) -> Rgba {
+        if selected { self.ink } else { self.sub }
+    }
+
     pub(crate) fn layout_tabs(&self) -> Div {
         let suspect_count = with(|s| s.topo().map_or(0, |t| t.suspect_count))
             .unwrap_or_else(|| preview_topology().suspect_count);
@@ -644,7 +648,7 @@ impl Kit {
                 .gap(ui(5.))
                 .px(ui(12.))
                 .rounded_full()
-                .child(icon(symbol, 14.).text_color(if on { self.accent } else { self.sub }))
+                .child(icon(symbol, 14.).text_color(self.layout_tab_icon_ink(on)))
                 .child(txt(label, 12.).font_weight(FontWeight::MEDIUM))
         };
         let overview = if self.m.page == 1 { Page(1) } else { Page(0) };
@@ -671,8 +675,8 @@ impl Kit {
                         bold(suspect_count.to_string(), 10.)
                             .px(ui(5.))
                             .rounded_full()
-                            .bg(self.jade)
-                            .text_color(rgb(0xffffff)),
+                            .bg(self.accent)
+                            .text_color(self.primary_ink()),
                     )
                 }),
             )
@@ -800,7 +804,7 @@ impl Kit {
                     .gap(ui(8.))
                     .px(ui(16.))
                     .py(ui(14.))
-                    .bg(self.jade.opacity(if self.m.dark { 0.14 } else { 0.08 }))
+                    .bg(self.display_selection_tint())
                     .child(
                         col()
                             .when_else(columns.stack_ports, |d| d.w_full(), |d| d.flex_1())
@@ -1024,10 +1028,10 @@ impl Kit {
                     .h(ui(panel.height * scale))
                     .rounded(radius)
                     .border(ui(2.0_f32.min(panel.radius * scale)))
-                    .border_color(rgb(0x19191b))
+                    .border_color(rgb(desk::SCREEN_BEZEL))
                     .overflow_hidden()
                     .when(!self.resizing, |d| {
-                        d.shadow(vec![shade(2., 3., 0x00150f22)])
+                        d.shadow(vec![shade(2., 3., 0x10182222)])
                     })
                     .child(
                         crate::kit::art(11)
@@ -1113,7 +1117,6 @@ impl Kit {
     ) -> AnyElement {
         let host = host_name_for(hosts, port.host);
         let active = current_input(mon, port);
-        let ink = if active { self.accent } else { self.ink };
         let label = host.unwrap_or(if port.active {
             "已连接"
         } else {
@@ -1151,12 +1154,12 @@ impl Kit {
             .px(ui(8.))
             .rounded(ui(11.))
             .gap(ui(8.))
-            .text_color(ink)
+            .text_color(self.ink)
             .when(self.m.soft, |r| r.bg(self.surface(finish)))
             .child(socket)
             .when(host.is_some(), |r| {
                 r.child(self.connection_wire(active).w(ui(columns.wire)))
-                    .child(self.logo(port.host as usize, 15.).text_color(ink))
+                    .child(self.logo(port.host as usize, 15.).text_color(self.ink))
             })
             .child(
                 txt(label.to_owned(), 13.)
@@ -1771,7 +1774,7 @@ mod tests {
 
     #[test]
     fn gpui_decodes_the_same_panorama_on_desktop_and_topology() {
-        let png = include_bytes!("../../assets/panorama.png").to_vec();
+        let png = include_bytes!(concat!(env!("OUT_DIR"), "/panorama.png")).to_vec();
         let decoded = gpui::Image::from_bytes(gpui::ImageFormat::Png, png)
             .to_image_data(gpui::SvgRenderer::new(std::sync::Arc::new(())))
             .expect("gpui PNG decoder must accept the panorama");
@@ -1972,13 +1975,18 @@ mod tests {
             m.dark = dark;
             m.soft = soft;
             let kit = crate::kit::Kit::new(m);
-            let active_fg = kit.accent;
-            let active_bg = if dark { gpui::rgb(0x3d524e) } else { kit.face };
+            let active_fg = kit.layout_tab_icon_ink(true);
+            let active_bg = if dark && !soft {
+                gpui::rgb(0x42454b)
+            } else {
+                kit.face
+            };
+            assert_eq!(active_fg, kit.ink);
             assert!(
                 (luma(active_fg) - luma(active_bg)).abs() > 0.42,
                 "active layout_tab text vs selected lens lacks contrast for dark={dark}, soft={soft}"
             );
-            let inactive_fg = kit.ink;
+            let inactive_fg = kit.layout_tab_icon_ink(false);
             assert!(
                 (luma(inactive_fg) - luma(kit.pad)).abs() > 0.25,
                 "inactive layout_tab text vs pad track lacks contrast for dark={dark}, soft={soft}"
