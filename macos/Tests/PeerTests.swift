@@ -4690,6 +4690,240 @@ func runPeerTests() {
         try peerExpectEqual(propagatedWin.refreshRateHz, 160)
     }
 
+    test("P1b-1：PeerLinkDiagnosticsUiChangeGate 选择性 UI 刷新去重门控") {
+        func makeReport(
+            transport: PeerTransportKind = .wired,
+            activeInterfaceName: String? = "en5",
+            localIP: String? = "169.254.1.10",
+            remoteIP: String? = "169.254.1.20",
+            isLinkLocal: Bool = true,
+            peerTransport: PeerTransportKind = .wired,
+            peerLinkLocal: Bool = true,
+            rttStats: PeerRttStats = PeerRttStats(sampleCount: 4, latestMs: 10, medianMs: 10, maxMs: 12, spikeCount: 0),
+            advisory: PeerLinkAdvisory = .none,
+            peerSupportsSymmetricV2: Bool = true,
+            clockSyncSynchronized: Bool = true,
+            clockSyncMinRttUs: Int64? = 10_000,
+            clockSyncEpsilonUs: Int64? = 1_500
+        ) -> PeerLinkDiagnosticReport {
+            PeerLinkDiagnosticReport(
+                transport: transport,
+                activeInterfaceName: activeInterfaceName,
+                localIP: localIP,
+                remoteIP: remoteIP,
+                isLinkLocal: isLinkLocal,
+                peerTransport: peerTransport,
+                peerLinkLocal: peerLinkLocal,
+                wifi: nil,
+                rttSummary: "median=\(rttStats.medianMs)ms",
+                rttStats: rttStats,
+                advisory: advisory,
+                peerSupportsSymmetricV2: peerSupportsSymmetricV2,
+                clockSyncSynchronized: clockSyncSynchronized,
+                clockSyncMinRttUs: clockSyncMinRttUs,
+                clockSyncEpsilonUs: clockSyncEpsilonUs
+            )
+        }
+
+        var gate = PeerLinkDiagnosticsUiChangeGate()
+        let base = makeReport()
+
+        // 1) UI 隐藏时：微小的 RTT / clockSync epsilon / minRtt 抖动全部静默
+        let jittered = makeReport(
+            rttStats: PeerRttStats(sampleCount: 4, latestMs: 14, medianMs: 13, maxMs: 18, spikeCount: 0),
+            clockSyncMinRttUs: 13_400,
+            clockSyncEpsilonUs: 1_950
+        )
+        try peerExpectEqual(
+            gate.shouldNotifyUi(previous: base, current: jittered, isDiagnosticsUiVisible: false, nowUptime: 10.0),
+            false,
+            "UI 隐藏时仅 RTT / clockSync 抖动不得触发 UI 通知"
+        )
+
+        // 2) UI 隐藏时：所有实质 UI 可见字段变更都必须立即通知
+        let conflictAdvisory = PeerLinkAdvisory(
+            kind: .wifiAwdlChannelConflict(currentChannel: 36, recommendedChannel: 149),
+            title: "Wi-Fi 信道 36 存在系统跳频干扰",
+            suggestion: "建议改 5GHz 信道 149 或有线连接"
+        )
+        let substantiveVariants: [(String, PeerLinkDiagnosticReport)] = [
+            ("transport", makeReport(transport: .wifi)),
+            ("activeInterfaceName", makeReport(activeInterfaceName: "en0")),
+            ("localIP", makeReport(localIP: "169.254.1.11")),
+            ("remoteIP", makeReport(remoteIP: "169.254.1.21")),
+            ("isLinkLocal", makeReport(isLinkLocal: false)),
+            ("peerTransport", makeReport(peerTransport: .wifi)),
+            ("peerLinkLocal", makeReport(peerLinkLocal: false)),
+            ("advisory", makeReport(advisory: conflictAdvisory)),
+            ("peerSupportsSymmetricV2", makeReport(peerSupportsSymmetricV2: false)),
+            ("clockSyncSynchronized", makeReport(clockSyncSynchronized: false)),
+        ]
+        for (label, variant) in substantiveVariants {
+            var localGate = PeerLinkDiagnosticsUiChangeGate()
+            try peerExpectEqual(
+                localGate.shouldNotifyUi(previous: base, current: variant, isDiagnosticsUiVisible: false, nowUptime: 5.0),
+                true,
+                "substantive field \(label) must notify even when UI is hidden"
+            )
+        }
+
+        // 3) UI 可见时：RTT 节流阈值 (>= 2.0ms 且间隔 >= 3.0s)
+        var visibleGate = PeerLinkDiagnosticsUiChangeGate()
+        try peerExpectEqual(
+            visibleGate.shouldNotifyUi(previous: .empty, current: base, isDiagnosticsUiVisible: true, nowUptime: 100.0),
+            true,
+            "首次建连实质变化必须通知并记录基线 medianRtt=10ms"
+        )
+        // delta = 1ms (< 2.0ms), elapsed = 5s (>= 3.0s) -> false
+        let smallDelta = makeReport(rttStats: PeerRttStats(sampleCount: 4, latestMs: 11, medianMs: 11, maxMs: 12, spikeCount: 0))
+        try peerExpectEqual(
+            visibleGate.shouldNotifyUi(previous: base, current: smallDelta, isDiagnosticsUiVisible: true, nowUptime: 105.0),
+            false,
+            "RTT 变化 < 2.0ms 不得触发通知"
+        )
+        // delta = 3ms (>= 2.0ms), elapsed = 2.9s (< 3.0s) -> false
+        let bigDeltaEarly = makeReport(rttStats: PeerRttStats(sampleCount: 4, latestMs: 13, medianMs: 13, maxMs: 14, spikeCount: 0))
+        try peerExpectEqual(
+            visibleGate.shouldNotifyUi(previous: base, current: bigDeltaEarly, isDiagnosticsUiVisible: true, nowUptime: 102.9),
+            false,
+            "间隔 < 3.0s 不得触发纯 RTT 通知"
+        )
+        // delta = 3ms (>= 2.0ms), elapsed = 3.0s (>= 3.0s) -> true
+        try peerExpectEqual(
+            visibleGate.shouldNotifyUi(previous: base, current: bigDeltaEarly, isDiagnosticsUiVisible: true, nowUptime: 103.0),
+            true,
+            "RTT 变化 >= 2.0ms 且间隔 >= 3.0s 必须触发通知"
+        )
+        // 刚刚通知过 -> 1s 后即使再变 5ms 也仍被节流
+        let biggerDeltaTooSoon = makeReport(rttStats: PeerRttStats(sampleCount: 4, latestMs: 18, medianMs: 18, maxMs: 20, spikeCount: 0))
+        try peerExpectEqual(
+            visibleGate.shouldNotifyUi(previous: bigDeltaEarly, current: biggerDeltaTooSoon, isDiagnosticsUiVisible: true, nowUptime: 104.0),
+            false
+        )
+        // 3s 后放行
+        try peerExpectEqual(
+            visibleGate.shouldNotifyUi(previous: bigDeltaEarly, current: biggerDeltaTooSoon, isDiagnosticsUiVisible: true, nowUptime: 106.0),
+            true
+        )
+
+        // 4) sampleCount == 0 时回退使用 clockSyncMinRttUs，且 reset() 清空历史
+        var fallbackGate = PeerLinkDiagnosticsUiChangeGate()
+        let syncOnlyA = makeReport(rttStats: .empty, clockSyncMinRttUs: 5_000)
+        let syncOnlyB = makeReport(rttStats: .empty, clockSyncMinRttUs: 6_500)
+        let syncOnlyC = makeReport(rttStats: .empty, clockSyncMinRttUs: 7_200)
+        try peerExpectEqual(
+            fallbackGate.shouldNotifyUi(previous: syncOnlyA, current: syncOnlyA, isDiagnosticsUiVisible: true, nowUptime: 1.0),
+            true,
+            "基线为空且有 clockSyncMinRttUs 时首次可见应通知"
+        )
+        try peerExpectEqual(
+            fallbackGate.shouldNotifyUi(previous: syncOnlyA, current: syncOnlyB, isDiagnosticsUiVisible: true, nowUptime: 5.0),
+            false,
+            "clockSyncMinRttUs 差 1.5ms (< 2.0ms) 不得通知"
+        )
+        try peerExpectEqual(
+            fallbackGate.shouldNotifyUi(previous: syncOnlyA, current: syncOnlyC, isDiagnosticsUiVisible: true, nowUptime: 5.0),
+            true,
+            "clockSyncMinRttUs 差 2.2ms (>= 2.0ms) 必须通知"
+        )
+        fallbackGate.reset()
+        try peerExpectEqual(
+            fallbackGate.shouldNotifyUi(previous: syncOnlyC, current: syncOnlyC, isDiagnosticsUiVisible: true, nowUptime: 5.1),
+            true,
+            "reset 后应清空历史基线与节流时间"
+        )
+    }
+
+    test("P1b-2：PeerDiscoveredHost.hasSubstantiveChange 忽略 lastSeenMs / ewmaRttUs / consecutiveHealthyProbes") {
+        func makeEp(
+            ip: String = "192.168.1.50",
+            ctrlPort: UInt16 = 49528,
+            bulkPort: UInt16 = 49529,
+            isLinkLocal: Bool = false,
+            isWiredHint: Bool = true,
+            ewmaRttUs: Double? = 1200.0,
+            consecutiveHealthyProbes: Int = 2,
+            lastSeenMs: Int64 = 1000,
+            isFailed: Bool = false
+        ) -> PeerEndpointCandidate {
+            PeerEndpointCandidate(
+                ip: ip,
+                ctrlPort: ctrlPort,
+                bulkPort: bulkPort,
+                isLinkLocal: isLinkLocal,
+                isWiredHint: isWiredHint,
+                ewmaRttUs: ewmaRttUs,
+                consecutiveHealthyProbes: consecutiveHealthyProbes,
+                lastSeenMs: lastSeenMs,
+                isFailed: isFailed
+            )
+        }
+
+        func makeHost(
+            hostId: String = "peer-1",
+            hostName: String = "Workstation",
+            os: String = "windows",
+            active: PeerEndpointCandidate = makeEp(),
+            all: [PeerEndpointCandidate]? = nil,
+            firstSeenMs: Int64 = 1000,
+            lastSeenMs: Int64 = 1000
+        ) -> PeerDiscoveredHost {
+            PeerDiscoveredHost(
+                hostId: hostId,
+                hostName: hostName,
+                os: os,
+                activeEndpoint: active,
+                allEndpoints: all ?? [active],
+                firstSeenMs: firstSeenMs,
+                lastSeenMs: lastSeenMs
+            )
+        }
+
+        let baseline = [makeHost()]
+        let heartbeatOnly = [
+            makeHost(
+                active: makeEp(ewmaRttUs: 2450.0, consecutiveHealthyProbes: 18, lastSeenMs: 99_000),
+                all: [makeEp(ewmaRttUs: 2450.0, consecutiveHealthyProbes: 18, lastSeenMs: 99_000)],
+                lastSeenMs: 99_000
+            )
+        ]
+        try peerExpectEqual(
+            PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: heartbeatOnly),
+            false,
+            "仅 lastSeenMs / ewmaRttUs / consecutiveHealthyProbes 递增不得视为实质变化"
+        )
+        try peerExpectEqual(PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: []), true, "移除主机")
+        try peerExpectEqual(PeerDiscoveredHost.hasSubstantiveChange(from: [], to: baseline), true, "新增主机")
+        try peerExpectEqual(PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(hostId: "peer-2")]), true, "hostId 变化")
+        try peerExpectEqual(PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(hostName: "Office-PC")]), true, "hostName 变化")
+        try peerExpectEqual(PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(os: "macos")]), true, "os 变化")
+        try peerExpectEqual(
+            PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(active: makeEp(ip: "169.254.1.2"))]),
+            true,
+            "activeEndpoint IP 变化"
+        )
+        try peerExpectEqual(
+            PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(active: makeEp(isWiredHint: false))]),
+            true,
+            "activeEndpoint 介质变化"
+        )
+        try peerExpectEqual(
+            PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(active: makeEp(isLinkLocal: true))]),
+            true,
+            "activeEndpoint Link-Local 变化"
+        )
+        try peerExpectEqual(
+            PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(all: [makeEp(), makeEp(ip: "192.168.1.51")])]),
+            true,
+            "allEndpoints 数量变化"
+        )
+        try peerExpectEqual(
+            PeerDiscoveredHost.hasSubstantiveChange(from: baseline, to: [makeHost(all: [makeEp(ctrlPort: 50000)])]),
+            true,
+            "allEndpoints 端口变化"
+        )
+    }
+
     if failed > 0 {
         fputs("❌ Peer Synergy v2 Core 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)

@@ -501,6 +501,42 @@ struct PeerDiscoveredHost: Equatable, Identifiable, Sendable {
     var osDisplayLabel: String {
         os.lowercased() == "windows" ? "Windows" : "macOS"
     }
+
+    private static func isEndpointSubstantivelyEqual(
+        _ lhs: PeerEndpointCandidate,
+        _ rhs: PeerEndpointCandidate
+    ) -> Bool {
+        lhs.ip == rhs.ip
+            && lhs.ctrlPort == rhs.ctrlPort
+            && lhs.bulkPort == rhs.bulkPort
+            && lhs.isLinkLocal == rhs.isLinkLocal
+            && lhs.isWiredHint == rhs.isWiredHint
+            && lhs.isFailed == rhs.isFailed
+    }
+
+    /// 忽略纯保活心跳时间戳与 RTT 探测抖动（`lastSeenMs` / `ewmaRttUs` / `consecutiveHealthyProbes`），
+    /// 仅在主机集合、身份、名称、OS、活跃端点或端点列表发生实质变化时返回 `true`。
+    static func hasSubstantiveChange(
+        from previous: [PeerDiscoveredHost],
+        to current: [PeerDiscoveredHost]
+    ) -> Bool {
+        guard previous.count == current.count else { return true }
+        for (prev, cur) in zip(previous, current) {
+            if prev.hostId != cur.hostId
+                || prev.hostName != cur.hostName
+                || prev.os != cur.os
+                || !isEndpointSubstantivelyEqual(prev.activeEndpoint, cur.activeEndpoint)
+                || prev.allEndpoints.count != cur.allEndpoints.count {
+                return true
+            }
+            for (prevEp, curEp) in zip(prev.allEndpoints, cur.allEndpoints) {
+                if !isEndpointSubstantivelyEqual(prevEp, curEp) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - 4. UDP Port 49527 广播/查询发现 + RTT 探测 + 主动 /24 TCP 49528 扫描服务

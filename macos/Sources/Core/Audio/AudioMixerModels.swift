@@ -3546,6 +3546,11 @@ public struct AudioMicLevelUiThrottle: Equatable, Sendable {
         return false
     }
 
+    public mutating func shouldNotifyUi(currentPermille: UInt16, isUiVisible: Bool) -> Bool {
+        guard isUiVisible else { return false }
+        return shouldNotify(currentPermille: currentPermille)
+    }
+
     public mutating func reset() -> Bool {
         guard lastUiPermille != 0 else { return false }
         lastUiPermille = 0
