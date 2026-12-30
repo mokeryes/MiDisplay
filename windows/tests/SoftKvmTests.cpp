@@ -1318,6 +1318,118 @@ namespace
         EXPECT_EQ(ops[4].enqueueUs, 7500u);
     }
 
+    void TestCrossMouseProtocolAndScaling()
+    {
+        using namespace SoftKvm;
+        KvmInputBatch packet{};
+        packet.sessionId = 17;
+        packet.events = { KvmInputRecord::MakeMouseMove(1, -1), KvmInputRecord::MakeMouseButton(MouseButtonCode::Right, true) };
+        packet.batchFlags = 0x10; // Legacy MotionLease claim; never opt in implicitly.
+        EXPECT_TRUE(packet.IsMotionLeaseClaim() && !packet.HasRawUnscaledMouseDelta());
+        packet.batchFlags |= kBatchFlagRawUnscaledMouseDelta;
+        auto const bytes = EncodeKvmInputBatch(packet);
+        EXPECT_TRUE(bytes && bytes->size() == 32 && bytes->at(7) == 0x50);
+        auto const parsed = DecodeKvmInputBatch(bytes->data(), bytes->size());
+        EXPECT_TRUE(parsed && parsed->HasRawUnscaledMouseDelta() && parsed->IsMotionLeaseClaim());
+        EXPECT_TRUE(MouseTraceTag(*parsed, 0, 1, false, 0, 0).flags & GameMouse::RawMove);
+        EXPECT_TRUE(!(MouseTraceTag(*parsed, 1, 1, false, 0, 0).flags & GameMouse::RawMove));
+
+        CrossMouseScaler scaler;
+        auto const step = [&](int32_t x, int32_t y, double scale, uint64_t us, uint32_t sid = 7) {
+            PendingInjectOp move{};
+            move.sessionId = sid;
+            move.enqueueUs = us;
+            move.x = x;
+            move.y = y;
+            move.rawUnscaledMouseDelta = true;
+            move.PrepareMove(scaler, scale);
+            return move;
+        };
+        int x = 0, y = 0;
+        for (int j = 1; j <= 16; ++j)
+        {
+            auto const op = step(1, -1, 0.6875, j * 1000);
+            x += op.x;
+            y += op.y;
+        }
+        EXPECT_EQ(x, 11);
+        EXPECT_EQ(y, -11);
+        EXPECT_EQ(step(1, 0, 0.25, 17000).x, 0);
+        EXPECT_EQ(step(1, 0, 0.25, 18000).x, 1);
+        EXPECT_EQ(step(0, -2, 0.25, 19000).x, 0);
+        EXPECT_EQ(step(1, 0, 0.25, 20000, 8).x, 0);
+        EXPECT_EQ(step(1, 0, 0.25, 20000 + CrossMouseScaler::idleUs, 8).x, 0);
+        EXPECT_EQ(step(1, 0, 0.3, 300000, 8).x, 0);
+        EXPECT_EQ(step(INT32_MIN, INT32_MAX, 2.0, 301000).x, INT32_MIN);
+        EXPECT_EQ(step(1, 0, 2.0, 302000).x, 2);
+        EXPECT_EQ(step(3, 0, NAN, 303000).x, 3);
+        EXPECT_EQ(step(16, -16, 0.0, 304000).x, 4);
+        EXPECT_EQ(step(16, -16, 5.0, 305000).y, -32);
+        std::mt19937 rng(1042);
+        for (int factor = 25; factor <= 200; ++factor)
+        {
+            scaler.Reset();
+            int sum = 0, result = 0;
+            for (int j = 0; j < 2000; ++j)
+            {
+                int const dx = static_cast<int>(rng() % 51) - 25;
+                sum += dx;
+                result += step(dx, 0, factor / 100.0, j * 1000).x;
+                EXPECT_NEAR(result, sum * factor / 100.0, 0.500001);
+            }
+        }
+
+        RemoteInjectQueue q;
+        PendingInjectOp op{};
+        op.x = 2;
+        op.sessionId = 1;
+        q.Enqueue(op);
+        op.rawUnscaledMouseDelta = true;
+        q.Enqueue(op);
+        q.Enqueue(op);
+        op.rawUnscaledMouseDelta = false;
+        q.Enqueue(op);
+        auto group = q.DrainAll();
+        EXPECT_EQ(group.size(), 3u);
+        for (auto& item : group) item.PrepareMove(scaler, 2);
+        EXPECT_EQ(group[0].x, 2);
+        EXPECT_EQ(group[1].x, 8);
+        EXPECT_EQ(group[2].x, 2);
+        op.rawUnscaledMouseDelta = true;
+        for (auto kind : { PendingInjectKind::MouseWheel, PendingInjectKind::MouseButton,
+                           PendingInjectKind::KeyHid, PendingInjectKind::WarpAbsolute })
+        {
+            op.kind = kind;
+            op.PrepareMove(scaler, 2);
+            EXPECT_EQ(op.x, 2);
+        }
+    }
+
+    void TestHelperBatchTrace()
+    {
+        using namespace SoftKvm;
+        GameMouse::Buffer buffer;
+        buffer.Begin(100);
+        MiDisplay::InputService::InjectAckPayload ack{};
+        ack.seq = 120;
+        ack.timing = { 1200, 1240, 10, 1300, 1500, 1510 };
+        GameMouse::RecordHelperBatch(buffer, 100, 9, 1000, 1600, ack);
+        ack.timing = {}; // Legacy ACK
+        GameMouse::RecordHelperBatch(buffer, 100, 9, 1100, 1700, ack);
+        auto output = std::make_unique<GameMouse::Buffer::Block>();
+        EXPECT_EQ(buffer.Drain(output, true), 0u);
+        EXPECT_EQ(output->used, 1u);
+        auto const& r = output->records[0];
+        EXPECT_EQ(r.stage, GameMouse::HelperBatch);
+        EXPECT_EQ(r.reserved, 120u);
+        EXPECT_EQ(r.dx, 40);
+        EXPECT_EQ(r.dy, 10);
+        EXPECT_EQ(r.seq, 60u);
+        EXPECT_EQ(r.lastSeq, 200u);
+        EXPECT_EQ(r.count, 10u);
+        EXPECT_EQ(r.epsilonUs, 90u);
+    }
+
     void TestGameMouseTraceTags()
     {
         using namespace SoftKvm;
@@ -9801,6 +9913,8 @@ namespace
 
 int main()
 {
+    RunTest("Cross-host raw flag, accumulated scaling, clamps and session fences", TestCrossMouseProtocolAndScaling);
+    RunTest("Helper batch acknowledgement timings and legacy fallback", TestHelperBatchTrace);
     std::cout << "Running SoftKvmTests...\n";
     RunTest("PeerMessageType 0x30..0x34 byte alignment", TestPeerMessageTypesAligned);
     RunTest("HidKeyMap full bidirectional round-trip & swapCmdCtrl", TestHidKeyMapFullBidirectionalRoundTrip);

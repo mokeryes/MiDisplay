@@ -132,7 +132,11 @@ function showEvents(events){
   };
   $('events').replaceChildren(table(['相对 ms','阶段','会话','序号范围','条数','Δx / 按钮','Δy','源 ID / 扩展','时钟误差 µs','辅助 µs','标记'],
     events.map(r=>[ms(r.elapsed),api.stages[r.stage],r.sid,r.flags&1?r.seq+(r.last===r.seq?'':'–'+r.last):'—',
-      r.n,r.x,r.y,r.id,r.flags&2?r.eps:'—',r.aux,[(r.flags&4?'失败':''),(r.flags&8?(r.flags&16?'按下':'释放'):'')].join(' ')])));
+      r.stage===11?'—':r.n,r.stage===11?'—':r.x,r.stage===11?'—':r.y,r.id,r.flags&2?r.eps:'—',r.aux,
+      r.stage===11?'排队 '+r.x+' / 桌面 '+r.y+' / 准备 '+r.seq+' / 注入 '+r.last+' / 回复准备 '+r.n+' / 确认 '+r.eps+' µs':
+      r.stage===12?'成功 '+r.x+'，失败 '+r.y:
+      [(r.flags&64?'未确认':r.flags&4?'失败':''),r.flags&32?([7,10].includes(r.stage)?(r.aux/1e6)+'×':'原始输入链路'):'',
+        (r.flags&8?(r.flags&16?'按下':'释放'):'')].filter(Boolean).join(' ')])));
 }
 function render(){
   const r=results.A,q=r.q,s=r.summary, d=!!r.paths.physical, isMac=!!r.paths.source;
@@ -145,7 +149,7 @@ function render(){
   const card=(k,v,u,n)=>'<div><small>'+k+'</small><strong>'+v+'<span>'+u+'</span></strong><small>'+n+'</small></div>';
   $('cards').innerHTML=card('P95',ms(top?.p95),'ms',api.labels[primary]||'无时延样本')+
     card('P99.9',ms(top?.p999),'ms',fmt(top?.n||0)+' 个有效样本')+
-    (q.inputs?card('移动合并比例',((1-(q.groups-q.netZero)/q.inputs)*100).toFixed(1),'%',fmt(q.inputs)+' → '+fmt(q.groups-q.netZero)+' 次提交'):
+    (q.inputs?card('移动提交数降幅',((1-(q.groups-q.netZero)/q.inputs)*100).toFixed(1),'%',fmt(q.inputs)+' → '+fmt(q.groups-q.netZero)+' 次提交'):
       card('累计移动',fmt(r.paths.physical?.n||r.paths.source?.n||q.wireMoves),'次','移动记录，不含按键'))+
     card('超过 50 ms 的间隔',gap?fmt(gap.over50):'—','次',s.directGap?'直连消息间隔':s.endGap?'注入返回间隔':s.rawGap?'原始事件间隔':'收包间隔');
   const quality=$('quality');quality.replaceChildren();
@@ -154,11 +158,12 @@ function render(){
   p.textContent=['采集丢弃 '+fmt(r.rows.reduce((a,b)=>a+b.drops,0))+' 条',
     ...(r.rows.length>1?['可配对收包 '+fmt(q.matched)+' / '+fmt(q.wireMoves)]:[]),
     ...(q.groups?['位移核对通过 '+fmt(q.checked)+' / '+fmt(q.groups)+' 组','反向合并 '+fmt(q.opposed)+' 组',
-      '净零抵消 '+fmt(q.netZero)+' 组','最大合并 '+fmt(q.largestGroup)+' 条','核对范围内路径长度 '+fmt(Math.round(q.pathBefore))+' → '+fmt(Math.round(q.pathAfter))]:[])].join('   ·   ');
+      '零位移未提交 '+fmt(q.netZero)+' 组','缩放核对 '+fmt(q.scaledGroups)+' 组','最大合并 '+fmt(q.largestGroup)+' 条','核对范围内路径长度 '+fmt(Math.round(q.pathBefore))+' → '+fmt(Math.round(q.pathAfter))]:[])].join('   ·   ');
   quality.append(p);
   if(q.queueSamples||q.frameFPS){
     const detail=document.createElement('p');detail.className='note';
-    detail.textContent=[q.queueSamples?'注入前队列深度均值 '+(q.queueSum/q.queueSamples).toFixed(2)+'，最大 '+q.queueMax:'',
+    detail.textContent=[q.helperBatches?'助手计时 '+fmt(q.helperBatches)+' 批，桌面检查包含在出队至首次注入耗时内':'',
+      q.queueSamples?'注入前队列深度均值 '+(q.queueSum/q.queueSamples).toFixed(2)+'，最大 '+q.queueMax:'',
       q.frameFPS?'导入帧数据平均 '+q.frameFPS.toFixed(1)+' FPS':''].filter(Boolean).join(' · ');
     quality.append(detail);
   }

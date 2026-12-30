@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -31,6 +32,19 @@ namespace MiDisplay::InputService
         thread_local uint64_t t_lastMouseHookUs = 0u;
 
         constexpr wchar_t kHookShieldClassName[] = L"MiDisplayServiceCursorShield";
+
+        uint64_t TraceNowUs() noexcept
+        {
+            using namespace std::chrono;
+            return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+        }
+
+        bool TryCheckInputDesktop(HDESK desktop, BOOL& active) noexcept
+        {
+            DWORD bytes = 0;
+            return desktop && GetUserObjectInformationW(desktop, UOI_IO, &active, sizeof(active), &bytes)
+                && bytes == sizeof(active);
+        }
 
         uint64_t QpcNowUs(int64_t qpcFreq) noexcept
         {
@@ -194,7 +208,8 @@ namespace MiDisplay::InputService
             int64_t qpcFreq,
             uint32_t& sendOkCount,
             uint32_t& sendFailCount,
-            uint32_t& maxSendUs) noexcept
+            uint32_t& maxSendUs,
+            InjectTiming* timing = nullptr) noexcept
         {
             if (inputs == nullptr || count == 0u)
             {
@@ -202,9 +217,11 @@ namespace MiDisplay::InputService
             }
             LARGE_INTEGER t0{};
             LARGE_INTEGER t1{};
+            if (timing && !timing->sendBeginUs) timing->sendBeginUs = TraceNowUs();
             QueryPerformanceCounter(&t0);
             UINT const sent = SendInput(count, inputs, sizeof(INPUT));
             QueryPerformanceCounter(&t1);
+            if (timing) timing->sendEndUs = TraceNowUs();
 
             int64_t const deltaTicks = (t1.QuadPart > t0.QuadPart) ? (t1.QuadPart - t0.QuadPart) : 0;
             uint64_t const elapsedUs = (qpcFreq > 0)
@@ -990,6 +1007,7 @@ namespace MiDisplay::InputService
             ack.desktopAttached = currentDesktopAttached_.load(std::memory_order_acquire);
             CopyFixedString(serviceSha256_, ack.serviceSha256);
             ack.capabilityFlags = kCapInject
+                | kCapInjectTiming
                 | kCapHookRelay
                 | kCapWinlogonDesktop
                 | kCapToggleHotkey
@@ -1022,6 +1040,7 @@ namespace MiDisplay::InputService
 
         case MessageType::InjectBatch:
         {
+            uint64_t const receivedUs = (hdr.flags & kFrameFlagInjectTiming) ? TraceNowUs() : 0;
             InjectBatchPayload batch{};
             if (!DecodeInjectBatch(payload, batch))
             {
@@ -1029,10 +1048,18 @@ namespace MiDisplay::InputService
             }
             InjectRequest req{};
             req.seq = hdr.seq;
+            req.connection = connection_.load(std::memory_order_relaxed);
+            req.receivedUs = receivedUs;
+            if (hdr.flags & kFrameFlagPipelinedMove)
+            {
+                if (!IsRelativeMotionOnly(batch)) return false;
+                req.moveEpoch = moveEpoch_.load(std::memory_order_acquire);
+            }
             req.expectAck = true;
             req.batch = batch;
             {
                 std::lock_guard<std::mutex> lock(injectMutex_);
+                if (injectQueue_.size() >= 64u) return false;
                 injectQueue_.push_back(std::move(req));
             }
             SetEvent(hInjectWorkEvent_);
@@ -1051,6 +1078,8 @@ namespace MiDisplay::InputService
             uint16_t const policyFlags = static_cast<uint16_t>(hdr.flags & kPolicyFlagsMask);
             {
                 std::lock_guard<std::mutex> lock(policyMutex_);
+                if (policy.mode != latestPolicy_.mode || policy.clipEnabled != latestPolicy_.clipEnabled)
+                    moveEpoch_.fetch_add(1, std::memory_order_release);
                 latestPolicy_ = policy;
                 latestPolicyFlags_ = policyFlags;
                 latestPolicyGen_.fetch_add(1u, std::memory_order_release);
@@ -1083,6 +1112,7 @@ namespace MiDisplay::InputService
             {
                 return false;
             }
+            moveEpoch_.fetch_add(1, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lock(policyMutex_);
                 latestPolicy_.mode = CaptureMode::Idle;
@@ -1113,6 +1143,7 @@ namespace MiDisplay::InputService
             {
                 return false;
             }
+            moveEpoch_.fetch_add(1, std::memory_order_release);
             InjectRequest req{};
             req.batch.sessionId = sweep.sessionId;
             req.batch.opCount = 1u;
@@ -1134,6 +1165,9 @@ namespace MiDisplay::InputService
     void InputHelperRuntime::OnClientDisconnected()
     {
         clientConnected_.store(false, std::memory_order_release);
+        connection_.fetch_add(1, std::memory_order_release);
+        moveEpoch_.fetch_add(1, std::memory_order_release);
+        injectDesktopDirty_.store(true, std::memory_order_release);
         currentDesktopAttached_.store(false, std::memory_order_release);
 
         // 1. 立即将共享捕获策略复位为 Idle（关闭钩子与光标锁定）
@@ -1404,6 +1438,7 @@ namespace MiDisplay::InputService
                             injectAckQueue_.pop_front();
                         }
                         std::vector<uint8_t> encoded;
+                        if (ack.timing.receivedUs) ack.timing.replyUs = TraceNowUs();
                         if (EncodeInjectAck(ack, encoded))
                         {
                             EnqueueOutboundFrame(outboundFrames, MessageType::InjectAck, ack.seq, encoded);
@@ -1659,7 +1694,8 @@ namespace MiDisplay::InputService
         std::array<bool, 6>& pressedMouseButtons,
         uint32_t& sendOkCount,
         uint32_t& sendFailCount,
-        uint32_t& maxSendUs) noexcept
+        uint32_t& maxSendUs,
+        InjectTiming* timing) noexcept
     {
         std::vector<INPUT> sweepInputs;
         sweepInputs.reserve(32u);
@@ -1698,7 +1734,8 @@ namespace MiDisplay::InputService
                 qpcFreq_,
                 sendOkCount,
                 sendFailCount,
-                maxSendUs);
+                maxSendUs,
+                timing);
         }
     }
 
@@ -1747,7 +1784,32 @@ namespace MiDisplay::InputService
                 continue;
             }
 
-            AttachInjectThreadToCurrentInputDesktop(hAttachedDesk, attachedDeskName, attachedKind, isAttached);
+            if (req.expectAck && req.connection != connection_.load(std::memory_order_acquire)) continue;
+            InjectTiming timings{};
+            auto* const timing = req.receivedUs ? &timings : nullptr;
+            if (timing)
+            {
+                timing->receivedUs = req.receivedUs;
+                timing->dequeuedUs = TraceNowUs();
+            }
+            // Never infer input desktop ownership from a TTL. Verify that the
+            // attached Default desktop still owns input on EACH pure movement.
+            // Buttons, cursor sampling, secure desktops and watcher changes
+            // always take the full attachment path.
+            bool const checkHandle = isAttached && attachedKind == DesktopKind::Default
+                && !injectDesktopDirty_.load(std::memory_order_acquire) && IsRelativeMotionOnly(req.batch);
+            BOOL active = FALSE;
+            bool const verified = checkHandle && TryCheckInputDesktop(hAttachedDesk, active);
+            if (!verified || !active)
+            {
+                if (verified && !active)
+                {
+                    moveEpoch_.fetch_add(1, std::memory_order_release);
+                    injectDesktopDirty_.store(true, std::memory_order_release);
+                }
+                AttachInjectThreadToCurrentInputDesktop(hAttachedDesk, attachedDeskName, attachedKind, isAttached);
+            }
+            if (timing) timing->desktopUs = TraceNowUs() - timing->dequeuedUs;
 
             if (req.isExplicitUnclipOnly)
             {
@@ -1779,13 +1841,21 @@ namespace MiDisplay::InputService
                 {
                     return;
                 }
+                if (req.moveEpoch && !CanExecutePipelineMove(req.moveEpoch,
+                    moveEpoch_.load(std::memory_order_acquire), attachedKind, isAttached))
+                {
+                    sendFailCount += batchCount;
+                    batchCount = 0;
+                    return;
+                }
                 TimedSendInputs(
                     inputBatch.data(),
                     batchCount,
                     qpcFreq_,
                     sendOkCount,
                     sendFailCount,
-                    maxSendUs);
+                    maxSendUs,
+                    timing);
                 batchCount = 0;
             };
 
@@ -1838,7 +1908,8 @@ namespace MiDisplay::InputService
                         qpcFreq_,
                         sendOkCount,
                         sendFailCount,
-                        maxSendUs);
+                        maxSendUs,
+                        timing);
                     break;
                 }
 
@@ -1917,7 +1988,7 @@ namespace MiDisplay::InputService
                 case InjectOpKind::KeyUpSweep:
                 {
                     flushBatch();
-                    ExecuteKeyUpSweep(pressedHidKeys, pressedMouseButtons, sendOkCount, sendFailCount, maxSendUs);
+                    ExecuteKeyUpSweep(pressedHidKeys, pressedMouseButtons, sendOkCount, sendFailCount, maxSendUs, timing);
                     break;
                 }
                 }
@@ -1939,6 +2010,7 @@ namespace MiDisplay::InputService
                 ack.sendOkCount = sendOkCount;
                 ack.sendFailCount = sendFailCount;
                 ack.maxSendUs = maxSendUs;
+                ack.timing = timings;
 
                 if (req.batch.requestCursorSample)
                 {
@@ -1958,6 +2030,7 @@ namespace MiDisplay::InputService
 
                 {
                     std::lock_guard<std::mutex> lock(injectAckMutex_);
+                    if (req.connection != connection_.load(std::memory_order_acquire)) continue;
                     injectAckQueue_.push_back(ack);
                 }
                 SetEvent(hInjectAckReadyEvent_);
@@ -2122,6 +2195,7 @@ namespace MiDisplay::InputService
 
             if (stateChanged)
             {
+                if (hasBaseline) moveEpoch_.fetch_add(1, std::memory_order_release);
                 hasBaseline = true;
                 lastDeskName = deskName;
                 lastDeskKind = deskKind;
@@ -2585,6 +2659,10 @@ namespace MiDisplay::InputService
         }
 
         auto const& ms = *reinterpret_cast<MSLLHOOKSTRUCT const*>(lParam);
+        // Preserve emergency unlock and policy changes above, but skip all
+        // timestamping and routing for our own already-injected mouse data.
+        if (static_cast<uint64_t>(ms.dwExtraInfo) == kSelfInjectedExtraInfo)
+            return CallNextHookEx(nullptr, code, wParam, lParam);
         uint64_t const eventUs = ComputeHookEventTimestampUs(qpcFreq_, ms.time, t_lastMouseHookUs);
         RawMouseInput in{};
         in.x = static_cast<int32_t>(ms.pt.x);

@@ -81,6 +81,7 @@ namespace
     constexpr UINT_PTR HudAutoHideTimer = 10;
     constexpr UINT_PTR NoticeAutoHideTimer = 11;
     constexpr UINT_PTR AudioMicLevelTimer = 12;
+    constexpr UINT_PTR MouseSpeedTimer = 13;
     constexpr ULONGLONG UiStartupTimeoutMs = 15000;
     constexpr ULONGLONG UiResidentMinUptimeMs = 5000;
 
@@ -526,6 +527,16 @@ namespace
                 {
                     KillTimer(self->tray.Window(), OffHostDisconnectTimer);
                 }
+            };
+            state->OnMouseSpeedChanged = [weakSelf] {
+                if (auto self = weakSelf.lock()) self->QueuePublish();
+            };
+            state->OnMouseSpeedTimerNeeded = [weakSelf](bool active) {
+                auto self = weakSelf.lock();
+                if (!self || !self->tray.Window()) return false;
+                if (active) return SetTimer(self->tray.Window(), MouseSpeedTimer, 40, nullptr) != 0;
+                KillTimer(self->tray.Window(), MouseSpeedTimer);
+                return true;
             };
             state->OnTransferTimerNeeded = [weakSelf](bool active) {
                 auto self = weakSelf.lock();
@@ -1262,8 +1273,18 @@ namespace
                     return 0;
                 }
             }
+            if (msg == WM_TIMER && w == MouseSpeedTimer)
+            {
+                if (host.state) host.state->FlushMouseSpeedChanges();
+                return 0;
+            }
+            if (msg == WM_SETTINGCHANGE && host.state && (w == SPI_SETMOUSESPEED || w == SPI_SETMOUSE || w == 0))
+            {
+                host.state->RefreshSystemMouseSpeed();
+            }
             if (msg == WM_TIMER && w == PollTimer)
             {
+                host.state->RefreshSystemMouseSpeed();
                 host.CollectUi();
                 if (host.child && !host.endpoint && !host.retiring &&
                     GetTickCount64() - host.uiStartedAt >= UiStartupTimeoutMs)
@@ -1980,6 +2001,8 @@ namespace
 
             auto const kvmCfg = Config::LoadSoftKvmConfig();
             collabIn.kvm.crossingActive = snapshot.kvmCrossingActive;
+            collabIn.kvm.mouseSpeed = state->CrossMouseSpeedPercent();
+            collabIn.kvm.sourceMouseSpeed = state->SourceMouseSpeedPercent();
             collabIn.kvm.cursorLockedOnPeer = snapshot.kvmCursorLockedOnPeer;
             collabIn.kvm.isPooled = (snapshot.kvmState == 2 || snapshot.kvmState == 3);
             collabIn.kvm.pollingHz = static_cast<uint32_t>((std::max)(0, snapshot.kvmPollingRateHz));
@@ -2744,6 +2767,18 @@ namespace
 
                 std::string DispatchCollaborationCommandResult(const CommandJson& cmd) override
                 {
+                    // A scalar drag does not need a fresh inventory of displays,
+                    // discovery results and transfers on every pointer event.
+                    if (cmd.op == "peer.mouse_speed")
+                    {
+                        struct MouseSpeedAdapter final : ICollaborationBackend
+                        {
+                            AppState& app;
+                            explicit MouseSpeedAdapter(AppState& a) : app(a) {}
+                            bool SetCrossMouseSpeed(uint32_t percent) override { return app.SetCrossMouseSpeedPercent(percent); }
+                        } adapter{ app };
+                        return host.collabCtrl_.HandleCommand(cmd, adapter);
+                    }
                     struct CollabAdapter final : ICollaborationBackend
                     {
                         TrayHost& host;

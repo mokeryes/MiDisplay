@@ -1,4 +1,5 @@
 #include "InputServiceClient.h"
+#include "InputServicePipeline.h"
 #include "FirewallHelper.h"
 
 #include <algorithm>
@@ -483,9 +484,11 @@ namespace MiDisplay::InputService
         UpdateCapturePolicyPayload latestPolicy{};
         uint16_t latestPolicyFlags{ 0u };
 
-        // 叶子锁 pendingAckMutex：保护 SubmitInjectBatch 的单槽同步等待
+        // Reserve a completion slot and enqueue its bytes under one scoped
+        // lock. Never invoke a callback while holding either mutex.
         std::mutex pendingAckMutex;
         std::condition_variable pendingAckCv;
+        MoveAckWindow moves;
         uint32_t pendingAckSeq{ 0 };
         bool pendingAckReady{ false };
         bool pendingAckCancelled{ false };
@@ -689,12 +692,40 @@ namespace MiDisplay::InputService
 
         void CancelPendingInjectAck()
         {
+            std::array<MoveAckWindow::Slot, MoveAckWindow::kCapacity> cancelled;
             {
                 std::lock_guard<std::mutex> lk(pendingAckMutex);
-                pendingAckCancelled = true;
-                pendingAckSeq = 0;
+                if (!pendingAckReady) pendingAckCancelled = true;
+                cancelled = moves.Cancel();
             }
             pendingAckCv.notify_all();
+            for (auto& slot : cancelled)
+            {
+                if (slot.completion) slot.completion(InjectAckPayload{slot.seq}, false);
+            }
+        }
+
+        DWORD ExpireMoves(uint64_t nowMs, DWORD waitMs)
+        {
+            for (;;)
+            {
+                MoveAckWindow::Slot expired;
+                {
+                    std::lock_guard<std::mutex> lock(pendingAckMutex);
+                    auto const next = moves.NextDeadline();
+                    if (!next) return waitMs;
+                    if (next > nowMs) return static_cast<DWORD>((std::min<uint64_t>)(waitMs, next - nowMs));
+                    expired = moves.ExpireOne(nowMs);
+                }
+                if (expired.completion) expired.completion(InjectAckPayload{expired.seq}, false);
+            }
+        }
+
+        bool WaitForPendingMoves(uint32_t timeoutMs)
+        {
+            std::unique_lock<std::mutex> lock(pendingAckMutex);
+            return pendingAckCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                [this] { return moves.Empty(); });
         }
 
         template <typename TPayload>
@@ -747,14 +778,13 @@ namespace MiDisplay::InputService
                 std::lock_guard<std::mutex> lk(writeMutex);
                 if (coalescePolicy)
                 {
-                    for (auto it = writeQueue.begin(); it != writeQueue.end(); ++it)
+                    // A newer policy cannot overtake a submitted move or a
+                    // release sweep by replacing an earlier policy in place.
+                    if (!writeQueue.empty() && writeQueue.back().type == MessageType::UpdateCapturePolicy)
                     {
-                        if (it->type == MessageType::UpdateCapturePolicy)
-                        {
-                            it->bytes = std::move(frame);
-                            if (hWriteWakeEvent != nullptr) SetEvent(hWriteWakeEvent);
-                            return true;
-                        }
+                        writeQueue.back().bytes = std::move(frame);
+                        if (hWriteWakeEvent != nullptr) SetEvent(hWriteWakeEvent);
+                        return true;
                     }
                 }
                 if (writeQueue.size() >= kMaxWriteQueueFrames)
@@ -771,59 +801,53 @@ namespace MiDisplay::InputService
             return true;
         }
 
+        uint32_t EnqueueInjection(InjectBatchPayload const& batch, bool trace,
+                                  MoveAckWindow::Completion* async)
+        {
+            if (!connected.load(std::memory_order_acquire)) return 0;
+            std::vector<uint8_t> body;
+            if (!EncodeInjectBatch(batch, body)) return 0;
+            uint32_t seq = nextSeq.fetch_add(1u, std::memory_order_relaxed);
+            if (!seq) seq = nextSeq.fetch_add(1u, std::memory_order_relaxed);
+            std::vector<uint8_t> frame;
+            auto const caps = capabilityFlags.load(std::memory_order_acquire);
+            if (async && !(caps & kCapInjectTiming)) return 0;
+            uint16_t flags = trace && (caps & kCapInjectTiming) ? kFrameFlagInjectTiming : 0;
+            if (async) flags |= kFrameFlagPipelinedMove;
+            if (!EncodeFrame(MessageType::InjectBatch, seq, body, frame, flags)) return 0;
+            {
+                std::scoped_lock lock(writeMutex, pendingAckMutex);
+                if (!connected.load(std::memory_order_acquire) || stopRequested.load(std::memory_order_acquire)
+                    || writeQueue.size() >= kMaxWriteQueueFrames || pendingAckSeq
+                    || caps != capabilityFlags.load(std::memory_order_acquire)) return 0;
+                if (async)
+                {
+                    if (!moves.TryReserve(seq, batch.sessionId, MonotonicNowMs(), std::move(*async))) return 0;
+                }
+                else
+                {
+                    pendingAckSeq = seq;
+                    pendingAckReady = false;
+                    pendingAckCancelled = false;
+                }
+                writeQueue.push_back(QueuedWriteFrame{ MessageType::InjectBatch, std::move(frame) });
+            }
+            if (hWriteWakeEvent != nullptr) SetEvent(hWriteWakeEvent);
+            return seq;
+        }
+
         bool SubmitInjectBatch(
             InjectBatchPayload const& batch,
             InjectAckPayload& outAck,
-            uint32_t timeoutMs)
+            uint32_t timeoutMs,
+            bool trace)
         {
-            if (!connected.load(std::memory_order_acquire))
-            {
-                return false;
-            }
-
-            std::vector<uint8_t> body;
-            if (!EncodeInjectBatch(batch, body))
-            {
-                return false;
-            }
-            uint32_t const seq = nextSeq.fetch_add(1u, std::memory_order_relaxed);
-            std::vector<uint8_t> frame;
-            if (!EncodeFrame(MessageType::InjectBatch, seq, body, frame))
-            {
-                return false;
-            }
-
-            {
-                std::lock_guard<std::mutex> ackLock(pendingAckMutex);
-                pendingAckSeq = seq;
-                pendingAckReady = false;
-                pendingAckCancelled = false;
-                pendingAckPayload = {};
-            }
-
-            bool enqueued = false;
-            {
-                std::lock_guard<std::mutex> lk(writeMutex);
-                if (connected.load(std::memory_order_acquire) && writeQueue.size() < kMaxWriteQueueFrames)
-                {
-                    writeQueue.push_back(QueuedWriteFrame{ MessageType::InjectBatch, std::move(frame) });
-                    enqueued = true;
-                }
-            }
-            if (!enqueued)
-            {
-                std::lock_guard<std::mutex> ackLock(pendingAckMutex);
-                if (pendingAckSeq == seq)
-                {
-                    pendingAckSeq = 0;
-                }
-                return false;
-            }
-
-            if (hWriteWakeEvent != nullptr)
-            {
-                SetEvent(hWriteWakeEvent);
-            }
+            outAck = {};
+            // Single pipe writer, single helper injection thread, FIFO ACKs.
+            // The next synchronous ACK is a barrier for all earlier moves.
+            uint32_t const seq = EnqueueInjection(batch, trace, nullptr);
+            if (!seq) return false;
+            outAck.seq = seq;
 
             std::unique_lock<std::mutex> ackLock(pendingAckMutex);
             bool const completed = pendingAckCv.wait_for(
@@ -839,10 +863,8 @@ namespace MiDisplay::InputService
                 return true;
             }
 
-            if (pendingAckSeq == seq)
-            {
-                pendingAckSeq = 0;
-            }
+            if (!pendingAckCancelled) moves.MarkUnknown(seq);
+            pendingAckSeq = 0;
             pendingAckReady = false;
             return false;
         }
@@ -1048,8 +1070,10 @@ namespace MiDisplay::InputService
             case MessageType::InjectAck:
             {
                 InjectAckPayload ack{};
-                if (DecodeInjectAck(payload, ack))
+                if (DecodeInjectAck(payload, ack) && hdr.seq && (!ack.seq || ack.seq == hdr.seq))
                 {
+                    ack.seq = hdr.seq;
+                    ExpireMoves(MonotonicNowMs(), 0u);
                     bool desktopChanged = false;
                     {
                         std::lock_guard<std::mutex> lk(statusMutex);
@@ -1060,16 +1084,27 @@ namespace MiDisplay::InputService
                             desktopChanged = true;
                         }
                     }
+                    MoveAckWindow::Slot done;
+                    bool late = false;
                     {
                         std::lock_guard<std::mutex> ackLock(pendingAckMutex);
-                        if (pendingAckSeq != 0u
-                            && (ack.seq == pendingAckSeq || (ack.seq == 0u && hdr.seq == pendingAckSeq)))
+                        bool const success = !ack.sendFailCount && ack.desktopAttached;
+                        if (pendingAckSeq == ack.seq && !pendingAckCancelled)
                         {
                             pendingAckPayload = ack;
                             pendingAckReady = true;
+                            moves.OnAck(true, success);
+                        }
+                        else
+                        {
+                            done = moves.Take(ack.seq);
+                            if (done.seq) moves.OnAck(false, success);
+                            else late = moves.TakeLate(ack.seq);
                         }
                     }
                     pendingAckCv.notify_all();
+                    if (done.completion) done.completion(ack, true);
+                    if (late && callbacks.onLateInjectAck) callbacks.onLateInjectAck(ack);
                     if (desktopChanged)
                     {
                         UpdateAndNotifyStatus(/*queryScmAndReg=*/false);
@@ -1318,6 +1353,7 @@ namespace MiDisplay::InputService
                     waitMs = (elapsed >= kPingIntervalMs) ? 0u : static_cast<DWORD>(kPingIntervalMs - elapsed);
                 }
 
+                waitMs = ExpireMoves(afterStartMs, waitMs);
                 HANDLE handles[4]{};
                 DWORD handleCount = 0;
                 DWORD const idxWake = handleCount;
@@ -1691,13 +1727,27 @@ namespace MiDisplay::InputService
     bool InputServiceClient::SubmitInjectBatch(
         InjectBatchPayload const& batch,
         InjectAckPayload& outAck,
-        uint32_t timeoutMs)
+        uint32_t timeoutMs,
+        bool trace)
     {
         if (!m_impl)
         {
+            outAck = {};
             return false;
         }
-        return m_impl->SubmitInjectBatch(batch, outAck, timeoutMs);
+        return m_impl->SubmitInjectBatch(batch, outAck, timeoutMs, trace);
+    }
+
+    bool InputServiceClient::TrySubmitRelativeAsync(
+        InjectBatchPayload const& batch, MoveAckWindow::Completion completion, bool trace)
+    {
+        return m_impl && (CapabilityFlags() & kCapInjectTiming) && IsRelativeMotionOnly(batch)
+            && m_impl->EnqueueInjection(batch, trace, &completion) != 0;
+    }
+
+    bool InputServiceClient::WaitForPendingMoves(uint32_t timeoutMs)
+    {
+        return !m_impl || m_impl->WaitForPendingMoves(timeoutMs);
     }
 
     bool InputServiceClient::SendCapturePolicy(UpdateCapturePolicyPayload const& policy, uint16_t policyFlags)
@@ -1903,7 +1953,9 @@ namespace MiDisplay::InputService
     uint32_t InputServiceClient::CapabilityFlags() const noexcept { return 0u; }
     SoftKvm::InputServiceStatus InputServiceClient::GetStatus() const { return {}; }
     void InputServiceClient::SetUipiBlockedHint(bool) {}
-    bool InputServiceClient::SubmitInjectBatch(InjectBatchPayload const&, InjectAckPayload&, uint32_t) { return false; }
+    bool InputServiceClient::SubmitInjectBatch(InjectBatchPayload const&, InjectAckPayload& ack, uint32_t, bool) { ack = {}; return false; }
+    bool InputServiceClient::TrySubmitRelativeAsync(InjectBatchPayload const&, MoveAckWindow::Completion, bool) { return false; }
+    bool InputServiceClient::WaitForPendingMoves(uint32_t) { return true; }
     bool InputServiceClient::SendCapturePolicy(UpdateCapturePolicyPayload const&, uint16_t) { return false; }
     bool InputServiceClient::SendEmergencyUnlock(uint32_t) { return false; }
     bool InputServiceClient::SendKeyUpSweep(uint32_t) { return false; }

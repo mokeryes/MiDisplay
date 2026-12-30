@@ -47,6 +47,7 @@ namespace SoftKvm
         constexpr UINT kMsgServiceStatusChanged = WM_APP + 222;
         constexpr UINT kMsgArmKeyMergeTimer = WM_APP + 223;
         constexpr UINT kMsgSyncCursorShield = WM_APP + 224;
+        constexpr UINT kMsgMouseSourceChanged = WM_APP + 225;
         constexpr size_t kMaxRelayedHookQueueSize = 512u;
 
         inline constexpr bool IsLocalFocusReceivableState(KvmState st) noexcept
@@ -1085,6 +1086,9 @@ namespace SoftKvm
         bool pendingPooledClockRateVal{ false };
         std::atomic<bool> atomicPooledClockRate{ false };
         std::atomic<bool> atomicPeerHoldsMouseLease{ false };
+        std::atomic<bool> peerMouseSource{ false };
+        std::atomic<double> crossMouseSpeedScale{ 1.0 };
+        CrossMouseScaler crossMouseScaler; // injectThread only
         std::atomic<bool> atomicSwallowLocalKeysForMerge{ false };
 
         // 方案 #1 蓝带热区几何（叶子锁 calibrationMutex：绝不在持此锁时获取 stateMutex / injectMutex）
@@ -2878,6 +2882,17 @@ namespace SoftKvm
             bool const peerHoldsLease = (inFocus || inRemote) && motionLease.IsHeldByOther(localHostId, nowMonoUs);
             bool const swallowKeys = inFocus
                 && (keyMergeQueue.IsSourceActive(KeySource::Remote, nowMonoUs) || !keyMergeQueue.Empty());
+            // Keep the last physical source when a short lease expires. A
+            // focus change alone must not move the UI marker to the other host.
+            if (!sm.IsPooled() || !motionLease.IsIdleAt(nowMonoUs))
+            {
+                if (peerMouseSource.load(std::memory_order_relaxed) != peerHoldsLease)
+                {
+                    peerMouseSource.store(peerHoldsLease, std::memory_order_release);
+                    if (auto target = postTargetHwnd.load(std::memory_order_acquire))
+                        PostMessageW(target, kMsgMouseSourceChanged, 0, 0);
+                }
+            }
             bool const prevLease = atomicPeerHoldsMouseLease.exchange(peerHoldsLease, std::memory_order_acq_rel);
             bool const prevMerge = atomicSwallowLocalKeysForMerge.exchange(swallowKeys, std::memory_order_acq_rel);
             if (prevLease != peerHoldsLease || prevMerge != swallowKeys)
@@ -4346,6 +4361,8 @@ namespace SoftKvm
         // injectThread 主循环：独立线程、无钩子、无消息泵；通过 injectMutex + injectCv 专职消费 RemoteInjectQueue。
         void InjectLoop()
         {
+            MiDisplay::AppLogger::ScopedAsyncLog const asyncLog(true);
+            crossMouseScaler.Reset();
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             for (;;)
             {
@@ -4447,7 +4464,8 @@ namespace SoftKvm
             };
 
             // 系统输入服务热路径：服务在线时打包为 InjectBatchPayload（<= 32 条）提交至 SYSTEM+UIAccess 助手，
-            // 超时或断连立即无损回落本机 TimedSendInput + GetCursorPos，绝不丢死或锁死。
+            // Only replay requests that were never queued. A missing ACK cannot
+            // establish whether Windows already consumed the movement or click.
             bool useService = atomicServiceConnected.load(std::memory_order_acquire);
             MiDisplay::InputService::InjectBatchPayload svcBatch{};
             std::vector<PendingInjectOp> svcFallbackOps;
@@ -4518,36 +4536,98 @@ namespace SoftKvm
                 svcFallbackOps.clear();
             };
 
+            // Only the ordinary, cursor-locked move path can run ahead. A click,
+            // warp, mixed drain or cursor query still takes the ordered synchronous
+            // path. The helper consumes both kinds of submissions from one FIFO.
+            bool const pipelineMove = activeControlledSid && !armedOnRemote && !calActive
+                && atomicServiceDesktopAttached.load(std::memory_order_acquire)
+                && atomicServiceDesktopKind.load(std::memory_order_acquire) ==
+                    static_cast<uint8_t>(MiDisplay::InputService::DesktopKind::Default)
+                && atomicCursorLockedOnPeer.load(std::memory_order_acquire)
+                && ops.size() == 1 && ops.front().sessionId == activeControlledSid
+                && ops.front().kind == PendingInjectKind::MouseMoveRelative
+                && !ops.front().checkReturnSeam && !remoteSeamDrag.active
+                && !atomicRemoteLeftDown.load(std::memory_order_acquire)
+                && !atomicRemoteDragNeedsThreshold.load(std::memory_order_acquire)
+                && !haloVisibleHint.load(std::memory_order_acquire);
+            bool lastFlushConfirmed = true;
             auto flushServiceOrLocal = [&](
                 bool requestCursorSample,
                 POINT* outCursor,
                 bool* outCursorOk,
                 uint32_t* outSendFailDelta = nullptr) {
                 if (outSendFailDelta) *outSendFailDelta = 0u;
+                if (outCursorOk) *outCursorOk = false;
+                lastFlushConfirmed = true;
                 if (useService)
                 {
                     if (svcBatch.opCount > 0u || requestCursorSample)
                     {
                         svcBatch.sessionId = activeControlledSid;
                         svcBatch.requestCursorSample = requestCursorSample;
+                        if (MiDisplay::InputService::IsRelativeMotionOnly(svcBatch)
+                            && activeControlledSid != atomicControlledSid.load(std::memory_order_acquire))
+                        {
+                            // The peer entered another session while we were draining.
+                            lastFlushConfirmed = false;
+                            svcBatch.opCount = 0;
+                            svcFallbackOps.clear();
+                            return;
+                        }
                         MiDisplay::InputService::InjectAckPayload ack{};
                         NoteSyntheticSendInputAtomic();
-                        // The ACK exposes the maximum SendInput duration in this
-                        // batch, not per-event timestamps inside the helper.
-                        bool const trace = !svcFallbackOps.empty() && mouseTrace.buffer.ActiveRun();
-                        if (trace)
+                        auto const run = mouseTrace.buffer.ActiveRun();
+                        bool const trace = run && std::any_of(svcFallbackOps.begin(), svcFallbackOps.end(),
+                            [run](auto const& op) { return op.trace.run == run; });
+                        uint64_t const begin = trace ? MonotonicNowUs() : 0;
+                        if (pipelineMove && !requestCursorSample && !outSendFailDelta
+                            && svcFallbackOps.size() == 1 && svcBatch.opCount == 1)
                         {
-                            auto const begin = MonotonicNowUs();
-                            for (auto const& op : svcFallbackOps)
-                                op.Trace(mouseTrace.buffer, GameMouse::Submit, begin);
+                            auto complete = [this, op = svcFallbackOps.front(), begin](
+                                MiDisplay::InputService::InjectAckPayload const& result, bool confirmed) {
+                                if (begin)
+                                {
+                                    uint64_t const end = MonotonicNowUs();
+                                    op.Trace(mouseTrace.buffer, GameMouse::Submit, begin);
+                                    op.Trace(mouseTrace.buffer, GameMouse::Complete, end,
+                                        confirmed ? result.maxSendUs : 0, !confirmed || result.sendFailCount != 0, result.seq, !confirmed);
+                                    if (confirmed)
+                                        GameMouse::RecordHelperBatch(mouseTrace.buffer, op.trace.run, op.sessionId, begin, end, result);
+                                }
+                                if (confirmed)
+                                {
+                                    NoteSyntheticSendInputAtomic();
+                                    atomicServiceDesktopKind.store(static_cast<uint8_t>(result.desktopKind), std::memory_order_release);
+                                    atomicServiceDesktopAttached.store(result.desktopAttached, std::memory_order_release);
+                                }
+                                // Never wait for telemetry on the pipe reader.
+                                std::unique_lock lock(telemetryMutex, std::try_to_lock);
+                                if (lock && telemetry.active && telemetry.sessionId == op.sessionId)
+                                {
+                                    if (confirmed) telemetry.window.RecordSendInputUs(static_cast<double>(result.maxSendUs), true);
+                                    telemetry.window.sendInputFailCount += confirmed ? result.sendFailCount : 1u;
+                                }
+                            };
+                            if (inputServiceClient.TrySubmitRelativeAsync(svcBatch, std::move(complete), trace))
+                            {
+                                svcBatch.opCount = 0u;
+                                svcFallbackOps.clear();
+                                return;
+                            }
                         }
-                        bool const submitted = inputServiceClient.SubmitInjectBatch(svcBatch, ack, 100u);
-                        if (trace)
+                        bool const submitted = inputServiceClient.SubmitInjectBatch(svcBatch, ack, 100u, trace);
+                        // A refused submission may subsequently run locally. In
+                        // that case only the local send should produce S7/S8.
+                        if (trace && ack.seq)
                         {
                             auto const end = MonotonicNowUs();
                             for (auto const& op : svcFallbackOps)
+                            {
+                                op.Trace(mouseTrace.buffer, GameMouse::Submit, begin);
                                 op.Trace(mouseTrace.buffer, GameMouse::Complete, end, submitted ? ack.maxSendUs : 0,
-                                    !submitted || ack.sendFailCount != 0);
+                                    !submitted || ack.sendFailCount != 0, ack.seq, !submitted);
+                            }
+                            if (submitted) GameMouse::RecordHelperBatch(mouseTrace.buffer, run, activeControlledSid, begin, end, ack);
                         }
                         if (submitted)
                         {
@@ -4578,27 +4658,36 @@ namespace SoftKvm
                             svcFallbackOps.clear();
                             return;
                         }
-                        // 仅在管道已断开时本地重放；若管道仍在线但单批超过 100ms（如 Winlogon 桌面切换瞬时抖动），
-                        // 避免服务端稍后落盘 + 本地二次重放造成双击/双打
-                        useService = false;
-                        bool const pipeStillConnected = inputServiceClient.IsConnected();
-                        if (!pipeStillConnected)
+                        // A nonzero sequence has transferred ownership to the
+                        // pipe. A late response must never cause a second input.
+                        if (!ack.seq && inputServiceClient.WaitForPendingMoves())
                         {
+                            useService = false;
                             uint64_t const prevFails = stats.sendFailCount;
                             replayFallbackOpsLocal();
-                            if (outSendFailDelta && stats.sendFailCount >= prevFails)
-                            {
+                            if (outSendFailDelta)
                                 *outSendFailDelta = static_cast<uint32_t>(stats.sendFailCount - prevFails);
-                            }
+                            if (requestCursorSample && outCursor && outCursorOk)
+                                *outCursorOk = GetCursorPos(outCursor) != FALSE;
                         }
                         else
                         {
+                            lastFlushConfirmed = false;
+                            injectHasEstCursor = false;
+                            ++stats.sendFailCount;
+                            if (outSendFailDelta) *outSendFailDelta = 1;
+                            if (!ack.seq)
+                            {
+                                // Queue rejected this batch AND the preceding
+                                // motion fence timed out. Never lose a release.
+                                std::erase_if(svcFallbackOps, [](auto const& op) {
+                                    return op.down || (op.kind != PendingInjectKind::KeyHid &&
+                                                       op.kind != PendingInjectKind::MouseButton);
+                                });
+                                replayFallbackOpsLocal();
+                            }
                             svcBatch.opCount = 0u;
                             svcFallbackOps.clear();
-                        }
-                        if (requestCursorSample && outCursor != nullptr && outCursorOk != nullptr)
-                        {
-                            *outCursorOk = (GetCursorPos(outCursor) != FALSE);
                         }
                         return;
                     }
@@ -4632,12 +4721,13 @@ namespace SoftKvm
                 }
             };
 
-            for (auto const& op : ops)
+            for (auto& op : ops)
             {
                 if (op.sessionId != 0)
                 {
                     if (!IsLocalFocusReceivableState(static_cast<KvmState>(atomicState.load(std::memory_order_acquire)))
-                        || op.sessionId != activeControlledSid)
+                        || op.sessionId != activeControlledSid
+                        || op.sessionId != atomicControlledSid.load(std::memory_order_acquire))
                     {
                         if (op.returnWarpSeq != 0ULL)
                         {
@@ -4657,6 +4747,7 @@ namespace SoftKvm
                 case PendingInjectKind::WarpAbsolute:
                 {
                     ++stats.warpOps;
+                    crossMouseScaler.Reset();
                     POINT warpSamplePt{ static_cast<LONG>(op.x), static_cast<LONG>(op.y) };
                     bool warpSampleOk = false;
                     if (op.parkWarpEpoch != 0ULL)
@@ -4675,7 +4766,7 @@ namespace SoftKvm
                             iop.param2 = op.y;
                             enqueueServiceOp(iop, op);
                             flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
-                            if (useService)
+                            if (useService && lastFlushConfirmed)
                             {
                                 int64_t const ackQpcUs = PeerProtocol::MonotonicNowUs();
                                 auto eval = parkWarpGate.TryConfirmFromAck(
@@ -4699,7 +4790,7 @@ namespace SoftKvm
                                         enqueueServiceOp(retryIop, op);
                                         warpSampleOk = false;
                                         flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
-                                        if (useService)
+                                        if (useService && lastFlushConfirmed)
                                         {
                                             eval = parkWarpGate.TryConfirmFromAck(
                                                 op.parkWarpEpoch,
@@ -4738,7 +4829,7 @@ namespace SoftKvm
                             flushMouseBatch();
                             InjectMouseWarpAbsolute(static_cast<double>(op.x), static_cast<double>(op.y), stats);
                         }
-                        injectHasEstCursor = true;
+                        injectHasEstCursor = !useService || lastFlushConfirmed;
                         injectEstCursorX = static_cast<double>(op.x);
                         injectEstCursorY = static_cast<double>(op.y);
                     }
@@ -4769,7 +4860,7 @@ namespace SoftKvm
                             enqueueServiceOp(iop, op);
                             flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
 
-                            while (useService)
+                            while (useService && lastFlushConfirmed)
                             {
                                 KvmState const curStateNow = static_cast<KvmState>(atomicState.load(std::memory_order_acquire));
                                 uint32_t const curSidNow = atomicControlledSid.load(std::memory_order_acquire);
@@ -4836,7 +4927,8 @@ namespace SoftKvm
                                 flushServiceOrLocal(/*requestCursorSample=*/true, &warpSamplePt, &warpSampleOk);
                             }
 
-                            if (!useService && lastRetryDec.reason == ReturnWarpRetryStopReason::Retry)
+                            if (!lastFlushConfirmed) recordReturnWarpGate = false;
+                            if ((!useService || !lastFlushConfirmed) && lastRetryDec.reason == ReturnWarpRetryStopReason::Retry)
                             {
                                 lastRetryDec.shouldRetry = false;
                                 lastRetryDec.reason = ReturnWarpRetryStopReason::ServiceOrSampleUnavailable;
@@ -4882,7 +4974,7 @@ namespace SoftKvm
                                 PeerProtocol::MonotonicNowUs());
                         }
                         AckReturnWarpSeqFromInjectThread(op.returnWarpSeq);
-                        injectHasEstCursor = true;
+                        injectHasEstCursor = !useService || lastFlushConfirmed;
                         injectEstCursorX = static_cast<double>(warpSampleOk ? warpSamplePt.x : op.x);
                         injectEstCursorY = static_cast<double>(warpSampleOk ? warpSamplePt.y : op.y);
                     }
@@ -4921,6 +5013,7 @@ namespace SoftKvm
                         // 本批已有 SendInput 遭遇 >=300ms 第三方慢钩子阻塞，跳过同批中陈旧的纯相对位移帧
                         break;
                     }
+                    op.PrepareMove(crossMouseScaler, crossMouseSpeedScale.load(std::memory_order_acquire));
                     if (calActive && op.sessionId != 0 && remoteSeamDrag.active)
                     {
                         // 方案 #1 受控端预注入蓝带拖拽：拦截 Move（不调用 SendInput）并冻结返程 CrossLeave，
@@ -5384,7 +5477,7 @@ namespace SoftKvm
                     {
                         if (op.down)
                         {
-                            if (btnCurOk)
+                            if (sentBtn && btnCurOk)
                             {
                                 std::lock_guard<std::mutex> lock(stateMutex);
                                 if (IsLocalFocusReceivableState(sm.State())
@@ -9148,6 +9241,9 @@ namespace SoftKvm
                 self->ProcessRelayedHookEventsOnWorkerThread();
                 return 0;
             }
+            case kMsgMouseSourceChanged:
+                if (self->callbacks.onMouseSourceChanged) self->callbacks.onMouseSourceChanged();
+                return 0;
             case kMsgSyncServicePolicy:
             {
                 self->SyncCapturePolicyToService(/*force=*/false);
@@ -10346,6 +10442,7 @@ namespace SoftKvm
             m_impl->pendingPooledClockRateNotify = false;
             m_impl->atomicPooledClockRate.store(false, std::memory_order_release);
             m_impl->atomicPeerHoldsMouseLease.store(false, std::memory_order_release);
+            m_impl->peerMouseSource.store(false, std::memory_order_release);
             m_impl->atomicSwallowLocalKeysForMerge.store(false, std::memory_order_release);
             m_impl->outboundQueue.clear();
             m_impl->pendingControlJsonQueue.clear();
@@ -10443,6 +10540,20 @@ namespace SoftKvm
 
             // 启动系统输入服务客户端（未安装服务时零轮询休眠，已安装时自动握手并无缝升级双向热路径）
             MiDisplay::InputService::InputServiceClientCallbacks svcCb{};
+            svcCb.onLateInjectAck = [impl = m_impl.get()](auto const& ack) {
+                auto& buffer = impl->mouseTrace.buffer;
+                if (auto run = buffer.ActiveRun())
+                {
+                    GameMouse::Record late{};
+                    late.stage = GameMouse::LateAck;
+                    late.monoUs = MonotonicNowUs();
+                    late.reserved = ack.seq;
+                    late.dx = static_cast<int32_t>(ack.sendOkCount);
+                    late.dy = static_cast<int32_t>(ack.sendFailCount);
+                    late.auxUs = ack.maxSendUs;
+                    buffer.Push(run, late);
+                }
+            };
             svcCb.onHookEventsEx = [impl = m_impl.get()](
                 MiDisplay::InputService::HookEventBatchPayload const& batch,
                 uint16_t frameFlags) {
@@ -10800,6 +10911,16 @@ namespace SoftKvm
     {
         if (!m_impl) return false;
         return m_impl->atomicPeerHoldsMouseLease.load(std::memory_order_acquire);
+    }
+
+    bool Engine::IsPeerMouseSource() const noexcept
+    {
+        return m_impl && m_impl->peerMouseSource.load(std::memory_order_acquire);
+    }
+
+    void Engine::SetCrossMouseSpeedScale(double scale) noexcept
+    {
+        if (m_impl) m_impl->crossMouseSpeedScale.store(CrossMouseScaler::Normalize(scale), std::memory_order_release);
     }
 
     int Engine::EffectivePollingRateHz() const noexcept
@@ -11321,6 +11442,7 @@ namespace SoftKvm
                                 PendingInjectOp op{};
                                 op.kind = PendingInjectKind::MouseMoveRelative;
                                 op.checkReturnSeam = armedRemote;
+                                op.rawUnscaledMouseDelta = batch.HasRawUnscaledMouseDelta();
                                 op.sessionId = activeSid;
                                 op.x = rec.valX;
                                 op.y = rec.valY;
@@ -12229,6 +12351,8 @@ namespace SoftKvm
     std::string Engine::ActiveFocusHostId() const { return {}; }
     std::string Engine::ActiveLeaseOwnerHostId() const { return {}; }
     bool Engine::IsPeerHoldingMouseLease() const noexcept { return false; }
+    bool Engine::IsPeerMouseSource() const noexcept { return false; }
+    void Engine::SetCrossMouseSpeedScale(double) noexcept {}
     int Engine::EffectivePollingRateHz() const noexcept { return 0; }
     bool Engine::IsPointHittingCrossDeviceSeam(double, double) const noexcept { return false; }
     void Engine::UpdateTopologyContext(bool, PeerProtocol::PeerHostTopology const&, std::optional<PeerProtocol::PeerHostTopology> const&, PeerProtocol::SharedPeerLayout const&) {}

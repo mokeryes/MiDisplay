@@ -465,6 +465,45 @@ namespace
         EXPECT_EQ(v2Parsed->unifiedLayout.updatedAtMs, 1765757000999);
     }
 
+    void TestMouseSpeedNegotiation()
+    {
+        using namespace PeerProtocol;
+        auto legacy = ParsePeerHostTopology(R"({"hostId":"old"})");
+        EXPECT_TRUE(legacy && !legacy->rawUnscaledMouseDeltaSupported);
+        EXPECT_TRUE(!legacy->crossMouseSpeed && !legacy->systemMouseSpeedScale);
+        EXPECT_TRUE(!WindowsMouseSpeedScale(0) && !WindowsMouseSpeedScale(21));
+        EXPECT_EQ(WindowsMouseSpeedScale(8), 0.75);
+        EXPECT_EQ(WindowsMouseSpeedScale(10), 1.0);
+        EXPECT_EQ(MouseSpeedMarker(0.6875), 69u);
+        EXPECT_EQ(MouseSpeedMarker(WindowsMouseSpeedScale(1)), 25u);
+        EXPECT_EQ(MouseSpeedMarker(WindowsMouseSpeedScale(20)), 200u);
+        EXPECT_TRUE(!MouseSpeedMarker(std::nullopt));
+
+        PeerHostTopology topo{};
+        topo.hostId = "win";
+        topo.rawUnscaledMouseDeltaSupported = true;
+        topo.systemMouseSpeedScale = 0.6875;
+        topo.crossMouseSpeed = CrossMouseSpeed{};
+        EXPECT_TRUE(SerializePeerHostTopology(topo).find("crossMouseSpeedScale") == std::string::npos);
+        for (uint32_t percent = 25; percent <= 200; ++percent)
+        {
+            topo.crossMouseSpeed = CrossMouseSpeed{ percent, 1844674407370LL, "win" };
+            auto copy = ParsePeerHostTopology(SerializePeerHostTopology(topo));
+            EXPECT_TRUE(copy && copy->rawUnscaledMouseDeltaSupported && copy->systemMouseSpeedScale == 0.6875);
+            EXPECT_EQ(copy->crossMouseSpeed, topo.crossMouseSpeed);
+        }
+        auto bad = ParsePeerHostTopology(
+            R"({"hostId":"old","rawUnscaledMouseDeltaSupported":1,"systemMouseSpeedScale":-1,"crossMouseSpeedScale":2.01,"crossMouseSpeedUpdatedAtMs":123,"crossMouseSpeedUpdatedBy":"old"})");
+        EXPECT_TRUE(bad && !bad->rawUnscaledMouseDeltaSupported && !bad->systemMouseSpeedScale && !bad->crossMouseSpeed);
+        CrossMouseSpeed local{ 100, 11, "mac" }, newer{ 120, 12, "win" }, tie{ 60, 11, "win" };
+        EXPECT_TRUE(newer.ShouldReplace(local, "mac", "win"));
+        EXPECT_TRUE(!local.ShouldReplace(newer, "mac", "win"));
+        EXPECT_TRUE(!newer.ShouldReplace(newer, "mac", "win"));
+        EXPECT_TRUE(tie.ShouldReplace(local, "win", "mac") && !local.ShouldReplace(tie, "mac", "win"));
+        EXPECT_TRUE(!newer.ShouldReplace(local, "mac", "unrelated"));
+        EXPECT_TRUE(!CrossMouseSpeed{}.ShouldReplace(local, "win", "mac"));
+    }
+
     // 7. PeerHostTopology 新增 localTransport / localLinkLocal 往返与旧版 JSON 向后兼容
     void TestHostTopologyTransportFieldsCompat()
     {
@@ -4010,6 +4049,7 @@ int main()
     RunTest("ProjectHostDisplaysToOsOrigins Ignoring Peer OS & Closing Sandwich Gap", TestProjectHostDisplaysToOsOriginsClosesSandwichGap);
     RunTest("OS-to-mm Edge-Preserving BFS & Shared Monitor Occupancy Dedup", TestOsBfsAndSharedMonitorOccupancyDedup);
     RunTest("Link-Local/RTT Hysteresis & Backward-Safe v1/v2 Config Round-Trip", TestLegacyCompatibilityAndNetworkUtilities);
+    RunTest("KVM mouse speed: scale, marker, raw support, legacy, LWW", TestMouseSpeedNegotiation);
     RunTest("PeerHostTopology localTransport/localLinkLocal Round-Trip & Legacy JSON Compat", TestHostTopologyTransportFieldsCompat);
     RunTest("Remote SharedLayoutSync Merge Prunes Ghost Displays (XMI27B3 serial 0)", TestRemoteLayoutPrunesGhostDisplays);
     RunTest("EndpointSelector Keeps Beacon-Confirmed isWiredHint Against TCP Upserts", TestEndpointSelectorKeepsWiredHint);

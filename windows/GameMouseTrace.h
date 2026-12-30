@@ -23,11 +23,11 @@ namespace SoftKvm::GameMouse
     enum Stage : uint16_t
     {
         Received = 5, Queued = 6, Submit = 7, Complete = 8, NetZero = 10,
-        Start = 90, Stop = 91, Lost = 92
+        HelperBatch = 11, LateAck = 12, Start = 90, Stop = 91, Lost = 92
     };
     enum Flags : uint16_t
     {
-        Sequence = 1, Synced = 2, Failed = 4, Button = 8, Down = 16
+        Sequence = 1, Synced = 2, Failed = 4, Button = 8, Down = 16, RawMove = 32, Unconfirmed = 64
     };
 
     struct Record
@@ -154,6 +154,31 @@ namespace SoftKvm::GameMouse
         std::mutex gate;
         std::unique_ptr<Block> pending;
     };
+
+    // One compact timing row per helper batch, linked to all its S8 rows by
+    // reserved=ACK sequence. No control payload or keyboard data is recorded.
+    template <class Ack>
+    inline void RecordHelperBatch(Buffer& buffer, uint64_t run, uint32_t session, uint64_t beginUs,
+                                  uint64_t endUs, Ack const& ack) noexcept
+    {
+        auto const& t = ack.timing;
+        if (!run || !ack.seq || !beginUs || t.receivedUs < beginUs || t.dequeuedUs < t.receivedUs
+            || t.sendBeginUs < t.dequeuedUs || t.sendEndUs < t.sendBeginUs || t.replyUs < t.sendEndUs
+            || endUs < t.replyUs || endUs - beginUs > INT32_MAX || t.desktopUs > INT32_MAX) return;
+        Record r{};
+        r.stage = HelperBatch;
+        r.session = session;
+        r.reserved = ack.seq;
+        r.monoUs = t.receivedUs;
+        r.auxUs = static_cast<int64_t>(beginUs);
+        r.dx = static_cast<int32_t>(t.dequeuedUs - t.receivedUs);
+        r.dy = static_cast<int32_t>(t.desktopUs);
+        r.seq = static_cast<uint32_t>(t.sendBeginUs - t.dequeuedUs);
+        r.lastSeq = static_cast<uint32_t>(t.sendEndUs - t.sendBeginUs);
+        r.count = static_cast<uint32_t>(t.replyUs - t.sendEndUs);
+        r.epsilonUs = static_cast<uint32_t>(endUs - t.replyUs);
+        buffer.Push(run, r);
+    }
 
     class Recorder
     {

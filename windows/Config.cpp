@@ -953,6 +953,39 @@ bool Config::SetDefaultPasteDirectory(std::wstring const& directory)
     return WriteRegistryString(kDefaultPasteDirectoryValue, trimmed);
 }
 
+namespace
+{
+    std::wstring CrossMouseSpeedKey(std::string const& localId, std::string const& peerId)
+    {
+        // Registry value names are case-insensitive. Encode both IDs to avoid
+        // collisions and keep these settings independent of the layout JSON.
+        auto hex = [](std::string const& id) {
+            return PeerProtocol::BytesToHex(reinterpret_cast<uint8_t const*>(id.data()), id.size());
+        };
+        return L"CrossMouseSpeed." + Util::Utf8ToWide(hex(localId) + "." + hex(peerId));
+    }
+}
+
+PeerProtocol::CrossMouseSpeed Config::LoadCrossMouseSpeed(std::string const& localId, std::string const& peerId)
+{
+    if (localId.empty() || peerId.empty()) return {};
+    auto raw = ReadRegistryString(CrossMouseSpeedKey(localId, peerId).c_str());
+    if (!raw) return {};
+    auto obj = PeerProtocol::Json::Parse(Util::WideToUtf8(*raw));
+    if (!obj || !obj->IsObject()) return {};
+    auto speed = PeerProtocol::ParseCrossMouseSpeed(*obj);
+    return speed && speed->ShouldReplace({}, localId, peerId) ? *speed : PeerProtocol::CrossMouseSpeed{};
+}
+
+bool Config::SaveCrossMouseSpeed(std::string const& localId, std::string const& peerId, PeerProtocol::CrossMouseSpeed const& speed)
+{
+    if (!speed.ShouldReplace({}, localId, peerId)) return false;
+    PeerProtocol::Json::Object obj;
+    PeerProtocol::AddCrossMouseSpeed(obj, speed);
+    return WriteRegistryString(CrossMouseSpeedKey(localId, peerId).c_str(),
+        Util::Utf8ToWide(PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)))));
+}
+
 SoftKvm::SoftKvmConfig Config::LoadSoftKvmConfig()
 {
     EnsureLegacyRegistryMigrated();

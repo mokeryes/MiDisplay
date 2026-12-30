@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -62,8 +63,21 @@ namespace MiDisplay
             kDefaultMaxFileSizeBytes * (kDefaultMaxBackupCount + 1);
 
         explicit AppLogger(AppLoggerOptions options = {});
+        ~AppLogger();
         AppLogger(AppLogger const&) = delete;
         AppLogger& operator=(AppLogger const&) = delete;
+
+        // 仅用于低延迟线程。覆盖其嵌套回调，离开作用域时不阻塞等盘。
+        class ScopedAsyncLog
+        {
+        public:
+            explicit ScopedAsyncLog(bool enabled) noexcept;
+            ~ScopedAsyncLog();
+            ScopedAsyncLog(ScopedAsyncLog const&) = delete;
+            ScopedAsyncLog& operator=(ScopedAsyncLog const&) = delete;
+        private:
+            bool previous;
+        };
 
         // 进程级单例（默认目录、默认参数）
         static AppLogger& Shared();
@@ -91,8 +105,8 @@ namespace MiDisplay
         void Warn(std::string_view message, LogCategory category = LogCategory::App);
         void Error(std::string_view message, LogCategory category = LogCategory::App);
 
-        // 写入为同步落盘，Flush 仅为与 macOS API 对齐
-        void Flush() noexcept {}
+        // 等待调用前已入队的异步行。普通线程的写入仍同步完成。
+        void Flush() const noexcept;
 
         // 诊断操作
         std::filesystem::path LogDirectory() const { return m_directory; }
@@ -114,6 +128,7 @@ namespace MiDisplay
         std::filesystem::path BackupFile(int index) const;
         std::vector<std::filesystem::path> LogFilesOldestFirstLocked() const;
         static std::uint64_t FileSizeOrZero(std::filesystem::path const& file);
+        void WriteLine(std::string const& line);
         void AppendLocked(std::string const& data);
         void RotateLocked();
         static std::string FormatLine(LogLevel level, LogCategory category, std::string_view sanitized);
@@ -126,5 +141,7 @@ namespace MiDisplay
         bool m_mirrorToDebugger;
         std::atomic<bool> m_debugEnabled;
         mutable std::mutex m_mutex;
+        struct AsyncWriter;
+        std::unique_ptr<AsyncWriter> m_async;
     };
 }
