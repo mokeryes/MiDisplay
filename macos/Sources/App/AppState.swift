@@ -282,6 +282,8 @@ final class AppState: ObservableObject {
     var onDismissQuickPanel: (() -> Void)?
     var onRequestGracefulQuit: (() -> Void)?
     var onNotifyUser: ((Int, String, String, Int) -> Void)?
+    var gpuiPerfTelemetrySummaryProvider: (() -> String)?
+    private(set) var isForwardingSubcontrollerChange: Bool = false
 
     private struct PendingDdcRelayContext {
         let requestId: String
@@ -433,7 +435,7 @@ final class AppState: ObservableObject {
             self?.displayIdUnderMouse()
         }
         self.audioMixerCancellable = audioMixerCoordinator.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+            self?.forwardSubcontrollerObjectWillChange()
         }
 
         // 上次崩溃或被强杀时若遗留了软关闭的屏幕，启动即恢复
@@ -1098,9 +1100,16 @@ final class AppState: ObservableObject {
 
     // MARK: - 双机 Peer Link 拓扑同步与双向 DDC 切源中继
 
+    private func forwardSubcontrollerObjectWillChange() {
+        let prev = isForwardingSubcontrollerChange
+        isForwardingSubcontrollerChange = true
+        objectWillChange.send()
+        isForwardingSubcontrollerChange = prev
+    }
+
     private func wirePeerLink() {
         peerLinkCancellable = peerLink.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+            self?.forwardSubcontrollerObjectWillChange()
         }
         peerLayoutSeamCancellable = peerLink.$unifiedLayout
             .receive(on: DispatchQueue.main)
@@ -1108,10 +1117,10 @@ final class AppState: ObservableObject {
                 self?.syncLocalSeamWarpLayout()
             }
         clipboardSyncCancellable = clipboardSync.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+            self?.forwardSubcontrollerObjectWillChange()
         }
         softKvmCancellable = softKvm.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+            self?.forwardSubcontrollerObjectWillChange()
         }
         screenCalibrationCancellable = screenCalibration.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -4281,6 +4290,7 @@ final class AppState: ObservableObject {
                     AppLogger.shared.debug(message, category: .displayPower)
                 }
                 guard let state = AppState.current else { return }
+                state.displayManager.invalidateDisplayCaches(for: displayId, bumpEpoch: true)
                 state.refreshSystemDisplays(fromOsDisplayChange: true)
                 if isDisconnectOrDisable {
                     state.scheduleDelayedDisconnectRecheck()
@@ -5065,6 +5075,14 @@ final class AppState: ObservableObject {
             "Permissions: accessibility=\(permissionSnapshot.accessibility) (mediaTapActive=\(volumeTapActive)), bluetooth=\(blePermLabel), localNetwork=\(localNetLabel)",
             "Peer Link: \(peerLink.diagnosticSummary(kvmStateLabel: softKvm.currentState.logLabel))",
             "Display Snapshot: \(displayManager.diagnosticSnapshotSummary(displays: systemDisplays))",
+            {
+                if let summary = gpuiPerfTelemetrySummaryProvider?(), !summary.isEmpty {
+                    return summary
+                }
+                return GpuiPerfTelemetryTracker.formatDisplayOnlyDiagnosticHeaderBlock(
+                    display: displayManager.perfTelemetrySnapshot()
+                )
+            }(),
             "Configured Monitors: \(controllers.count)",
         ]
 
