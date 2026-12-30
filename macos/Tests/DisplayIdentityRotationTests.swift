@@ -558,6 +558,125 @@ func runDisplayIdentityRotationTests() {
         )
     }
 
+    check("Pillar B DisplayModeSelectionPolicy：精确匹配 Hz/HiDPI、带宽降级取最高 Hz、90°/270° 自动转置与 4K/2K 防塌缩默认模式") {
+        let modes4K: [DisplayModeCandidate] = [
+            // 0: 1920x1080 1x @ 160Hz (collapsed!)
+            DisplayModeCandidate(index: 0, width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 160.0, isUsableForDesktopGUI: true),
+            // 1: 1920x1080 2x HiDPI @ 144Hz
+            DisplayModeCandidate(index: 1, width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 144.0, isUsableForDesktopGUI: true),
+            // 2: 2560x1440 1x @ 160Hz
+            DisplayModeCandidate(index: 2, width: 2560, height: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 160.0, isUsableForDesktopGUI: true),
+            // 3: 2560x1440 2x HiDPI @ 60Hz
+            DisplayModeCandidate(index: 3, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60.0, isUsableForDesktopGUI: true),
+            // 4: 2560x1440 2x HiDPI @ 120Hz
+            DisplayModeCandidate(index: 4, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 120.0, isUsableForDesktopGUI: true),
+            // 5: 2560x1440 2x HiDPI @ 144Hz
+            DisplayModeCandidate(index: 5, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 144.0, isUsableForDesktopGUI: true),
+            // 6: 3840x2160 1x @ 160Hz
+            DisplayModeCandidate(index: 6, width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 160.0, isUsableForDesktopGUI: true),
+        ]
+
+        // 1) Exact (logicalW, logicalH, preferHiDPI=true, refreshRateHz=120) -> index 4 (NOT 144Hz!)
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(
+                from: modes4K,
+                targetLogicalWidth: 2560,
+                targetLogicalHeight: 1440,
+                preferHiDPI: true,
+                targetRefreshRateHz: 120
+            ),
+            4,
+            "精确匹配目标刷新率 120Hz"
+        )
+
+        // 2) Exact preferHiDPI=false @ 160Hz -> index 2 (1x 2560x1440 @ 160Hz)
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(
+                from: modes4K,
+                targetLogicalWidth: 2560,
+                targetLogicalHeight: 1440,
+                preferHiDPI: false,
+                targetRefreshRateHz: 160
+            ),
+            2,
+            "preferHiDPI=false 必须选择 1x 非 HiDPI 模式"
+        )
+
+        // 3) Target Hz (160Hz) unavailable in 2560x1440 HiDPI bucket -> auto-fallback to HIGHEST available Hz (144Hz, index 5), NOT 60Hz!
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(
+                from: modes4K,
+                targetLogicalWidth: 2560,
+                targetLogicalHeight: 1440,
+                preferHiDPI: true,
+                targetRefreshRateHz: 160
+            ),
+            5,
+            "目标刷新率 160Hz 不可用时必须回落同桶最高刷新率 144Hz，严禁跌至 60Hz"
+        )
+
+        // 4) Auto-transpose under 90°/270°: landscape canonical (2560x1440) matches portrait candidate (1440x2560)!
+        let portraitModes: [DisplayModeCandidate] = [
+            DisplayModeCandidate(index: 0, width: 1080, height: 1920, pixelWidth: 1080, pixelHeight: 1920, refreshRate: 144.0, isUsableForDesktopGUI: true),
+            DisplayModeCandidate(index: 1, width: 1440, height: 2560, pixelWidth: 2880, pixelHeight: 5120, refreshRate: 60.0, isUsableForDesktopGUI: true),
+            DisplayModeCandidate(index: 2, width: 1440, height: 2560, pixelWidth: 2880, pixelHeight: 5120, refreshRate: 144.0, isUsableForDesktopGUI: true),
+        ]
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectBestModeIndex(
+                from: portraitModes,
+                targetLogicalWidth: 2560,
+                targetLogicalHeight: 1440,
+                effectiveRotationDegrees: 90,
+                preferHiDPI: true,
+                targetRefreshRateHz: 144
+            ),
+            2,
+            "90° 下必须将 2560x1440 自动转置匹配 1440x2560 HiDPI @ 144Hz"
+        )
+
+        // 5) selectOptimalDefaultMode rejects 1920x1080 1x collapse on 4K/2K panels (landscape & portrait)
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectOptimalDefaultMode(from: modes4K, effectiveRotationDegrees: 0),
+            5,
+            "4K 横屏默认模式必须选 2560x1440 HiDPI @ 144Hz 而非 1920x1080 1x"
+        )
+        try dirExpectEqual(
+            DisplayModeSelectionPolicy.selectOptimalDefaultMode(from: portraitModes, effectiveRotationDegrees: 270),
+            2,
+            "4K 竖屏默认模式必须选 1440x2560 HiDPI @ 144Hz 而非 1080x1920 1x"
+        )
+
+        // 6) curateDisplayModes deduplicates, sorts rates descending, caps <= 24 modes & <= 16 rates, preserves active
+        let packed = DisplayModeOptionSnapshot.packId(width: 2560, height: 1440, hidpi: true)
+        let unpacked = DisplayModeOptionSnapshot.unpackId(packed)
+        try dirExpectEqual(unpacked.width, 2560)
+        try dirExpectEqual(unpacked.height, 1440)
+        try dirExpectEqual(unpacked.hidpi, true)
+
+        var manyModes: [DisplayModeCandidate] = []
+        for i in 0..<30 {
+            let w = 1280 + i * 64
+            let h = 720 + i * 36
+            for hz in stride(from: 30, through: 220, by: 10) { // 20 distinct rates
+                manyModes.append(DisplayModeCandidate(
+                    index: manyModes.count,
+                    width: w, height: h,
+                    pixelWidth: w * 2, pixelHeight: h * 2,
+                    refreshRate: Double(hz),
+                    isUsableForDesktopGUI: true
+                ))
+            }
+        }
+        let activeCandidate = manyModes.first! // smallest mode marked active -> MUST survive <= 24 cap!
+        let curated = DisplayModeSelectionPolicy.curateDisplayModes(from: manyModes, activeMode: activeCandidate)
+        try dirExpect(curated.count <= 24, "精选模式总数不得超过 24")
+        try dirExpect(curated.contains(where: { $0.active && $0.w == activeCandidate.width && $0.h == activeCandidate.height }), "当前激活模式必须始终保留")
+        for m in curated {
+            try dirExpect(m.rates.count <= 16, "单模式刷新率列表不得超过 16")
+            try dirExpectEqual(m.rates, m.rates.sorted(by: >), "刷新率必须降序去重排列")
+        }
+    }
+
     if failed > 0 {
         fputs("❌ DisplayIdentityRotationTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

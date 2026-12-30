@@ -96,6 +96,7 @@ extension DisplaySession {
         Screen(
           key: k, name: String(d.name.prefix(256)), builtin: false, width: d.width, height: d.height,
           hz: d.refreshRateHz ?? 0,
+          rotation: 0, canRotate: false, modes: [],
           mmW: 0, mmH: 0, channel: d.isAirPlay ? "随航 / AirPlay" : "虚拟显示器", light: -1, off: false,
           canOff: false, ports: [], input: 0, writable: false,
           detail: Detail(kind: "virtual", main: d.isMain, connected: d.isActive)))
@@ -108,6 +109,7 @@ extension DisplaySession {
           key: k, name: String(state.resolvedMonitorName(for: m).prefix(256)), builtin: false,
           width: 0, height: 0,
           hz: 0,
+          rotation: 0, canRotate: false, modes: [],
           mmW: 0, mmH: 0, channel: "未接视频线", light: -1, off: true, canOff: false, ports: [],
           input: 0, writable: false,
           detail: Detail(
@@ -156,6 +158,53 @@ extension DisplaySession {
       if let level = LocalDimmingLevel(rawValue: Int(c.value)) { m?.setLocalDimming(level) }
     case "contrast" where ext?.supportsContrast == true && row?.off == false && c.value <= 100:
       ext?.setContrast(Int(c.value))
+    case "rotation":
+      guard let id, let row, !row.off, !switching.contains(c.key),
+            let sysDisp = state.systemDisplays.first(where: { $0.id == id }),
+            sysDisp.isPhysical, sysDisp.isActive, sysDisp.isOnline else {
+        publish(c.request, "stale")
+        return true
+      }
+      let deg = Int(c.value)
+      guard !row.builtin, row.canRotate, [0, 90, 180, 270].contains(deg) else {
+        publish(c.request, "denied")
+        return true
+      }
+      let accepted = state.setDisplayRotationFromInspector(displayId: id, degrees: deg) { [weak self] _ in
+        self?.publish(force: true)
+      }
+      publish(c.request, accepted ? "ok" : "denied", force: accepted)
+      return true
+    case "displayMode":
+      guard let id, let row, !row.off, !switching.contains(c.key),
+            let sysDisp = state.systemDisplays.first(where: { $0.id == id }),
+            sysDisp.isPhysical, sysDisp.isActive, sysDisp.isOnline else {
+        publish(c.request, "stale")
+        return true
+      }
+      let unpacked = DisplayModeOptionSnapshot.unpackId(c.value)
+      guard unpacked.width > 0, unpacked.height > 0 else {
+        publish(c.request, "denied")
+        return true
+      }
+      let applied = state.setDisplayModeFromInspector(displayId: id, packedModeId: c.value)
+      publish(c.request, applied ? "ok" : "denied", force: applied)
+      return true
+    case "refreshRate":
+      guard let id, let row, !row.off, !switching.contains(c.key),
+            let sysDisp = state.systemDisplays.first(where: { $0.id == id }),
+            sysDisp.isPhysical, sysDisp.isActive, sysDisp.isOnline else {
+        publish(c.request, "stale")
+        return true
+      }
+      let hz = Int(c.value)
+      guard hz > 0 else {
+        publish(c.request, "denied")
+        return true
+      }
+      let applied = state.setDisplayRefreshRateFromInspector(displayId: id, hz: hz)
+      publish(c.request, applied ? "ok" : "denied", force: applied)
+      return true
     case "mac", "win", "auto":
       guard let row, id != nil, !switching.contains(c.key),
         mapPort(row, code: c.value, host: c.op == "auto" ? -1 : (c.op == "mac" ? 1 : 0))
