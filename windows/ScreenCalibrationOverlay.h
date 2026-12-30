@@ -211,44 +211,7 @@ namespace Calibration
             return 1.0;
         }
 
-        bool fixedIsA = true;
-        if (dispA->hostId != dispB->hostId)
-        {
-            if (!anchorHostId.empty())
-            {
-                if (dispA->hostId == anchorHostId) fixedIsA = true;
-                else if (dispB->hostId == anchorHostId) fixedIsA = false;
-                else if (dispA->isPrimary != dispB->isPrimary) fixedIsA = dispA->isPrimary;
-            }
-            else if (dispA->isPrimary != dispB->isPrimary)
-            {
-                fixedIsA = dispA->isPrimary;
-            }
-        }
-        else
-        {
-            if (dispA->isPrimary != dispB->isPrimary)
-            {
-                fixedIsA = dispA->isPrimary;
-            }
-            else
-            {
-                for (auto const& d : layout.displays)
-                {
-                    if (d.hostId == dispA->hostId && d.isPrimary)
-                    {
-                        double distA = std::hypot(dispA->MidXMm() - d.MidXMm(), dispA->MidYMm() - d.MidYMm());
-                        double distB = std::hypot(dispB->MidXMm() - d.MidXMm(), dispB->MidYMm() - d.MidYMm());
-                        if (std::fabs(distA - distB) > 1e-6)
-                        {
-                            fixedIsA = (distA < distB);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
+        bool const fixedIsA = PeerLayout::ResolveSeamFixedIsA(layout, seam, anchorHostId);
         auto const* fixedDisp = fixedIsA ? dispA : dispB;
         if (fixedDisp->hostId == draggedHostId && fixedDisp->displayKey == draggedDisplayKey)
         {
