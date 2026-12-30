@@ -2694,7 +2694,8 @@ void TestRememberedOriginsSyncTwoStepSwitchAndOrientationGuard()
     assert(origins.find(macKey) != origins.end());
     assert(std::fabs(origins.at(macKey).xMm - (-596.7)) < 0.1);
 
-    // 5) Different-orientation sibling is center-aligned and kept
+    // 5) Different-orientation sibling is kept, re-oriented to the authoritative rotation (strict custody:
+    //    rotation force-synced, physical size parity flipped, center-aligned)
     PeerProtocol::PeerHostTopology winLandTopo = winPortTopo;
     winLandTopo.displays = { makeDesc("win-shared", 3840, 2160, 600.0, 340.0, 0, true) };
     PeerProtocol::UnifiedWorkspaceLayout landLayout{};
@@ -2710,7 +2711,9 @@ void TestRememberedOriginsSyncTwoStepSwitchAndOrientationGuard()
     };
     PeerProtocol::RecordRememberedDisplayOrigins(origins, landLayout, &topo);
     assert(origins.find(macKey) != origins.end());
-    assert(std::fabs(origins.at(macKey).xMm - 130.0) < 0.1 && std::fabs(origins.at(macKey).yMm - (-130.0)) < 0.1);
+    assert(origins.at(macKey).rotationDegrees == 0);
+    assert(origins.at(macKey).widthMm == 600.0 && origins.at(macKey).heightMm == 340.0);
+    assert(std::fabs(origins.at(macKey).xMm - 0.0) < 0.1 && std::fabs(origins.at(macKey).yMm - 0.0) < 0.1); // same center (300, 170)
 
     // 6) Pruning > 32 entries protects active keys and evicts oldest inactive entries
     origins.clear();
@@ -2823,7 +2826,8 @@ void TestCanonicalConstantsWireSharedSlotAndZeroKick()
     PeerProtocol::RecordAuthoritativeDisplayConstants(origins, moved, &topo, 300);
     assert(origins.count(macKey) == 1u);
     assert(std::fabs(origins.at(macKey).xMm - (-201.0)) < 0.1);
-    assert(origins.at(macKey).rotationDegrees == 270 && origins.at(macKey).widthMm == 338.0);
+    // strict custody: the sibling's rotation follows the authoritative slot and its physical size is re-oriented
+    assert(origins.at(macKey).rotationDegrees == 0 && origins.at(macKey).widthMm == 599.0 && origins.at(macKey).heightMm == 338.0);
     assert(origins.at(winKey).rotationDegrees == 0 && origins.at(winKey).updatedAtMs == 300);
 
     // 3) Zero-kick: a returning display that transiently reports the wrong orientation stays anchored on its

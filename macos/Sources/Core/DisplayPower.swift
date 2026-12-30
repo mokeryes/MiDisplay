@@ -76,6 +76,9 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     let nativePixelWidth: Int
     /// 屏幕当前显示模式的原生像素高度（来自 `CGDisplayCopyDisplayMode` 的 `pixelHeight`，已随系统旋转；不可用时默认等于 `height`）
     let nativePixelHeight: Int
+    /// 面板支持的最大原生像素宽高（来自所有可用桌面模式的最大像素尺寸；用于即使当前塌缩到 1080p 也能识别 2K/4K 面板）
+    let panelMaxPixelWidth: Int?
+    let panelMaxPixelHeight: Int?
     let rotationDegrees: Int
     let refreshRateHz: Int?
     let bounds: CGRect
@@ -130,7 +133,9 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         widthMm: Double = 0,
         heightMm: Double = 0,
         nativePixelWidth: Int? = nil,
-        nativePixelHeight: Int? = nil
+        nativePixelHeight: Int? = nil,
+        panelMaxPixelWidth: Int? = nil,
+        panelMaxPixelHeight: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -142,6 +147,8 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.height = height
         self.nativePixelWidth = nativePixelWidth ?? width
         self.nativePixelHeight = nativePixelHeight ?? height
+        self.panelMaxPixelWidth = panelMaxPixelWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.panelMaxPixelHeight = panelMaxPixelHeight.flatMap { $0 > 0 ? $0 : nil }
         let normalizedRotation = Self.normalizeRotation(rotationDegrees)
         self.rotationDegrees = normalizedRotation
         if let hz = refreshRateHz, hz > 0 {
@@ -287,6 +294,14 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     /// 外接显示器是否处于竖屏方向（90° / 270°，或非内置屏且活跃高度大于宽度）
     var isPortrait: Bool {
         !isBuiltin && (rotationDegrees == 90 || rotationDegrees == 270 || (width > 0 && height > width))
+    }
+
+    /// 当前活跃显示模式是否为 HiDPI（2x 像素缓冲）
+    var isCurrentModeHiDPI: Bool {
+        let lw = (bounds.width.isFinite && bounds.width > 0) ? Int(bounds.width.rounded()) : width
+        let lh = (bounds.height.isFinite && bounds.height > 0) ? Int(bounds.height.rounded()) : height
+        guard lw > 0, lh > 0 else { return false }
+        return nativePixelWidth >= lw * 2 && nativePixelHeight >= lh * 2
     }
 
     var subtitle: String {
@@ -1280,44 +1295,141 @@ struct DisplayModeCandidate: Equatable, Sendable {
     let isUsableForDesktopGUI: Bool
 }
 
-/// 逻辑分辨率恢复时的最优模式选择策略（纯函数，可单元测试）：
-/// 1. 严格匹配 `isUsableForDesktopGUI && width == targetLogicalWidth && height == targetLogicalHeight`；
-/// 2. 优先 HiDPI (`pixelWidth >= width * 2 && pixelHeight >= height * 2`)，其次缩放模式 (`pixelWidth > width`)，最后 1x；
-/// 3. 同级按最高刷新率优先（`<= 0` 视作 0）；
-/// 4. 刷新率相同按最高像素总数 `pixelWidth * pixelHeight` 优先。
+/// 面向 GPUI Inspector 的精简去重显示模式快照（纯 Core 值类型，可单元测试与 JSON 编码）。
+struct DisplayModeOptionSnapshot: Codable, Equatable, Sendable {
+    let id: UInt32
+    let w: Int
+    let h: Int
+    let pxW: Int
+    let pxH: Int
+    let hidpi: Bool
+    let rates: [Int]
+    let active: Bool
+
+    static func packId(width: Int, height: Int, hidpi: Bool) -> UInt32 {
+        let wPart = UInt32(max(0, min(0x7FFF, width)))
+        let hPart = UInt32(max(0, min(0x7FFF, height)))
+        return (wPart << 16) | (hPart << 1) | (hidpi ? 1 : 0)
+    }
+
+    static func unpackId(_ id: UInt32) -> (width: Int, height: Int, hidpi: Bool) {
+        let w = Int((id >> 16) & 0x7FFF)
+        let h = Int((id >> 1) & 0x7FFF)
+        let hidpi = (id & 1) != 0
+        return (w, h, hidpi)
+    }
+}
+
+/// 逻辑分辨率 / HiDPI / 刷新率托管的模式选择与精选策略（纯函数，可单元测试）：
+/// 1. 自动按 `effectiveRotationDegrees` 对齐目标宽高奇偶性；
+/// 2. 精确匹配 `(orientedW, orientedH)`（缺失且提供了像素尺寸时回退匹配像素尺寸）；
+/// 3. 严格优先匹配 `preferHiDPI`（未指定时默认偏好 HiDPI 2x > 缩放 > 1x，不可用时优雅回退）；
+/// 4. 若指定 `targetRefreshRateHz > 0`：优先精确匹配 `±1.0 Hz`，若当前线缆/带宽不可用则自动降级至同桶最高可用刷新率（绝不静默回落 60Hz 或 1080p）。
 enum DisplayModeSelectionPolicy {
+    static func hidpiRank(logicalW: Int, logicalH: Int, pixelW: Int, pixelH: Int) -> Int {
+        if pixelW >= logicalW * 2 && pixelH >= logicalH * 2 {
+            return 2
+        }
+        if pixelW > logicalW || pixelH > logicalH {
+            return 1
+        }
+        return 0
+    }
+
+    private static func hidpiRank(_ c: DisplayModeCandidate) -> Int {
+        hidpiRank(logicalW: c.width, logicalH: c.height, pixelW: c.pixelWidth, pixelH: c.pixelHeight)
+    }
+
+    private static func normalizedRefresh(_ rate: Double) -> Double {
+        (rate.isFinite && rate > 0) ? rate : 0.0
+    }
+
     static func selectBestModeIndex(
         from candidates: [DisplayModeCandidate],
         targetLogicalWidth: Int,
-        targetLogicalHeight: Int
+        targetLogicalHeight: Int,
+        effectiveRotationDegrees: Int? = nil,
+        targetPixelWidth: Int? = nil,
+        targetPixelHeight: Int? = nil,
+        preferHiDPI: Bool? = nil,
+        targetRefreshRateHz: Int? = nil
     ) -> Int? {
         guard targetLogicalWidth > 0, targetLogicalHeight > 0 else { return nil }
-        let matching = candidates.filter {
-            $0.isUsableForDesktopGUI
-                && $0.width == targetLogicalWidth
-                && $0.height == targetLogicalHeight
+        let usable = candidates.filter { $0.isUsableForDesktopGUI && $0.width > 0 && $0.height > 0 }
+        guard !usable.isEmpty else { return nil }
+
+        let (orientedW, orientedH): (Int, Int) = {
+            guard let rot = effectiveRotationDegrees else {
+                return (targetLogicalWidth, targetLogicalHeight)
+            }
+            return PeerRememberedOrigin.alignedDimensions(
+                targetLogicalWidth,
+                targetLogicalHeight,
+                forRotation: rot
+            )
+        }()
+
+        let orientedPx: (Int, Int)? = {
+            guard let pw = targetPixelWidth, let ph = targetPixelHeight, pw > 0, ph > 0 else {
+                return nil
+            }
+            if let rot = effectiveRotationDegrees {
+                return PeerRememberedOrigin.alignedDimensions(pw, ph, forRotation: rot)
+            }
+            return (pw, ph)
+        }()
+
+        var matching = usable.filter { $0.width == orientedW && $0.height == orientedH }
+        if matching.isEmpty, let px = orientedPx {
+            matching = usable.filter { $0.pixelWidth == px.0 && $0.pixelHeight == px.1 }
         }
         guard !matching.isEmpty else { return nil }
 
-        func hidpiRank(_ c: DisplayModeCandidate) -> Int {
-            if c.pixelWidth >= c.width * 2 && c.pixelHeight >= c.height * 2 {
-                return 2
-            }
-            if c.pixelWidth > c.width || c.pixelHeight > c.height {
-                return 1
-            }
-            return 0
+        // HiDPI preference bucket selection:
+        // - preferHiDPI == false: strictly prefer 1x (rank == 0), falling back to lowest available rank.
+        // - preferHiDPI == true or nil: prefer highest available HiDPI rank (2 > 1 > 0).
+        let wantHiDPI = preferHiDPI ?? true
+        let hidpiBucket: [DisplayModeCandidate]
+        if wantHiDPI {
+            let maxRank = matching.map(hidpiRank).max() ?? 0
+            hidpiBucket = matching.filter { hidpiRank($0) == maxRank }
+        } else {
+            let minRank = matching.map(hidpiRank).min() ?? 0
+            hidpiBucket = matching.filter { hidpiRank($0) == minRank }
         }
 
-        func normalizedRefresh(_ rate: Double) -> Double {
-            (rate.isFinite && rate > 0) ? rate : 0.0
+        // If exact targetPixelWidth/Height matches inside the chosen HiDPI bucket, prefer it.
+        let pixelPreferredBucket: [DisplayModeCandidate] = {
+            guard let px = orientedPx else { return hidpiBucket }
+            let exactPx = hidpiBucket.filter { $0.pixelWidth == px.0 && $0.pixelHeight == px.1 }
+            return exactPx.isEmpty ? hidpiBucket : exactPx
+        }()
+
+        // Refresh rate matching:
+        // If targetRefreshRateHz > 0, prefer exact match within ±1.0 Hz; otherwise fall back to highest available Hz in bucket.
+        if let targetHz = targetRefreshRateHz, targetHz > 0 {
+            let targetDouble = Double(targetHz)
+            let exactRateMatches = pixelPreferredBucket.filter {
+                let r = normalizedRefresh($0.refreshRate)
+                return r > 0.5 && abs(r - targetDouble) <= 1.0
+            }
+            if !exactRateMatches.isEmpty {
+                let bestExact = exactRateMatches.max { lhs, rhs in
+                    let lDiff = abs(normalizedRefresh(lhs.refreshRate) - targetDouble)
+                    let rDiff = abs(normalizedRefresh(rhs.refreshRate) - targetDouble)
+                    if abs(lDiff - rDiff) > 0.01 { return lDiff > rDiff }
+
+                    let lPixels = lhs.pixelWidth * lhs.pixelHeight
+                    let rPixels = rhs.pixelWidth * rhs.pixelHeight
+                    if lPixels != rPixels { return lPixels < rPixels }
+
+                    return lhs.index > rhs.index
+                }
+                return bestExact?.index
+            }
         }
 
-        let best = matching.max { lhs, rhs in
-            let lRank = hidpiRank(lhs)
-            let rRank = hidpiRank(rhs)
-            if lRank != rRank { return lRank < rRank }
-
+        let best = pixelPreferredBucket.max { lhs, rhs in
             let lRate = normalizedRefresh(lhs.refreshRate)
             let rRate = normalizedRefresh(rhs.refreshRate)
             if abs(lRate - rRate) > 0.01 { return lRate < rRate }
@@ -1329,6 +1441,211 @@ enum DisplayModeSelectionPolicy {
             return lhs.index > rhs.index
         }
         return best?.index
+    }
+
+    /// 为 2K/4K 外接屏挑选最优默认桌面模式，彻底杜绝初次补种或回切时塌缩到 1920×1080 非 HiDPI：
+    /// - 4K/2K 面板优先 `2560×1440`（竖屏自动转置为 `1440×2560`）HiDPI + 最高刷新率；
+    /// - 若无 `2560×1440`，优先非塌缩 HiDPI 模式或 `>= 2560` 原生模式；
+    /// - 原生 1080p 及以下面板回退至最大可用逻辑面积 + 最高刷新率。
+    static func selectOptimalDefaultMode(
+        from candidates: [DisplayModeCandidate],
+        effectiveRotationDegrees: Int = 0
+    ) -> Int? {
+        let usable = candidates.filter { $0.isUsableForDesktopGUI && $0.width > 0 && $0.height > 0 }
+        guard !usable.isEmpty else { return nil }
+
+        let wantPortrait = PeerRememberedOrigin.isPortraitRotation(effectiveRotationDegrees)
+        let orientedPool = usable.filter { ($0.height > $0.width) == wantPortrait }
+        let pool = orientedPool.isEmpty ? usable : orientedPool
+
+        let maxPanelPx = usable.map { max($0.pixelWidth, $0.pixelHeight) }.max() ?? 0
+        if maxPanelPx >= 2560 {
+            if let qhdIdx = selectBestModeIndex(
+                from: pool,
+                targetLogicalWidth: 2560,
+                targetLogicalHeight: 1440,
+                effectiveRotationDegrees: effectiveRotationDegrees,
+                preferHiDPI: true
+            ) {
+                return qhdIdx
+            }
+
+            // Reject collapsed non-HiDPI <= 1920x1080 modes on >= 2K/4K panels.
+            let nonCollapsed = pool.filter { c in
+                let is1080OrSmaller = max(c.width, c.height) <= 1920 && min(c.width, c.height) <= 1080
+                return !(is1080OrSmaller && hidpiRank(c) == 0)
+            }
+            let preferredPool = nonCollapsed.isEmpty ? pool : nonCollapsed
+            let hidpiModes = preferredPool.filter { hidpiRank($0) > 0 }
+            let rankPool = hidpiModes.isEmpty ? preferredPool : hidpiModes
+
+            // Prefer logical area closest to 2560x1440 (3,686,400), breaking ties by higher HiDPI rank & refresh rate.
+            let targetArea = 2560 * 1440
+            let best = rankPool.max { lhs, rhs in
+                let lDist = abs(lhs.width * lhs.height - targetArea)
+                let rDist = abs(rhs.width * rhs.height - targetArea)
+                if lDist != rDist { return lDist > rDist }
+
+                let lRank = hidpiRank(lhs)
+                let rRank = hidpiRank(rhs)
+                if lRank != rRank { return lRank < rRank }
+
+                let lRate = normalizedRefresh(lhs.refreshRate)
+                let rRate = normalizedRefresh(rhs.refreshRate)
+                if abs(lRate - rRate) > 0.01 { return lRate < rRate }
+
+                return lhs.index > rhs.index
+            }
+            return best?.index
+        }
+
+        let best = pool.max { lhs, rhs in
+            let lArea = lhs.width * lhs.height
+            let rArea = rhs.width * rhs.height
+            if lArea != rArea { return lArea < rArea }
+
+            let lRank = hidpiRank(lhs)
+            let rRank = hidpiRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+
+            let lRate = normalizedRefresh(lhs.refreshRate)
+            let rRate = normalizedRefresh(rhs.refreshRate)
+            if abs(lRate - rRate) > 0.01 { return lRate < rRate }
+
+            let lPx = lhs.pixelWidth * lhs.pixelHeight
+            let rPx = rhs.pixelWidth * rhs.pixelHeight
+            if lPx != rPx { return lPx < rPx }
+
+            return lhs.index > rhs.index
+        }
+        return best?.index
+    }
+
+    /// 将所有 CoreGraphics 模式去重精选为最多 `maxModes`（默认 24）项供 Inspector 使用，始终保留当前激活模式。
+    static func curateDisplayModes(
+        from candidates: [DisplayModeCandidate],
+        activeMode: DisplayModeCandidate?,
+        maxModes: Int = 24,
+        maxRatesPerMode: Int = 16
+    ) -> [DisplayModeOptionSnapshot] {
+        let usable = candidates.filter {
+            $0.isUsableForDesktopGUI
+                && $0.width > 0 && $0.height > 0
+                && $0.width <= 0x7FFF && $0.height <= 0x7FFF
+        }
+        guard !usable.isEmpty else { return [] }
+
+        let filtered: [DisplayModeCandidate] = {
+            guard let active = activeMode, active.width > 0, active.height > 0, active.width != active.height else {
+                return usable
+            }
+            let activePortrait = active.height > active.width
+            let sameOrient = usable.filter { ($0.height > $0.width) == activePortrait }
+            return sameOrient.isEmpty ? usable : sameOrient
+        }()
+
+        let activePackedId: UInt32? = activeMode.map {
+            let isHi = $0.pixelWidth >= $0.width * 2 && $0.pixelHeight >= $0.height * 2
+            return DisplayModeOptionSnapshot.packId(width: $0.width, height: $0.height, hidpi: isHi)
+        }
+
+        struct Bucket {
+            let id: UInt32
+            let w: Int
+            let h: Int
+            var pxW: Int
+            var pxH: Int
+            let hidpi: Bool
+            var rates: Set<Int>
+        }
+
+        var buckets: [UInt32: Bucket] = [:]
+        var maxNativePxArea = 0
+        func insertCandidate(_ c: DisplayModeCandidate) {
+            guard c.width > 0, c.height > 0, c.width <= 0x7FFF, c.height <= 0x7FFF else { return }
+            let isHi = c.pixelWidth >= c.width * 2 && c.pixelHeight >= c.height * 2
+            let packed = DisplayModeOptionSnapshot.packId(width: c.width, height: c.height, hidpi: isHi)
+            let rateInt: Int = (c.refreshRate.isFinite && c.refreshRate >= 1.0 && c.refreshRate <= 65535.0)
+                ? Int(c.refreshRate.rounded())
+                : 0
+            maxNativePxArea = max(maxNativePxArea, c.pixelWidth * c.pixelHeight)
+
+            if var existing = buckets[packed] {
+                if c.pixelWidth * c.pixelHeight > existing.pxW * existing.pxH {
+                    existing.pxW = c.pixelWidth
+                    existing.pxH = c.pixelHeight
+                }
+                if rateInt > 0 { existing.rates.insert(rateInt) }
+                buckets[packed] = existing
+            } else {
+                var rateSet = Set<Int>()
+                if rateInt > 0 { rateSet.insert(rateInt) }
+                buckets[packed] = Bucket(
+                    id: packed,
+                    w: c.width,
+                    h: c.height,
+                    pxW: c.pixelWidth,
+                    pxH: c.pixelHeight,
+                    hidpi: isHi,
+                    rates: rateSet
+                )
+            }
+        }
+        for c in filtered {
+            insertCandidate(c)
+        }
+        if let active = activeMode, let activePackedId, buckets[activePackedId] == nil {
+            insertCandidate(active)
+        }
+
+        let commonLongEdges: Set<Int> = [3840, 3360, 3200, 3008, 2560, 2304, 2048, 1920, 1728, 1680, 1600, 1512, 1440, 1280]
+        var snapshots: [DisplayModeOptionSnapshot] = buckets.values.map { b in
+            let sortedRates = Array(b.rates.sorted(by: >).prefix(maxRatesPerMode))
+            return DisplayModeOptionSnapshot(
+                id: b.id,
+                w: b.w,
+                h: b.h,
+                pxW: b.pxW,
+                pxH: b.pxH,
+                hidpi: b.hidpi,
+                rates: sortedRates,
+                active: b.id == activePackedId
+            )
+        }
+
+        if snapshots.count > maxModes {
+            func priorityScore(_ s: DisplayModeOptionSnapshot) -> Int {
+                var score = 0
+                if s.active { score += 10_000 }
+                if s.hidpi { score += 500 }
+                if s.pxW * s.pxH == maxNativePxArea { score += 300 }
+                if commonLongEdges.contains(max(s.w, s.h)) { score += 200 }
+                return score
+            }
+            snapshots.sort { lhs, rhs in
+                let ls = priorityScore(lhs)
+                let rs = priorityScore(rhs)
+                if ls != rs { return ls > rs }
+                let la = lhs.w * lhs.h
+                let ra = rhs.w * rhs.h
+                if la != ra { return la > ra }
+                if lhs.hidpi != rhs.hidpi { return lhs.hidpi }
+                return lhs.id < rhs.id
+            }
+            snapshots = Array(snapshots.prefix(maxModes))
+        }
+
+        snapshots.sort { lhs, rhs in
+            let la = lhs.w * lhs.h
+            let ra = rhs.w * rhs.h
+            if la != ra { return la > ra }
+            if lhs.hidpi != rhs.hidpi { return lhs.hidpi }
+            let lpx = lhs.pxW * lhs.pxH
+            let rpx = rhs.pxW * rhs.pxH
+            if lpx != rpx { return lpx > rpx }
+            return lhs.id < rhs.id
+        }
+        return snapshots
     }
 }
 
@@ -1360,6 +1677,7 @@ final class SystemDisplayManager {
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
     private var cachedScreenSizesMm: [CGDirectDisplayID: CGSize] = [:]
     private var cachedNativePixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
+    private var cachedPanelMaxPixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
     private var cachedUUIDs: [CGDirectDisplayID: String] = [:]
     private var cachedTransports: [CGDirectDisplayID: DisplayTransportFamily] = [:]
@@ -1689,6 +2007,19 @@ final class SystemDisplayManager {
                 screenSizeMm = cachedScreenSizesMm[id] ?? .zero
             }
 
+            let panelMaxSize: (width: Int, height: Int)? = {
+                if isActive {
+                    if let cached = cachedPanelMaxPixelSizes[id], cached.width > 0, cached.height > 0 {
+                        return cached
+                    }
+                    if let computed = computePanelMaxPixelSize(for: id) {
+                        cachedPanelMaxPixelSizes[id] = computed
+                        return computed
+                    }
+                }
+                return cachedPanelMaxPixelSizes[id]
+            }()
+
             let name = resolveName(for: id, isBuiltin: isBuiltin, screenNames: screenNames, infoDict: infoDict)
             results.append(
                 SystemDisplayInfo(
@@ -1716,7 +2047,9 @@ final class SystemDisplayManager {
                     widthMm: Double(screenSizeMm.width),
                     heightMm: Double(screenSizeMm.height),
                     nativePixelWidth: nativePixelWidth,
-                    nativePixelHeight: nativePixelHeight
+                    nativePixelHeight: nativePixelHeight,
+                    panelMaxPixelWidth: panelMaxSize?.width,
+                    panelMaxPixelHeight: panelMaxSize?.height
                 )
             )
         }
@@ -1730,6 +2063,7 @@ final class SystemDisplayManager {
         cachedBounds = cachedBounds.filter { retainedIds.contains($0.key) }
         cachedScreenSizesMm = cachedScreenSizesMm.filter { retainedIds.contains($0.key) }
         cachedNativePixelSizes = cachedNativePixelSizes.filter { retainedIds.contains($0.key) }
+        cachedPanelMaxPixelSizes = cachedPanelMaxPixelSizes.filter { retainedIds.contains($0.key) }
         cachedUUIDs = cachedUUIDs.filter { retainedIds.contains($0.key) }
         cachedTransports = cachedTransports.filter { retainedIds.contains($0.key) }
         cachedConfirmedDpDownstream = cachedConfirmedDpDownstream.filter { retainedIds.contains($0.key) }
@@ -2490,13 +2824,195 @@ final class SystemDisplayManager {
         return true
     }
 
-    /// 按目标逻辑分辨率恢复显示器模式（优先 HiDPI 与高刷新率）；若当前已匹配最优模式则直接跳过避免闪烁。
+    /// 检测指定外接在线物理屏是否支持通过 `MonitorPanel.framework` 旋转方向。
+    func canRotateDisplay(_ displayId: CGDirectDisplayID) -> Bool {
+        guard displayId != 0,
+              !DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(displayId)),
+              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(displayId)),
+              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(displayId)) else {
+            return false
+        }
+        guard Self.loadMonitorPanelFramework(),
+              let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
+            return false
+        }
+        let mgr = mgrClass.init()
+        let displayWithIDSel = NSSelectorFromString("displayWithID:")
+        guard let mgrCls = object_getClass(mgr),
+              let displayWithIDMethod = class_getInstanceMethod(mgrCls, displayWithIDSel) else {
+            return false
+        }
+        typealias DisplayWithIDFn = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
+        let displayWithIDImp = unsafeBitCast(
+            method_getImplementation(displayWithIDMethod),
+            to: DisplayWithIDFn.self
+        )
+        guard let mpDisplay = displayWithIDImp(mgr, displayWithIDSel, Int32(bitPattern: displayId)),
+              let dispCls = object_getClass(mpDisplay) else {
+            return false
+        }
+        let setOrientSel = NSSelectorFromString("setOrientation:")
+        guard class_getInstanceMethod(dispCls, setOrientSel) != nil else {
+            return false
+        }
+        let canChangeSel = NSSelectorFromString("canChangeOrientation")
+        if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
+            typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
+            let canChangeImp = unsafeBitCast(
+                method_getImplementation(canChangeMethod),
+                to: CanChangeFn.self
+            )
+            return canChangeImp(mpDisplay, canChangeSel)
+        }
+        return true
+    }
+
+    /// 校验 WindowServer 是否已经为目标旋转方向刷新出对应横/竖屏可用桌面模式（Stage 1 异步就绪探测）。
+    func hasAvailableModeWithOrientation(_ displayId: CGDirectDisplayID, portrait: Bool) -> Bool {
+        guard displayId != 0 else { return false }
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let allModes = CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode] else {
+            return false
+        }
+        return allModes.contains { mode in
+            mode.isUsableForDesktopGUI()
+                && mode.width > 0 && mode.height > 0
+                && mode.width != mode.height
+                && ((mode.height > mode.width) == portrait)
+        }
+    }
+
+    /// 枚举当前方向下精简去重的桌面可用显示模式（`<= 24` 项，每项 `<= 16` 个降序整数 Hz），供 GPUI Inspector 展示与切换。
+    func enumerateCuratedDisplayModes(for displayId: CGDirectDisplayID) -> [DisplayModeOptionSnapshot] {
+        guard displayId != 0,
+              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(displayId)),
+              DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(displayId)) else {
+            return []
+        }
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let allModes = (CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode]) ?? []
+        guard !allModes.isEmpty else { return [] }
+        let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
+            DisplayModeCandidate(
+                index: idx,
+                width: mode.width,
+                height: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight,
+                refreshRate: mode.refreshRate,
+                isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+            )
+        }
+        let activeCandidate: DisplayModeCandidate? = CGDisplayCopyDisplayMode(displayId).map { mode in
+            DisplayModeCandidate(
+                index: -1,
+                width: mode.width,
+                height: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight,
+                refreshRate: mode.refreshRate,
+                isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+            )
+        }
+        return DisplayModeSelectionPolicy.curateDisplayModes(
+            from: candidates,
+            activeMode: activeCandidate
+        )
+    }
+
+    /// 为缺失端点初次补种构造完整 `DisplayModeCustody`（附带面板最大原生像素与防塌缩最优默认 Hz）。
+    func buildModeCustodyHint(for display: SystemDisplayInfo) -> DisplayModeCustody {
+        let lw = (display.bounds.width.isFinite && display.bounds.width > 0)
+            ? Int(display.bounds.width.rounded())
+            : display.width
+        let lh = (display.bounds.height.isFinite && display.bounds.height > 0)
+            ? Int(display.bounds.height.rounded())
+            : display.height
+        let pw = display.nativePixelWidth > 0 ? display.nativePixelWidth : lw
+        let ph = display.nativePixelHeight > 0 ? display.nativePixelHeight : lh
+        let isHiDPI = lw > 0 && lh > 0 && pw >= lw * 2 && ph >= lh * 2
+
+        var maxNativeW = display.panelMaxPixelWidth ?? pw
+        var maxNativeH = display.panelMaxPixelHeight ?? ph
+        var fallbackHz: Int? = nil
+
+        if display.isActive && !display.isBuiltin && display.id != 0 {
+            let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            if let allModes = CGDisplayCopyAllDisplayModes(display.id, options) as? [CGDisplayMode], !allModes.isEmpty {
+                let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
+                    DisplayModeCandidate(
+                        index: idx,
+                        width: mode.width,
+                        height: mode.height,
+                        pixelWidth: mode.pixelWidth,
+                        pixelHeight: mode.pixelHeight,
+                        refreshRate: mode.refreshRate,
+                        isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+                    )
+                }
+                if let maxMode = candidates.filter(\.isUsableForDesktopGUI).max(by: {
+                    $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight
+                }) {
+                    maxNativeW = max(maxNativeW, maxMode.pixelWidth)
+                    maxNativeH = max(maxNativeH, maxMode.pixelHeight)
+                }
+                if let optIdx = DisplayModeSelectionPolicy.selectOptimalDefaultMode(
+                    from: candidates,
+                    effectiveRotationDegrees: display.normalizedRotation
+                ) {
+                    let opt = candidates[optIdx]
+                    if opt.refreshRate.isFinite && opt.refreshRate > 0.5 {
+                        fallbackHz = Int(opt.refreshRate.rounded())
+                    }
+                }
+            }
+        }
+
+        return DisplayModeCustody(
+            logicalWidth: lw > 0 ? lw : nil,
+            logicalHeight: lh > 0 ? lh : nil,
+            pixelWidth: pw > 0 ? pw : nil,
+            pixelHeight: ph > 0 ? ph : nil,
+            preferHiDPI: isHiDPI,
+            refreshRateHz: display.refreshRateHz,
+            nativePixelWidth: maxNativeW > 0 ? maxNativeW : nil,
+            nativePixelHeight: maxNativeH > 0 ? maxNativeH : nil,
+            fallbackRefreshRateHz: fallbackHz
+        )
+    }
+
+    private func computePanelMaxPixelSize(for displayId: CGDirectDisplayID) -> (width: Int, height: Int)? {
+        guard displayId != 0 else { return nil }
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let allModes = CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode],
+              !allModes.isEmpty else {
+            return nil
+        }
+        var bestW = 0
+        var bestH = 0
+        for mode in allModes where mode.isUsableForDesktopGUI() {
+            if mode.pixelWidth * mode.pixelHeight > bestW * bestH {
+                bestW = mode.pixelWidth
+                bestH = mode.pixelHeight
+            }
+        }
+        guard bestW > 0, bestH > 0 else { return nil }
+        return (bestW, bestH)
+    }
+
+    /// 按目标逻辑分辨率、HiDPI 偏好与刷新率恢复显示器模式（默认 `.permanently` 覆盖 WindowServer 陈旧组合记忆）；
+    /// 仅当当前模式的逻辑尺寸、HiDPI 状态与刷新率（`±1.0 Hz` 内）全部匹配最优候选时才跳过切换，避免刷新率或 HiDPI 退化漏切。
     @discardableResult
     func restoreDisplayMode(
         _ displayId: CGDirectDisplayID,
         targetLogicalWidth: Int,
         targetLogicalHeight: Int,
-        configureOption: CGConfigureOption = .forSession
+        targetPixelWidth: Int? = nil,
+        targetPixelHeight: Int? = nil,
+        preferHiDPI: Bool? = nil,
+        targetRefreshRateHz: Int? = nil,
+        effectiveRotationDegrees: Int? = nil,
+        configureOption: CGConfigureOption = .permanently
     ) -> Bool {
         guard displayId != 0, targetLogicalWidth > 0, targetLogicalHeight > 0 else { return false }
         let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
@@ -2515,35 +3031,67 @@ final class SystemDisplayManager {
         let bestIndex = DisplayModeSelectionPolicy.selectBestModeIndex(
             from: candidates,
             targetLogicalWidth: targetLogicalWidth,
-            targetLogicalHeight: targetLogicalHeight
+            targetLogicalHeight: targetLogicalHeight,
+            effectiveRotationDegrees: effectiveRotationDegrees,
+            targetPixelWidth: targetPixelWidth,
+            targetPixelHeight: targetPixelHeight,
+            preferHiDPI: preferHiDPI,
+            targetRefreshRateHz: targetRefreshRateHz
         )
-
-        if let currentMode = CGDisplayCopyDisplayMode(displayId),
-           currentMode.width == targetLogicalWidth,
-           currentMode.height == targetLogicalHeight {
-            if let bestIndex {
-                let bestMode = allModes[bestIndex]
-                let currentIsHiDPI = currentMode.pixelWidth >= currentMode.width * 2
-                    && currentMode.pixelHeight >= currentMode.height * 2
-                let bestIsHiDPI = bestMode.pixelWidth >= bestMode.width * 2
-                    && bestMode.pixelHeight >= bestMode.height * 2
-                if currentIsHiDPI || !bestIsHiDPI {
-                    return true
-                }
-            } else {
-                return true
-            }
-        }
 
         guard let bestIndex else {
             AppLogger.shared.warning(
-                "restoreDisplayMode: display=\(displayId) 未找到可用模式 \(targetLogicalWidth)×\(targetLogicalHeight)",
+                "restoreDisplayMode: display=\(displayId) 未找到可用模式 \(targetLogicalWidth)×\(targetLogicalHeight) (hidpi=\(String(describing: preferHiDPI)), hz=\(String(describing: targetRefreshRateHz)))",
                 category: .displayPower
             )
             return false
         }
 
         let chosenMode = allModes[bestIndex]
+        if let currentMode = CGDisplayCopyDisplayMode(displayId),
+           currentMode.width == chosenMode.width,
+           currentMode.height == chosenMode.height {
+            let currentHiRank = DisplayModeSelectionPolicy.hidpiRank(
+                logicalW: currentMode.width,
+                logicalH: currentMode.height,
+                pixelW: currentMode.pixelWidth,
+                pixelH: currentMode.pixelHeight
+            )
+            let chosenHiRank = DisplayModeSelectionPolicy.hidpiRank(
+                logicalW: chosenMode.width,
+                logicalH: chosenMode.height,
+                pixelW: chosenMode.pixelWidth,
+                pixelH: chosenMode.pixelHeight
+            )
+            let pixelMatches: Bool = {
+                if currentHiRank != chosenHiRank { return false }
+                if targetPixelWidth != nil || targetPixelHeight != nil {
+                    return currentMode.pixelWidth == chosenMode.pixelWidth
+                        && currentMode.pixelHeight == chosenMode.pixelHeight
+                }
+                return true
+            }()
+            let currentRate: Double = {
+                if currentMode.refreshRate.isFinite && currentMode.refreshRate > 0.5 {
+                    return currentMode.refreshRate
+                }
+                if let fallback = lookupRefreshRateHz(for: displayId) {
+                    return Double(fallback)
+                }
+                return 0.0
+            }()
+            let chosenRate = (chosenMode.refreshRate.isFinite && chosenMode.refreshRate > 0.5)
+                ? chosenMode.refreshRate
+                : 0.0
+            let rateMatches: Bool = {
+                if chosenRate <= 0.5 { return true }
+                return currentRate > 0.5 && abs(currentRate - chosenRate) <= 1.0
+            }()
+            if pixelMatches && rateMatches {
+                return true
+            }
+        }
+
         var configRef: CGDisplayConfigRef?
         let beginStatus = CGBeginDisplayConfiguration(&configRef)
         guard beginStatus == .success, let config = configRef else {
@@ -2565,7 +3113,7 @@ final class SystemDisplayManager {
         let commitStatus = CGCompleteDisplayConfiguration(config, configureOption)
         if commitStatus == .success {
             AppLogger.shared.info(
-                "restoreDisplayMode: display=\(displayId) 已切换至 \(chosenMode.width)×\(chosenMode.height) (px \(chosenMode.pixelWidth)×\(chosenMode.pixelHeight) @ \(Int(chosenMode.refreshRate.rounded()))Hz)",
+                "restoreDisplayMode: display=\(displayId) 已切换至 \(chosenMode.width)×\(chosenMode.height) (px \(chosenMode.pixelWidth)×\(chosenMode.pixelHeight) @ \(Int(chosenMode.refreshRate.rounded()))Hz, opt=\(configureOption == .permanently ? "permanently" : "forSession"))",
                 category: .displayPower
             )
             return true

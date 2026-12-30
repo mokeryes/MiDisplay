@@ -3,6 +3,7 @@ import Combine
 
 /// One native owner. The UI only sees session-scoped numeric handles, never addresses or serials.
 @MainActor final class DisplaySession {
+  typealias DisplayModeOption = DisplayModeOptionSnapshot
   struct Port: Codable, Equatable {
     let code: UInt32
     let label: String
@@ -10,6 +11,7 @@ import Combine
   }
   struct Screen: Codable, Equatable {
     let key: UInt32, name: String, builtin: Bool, width: Int, height: Int, hz: Int
+    let rotation: Int, canRotate: Bool, modes: [DisplayModeOption]
     let mmW: Int, mmH: Int, channel: String, light: Int, off: Bool, canOff: Bool
     let ports: [Port], input: UInt32, writable: Bool
     let detail: Detail
@@ -366,6 +368,12 @@ import Combine
     let mode = CGDisplayCopyDisplayMode(d.id)
     let w = mode?.pixelWidth ?? d.width
     let h = mode?.pixelHeight ?? d.height
+    let isLocalOnlineActivePhysical = d.isPhysical && d.isActive && d.isOnline && !off
+    let rotation = d.normalizedRotation
+    let canRotate = isLocalOnlineActivePhysical && !d.isBuiltin && state.displayManager.canRotateDisplay(d.id)
+    let modes: [DisplayModeOption] = isLocalOnlineActivePhysical
+      ? state.displayManager.enumerateCuratedDisplayModes(for: d.id)
+      : []
     let rawName =
       customName ?? state.externalController(forDisplayId: d.id)?.displayName
       ?? state.resolvedDisplayName(for: d)
@@ -374,6 +382,7 @@ import Combine
       key: key,
       name: String(rawName.prefix(256)), builtin: d.isBuiltin, width: w, height: h,
       hz: d.refreshRateHz ?? 0,
+      rotation: rotation, canRotate: canRotate, modes: modes,
       mmW: Int(d.widthMm.rounded()), mmH: Int(d.heightMm.rounded()), channel: channel, light: light,
       off: off,
       canOff: state.canDisableSystemDisplay(d.id), ports: mapped(ports, token), input: input,
@@ -549,6 +558,7 @@ import Combine
     if state.peerLink.handoff.transaction != nil,
        c.op == "input" || c.op == "power" || c.op == "all" || c.op == "layout.start"
        || c.op == "layout.move" || c.op == "layout.commit" || c.op == "layout.undo"
+       || c.op == "rotation" || c.op == "displayMode" || c.op == "refreshRate"
        || c.op.hasPrefix("layout.topo.") {
       publish(c.request, "denied")
       return

@@ -71,6 +71,29 @@ inline bool IsPhysicalDisplay(const DisplayDto& d) noexcept
     return d.detail.kind != "virtual" && d.detail.kind != "offline";
 }
 
+inline constexpr size_t kMaxDisplayModesPerDisplay = 24u;
+inline constexpr size_t kMaxDisplayModeRatesPerMode = 16u;
+
+// Normalizes an arbitrary rotation to 0 / 90 / 180 / 270.
+inline uint32_t NormalizeDisplayRotation(uint16_t raw) noexcept
+{
+    return static_cast<uint32_t>(((static_cast<uint32_t>(raw) % 360u) + 45u) / 90u % 4u) * 90u;
+}
+
+// The mode the display currently runs: the entry marked active, otherwise the entry matching width x height.
+inline const DisplayModeOptionDto* FindCurrentMode(const DisplayDto& d) noexcept
+{
+    for (const auto& m : d.modes)
+    {
+        if (m.active) return &m;
+    }
+    for (const auto& m : d.modes)
+    {
+        if ((m.pxW == d.width && m.pxH == d.height) || (m.w == d.width && m.h == d.height)) return &m;
+    }
+    return nullptr;
+}
+
 inline DisplayTargetRef MakeTargetRef(const BoundDisplay& b)
 {
     DisplayTargetRef ref{};
@@ -231,6 +254,36 @@ inline void WriteBoundDisplay(JsonWriter& w, const BoundDisplay& b)
     w.EndArray();
     w.KeyUint("input", d.input);
     w.KeyBool("writable", d.writable);
+    w.KeyUint("rotation", NormalizeDisplayRotation(d.rotation));
+    w.KeyBool("canRotate", d.canRotate);
+    if (!d.modes.empty())
+    {
+        w.Key("modes");
+        w.BeginArray();
+        const size_t modeLimit = (std::min)(d.modes.size(), kMaxDisplayModesPerDisplay);
+        for (size_t i = 0; i < modeLimit; ++i)
+        {
+            const auto& m = d.modes[i];
+            w.BeginObject();
+            w.KeyUint("id", m.id);
+            w.KeyUint("w", m.w);
+            w.KeyUint("h", m.h);
+            w.KeyUint("pxW", m.pxW);
+            w.KeyUint("pxH", m.pxH);
+            w.KeyBool("hidpi", m.hidpi);
+            w.Key("rates");
+            w.BeginArray();
+            const size_t rateLimit = (std::min)(m.rates.size(), kMaxDisplayModeRatesPerMode);
+            for (size_t r = 0; r < rateLimit; ++r)
+            {
+                w.Uint(static_cast<uint64_t>(m.rates[r]));
+            }
+            w.EndArray();
+            w.KeyBool("active", m.active);
+            w.EndObject();
+        }
+        w.EndArray();
+    }
     w.Key("detail");
     WriteDisplayDetail(w, d.detail);
     w.EndObject();
@@ -597,6 +650,9 @@ inline SnapshotBuildInput BuildDisplayCatalogInput(
         dto.slotIndex = -1;
         dto.ports.clear();
         dto.input = 0u;
+        dto.rotation = 0u;
+        dto.canRotate = false;
+        dto.modes.clear();
         dto.light = -1;
         dto.canOff = false;
         dto.writable = false;
@@ -1108,6 +1164,68 @@ private:
             {
                 return { "denied", reqId };
             }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "rotation")
+        {
+            if (!cmd.text.empty() || !cmd.text2.empty()) return { "denied", reqId };
+            if (cmd.value != 0u && cmd.value != 90u && cmd.value != 180u && cmd.value != 270u)
+            {
+                return { "denied", reqId };
+            }
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.off || target->dto.builtin ||
+                !target->dto.canRotate || !detail::IsPhysicalDisplay(target->dto) ||
+                target->dto.width <= 1u || target->dto.height <= 1u)
+            {
+                return { "denied", reqId };
+            }
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "displayMode")
+        {
+            if (!cmd.text.empty() || !cmd.text2.empty() || cmd.value == 0u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.off || !detail::IsPhysicalDisplay(target->dto) ||
+                target->dto.width <= 1u || target->dto.height <= 1u)
+            {
+                return { "denied", reqId };
+            }
+            bool idMatched = false;
+            for (const auto& m : target->dto.modes)
+            {
+                if (m.id == cmd.value)
+                {
+                    idMatched = true;
+                    break;
+                }
+            }
+            if (!idMatched) return { "denied", reqId };
+            return DispatchDisplayManagement(target, cmd, backend);
+        }
+        if (cmd.op == "refreshRate")
+        {
+            if (!cmd.text.empty() || !cmd.text2.empty() || cmd.value == 0u) return { "denied", reqId };
+            const auto* target = FindByKey(cmd.key);
+            if (!target || target->dto.off || !detail::IsPhysicalDisplay(target->dto) ||
+                target->dto.width <= 1u || target->dto.height <= 1u)
+            {
+                return { "denied", reqId };
+            }
+            const auto* current = detail::FindCurrentMode(target->dto);
+            bool rateMatched = false;
+            if (current != nullptr)
+            {
+                for (const uint16_t r : current->rates)
+                {
+                    if (static_cast<uint32_t>(r) == cmd.value)
+                    {
+                        rateMatched = true;
+                        break;
+                    }
+                }
+            }
+            if (!rateMatched) return { "denied", reqId };
             return DispatchDisplayManagement(target, cmd, backend);
         }
         if (cmd.op == "probe")

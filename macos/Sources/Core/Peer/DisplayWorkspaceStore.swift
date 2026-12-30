@@ -3,6 +3,43 @@ import Foundation
 
 // MARK: - 独立物理工作区持久化模型（display_workspace.json）
 
+/// 每主机端点独立托管的显示模式参数（Layer 2：不跨 `mergedGroup` 兄弟复制，仅在旋转时自动转置宽高）。
+struct DisplayModeCustody: Equatable, Sendable {
+    var logicalWidth: Int?
+    var logicalHeight: Int?
+    var pixelWidth: Int?
+    var pixelHeight: Int?
+    var preferHiDPI: Bool?
+    var refreshRateHz: Int?
+    /// 可选面板最大原生像素尺寸（用于缺失端点初次补种时识别 2K/4K 面板的 1080p 非 HiDPI 塌缩）。
+    var nativePixelWidth: Int?
+    var nativePixelHeight: Int?
+    /// 可选最优默认模式刷新率（防塌缩升格为 2560×1440 HiDPI 时的最高可用 Hz）。
+    var fallbackRefreshRateHz: Int?
+
+    init(
+        logicalWidth: Int? = nil,
+        logicalHeight: Int? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        preferHiDPI: Bool? = nil,
+        refreshRateHz: Int? = nil,
+        nativePixelWidth: Int? = nil,
+        nativePixelHeight: Int? = nil,
+        fallbackRefreshRateHz: Int? = nil
+    ) {
+        self.logicalWidth = logicalWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.logicalHeight = logicalHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.pixelWidth = pixelWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.pixelHeight = pixelHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.preferHiDPI = preferHiDPI
+        self.refreshRateHz = refreshRateHz.flatMap { $0 > 0 ? $0 : nil }
+        self.nativePixelWidth = nativePixelWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.nativePixelHeight = nativePixelHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.fallbackRefreshRateHz = fallbackRefreshRateHz.flatMap { $0 > 0 ? $0 : nil }
+    }
+}
+
 struct PersistedDisplayWorkspace: Codable, Equatable, Sendable {
     var version: Int
     var unifiedLayout: UnifiedWorkspaceLayout?
@@ -205,13 +242,15 @@ final class DisplayWorkspaceStore {
     }
 
     /// 权威用户布局写入（画布拖拽应用、实屏校准确认、稳态系统设置拖动、胜出远端 0x11）：
-    /// - 写入本机/活跃屏幕权威物理槽位（含 `rotationDegrees` 与 `widthMm/heightMm`）；
-    /// - 对同 `mergedGroup` 非活跃兄弟端点**绝不抹除**，而是中心对齐同步至共享物理槽位并保留兄弟自身尺寸与旋转角；
-    /// - 若携带 `canonicalOrigins`，按每键 LWW 合并。
+    /// - 写入本机/活跃屏幕权威物理槽位（含 `rotationDegrees`、`widthMm/heightMm` 与 Layer 2 模式托管）；
+    /// - 对同 `mergedGroup` 非活跃兄弟端点**绝不抹除**：强制同步共享物理槽位、物理方向与 `rotationDegrees`，
+    ///   同时严格保留兄弟独立的分辨率/HiDPI/刷新率并按目标旋转角自动转置宽高；
+    /// - 若携带 `canonicalOrigins`，按每键 LWW 合并并传播同组最新物理方向/槽位。
     @discardableResult
     func saveAuthoritativeUserLayout(
         _ layout: UnifiedWorkspaceLayout?,
-        canonicalStampMs: Int64? = nil
+        canonicalStampMs: Int64? = nil,
+        modeHints: [String: DisplayModeCustody] = [:]
     ) -> Bool {
         let sanitizedLayout = layout.map(Self.sanitizeLayout)
         lock.lock()
@@ -231,16 +270,25 @@ final class DisplayWorkspaceStore {
                 layout: sanitizedLayout.physicalTopology
             )
             if let incomingCanonical = sanitizedLayout.canonicalOrigins, !incomingCanonical.isEmpty {
-                _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
+                _ = Self.mergeCanonicalOriginMap(
+                    incomingCanonical,
+                    physicalTopology: effectiveTopology,
+                    into: &workspace.rememberedDisplayOrigins
+                )
             }
             Self.applyAuthoritativeRememberedOrigins(
                 from: sanitizedLayout,
                 canonicalStampMs: canonicalStampMs,
                 physicalTopology: effectiveTopology,
+                modeHints: modeHints,
                 into: &workspace.rememberedDisplayOrigins
             )
             if let incomingCanonical = sanitizedLayout.canonicalOrigins, !incomingCanonical.isEmpty {
-                _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
+                _ = Self.mergeCanonicalOriginMap(
+                    incomingCanonical,
+                    physicalTopology: effectiveTopology,
+                    into: &workspace.rememberedDisplayOrigins
+                )
             }
             let activeKeys = Set(sanitizedLayout.displays.map(\.id))
             let protected = Self.protectedKeysWithMergedSiblings(
@@ -265,10 +313,13 @@ final class DisplayWorkspaceStore {
     /// 运行时投影布局写入（常规拓扑刷新、0x10 拓扑同步、切源收敛）：
     /// - 更新运行时活跃视图 `workspace.unifiedLayout` 与 LWW 物理拓扑；
     /// - 对已存在的权威常量键 **100% 只读**（绝不覆写坐标、尺寸、旋转角或时间戳）；
-    /// - 仅对完全缺失的新键补种初始值（优先中心对齐同 `mergedGroup` 兄弟槽位）；
+    /// - 仅对完全缺失的新键补种初始值（优先中心对齐同 `mergedGroup` 兄弟槽位，并拦截 2K/4K 面板 1080p 非 HiDPI 塌缩）；
     /// - 若携带 `canonicalOrigins`，按每键 LWW 合并（绝不回退本机更新条目）。
     @discardableResult
-    func saveRuntimeProjectedLayout(_ layout: UnifiedWorkspaceLayout?) -> Bool {
+    func saveRuntimeProjectedLayout(
+        _ layout: UnifiedWorkspaceLayout?,
+        modeHints: [String: DisplayModeCustody] = [:]
+    ) -> Bool {
         let sanitizedLayout = layout.map(Self.sanitizeLayout)
         lock.lock()
         workspace.unifiedLayout = sanitizedLayout
@@ -287,11 +338,16 @@ final class DisplayWorkspaceStore {
                 layout: sanitizedLayout.physicalTopology
             )
             if let incomingCanonical = sanitizedLayout.canonicalOrigins, !incomingCanonical.isEmpty {
-                _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
+                _ = Self.mergeCanonicalOriginMap(
+                    incomingCanonical,
+                    physicalTopology: effectiveTopology,
+                    into: &workspace.rememberedDisplayOrigins
+                )
             }
             Self.seedMissingRememberedOrigins(
                 from: sanitizedLayout,
                 physicalTopology: effectiveTopology,
+                modeHints: modeHints,
                 into: &workspace.rememberedDisplayOrigins
             )
             let activeKeys = Set(sanitizedLayout.displays.map(\.id))
@@ -322,15 +378,19 @@ final class DisplayWorkspaceStore {
     ) -> Bool {
         guard !incoming.isEmpty else { return true }
         lock.lock()
-        let changed = Self.mergeCanonicalOriginMap(incoming, into: &workspace.rememberedDisplayOrigins)
-        guard changed else {
-            lock.unlock()
-            return true
-        }
         let effectiveTopology = Self.effectivePhysicalTopology(
             stored: workspace.physicalTopology,
             layout: physicalTopology ?? workspace.unifiedLayout?.physicalTopology
         )
+        let changed = Self.mergeCanonicalOriginMap(
+            incoming,
+            physicalTopology: effectiveTopology,
+            into: &workspace.rememberedDisplayOrigins
+        )
+        guard changed else {
+            lock.unlock()
+            return true
+        }
         let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
         let protected = Self.protectedKeysWithMergedSiblings(
             activeKeys: activeKeys,
@@ -579,8 +639,35 @@ final class DisplayWorkspaceStore {
         return nil
     }
 
+    private static func alignedOptionalIntPair(
+        _ w: Int?,
+        _ h: Int?,
+        forRotation deg: Int?
+    ) -> (Int?, Int?) {
+        let cw = w.flatMap { $0 > 0 ? $0 : nil }
+        let ch = h.flatMap { $0 > 0 ? $0 : nil }
+        guard let lw = cw, let lh = ch else { return (cw, ch) }
+        guard let deg else { return (lw, lh) }
+        let aligned = PeerRememberedOrigin.alignedDimensions(lw, lh, forRotation: deg)
+        return (aligned.0, aligned.1)
+    }
+
+    private static func alignedOptionalPhysicalPair(
+        _ w: Double?,
+        _ h: Double?,
+        forRotation deg: Int?
+    ) -> (Double?, Double?) {
+        guard let cw = w, let ch = h, cw.isFinite, ch.isFinite, cw > 0, ch > 0 else {
+            return (nil, nil)
+        }
+        guard let deg else { return (cw, ch) }
+        let aligned = PeerRememberedOrigin.alignedPhysicalSize(cw, ch, forRotation: deg)
+        return (aligned.0, aligned.1)
+    }
+
     static func mergeCanonicalOriginMap(
         _ incoming: [String: PeerRememberedOrigin],
+        physicalTopology: PhysicalTopologyConfig? = nil,
         into storage: inout [String: PeerRememberedOrigin]
     ) -> Bool {
         var changed = false
@@ -596,6 +683,9 @@ final class DisplayWorkspaceStore {
                 && (rawInc.heightMm.map { $0.isFinite && $0 > 0 } == true)
             let incLogicalW = rawInc.logicalWidth.flatMap { $0 > 0 ? $0 : nil }
             let incLogicalH = rawInc.logicalHeight.flatMap { $0 > 0 ? $0 : nil }
+            let incPixelW = rawInc.pixelWidth.flatMap { $0 > 0 ? $0 : nil }
+            let incPixelH = rawInc.pixelHeight.flatMap { $0 > 0 ? $0 : nil }
+            let incHz = rawInc.refreshRateHz.flatMap { $0 > 0 ? $0 : nil }
             let inc = PeerRememberedOrigin(
                 xMm: rawInc.xMm,
                 yMm: rawInc.yMm,
@@ -604,7 +694,11 @@ final class DisplayWorkspaceStore {
                 heightMm: incHasValidSize ? rawInc.heightMm : nil,
                 rotationDegrees: rawInc.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees),
                 logicalWidth: incLogicalW,
-                logicalHeight: incLogicalH
+                logicalHeight: incLogicalH,
+                pixelWidth: incPixelW,
+                pixelHeight: incPixelH,
+                preferHiDPI: rawInc.preferHiDPI,
+                refreshRateHz: incHz
             )
             guard let local = storage[key] else {
                 storage[key] = inc
@@ -620,15 +714,34 @@ final class DisplayWorkspaceStore {
                 if next.rotationDegrees == nil, let localRot = local.rotationDegrees {
                     next.rotationDegrees = PeerRememberedOrigin.normalizeRotationDegrees(localRot)
                 }
+                let winningRot = next.rotationDegrees
                 if !incHasValidSize && localHasValidSize {
-                    next.widthMm = local.widthMm
-                    next.heightMm = local.heightMm
+                    let alignedPhys = alignedOptionalPhysicalPair(local.widthMm, local.heightMm, forRotation: winningRot)
+                    next.widthMm = alignedPhys.0
+                    next.heightMm = alignedPhys.1
                 }
-                if next.logicalWidth == nil, let lw = local.logicalWidth, lw > 0 {
-                    next.logicalWidth = lw
+                // Carry over any omitted Layer 2 fields from local and align carried-over dimensions to winning rotation parity.
+                let incHasLogical = (next.logicalWidth != nil && next.logicalHeight != nil)
+                if !incHasLogical {
+                    let rawLW = next.logicalWidth ?? local.logicalWidth
+                    let rawLH = next.logicalHeight ?? local.logicalHeight
+                    let alignedL = alignedOptionalIntPair(rawLW, rawLH, forRotation: winningRot)
+                    next.logicalWidth = alignedL.0
+                    next.logicalHeight = alignedL.1
                 }
-                if next.logicalHeight == nil, let lh = local.logicalHeight, lh > 0 {
-                    next.logicalHeight = lh
+                let incHasPixel = (next.pixelWidth != nil && next.pixelHeight != nil)
+                if !incHasPixel {
+                    let rawPW = next.pixelWidth ?? local.pixelWidth
+                    let rawPH = next.pixelHeight ?? local.pixelHeight
+                    let alignedP = alignedOptionalIntPair(rawPW, rawPH, forRotation: winningRot)
+                    next.pixelWidth = alignedP.0
+                    next.pixelHeight = alignedP.1
+                }
+                if next.preferHiDPI == nil {
+                    next.preferHiDPI = local.preferHiDPI
+                }
+                if next.refreshRateHz == nil, let localHz = local.refreshRateHz, localHz > 0 {
+                    next.refreshRateHz = localHz
                 }
                 if local != next {
                     storage[key] = next
@@ -637,26 +750,159 @@ final class DisplayWorkspaceStore {
             } else if incTs == locTs {
                 var merged = local
                 var backfilled = false
+                let rotationWasNil = (merged.rotationDegrees == nil)
                 if merged.rotationDegrees == nil, let rot = inc.rotationDegrees {
                     merged.rotationDegrees = rot
                     backfilled = true
                 }
+                let effRot = merged.rotationDegrees
+                if rotationWasNil, let effRot {
+                    if let lw = merged.widthMm, let lh = merged.heightMm, lw.isFinite, lh.isFinite, lw > 0, lh > 0 {
+                        let alignedPhys = PeerRememberedOrigin.alignedPhysicalSize(lw, lh, forRotation: effRot)
+                        merged.widthMm = alignedPhys.0
+                        merged.heightMm = alignedPhys.1
+                    }
+                    if let llw = merged.logicalWidth, let llh = merged.logicalHeight, llw > 0, llh > 0 {
+                        let alignedL = PeerRememberedOrigin.alignedDimensions(llw, llh, forRotation: effRot)
+                        merged.logicalWidth = alignedL.0
+                        merged.logicalHeight = alignedL.1
+                    }
+                    if let lpw = merged.pixelWidth, let lph = merged.pixelHeight, lpw > 0, lph > 0 {
+                        let alignedP = PeerRememberedOrigin.alignedDimensions(lpw, lph, forRotation: effRot)
+                        merged.pixelWidth = alignedP.0
+                        merged.pixelHeight = alignedP.1
+                    }
+                }
                 if !localHasValidSize && incHasValidSize {
-                    merged.widthMm = inc.widthMm
-                    merged.heightMm = inc.heightMm
+                    let alignedPhys = alignedOptionalPhysicalPair(inc.widthMm, inc.heightMm, forRotation: effRot)
+                    merged.widthMm = alignedPhys.0
+                    merged.heightMm = alignedPhys.1
                     backfilled = true
                 }
-                if merged.logicalWidth == nil, let lw = inc.logicalWidth, lw > 0 {
-                    merged.logicalWidth = lw
+                if (merged.logicalWidth == nil || merged.logicalHeight == nil),
+                   let ilw = inc.logicalWidth, let ilh = inc.logicalHeight, ilw > 0, ilh > 0 {
+                    let alignedL = alignedOptionalIntPair(ilw, ilh, forRotation: effRot)
+                    if merged.logicalWidth == nil { merged.logicalWidth = alignedL.0; backfilled = true }
+                    if merged.logicalHeight == nil { merged.logicalHeight = alignedL.1; backfilled = true }
+                } else {
+                    if merged.logicalWidth == nil, let lw = inc.logicalWidth, lw > 0 {
+                        merged.logicalWidth = lw
+                        backfilled = true
+                    }
+                    if merged.logicalHeight == nil, let lh = inc.logicalHeight, lh > 0 {
+                        merged.logicalHeight = lh
+                        backfilled = true
+                    }
+                }
+                if (merged.pixelWidth == nil || merged.pixelHeight == nil),
+                   let ipw = inc.pixelWidth, let iph = inc.pixelHeight, ipw > 0, iph > 0 {
+                    let alignedP = alignedOptionalIntPair(ipw, iph, forRotation: effRot)
+                    if merged.pixelWidth == nil { merged.pixelWidth = alignedP.0; backfilled = true }
+                    if merged.pixelHeight == nil { merged.pixelHeight = alignedP.1; backfilled = true }
+                } else {
+                    if merged.pixelWidth == nil, let pw = inc.pixelWidth, pw > 0 {
+                        merged.pixelWidth = pw
+                        backfilled = true
+                    }
+                    if merged.pixelHeight == nil, let ph = inc.pixelHeight, ph > 0 {
+                        merged.pixelHeight = ph
+                        backfilled = true
+                    }
+                }
+                if merged.preferHiDPI == nil, let hidpi = inc.preferHiDPI {
+                    merged.preferHiDPI = hidpi
                     backfilled = true
                 }
-                if merged.logicalHeight == nil, let lh = inc.logicalHeight, lh > 0 {
-                    merged.logicalHeight = lh
+                if merged.refreshRateHz == nil, let hz = inc.refreshRateHz, hz > 0 {
+                    merged.refreshRateHz = hz
                     backfilled = true
                 }
                 if backfilled && merged != local {
                     storage[key] = merged
                     changed = true
+                }
+            }
+        }
+
+        // Post-LWW mergedGroup physical propagation:
+        // Newer endpoint propagates Layer 1 (rotation, physical size parity, center-aligned xMm/yMm, updatedAtMs)
+        // to older sibling endpoints in the same mergedGroup while preserving sibling's independent Layer 2 custody
+        // (auto-transposing sibling's logical/pixel W↔H parity to match anchor's rotation).
+        if let physicalTopology, !physicalTopology.mergedGroups.isEmpty {
+            for group in physicalTopology.mergedGroups {
+                var groupKeys: [String] = []
+                groupKeys.reserveCapacity(group.endpointKeys.count)
+                var seen = Set<String>()
+                for rawEp in group.endpointKeys {
+                    guard let parsed = PhysicalTopologyConfig.parseEndpointKey(rawEp) else { continue }
+                    let fullId = "\(parsed.hostId)#\(parsed.displayKey)"
+                    guard !PeerLayoutEngine.isInvalidCompositeOriginKey(fullId),
+                          storage[fullId] != nil,
+                          seen.insert(fullId).inserted else { continue }
+                    groupKeys.append(fullId)
+                }
+                guard groupKeys.count >= 2 else { continue }
+
+                var anchorKey: String?
+                var anchorRec: PeerRememberedOrigin?
+                var anchorTs: Int64 = Int64.min
+                for fullId in groupKeys.sorted() {
+                    guard let rec = storage[fullId] else { continue }
+                    let ts = rec.updatedAtMs ?? 0
+                    if anchorRec == nil || ts > anchorTs {
+                        anchorKey = fullId
+                        anchorRec = rec
+                        anchorTs = ts
+                    }
+                }
+                guard let resolvedAnchorKey = anchorKey, let anchor = anchorRec else { continue }
+                let anchorRot = anchor.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+                let anchorPhys = alignedOptionalPhysicalPair(anchor.widthMm, anchor.heightMm, forRotation: anchorRot)
+
+                for sibKey in groupKeys where sibKey != resolvedAnchorKey {
+                    guard let sib = storage[sibKey] else { continue }
+                    let sibTs = sib.updatedAtMs ?? 0
+                    guard sibTs < anchorTs else { continue }
+
+                    let targetRot = anchorRot ?? sib.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+                    let sibHasValidSize = (sib.widthMm.map { $0.isFinite && $0 > 0 } == true)
+                        && (sib.heightMm.map { $0.isFinite && $0 > 0 } == true)
+                    let alignedSibPhys: (Double?, Double?) = sibHasValidSize
+                        ? alignedOptionalPhysicalPair(sib.widthMm, sib.heightMm, forRotation: targetRot)
+                        : anchorPhys
+
+                    let syncedX: Double
+                    let syncedY: Double
+                    if let aw = anchorPhys.0, let ah = anchorPhys.1,
+                       let sw = alignedSibPhys.0, let sh = alignedSibPhys.1 {
+                        syncedX = PeerLayoutEngine.round1(anchor.xMm + (aw - sw) * 0.5)
+                        syncedY = PeerLayoutEngine.round1(anchor.yMm + (ah - sh) * 0.5)
+                    } else {
+                        syncedX = anchor.xMm
+                        syncedY = anchor.yMm
+                    }
+
+                    let alignedSibLogical = alignedOptionalIntPair(sib.logicalWidth, sib.logicalHeight, forRotation: targetRot)
+                    let alignedSibPixel = alignedOptionalIntPair(sib.pixelWidth, sib.pixelHeight, forRotation: targetRot)
+
+                    let updatedSib = PeerRememberedOrigin(
+                        xMm: syncedX,
+                        yMm: syncedY,
+                        updatedAtMs: anchor.updatedAtMs,
+                        widthMm: alignedSibPhys.0,
+                        heightMm: alignedSibPhys.1,
+                        rotationDegrees: targetRot,
+                        logicalWidth: alignedSibLogical.0,
+                        logicalHeight: alignedSibLogical.1,
+                        pixelWidth: alignedSibPixel.0,
+                        pixelHeight: alignedSibPixel.1,
+                        preferHiDPI: sib.preferHiDPI,
+                        refreshRateHz: sib.refreshRateHz
+                    )
+                    if updatedSib != sib {
+                        storage[sibKey] = updatedSib
+                        changed = true
+                    }
                 }
             }
         }
@@ -667,6 +913,7 @@ final class DisplayWorkspaceStore {
         from layout: UnifiedWorkspaceLayout,
         canonicalStampMs: Int64? = nil,
         physicalTopology: PhysicalTopologyConfig? = nil,
+        modeHints: [String: DisplayModeCustody] = [:],
         into storage: inout [String: PeerRememberedOrigin]
     ) {
         let invalidExistingKeys = storage.keys.filter { PeerLayoutEngine.isInvalidCompositeOriginKey($0) }
@@ -682,35 +929,51 @@ final class DisplayWorkspaceStore {
             guard !PeerLayoutEngine.isInvalidCompositeOriginKey(disp.id),
                   disp.xMm.isFinite, disp.yMm.isFinite else { continue }
             let prevOwn = storage[disp.id]
+            let hint = modeHints[disp.id]
+            let targetRot = PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
             let ownMoved: Bool = prevOwn.map {
                 !$0.xMm.isFinite || !$0.yMm.isFinite
                     || abs(disp.xMm - $0.xMm) > 1.0
                     || abs(disp.yMm - $0.yMm) > 1.0
             } ?? false
             let effectiveStamp = explicitStamp ?? (ownMoved ? nil : prevOwn?.updatedAtMs)
-            let validW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
-            let validH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
-            let validLogicalW = (disp.logicalW.isFinite && disp.logicalW > 0)
-                ? Int(disp.logicalW.rounded())
-                : prevOwn?.logicalWidth
-            let validLogicalH = (disp.logicalH.isFinite && disp.logicalH > 0)
-                ? Int(disp.logicalH.rounded())
-                : prevOwn?.logicalHeight
+            let rawValidW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
+            let rawValidH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+            let validPhys = alignedOptionalPhysicalPair(rawValidW, rawValidH, forRotation: targetRot)
+            let validW = validPhys.0 ?? rawValidW
+            let validH = validPhys.1 ?? rawValidH
+
+            let rawLogicalW: Int? = hint?.logicalWidth
+                ?? ((disp.logicalW.isFinite && disp.logicalW > 0) ? Int(disp.logicalW.rounded()) : prevOwn?.logicalWidth)
+            let rawLogicalH: Int? = hint?.logicalHeight
+                ?? ((disp.logicalH.isFinite && disp.logicalH > 0) ? Int(disp.logicalH.rounded()) : prevOwn?.logicalHeight)
+            let alignedLogical = alignedOptionalIntPair(rawLogicalW, rawLogicalH, forRotation: targetRot)
+
+            let rawPixelW: Int? = hint?.pixelWidth ?? prevOwn?.pixelWidth
+            let rawPixelH: Int? = hint?.pixelHeight ?? prevOwn?.pixelHeight
+            let alignedPixel = alignedOptionalIntPair(rawPixelW, rawPixelH, forRotation: targetRot)
+
+            let resolvedPreferHiDPI = hint?.preferHiDPI ?? prevOwn?.preferHiDPI
+            let resolvedRefreshRateHz = hint?.refreshRateHz ?? prevOwn?.refreshRateHz
+
             storage[disp.id] = PeerRememberedOrigin(
                 xMm: disp.xMm,
                 yMm: disp.yMm,
                 updatedAtMs: effectiveStamp,
                 widthMm: validW,
                 heightMm: validH,
-                rotationDegrees: PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees),
-                logicalWidth: validLogicalW,
-                logicalHeight: validLogicalH
+                rotationDegrees: targetRot,
+                logicalWidth: alignedLogical.0,
+                logicalHeight: alignedLogical.1,
+                pixelWidth: alignedPixel.0,
+                pixelHeight: alignedPixel.1,
+                preferHiDPI: resolvedPreferHiDPI,
+                refreshRateHz: resolvedRefreshRateHz
             )
 
             guard let physicalTopology, !physicalTopology.mergedGroups.isEmpty else { continue }
             let ep = PhysicalTopologyConfig.endpointKey(hostId: disp.hostId, displayKey: disp.displayKey)
             guard let group = physicalTopology.mergedGroup(containingEndpoint: ep) else { continue }
-            let dispHasSize = (validW != nil && validH != nil)
 
             for candidateEp in group.endpointKeys {
                 guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
@@ -720,41 +983,57 @@ final class DisplayWorkspaceStore {
                 if activeKeys.contains(sibKey) { continue }
 
                 let existing = storage[sibKey]
-                if let sib = existing,
-                   dispHasSize,
-                   let sibW = sib.widthMm, let sibH = sib.heightMm,
-                   sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
-                    let syncedX = PeerLayoutEngine.round1(disp.xMm + (disp.widthMm - sibW) * 0.5)
-                    let syncedY = PeerLayoutEngine.round1(disp.yMm + (disp.heightMm - sibH) * 0.5)
-                    storage[sibKey] = PeerRememberedOrigin(
-                        xMm: syncedX,
-                        yMm: syncedY,
-                        updatedAtMs: effectiveStamp ?? sib.updatedAtMs,
-                        widthMm: sibW,
-                        heightMm: sibH,
-                        rotationDegrees: sib.rotationDegrees,
-                        logicalWidth: sib.logicalWidth,
-                        logicalHeight: sib.logicalHeight
-                    )
+                let sibHasValidSize = (existing?.widthMm.map { $0.isFinite && $0 > 0 } == true)
+                    && (existing?.heightMm.map { $0.isFinite && $0 > 0 } == true)
+                let alignedSibPhys: (Double?, Double?) = sibHasValidSize
+                    ? alignedOptionalPhysicalPair(existing?.widthMm, existing?.heightMm, forRotation: targetRot)
+                    : (validW, validH)
+
+                let syncedX: Double
+                let syncedY: Double
+                if let dw = validW, let dh = validH,
+                   let sw = alignedSibPhys.0, let sh = alignedSibPhys.1 {
+                    syncedX = PeerLayoutEngine.round1(disp.xMm + (dw - sw) * 0.5)
+                    syncedY = PeerLayoutEngine.round1(disp.yMm + (dh - sh) * 0.5)
                 } else {
-                    storage[sibKey] = PeerRememberedOrigin(
-                        xMm: disp.xMm,
-                        yMm: disp.yMm,
-                        updatedAtMs: effectiveStamp ?? existing?.updatedAtMs,
-                        widthMm: existing?.widthMm,
-                        heightMm: existing?.heightMm,
-                        rotationDegrees: existing?.rotationDegrees,
-                        logicalWidth: existing?.logicalWidth,
-                        logicalHeight: existing?.logicalHeight
-                    )
+                    syncedX = disp.xMm
+                    syncedY = disp.yMm
                 }
+
+                // Preserve sibling's independent Layer 2 custody; ONLY transpose W↔H parity to match targetRot.
+                let alignedSibLogical = alignedOptionalIntPair(
+                    existing?.logicalWidth,
+                    existing?.logicalHeight,
+                    forRotation: targetRot
+                )
+                let alignedSibPixel = alignedOptionalIntPair(
+                    existing?.pixelWidth,
+                    existing?.pixelHeight,
+                    forRotation: targetRot
+                )
+
+                storage[sibKey] = PeerRememberedOrigin(
+                    xMm: syncedX,
+                    yMm: syncedY,
+                    updatedAtMs: effectiveStamp ?? existing?.updatedAtMs,
+                    widthMm: alignedSibPhys.0,
+                    heightMm: alignedSibPhys.1,
+                    rotationDegrees: targetRot,
+                    logicalWidth: alignedSibLogical.0,
+                    logicalHeight: alignedSibLogical.1,
+                    pixelWidth: alignedSibPixel.0,
+                    pixelHeight: alignedSibPixel.1,
+                    preferHiDPI: existing?.preferHiDPI,
+                    refreshRateHz: existing?.refreshRateHz
+                )
             }
         }
     }
 
-    private static func seedMissingRememberedOrigins(
+    static func seedMissingRememberedOrigins(
         from layout: UnifiedWorkspaceLayout,
         physicalTopology: PhysicalTopologyConfig?,
+        modeHints: [String: DisplayModeCustody] = [:],
         into storage: inout [String: PeerRememberedOrigin]
     ) {
         let invalidExistingKeys = storage.keys.filter { PeerLayoutEngine.isInvalidCompositeOriginKey($0) }
@@ -770,18 +1049,16 @@ final class DisplayWorkspaceStore {
             // 已有权威记录：100% 只读，严禁修改任何字段
             guard storage[disp.id] == nil else { continue }
 
-            let validW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
-            let validH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
-            let validLogicalW = (disp.logicalW.isFinite && disp.logicalW > 0) ? Int(disp.logicalW.rounded()) : nil
-            let validLogicalH = (disp.logicalH.isFinite && disp.logicalH > 0) ? Int(disp.logicalH.rounded()) : nil
-            let normRot = PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
+            let hint = modeHints[disp.id]
+            let rawValidW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
+            let rawValidH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+            var effectiveRot = PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
 
-            // 优先从同 mergedGroup 已有权威兄弟槽位中心对齐补种
-            var seededFromSibling: PeerRememberedOrigin?
+            // 优先从同 mergedGroup 已有权威兄弟槽位中心对齐补种（并继承兄弟权威旋转角）
+            var bestSib: PeerRememberedOrigin?
             if let physicalTopology, !physicalTopology.mergedGroups.isEmpty {
                 let ep = PhysicalTopologyConfig.endpointKey(hostId: disp.hostId, displayKey: disp.displayKey)
                 if let group = physicalTopology.mergedGroup(containingEndpoint: ep) {
-                    var bestSib: PeerRememberedOrigin?
                     for candidateEp in group.endpointKeys {
                         guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                         if parsed.hostId == disp.hostId && parsed.displayKey == disp.displayKey { continue }
@@ -792,42 +1069,97 @@ final class DisplayWorkspaceStore {
                             bestSib = sib
                         }
                     }
-                    if let sib = bestSib {
-                        let xMm: Double
-                        let yMm: Double
-                        if let w = validW, let h = validH,
-                           let sibW = sib.widthMm, let sibH = sib.heightMm,
-                           sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
-                            xMm = PeerLayoutEngine.round1(sib.xMm + (sibW - w) * 0.5)
-                            yMm = PeerLayoutEngine.round1(sib.yMm + (sibH - h) * 0.5)
-                        } else {
-                            xMm = sib.xMm
-                            yMm = sib.yMm
-                        }
-                        seededFromSibling = PeerRememberedOrigin(
-                            xMm: xMm,
-                            yMm: yMm,
-                            updatedAtMs: sib.updatedAtMs ?? layoutStamp,
-                            widthMm: validW,
-                            heightMm: validH,
-                            rotationDegrees: normRot,
-                            logicalWidth: validLogicalW,
-                            logicalHeight: validLogicalH
-                        )
+                }
+            }
+            if let sibRot = bestSib?.rotationDegrees {
+                effectiveRot = PeerRememberedOrigin.normalizeRotationDegrees(sibRot)
+            }
+
+            let alignedPhys = alignedOptionalPhysicalPair(rawValidW, rawValidH, forRotation: effectiveRot)
+            let validW = alignedPhys.0 ?? rawValidW
+            let validH = alignedPhys.1 ?? rawValidH
+
+            var logicalW: Int? = hint?.logicalWidth
+                ?? ((disp.logicalW.isFinite && disp.logicalW > 0) ? Int(disp.logicalW.rounded()) : nil)
+            var logicalH: Int? = hint?.logicalHeight
+                ?? ((disp.logicalH.isFinite && disp.logicalH > 0) ? Int(disp.logicalH.rounded()) : nil)
+            var pixelW: Int? = hint?.pixelWidth
+            var pixelH: Int? = hint?.pixelHeight
+            var preferHiDPI: Bool? = hint?.preferHiDPI
+            var refreshRateHz: Int? = hint?.refreshRateHz
+
+            // Anti-collapse guard for macOS external >= 2K/4K panels:
+            // Never seed a collapsed non-HiDPI <= 1920x1080 mode as authoritative custody.
+            if !disp.isBuiltin && disp.hostOs.lowercased() == "macos",
+               let lw = logicalW, let lh = logicalH, lw > 0, lh > 0 {
+                let maxNativePx = max(hint?.nativePixelWidth ?? 0, hint?.nativePixelHeight ?? 0)
+                let isCurrentHiDPI: Bool = {
+                    if let p = preferHiDPI { return p }
+                    if let pw = pixelW, let ph = pixelH {
+                        return pw >= lw * 2 && ph >= lh * 2
+                    }
+                    return false
+                }()
+                let isCollapsed1080p = max(lw, lh) <= 1920 && min(lw, lh) <= 1080 && !isCurrentHiDPI
+                if maxNativePx >= 2560 && isCollapsed1080p {
+                    let promoted = PeerRememberedOrigin.alignedDimensions(2560, 1440, forRotation: effectiveRot)
+                    logicalW = promoted.0
+                    logicalH = promoted.1
+                    pixelW = nil
+                    pixelH = nil
+                    preferHiDPI = true
+                    if let fallbackHz = hint?.fallbackRefreshRateHz, fallbackHz > 0 {
+                        refreshRateHz = fallbackHz
                     }
                 }
             }
 
-            storage[disp.id] = seededFromSibling ?? PeerRememberedOrigin(
-                xMm: disp.xMm,
-                yMm: disp.yMm,
-                updatedAtMs: layoutStamp,
-                widthMm: validW,
-                heightMm: validH,
-                rotationDegrees: normRot,
-                logicalWidth: validLogicalW,
-                logicalHeight: validLogicalH
-            )
+            let alignedL = alignedOptionalIntPair(logicalW, logicalH, forRotation: effectiveRot)
+            let alignedP = alignedOptionalIntPair(pixelW, pixelH, forRotation: effectiveRot)
+
+            if let sib = bestSib {
+                let xMm: Double
+                let yMm: Double
+                let alignedSibPhys = alignedOptionalPhysicalPair(sib.widthMm, sib.heightMm, forRotation: effectiveRot)
+                if let w = validW, let h = validH,
+                   let sibW = alignedSibPhys.0, let sibH = alignedSibPhys.1,
+                   sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
+                    xMm = PeerLayoutEngine.round1(sib.xMm + (sibW - w) * 0.5)
+                    yMm = PeerLayoutEngine.round1(sib.yMm + (sibH - h) * 0.5)
+                } else {
+                    xMm = sib.xMm
+                    yMm = sib.yMm
+                }
+                storage[disp.id] = PeerRememberedOrigin(
+                    xMm: xMm,
+                    yMm: yMm,
+                    updatedAtMs: sib.updatedAtMs ?? layoutStamp,
+                    widthMm: validW,
+                    heightMm: validH,
+                    rotationDegrees: effectiveRot,
+                    logicalWidth: alignedL.0,
+                    logicalHeight: alignedL.1,
+                    pixelWidth: alignedP.0,
+                    pixelHeight: alignedP.1,
+                    preferHiDPI: preferHiDPI,
+                    refreshRateHz: refreshRateHz
+                )
+            } else {
+                storage[disp.id] = PeerRememberedOrigin(
+                    xMm: disp.xMm,
+                    yMm: disp.yMm,
+                    updatedAtMs: layoutStamp,
+                    widthMm: validW,
+                    heightMm: validH,
+                    rotationDegrees: effectiveRot,
+                    logicalWidth: alignedL.0,
+                    logicalHeight: alignedL.1,
+                    pixelWidth: alignedP.0,
+                    pixelHeight: alignedP.1,
+                    preferHiDPI: preferHiDPI,
+                    refreshRateHz: refreshRateHz
+                )
+            }
         }
     }
 
@@ -878,6 +1210,8 @@ final class DisplayWorkspaceStore {
             }
 
             guard let anchor = anchorRecord else { continue }
+            let anchorRot = anchor.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+            let alignedAnchorPhys = alignedOptionalPhysicalPair(anchor.widthMm, anchor.heightMm, forRotation: anchorRot)
             for candidateEp in group.endpointKeys {
                 guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                 let fullId = "\(parsed.hostId)#\(parsed.displayKey)"
@@ -887,9 +1221,9 @@ final class DisplayWorkspaceStore {
                     xMm: anchor.xMm,
                     yMm: anchor.yMm,
                     updatedAtMs: anchor.updatedAtMs,
-                    widthMm: nil,
-                    heightMm: nil,
-                    rotationDegrees: nil
+                    widthMm: alignedAnchorPhys.0,
+                    heightMm: alignedAnchorPhys.1,
+                    rotationDegrees: anchorRot
                 )
             }
         }

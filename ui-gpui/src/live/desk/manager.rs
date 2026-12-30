@@ -1,6 +1,163 @@
 //! Single-display inspector. Keep host selection authoritative for both the map
 //! and the inspector, including catalogue-only and remote monitors.
 use super::*;
+use panel::V27Route;
+use std::rc::Rc;
+
+pub(super) struct InspectorControl {
+    pub(super) id: String,
+    pub(super) title: &'static str,
+    pub(super) label: String,
+    pub(super) routes: Rc<[V27Route]>,
+    pub(super) pending: bool,
+    pub(super) disabled: bool,
+    pub(super) width_bounds: (f32, f32),
+}
+
+pub(super) fn rotation_label(deg: u16) -> &'static str {
+    match deg {
+        90 => "90°",
+        180 => "180°",
+        270 => "270°",
+        _ => "标准 (0°)",
+    }
+}
+
+pub(super) fn inspector_direct_controls(
+    l: &State,
+    mon: Option<&TopoMonitor>,
+    local: Option<&Screen>,
+) -> [Option<InspectorControl>; 3] {
+    let Some(s) = local
+        .filter(|s| s.physical() && !s.off && s.has_mode())
+        .filter(|_| mon.is_none_or(|m| m.active_on_local && !m.offline && !m.off))
+    else {
+        return [None, None, None];
+    };
+    let key = s.key;
+    let pending_rot = l.pending_for(key, "rotation").is_some();
+    let pending_mode = l.pending_for(key, "displayMode").is_some();
+    let pending_hz = l.pending_for(key, "refreshRate").is_some();
+    let screen_busy = l
+        .pending
+        .get(&PendingKey::Screen(key))
+        .is_some_and(|r| !matches!(r.op, "light" | "contrast"));
+
+    let rotation = (!s.builtin && s.can_rotate).then(|| {
+        let items: Rc<[V27Route]> = [0u16, 90, 180, 270]
+            .into_iter()
+            .map(|deg| V27Route {
+                id: format!("inspector-{key}-rot-{deg}"),
+                host: rotation_label(deg).to_owned(),
+                label: String::new(),
+                active: s.rotation == deg,
+                action: if s.rotation == deg {
+                    None
+                } else {
+                    Some(Device(Op::Setting(key, "rotation", deg as u32)))
+                },
+            })
+            .collect();
+        InspectorControl {
+            id: format!("inspector-{key}-rotation"),
+            title: "旋转方向",
+            label: rotation_label(s.rotation).to_owned(),
+            routes: items,
+            pending: pending_rot,
+            disabled: screen_busy && !pending_rot,
+            width_bounds: (168., 260.),
+        }
+    });
+
+    let active_mode = active_display_mode(s);
+
+    let mode = (!s.modes.is_empty()).then(|| {
+        let label = if let Some(m) = active_mode {
+            if m.hidpi {
+                format!("{} × {} (HiDPI)", m.w, m.h)
+            } else {
+                format!("{} × {}", m.w, m.h)
+            }
+        } else {
+            format!("{} × {}", s.width, s.height)
+        };
+        let items: Rc<[V27Route]> = s
+            .modes
+            .iter()
+            .map(|m| {
+                let sub = if m.hidpi {
+                    "HiDPI".into()
+                } else if m.px_w > 0 && m.px_h > 0 && (m.px_w != m.w || m.px_h != m.h) {
+                    format!("{}×{}", m.px_w, m.px_h)
+                } else {
+                    String::new()
+                };
+                V27Route {
+                    id: format!("inspector-{key}-mode-{}", m.id),
+                    host: format!("{} × {}", m.w, m.h),
+                    label: sub,
+                    active: m.active,
+                    action: if m.active {
+                        None
+                    } else {
+                        Some(Device(Op::Setting(key, "displayMode", m.id)))
+                    },
+                }
+            })
+            .collect();
+        (items.len() > 1 || items.iter().any(|r| r.action.is_some()) || pending_mode).then(|| {
+            InspectorControl {
+                id: format!("inspector-{key}-mode"),
+                title: "分辨率",
+                label,
+                routes: items,
+                pending: pending_mode,
+                disabled: screen_busy && !pending_mode,
+                width_bounds: (216., 300.),
+            }
+        })
+    })
+    .flatten();
+
+    let hz = active_mode.filter(|m| !m.rates.is_empty()).and_then(|m| {
+        let label = if s.hz > 0 {
+            format!("{} Hz", s.hz)
+        } else {
+            "—".into()
+        };
+        let items: Rc<[V27Route]> = m
+            .rates
+            .iter()
+            .map(|&rate| {
+                let active = s.hz == rate as u32;
+                V27Route {
+                    id: format!("inspector-{key}-hz-{rate}"),
+                    host: format!("{rate} Hz"),
+                    label: String::new(),
+                    active,
+                    action: if active {
+                        None
+                    } else {
+                        Some(Device(Op::Setting(key, "refreshRate", rate as u32)))
+                    },
+                }
+            })
+            .collect();
+        (items.len() > 1 || items.iter().any(|r| r.action.is_some()) || pending_hz).then(|| {
+            InspectorControl {
+                id: format!("inspector-{key}-hz"),
+                title: "刷新率",
+                label,
+                routes: items,
+                pending: pending_hz,
+                disabled: screen_busy && !pending_hz,
+                width_bounds: (168., 240.),
+            }
+        })
+    });
+
+    [rotation, mode, hz]
+}
 
 pub(super) fn managed_rows(l: &State) -> Vec<ScreenRow> {
     let local = |screen: &Screen| {
@@ -168,8 +325,24 @@ impl Kit {
             )
     }
 
+    fn inspector_picker_row(&self, ctl: InspectorControl) -> Div {
+        self.item(38., true)
+            .justify_between()
+            .gap(ui(8.))
+            .child(txt(ctl.title, 13.).text_color(self.sub).flex_none())
+            .child(self.inspector_picker_trigger(
+                ctl.id,
+                ctl.label,
+                ctl.routes,
+                ctl.width_bounds,
+                ctl.pending,
+                ctl.disabled,
+            ))
+    }
+
     fn inspector_info(
         &self,
+        l: &State,
         r: &ScreenRow,
         mon: Option<&TopoMonitor>,
         local: Option<&Screen>,
@@ -187,9 +360,19 @@ impl Kit {
             (res, hz)
         };
         let (diagonal, size) = inspector_measurements(r);
+        let [rotation_ctl, mode_ctl, hz_ctl] = inspector_direct_controls(l, mon, local);
         self.inspector_section("显示器信息")
-            .child(self.inspector_pair("分辨率", res))
-            .child(self.inspector_pair("刷新率", hz))
+            .when_some(rotation_ctl, |d, ctl| {
+                d.child(self.inspector_picker_row(ctl))
+            })
+            .child(match mode_ctl {
+                Some(ctl) => self.inspector_picker_row(ctl),
+                None => self.inspector_pair("分辨率", res),
+            })
+            .child(match hz_ctl {
+                Some(ctl) => self.inspector_picker_row(ctl),
+                None => self.inspector_pair("刷新率", hz),
+            })
             .child(self.inspector_pair("对角线", diagonal))
             .child(self.inspector_pair("物理尺寸", size))
     }
@@ -487,7 +670,7 @@ impl Kit {
         if !l.status_label().is_empty() {
             body = body.child(self.live_status(l));
         }
-        body = body.child(self.inspector_info(r, mon, local));
+        body = body.child(self.inspector_info(l, r, mon, local));
         let listed = l.topo().is_none_or(|t| {
             mon.is_some_and(|m| overview_local_monitors(t).iter().any(|d| d.id == m.id))
         });

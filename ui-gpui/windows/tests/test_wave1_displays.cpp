@@ -1442,6 +1442,207 @@ void TestUnpairedSmartMonitorSoftwareFallback()
     assert(resPaired.ack == 204u);
 }
 
+
+DisplayModeOptionDto MakeMode(uint32_t w, uint32_t h, std::vector<uint16_t> rates, bool active)
+{
+    DisplayModeOptionDto m{};
+    m.id = ((w & 0x7FFFu) << 16) | ((h & 0x7FFFu) << 1);
+    m.w = w;
+    m.h = h;
+    m.pxW = w;
+    m.pxH = h;
+    m.hidpi = false;
+    m.rates = std::move(rates);
+    m.active = active;
+    return m;
+}
+
+DisplayDto MakeModeDisplay(const char* id, int slot, bool builtin, bool off, bool online)
+{
+    DisplayDto d{};
+    d.stableId = id;
+    d.slotIndex = slot;
+    d.monitorId = std::string("m-") + id;
+    d.name = id;
+    d.builtin = builtin;
+    d.width = 3840;
+    d.height = 2160;
+    d.hz = 160;
+    d.online = online;
+    d.off = off;
+    d.writable = online;
+    d.canRotate = !builtin && !off;
+    d.rotation = 90;
+    d.modes = {
+        MakeMode(3840, 2160, { 160, 144, 120, 60 }, true),
+        MakeMode(2560, 1440, { 144, 60 }, false),
+        MakeMode(1920, 1080, { 60 }, false),
+    };
+    return d;
+}
+
+size_t CountOccurrences(const std::string& hay, std::string_view needle)
+{
+    size_t n = 0;
+    for (size_t pos = hay.find(needle); pos != std::string::npos; pos = hay.find(needle, pos + needle.size())) ++n;
+    return n;
+}
+
+void TestRotationModeRefreshRateSnapshotAndWhitelist()
+{
+    constexpr uint64_t kSession = 4242u;
+    SnapshotBuildInput input{};
+    input.session = kSession;
+    input.selectedSlot = 0;
+    input.physicalDisplayCount = 4;
+    input.displays.push_back(MakeModeDisplay("ext-a", 0, false, false, true));    // 0: external smart online
+    input.displays.push_back(MakeModeDisplay("builtin", -1, true, false, true));  // 1: builtin
+    input.displays.push_back(MakeModeDisplay("ext-off", 1, false, true, true));   // 2: external soft-off
+    // 3: offline profile (kind="offline", width/height = 0)
+    {
+        DisplayDto d = MakeModeDisplay("ext-offline", 2, false, false, false);
+        d.detail.kind = "offline";
+        d.width = 0;
+        d.height = 0;
+        input.displays.push_back(std::move(d));
+    }
+    // 4: no active flag -> current mode resolved by (width, height); 2560x1440 @ {144, 60}
+    {
+        DisplayDto d = MakeModeDisplay("ext-b", 3, false, false, true);
+        d.width = 2560;
+        d.height = 1440;
+        d.hz = 144;
+        d.rotation = 0;
+        for (auto& m : d.modes) m.active = false;
+        input.displays.push_back(std::move(d));
+    }
+    // 5: external online without any enumerated modes
+    {
+        DisplayDto d = MakeModeDisplay("ext-nomodes", 4, false, false, true);
+        d.modes.clear();
+        d.rotation = 0;
+        input.displays.push_back(std::move(d));
+    }
+    // 6: unpaired active physical display (phys:..., online=false because no ADB/DDC channel, active video mode)
+    {
+        DisplayDto d = MakeModeDisplay("phys:ext-unpaired", -1, false, false, false);
+        d.rotation = 0;
+        input.displays.push_back(std::move(d));
+    }
+    input.physicalDisplayCount = 7;
+
+    DisplayBridge bridge;
+    bridge.UpdateState(input);
+    const uint32_t gen = bridge.Generation();
+    assert(bridge.Displays().size() == 7u);
+    const uint32_t kExt = bridge.Displays()[0].key;
+    const uint32_t kBuiltin = bridge.Displays()[1].key;
+    const uint32_t kOff = bridge.Displays()[2].key;
+    const uint32_t kOffline = bridge.Displays()[3].key;
+    const uint32_t kNoActive = bridge.Displays()[4].key;
+    const uint32_t kNoModes = bridge.Displays()[5].key;
+    const uint32_t kUnpairedPhys = bridge.Displays()[6].key;
+
+    // Snapshot serialization of rotation / canRotate / modes.
+    auto snap = bridge.BuildSnapshotJson();
+    assert(snap.has_value() && IsValidJson(*snap));
+    assert(snap->size() <= kMaxGpuiSnapshotJsonBytes);
+    assert(snap->find(R"("rotation":90,"canRotate":true,"modes":[{"id":)") != std::string::npos);
+    assert(snap->find(R"("w":3840,"h":2160,"pxW":3840,"pxH":2160,"hidpi":false,"rates":[160,144,120,60],"active":true})") != std::string::npos);
+    assert(snap->find(R"("rotation":0,"canRotate":true,"detail":)") != std::string::npos); // ext-nomodes: no "modes" key at all
+    assert(snap->find(R"("rotation":90,"canRotate":false,"modes":[)") != std::string::npos); // builtin
+    assert(CountOccurrences(*snap, "\"modes\":") == 6u);
+
+    Wave1MockBackend backend;
+    uint64_t req = 1u;
+    auto send = [&](uint32_t key, std::string_view op, uint32_t val, std::string_view t1 = {}, std::string_view t2 = {}) {
+        return bridge.HandleCommandJson(MakeCmd(1, kSession, gen, key, req++, op, val, t1, t2), backend, kSession);
+    };
+
+    // rotation: allowed on online external physical display for 0/90/180/270 only.
+    for (uint32_t deg : { 0u, 90u, 180u, 270u })
+    {
+        assert(send(kExt, "rotation", deg).status == "ok");
+        assert(backend.displayOps.back().hasTarget && backend.displayOps.back().cmd.op == "rotation");
+        assert(backend.displayOps.back().cmd.value == deg && backend.displayOps.back().target.key == kExt);
+    }
+    size_t const opsAfterRotation = backend.displayOps.size();
+    assert(send(kExt, "rotation", 45).status == "denied");
+    assert(send(kExt, "rotation", 360).status == "denied");
+    assert(send(kExt, "rotation", 91).status == "denied");
+    assert(send(kExt, "rotation", 90, "x").status == "denied");
+    assert(send(kExt, "rotation", 90, {}, "y").status == "denied");
+    assert(send(kBuiltin, "rotation", 90).status == "denied");
+    assert(send(kOff, "rotation", 90).status == "denied");
+    assert(send(kOffline, "rotation", 90).status == "denied");
+    assert(send(99999, "rotation", 90).status == "denied");
+    assert(backend.displayOps.size() == opsAfterRotation);
+
+    // displayMode: id must exist in the target's modes.
+    uint32_t const mode1440 = bridge.Displays()[0].dto.modes[1].id;
+    assert(send(kExt, "displayMode", mode1440).status == "ok");
+    assert(backend.displayOps.back().cmd.op == "displayMode" && backend.displayOps.back().cmd.value == mode1440);
+    size_t const opsAfterMode = backend.displayOps.size();
+    assert(send(kExt, "displayMode", 0).status == "denied");
+    assert(send(kExt, "displayMode", 12345).status == "denied");
+    assert(send(kExt, "displayMode", mode1440, "x").status == "denied");
+    assert(send(kNoModes, "displayMode", mode1440).status == "denied");
+    assert(send(kOff, "displayMode", mode1440).status == "denied");
+    assert(send(kOffline, "displayMode", mode1440).status == "denied");
+    assert(send(kBuiltin, "displayMode", mode1440).status == "ok"); // builtin may change its own mode
+    assert(backend.displayOps.size() == opsAfterMode + 1u);
+
+    // refreshRate: hz must exist in the active mode's rates (or the mode matching width x height).
+    assert(send(kExt, "refreshRate", 144).status == "ok");
+    assert(send(kExt, "refreshRate", 60).status == "ok");
+    assert(send(kExt, "refreshRate", 160).status == "ok");
+    assert(send(kExt, "refreshRate", 30).status == "denied");   // not in 3840x2160 rates
+    assert(send(kExt, "refreshRate", 0).status == "denied");
+    assert(send(kExt, "refreshRate", 144, "x").status == "denied");
+    assert(send(kNoActive, "refreshRate", 144).status == "ok"); // resolved via current (2560, 1440)
+    assert(send(kNoActive, "refreshRate", 160).status == "denied"); // 160 only exists in the 4K mode
+    assert(send(kNoModes, "refreshRate", 60).status == "denied");
+    assert(send(kOff, "refreshRate", 60).status == "denied");
+    assert(send(kOffline, "refreshRate", 60).status == "denied");
+
+    // Unpaired active physical display (online=false, active video mode) MUST allow rotation/displayMode/refreshRate.
+    assert(send(kUnpairedPhys, "rotation", 90).status == "ok");
+    assert(send(kUnpairedPhys, "displayMode", mode1440).status == "ok");
+    assert(send(kUnpairedPhys, "refreshRate", 144).status == "ok");
+}
+
+void TestModesSnapshotCapsAndSizeLimit()
+{
+    constexpr uint64_t kSession = 5150u;
+    SnapshotBuildInput input{};
+    input.session = kSession;
+    input.selectedSlot = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        DisplayDto d = MakeModeDisplay(("cap-" + std::to_string(i)).c_str(), i, false, false, true);
+        d.modes.clear();
+        for (uint32_t m = 0; m < 40u; ++m)
+        {
+            std::vector<uint16_t> rates;
+            for (uint16_t r = 0; r < 30u; ++r) rates.push_back(static_cast<uint16_t>(240u - r));
+            d.modes.push_back(MakeMode(3840u - m * 16u, 2160u - m * 9u, std::move(rates), m == 0u));
+        }
+        d.rotation = 450; // normalized to 90 on the wire
+        input.displays.push_back(std::move(d));
+    }
+    input.physicalDisplayCount = 8;
+    DisplayBridge bridge;
+    bridge.UpdateState(input);
+    auto snap = bridge.BuildSnapshotJson();
+    assert(snap.has_value() && IsValidJson(*snap));
+    assert(snap->size() <= kMaxGpuiSnapshotJsonBytes);
+    // 24 modes per display, 16 rates per mode.
+    assert(CountOccurrences(*snap, "\"pxW\":") == 8u * 24u);
+    assert(CountOccurrences(*snap, "\"hidpi\":false") == 8u * 24u);
+    assert(CountOccurrences(*snap, "\"rates\":[240,239,238,237,236,235,234,233,232,231,230,229,228,227,226,225]") == 8u * 24u);
+    assert(CountOccurrences(*snap, "\"rotation\":90") == 8u);
+}
+
 } // namespace
 
 int main()
@@ -1455,6 +1656,8 @@ int main()
     TestOffHostSmartMonitorBrightnessAllowed();
     TestUnpairedSmartMonitorSoftwareFallback();
     TestHardwareInputWithoutDesktop();
-    std::printf("test_wave1_displays: all 9 suites passed\n");
+    TestRotationModeRefreshRateSnapshotAndWhitelist();
+    TestModesSnapshotCapsAndSizeLimit();
+    std::printf("test_wave1_displays: all 11 suites passed\n");
     return 0;
 }

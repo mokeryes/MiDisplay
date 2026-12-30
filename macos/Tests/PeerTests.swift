@@ -3600,7 +3600,7 @@ func runPeerTests() {
         store.saveUnifiedLayout(uncalibratedLayout)
         try peerExpectEqual(store.rememberedDisplayOrigins["\(winId)#win-port"]?.updatedAtMs, 150)
 
-        // 3) 活跃端权威位移 > 1.0mm：绝不抹除兄弟缓存，而是中心对齐同步至共享物理槽位并保留兄弟自身尺寸与旋转角
+        // 3) 活跃端权威位移 > 1.0mm：绝不抹除兄弟缓存，而是中心对齐同步至共享物理槽位、强制同步旋转角并对齐物理尺寸奇偶性
         var movedWin = winDisp
         movedWin.xMm = -584.3 // +10mm
         store.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 200, updatedByHostId: winId, displays: [movedWin], physicalTopology: topo))
@@ -3610,10 +3610,10 @@ func runPeerTests() {
         try peerExpectClose(syncedSib?.yMm ?? 0, 494.5, tolerance: 0.1)
         try peerExpectEqual(syncedSib?.widthMm, 340.8)
         try peerExpectEqual(syncedSib?.heightMm, 598.4)
-        try peerExpectEqual(syncedSib?.rotationDegrees, 270)
+        try peerExpectEqual(syncedSib?.rotationDegrees, 90, "Strict Display Custody: 同组兄弟强制同步共享物理旋转角")
         try peerExpectEqual(syncedSib?.updatedAtMs, 200)
 
-        // 4) 同组兄弟偏差 > 15mm（旧位置 -855.3）：权威保存中心对齐同步而非抹除
+        // 4) 同组兄弟偏差 > 15mm（旧位置 -855.3）：权威保存中心对齐同步并强制同步旋转角而非抹除
         store.saveRememberedDisplayOrigins([
             "\(winId)#win-port": PeerRememberedOrigin(xMm: -594.3, yMm: 495.2, updatedAtMs: 100, widthMm: 336.0, heightMm: 597.0, rotationDegrees: 90),
             "\(macId)#mac-port": PeerRememberedOrigin(xMm: -855.3, yMm: 494.1, updatedAtMs: 90, widthMm: 340.8, heightMm: 598.4, rotationDegrees: 270),
@@ -3622,9 +3622,9 @@ func runPeerTests() {
         let syncedFromStale = store.rememberedDisplayOrigins["\(macId)#mac-port"]
         try peerExpect(syncedFromStale != nil, "权威保存应同步而非抹除兄弟缓存")
         try peerExpectClose(syncedFromStale?.xMm ?? 0, -596.7, tolerance: 0.1)
-        try peerExpectEqual(syncedFromStale?.rotationDegrees, 270)
+        try peerExpectEqual(syncedFromStale?.rotationDegrees, 90)
 
-        // 5) 不同方向兄弟按中心点同步：保留兄弟自身宽高与旋转角
+        // 5) 不同方向兄弟按中心点同步：强制同步旋转角 0° 并将兄弟物理尺寸从 340x600 转置为 600x340
         let landDisp = UnifiedDisplayPlacement(
             hostId: winId, hostOs: "windows", hostName: "PC", displayKey: "win-port",
             pnpId: "XMI27B3", serialNumber: 0, name: "横屏", isBuiltin: false, isPrimary: true,
@@ -3638,9 +3638,11 @@ func runPeerTests() {
         store.saveUnifiedLayout(UnifiedWorkspaceLayout(updatedAtMs: 260, updatedByHostId: winId, displays: [landDisp], physicalTopology: topo))
         let rotatedSib = store.rememberedDisplayOrigins["\(macId)#mac-port"]
         try peerExpect(rotatedSib != nil, "旋转兄弟中心一致时必须保留")
-        try peerExpectClose(rotatedSib?.xMm ?? 0, 130.0, tolerance: 0.1)
-        try peerExpectClose(rotatedSib?.yMm ?? 0, -130.0, tolerance: 0.1)
-        try peerExpectEqual(rotatedSib?.rotationDegrees, 90)
+        try peerExpectClose(rotatedSib?.xMm ?? 0, 0.0, tolerance: 0.1)
+        try peerExpectClose(rotatedSib?.yMm ?? 0, 0.0, tolerance: 0.1)
+        try peerExpectEqual(rotatedSib?.widthMm, 600.0)
+        try peerExpectEqual(rotatedSib?.heightMm, 340.0)
+        try peerExpectEqual(rotatedSib?.rotationDegrees, 0)
 
         // 6) savePhysicalTopology 保存新合组时绝不抹除已有端点缓存，且若一端缺失则同步补种，且不修改活跃条目时间戳
         let store2 = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace_2.json"))
@@ -4462,6 +4464,230 @@ func runPeerTests() {
         try peerExpectEqual(storage["mac#shared"]?.logicalHeight, 1440)
         try peerExpectEqual(storage["win#shared"]?.logicalWidth, 3840, "非活跃兄弟 logicalWidth 不得被活跃端覆写")
         try peerExpectEqual(storage["win#shared"]?.logicalHeight, 2160, "非活跃兄弟 logicalHeight 不得被活跃端覆写")
+    }
+
+    // 53. Strict Display Custody (Pillar A): Layer 2 JSON round-trip, mergedGroup cross-host rotation consistency & inbound 0x11 LWW propagation
+    test("Strict Display Custody Pillar A：Layer 2 JSON 往返、mergedGroup 跨端旋转强一致与 0x11 LWW 传播转置") {
+        // 1) Helpers check
+        try peerExpectEqual(PeerRememberedOrigin.isPortraitRotation(0), false)
+        try peerExpectEqual(PeerRememberedOrigin.isPortraitRotation(90), true)
+        try peerExpectEqual(PeerRememberedOrigin.isPortraitRotation(180), false)
+        try peerExpectEqual(PeerRememberedOrigin.isPortraitRotation(270), true)
+        let alignedPortrait = PeerRememberedOrigin.alignedDimensions(3840, 2160, forRotation: 90)
+        try peerExpectEqual(alignedPortrait.0, 2160)
+        try peerExpectEqual(alignedPortrait.1, 3840)
+        let alignedLandscape = PeerRememberedOrigin.alignedDimensions(1440, 2560, forRotation: 0)
+        try peerExpectEqual(alignedLandscape.0, 2560)
+        try peerExpectEqual(alignedLandscape.1, 1440)
+        let alignedPhys = PeerRememberedOrigin.alignedPhysicalSize(597.0, 336.0, forRotation: 270)
+        try peerExpectClose(alignedPhys.0, 336.0, tolerance: 0.01)
+        try peerExpectClose(alignedPhys.1, 597.0, tolerance: 0.01)
+
+        // 2) Full Layer 2 JSON round-trip + exact keys + legacy & invalid handling
+        let fullOrigin = PeerRememberedOrigin(
+            xMm: 43.0, yMm: 130.0, updatedAtMs: 8888,
+            widthMm: 599.3, heightMm: 337.0, rotationDegrees: 0,
+            logicalWidth: 2560, logicalHeight: 1440,
+            pixelWidth: 5120, pixelHeight: 2880,
+            preferHiDPI: true, refreshRateHz: 144
+        )
+        let fullData = try JSONEncoder().encode(fullOrigin)
+        let fullJson = String(data: fullData, encoding: .utf8) ?? ""
+        try peerExpect(fullJson.contains("\"pixelWidth\":5120"))
+        try peerExpect(fullJson.contains("\"pixelHeight\":2880"))
+        try peerExpect(fullJson.contains("\"preferHiDPI\":true"))
+        try peerExpect(fullJson.contains("\"refreshRateHz\":144"))
+        let decodedFull = try JSONDecoder().decode(PeerRememberedOrigin.self, from: fullData)
+        try peerExpectEqual(decodedFull, fullOrigin)
+
+        // Legacy JSON without Layer 2 fields + unknown future key tolerated
+        let legacyJson = #"{"xMm":10.0,"yMm":20.0,"updatedAtMs":100,"rotationDegrees":90,"unknownExtra":"ok"}"#
+        let decodedLegacy = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(legacyJson.utf8))
+        try peerExpectEqual(decodedLegacy.pixelWidth, nil)
+        try peerExpectEqual(decodedLegacy.pixelHeight, nil)
+        try peerExpectEqual(decodedLegacy.preferHiDPI, nil)
+        try peerExpectEqual(decodedLegacy.refreshRateHz, nil)
+        try peerExpectEqual(decodedLegacy.rotationDegrees, 90)
+
+        // Invalid <= 0 ints & negative rotation coerced to nil and omitted on encode
+        let badJson = #"{"xMm":1.0,"yMm":2.0,"rotationDegrees":-90,"pixelWidth":0,"pixelHeight":-2160,"refreshRateHz":0}"#
+        let decodedBad = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(badJson.utf8))
+        try peerExpectEqual(decodedBad.rotationDegrees, nil)
+        try peerExpectEqual(decodedBad.pixelWidth, nil)
+        try peerExpectEqual(decodedBad.pixelHeight, nil)
+        try peerExpectEqual(decodedBad.refreshRateHz, nil)
+        let badEncoded = String(data: try JSONEncoder().encode(decodedBad), encoding: .utf8) ?? ""
+        try peerExpect(!badEncoded.contains("pixelWidth"))
+        try peerExpect(!badEncoded.contains("pixelHeight"))
+        try peerExpect(!badEncoded.contains("refreshRateHz"))
+        try peerExpect(!badEncoded.contains("rotationDegrees"))
+
+        // 3) mergedGroup cross-host rotation strong consistency (0° -> 90°):
+        // Active Mac endpoint (2560x1440 @ 144Hz HiDPI) rotates 0° -> 90°:
+        // Inactive Win sibling (3840x2160 @ 160Hz non-HiDPI, 597x336mm) MUST:
+        // - sync rotationDegrees -> 90
+        // - flip physical widthMm <-> heightMm -> 336x597mm & center-align xMm/yMm
+        // - preserve its independent resolution/Hz/HiDPI while transposing 3840x2160 -> 2160x3840 @ 160Hz (NEVER copying Mac's 1440x2560 @ 144Hz!)
+        let topo = PhysicalTopologyConfig(
+            revision: 7,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-shared",
+                    endpointKeys: ["mac|shared", "win|shared"],
+                    activePortId: "p-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: "mac", endpointKey: "mac|shared", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: "win", endpointKey: "win|shared", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        var storage: [String: PeerRememberedOrigin] = [
+            "mac#shared": PeerRememberedOrigin(
+                xMm: 0.0, yMm: 0.0, updatedAtMs: 1000,
+                widthMm: 599.0, heightMm: 337.0, rotationDegrees: 0,
+                logicalWidth: 2560, logicalHeight: 1440,
+                pixelWidth: 5120, pixelHeight: 2880,
+                preferHiDPI: true, refreshRateHz: 144
+            ),
+            "win#shared": PeerRememberedOrigin(
+                xMm: 1.0, yMm: 0.5, updatedAtMs: 1000,
+                widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0,
+                logicalWidth: 3840, logicalHeight: 2160,
+                pixelWidth: 3840, pixelHeight: 2160,
+                preferHiDPI: false, refreshRateHz: 160
+            ),
+        ]
+
+        // Mac rotates 0° -> 90° around center (299.5, 168.5) -> new origin (131.0, -131.0), phys 337x599
+        let rotatedMacLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 2000,
+            updatedByHostId: "mac",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac", hostOs: "macos", hostName: "Mac", displayKey: "shared",
+                    name: "Shared", rotationDegrees: 90,
+                    widthMm: 337.0, heightMm: 599.0,
+                    logicalW: 1440, logicalH: 2560,
+                    xMm: 131.0, yMm: -131.0
+                ),
+            ],
+            physicalTopology: topo
+        )
+        let hints: [String: DisplayModeCustody] = [
+            "mac#shared": DisplayModeCustody(
+                logicalWidth: 1440, logicalHeight: 2560,
+                pixelWidth: 2880, pixelHeight: 5120,
+                preferHiDPI: true, refreshRateHz: 144
+            ),
+        ]
+        DisplayWorkspaceStore.applyAuthoritativeRememberedOrigins(
+            from: rotatedMacLayout,
+            canonicalStampMs: 2000,
+            physicalTopology: topo,
+            modeHints: hints,
+            into: &storage
+        )
+
+        let macRec = storage["mac#shared"]!
+        try peerExpectEqual(macRec.rotationDegrees, 90)
+        try peerExpectEqual(macRec.logicalWidth, 1440)
+        try peerExpectEqual(macRec.logicalHeight, 2560)
+        try peerExpectEqual(macRec.pixelWidth, 2880)
+        try peerExpectEqual(macRec.pixelHeight, 5120)
+        try peerExpectEqual(macRec.preferHiDPI, true)
+        try peerExpectEqual(macRec.refreshRateHz, 144)
+
+        let winRec = storage["win#shared"]!
+        try peerExpectEqual(winRec.rotationDegrees, 90, "非活跃兄弟必须强制同步旋转角 90°")
+        try peerExpectClose(winRec.widthMm ?? 0, 336.0, tolerance: 0.01, "兄弟物理宽度必须翻转为 336mm")
+        try peerExpectClose(winRec.heightMm ?? 0, 597.0, tolerance: 0.01, "兄弟物理高度必须翻转为 597mm")
+        // Mac center = (131 + 168.5, -131 + 299.5) = (299.5, 168.5); Win 336x597 -> (131.5, -130.0)
+        try peerExpectClose(winRec.xMm, 131.5, tolerance: 0.1)
+        try peerExpectClose(winRec.yMm, -130.0, tolerance: 0.1)
+        try peerExpectEqual(winRec.updatedAtMs, 2000)
+        try peerExpectEqual(winRec.logicalWidth, 2160, "兄弟独立分辨率必须转置为 2160x3840 而非混入 Mac 的 1440x2560")
+        try peerExpectEqual(winRec.logicalHeight, 3840)
+        try peerExpectEqual(winRec.pixelWidth, 2160)
+        try peerExpectEqual(winRec.pixelHeight, 3840)
+        try peerExpectEqual(winRec.preferHiDPI, false, "兄弟独立 preferHiDPI 不得被覆盖")
+        try peerExpectEqual(winRec.refreshRateHz, 160, "兄弟独立刷新率 160Hz 不得被覆盖为 144Hz")
+
+        // 4) Inbound 0x11 (applyToSystem=false) LWW merge propagates newer peer endpoint rotation & center to older local sibling
+        // AND transposes local sibling's independent resolution even when incoming updates sibling key without Layer 2 fields!
+        var lwwStorage: [String: PeerRememberedOrigin] = [
+            "mac#shared": PeerRememberedOrigin(
+                xMm: 0.0, yMm: 0.0, updatedAtMs: 1000,
+                widthMm: 599.0, heightMm: 337.0, rotationDegrees: 0,
+                logicalWidth: 2560, logicalHeight: 1440,
+                pixelWidth: 5120, pixelHeight: 2880,
+                preferHiDPI: true, refreshRateHz: 144
+            ),
+            "win#shared": PeerRememberedOrigin(
+                xMm: 1.0, yMm: 0.5, updatedAtMs: 1000,
+                widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0,
+                logicalWidth: 3840, logicalHeight: 2160,
+                pixelWidth: 3840, pixelHeight: 2160,
+                preferHiDPI: false, refreshRateHz: 160
+            ),
+        ]
+
+        // Case 4a: Peer sends newer win#shared rotated to 270° (does not even send mac#shared) -> post-LWW propagates to mac#shared!
+        let changedA = DisplayWorkspaceStore.mergeCanonicalOriginMap(
+            [
+                "win#shared": PeerRememberedOrigin(
+                    xMm: 131.5, yMm: -130.0, updatedAtMs: 3000,
+                    widthMm: 336.0, heightMm: 597.0, rotationDegrees: 270,
+                    logicalWidth: 2160, logicalHeight: 3840,
+                    pixelWidth: 2160, pixelHeight: 3840,
+                    preferHiDPI: false, refreshRateHz: 160
+                ),
+            ],
+            physicalTopology: topo,
+            into: &lwwStorage
+        )
+        try peerExpectEqual(changedA, true)
+        let propagatedMac = lwwStorage["mac#shared"]!
+        try peerExpectEqual(propagatedMac.rotationDegrees, 270, "0x11 LWW 后必须向较旧同组兄弟传播旋转角 270°")
+        try peerExpectClose(propagatedMac.widthMm ?? 0, 337.0, tolerance: 0.01)
+        try peerExpectClose(propagatedMac.heightMm ?? 0, 599.0, tolerance: 0.01)
+        try peerExpectClose(propagatedMac.xMm, 131.0, tolerance: 0.1)
+        try peerExpectClose(propagatedMac.yMm, -131.0, tolerance: 0.1)
+        try peerExpectEqual(propagatedMac.updatedAtMs, 3000)
+        try peerExpectEqual(propagatedMac.logicalWidth, 1440, "兄弟独立分辨率自动转置为 1440x2560")
+        try peerExpectEqual(propagatedMac.logicalHeight, 2560)
+        try peerExpectEqual(propagatedMac.pixelWidth, 2880)
+        try peerExpectEqual(propagatedMac.pixelHeight, 5120)
+        try peerExpectEqual(propagatedMac.preferHiDPI, true)
+        try peerExpectEqual(propagatedMac.refreshRateHz, 144)
+
+        // Case 4b: Peer sends newer mac#shared directly rotated back to 0° WITHOUT Layer 2 fields -> carries over local Mac Layer 2 AND transposes 1440x2560 -> 2560x1440!
+        let changedB = DisplayWorkspaceStore.mergeCanonicalOriginMap(
+            [
+                "mac#shared": PeerRememberedOrigin(
+                    xMm: 0.0, yMm: 0.0, updatedAtMs: 4000,
+                    widthMm: 599.0, heightMm: 337.0, rotationDegrees: 0
+                ),
+            ],
+            physicalTopology: topo,
+            into: &lwwStorage
+        )
+        try peerExpectEqual(changedB, true)
+        let carriedMac = lwwStorage["mac#shared"]!
+        try peerExpectEqual(carriedMac.rotationDegrees, 0)
+        try peerExpectEqual(carriedMac.logicalWidth, 2560, "继承本机 Layer 2 时必须按胜出旋转角 0° 转置为 2560x1440")
+        try peerExpectEqual(carriedMac.logicalHeight, 1440)
+        try peerExpectEqual(carriedMac.pixelWidth, 5120)
+        try peerExpectEqual(carriedMac.pixelHeight, 2880)
+        try peerExpectEqual(carriedMac.preferHiDPI, true)
+        try peerExpectEqual(carriedMac.refreshRateHz, 144)
+        // And win#shared older (3000 < 4000) also propagates back to 0° + 3840x2160!
+        let propagatedWin = lwwStorage["win#shared"]!
+        try peerExpectEqual(propagatedWin.rotationDegrees, 0)
+        try peerExpectEqual(propagatedWin.logicalWidth, 3840)
+        try peerExpectEqual(propagatedWin.logicalHeight, 2160)
+        try peerExpectEqual(propagatedWin.refreshRateHz, 160)
     }
 
     if failed > 0 {
