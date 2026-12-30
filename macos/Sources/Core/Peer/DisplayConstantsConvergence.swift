@@ -92,6 +92,15 @@ enum OsProjectionReadiness: Equatable, Sendable {
     case readyToProject(isSandwiched: Bool)
 }
 
+/// 热插拔/唤醒后外接屏旋转角与逻辑分辨率自愈恢复动作（纯值类型，可单元测试）。
+struct DisplayRotationModeRecoveryAction: Equatable, Sendable {
+    let displayId: CGDirectDisplayID
+    let displayKey: String
+    let targetRotationDegrees: Int?
+    let targetLogicalWidth: Int?
+    let targetLogicalHeight: Int?
+}
+
 enum DisplayConvergenceEvaluator {
     static let defaultMaxMissingWaitMs: Int64 = 1800
     static let kSandwichTouchGapMm: Double = 15.0
@@ -570,5 +579,74 @@ enum DisplayConvergenceEvaluator {
             physicalTopology: physicalTopology
         )
         return .readyToProject(isSandwiched: sandwich.isSandwiched)
+    }
+
+    /// 评估当前活跃外接物理屏是否发生旋转角丢失或 2K→1080p 分辨率塌缩，并输出确定性恢复计划（纯函数，可单元测试）：
+    /// - 严格忽略内置屏、非活跃屏、非物理屏与非法幽灵键；
+    /// - 旋转检查：对比 `canonicalOrigins["\(localHostId)#\(displayKey)"]?.rotationDegrees` 与当前 `normalizedRotation`；
+    /// - 分辨率塌缩检查：
+    ///   1) 权威记录含有效 `logicalWidth`/`logicalHeight` 时，若即将恢复旋转或当前逻辑宽高偏差 `> 8pt`，计划恢复至权威逻辑宽高；
+    ///   2) 尚无 `logicalWidth` 权威记录，但原生面板为 2K（`2560×1440` 或 `1440×2560`）且当前逻辑分辨率塌缩至 `<= 1920×1080` 时，
+    ///      按目标/当前有效方向恢复至 `1440×2560`（竖屏）或 `2560×1440`（横屏）。
+    static func planRotationAndModeRecovery(
+        localHostId: String,
+        activeDisplays: [SystemDisplayInfo],
+        canonicalOrigins: [String: PeerRememberedOrigin]
+    ) -> [DisplayRotationModeRecoveryAction] {
+        guard !localHostId.isEmpty else { return [] }
+        var actions: [DisplayRotationModeRecoveryAction] = []
+        for disp in activeDisplays {
+            let displayKey = disp.stableSettingsKey
+            guard !disp.isBuiltin,
+                  disp.isActive,
+                  disp.isPhysical,
+                  !DisplayIdentityMapper.isInvalidDisplayKey(displayKey) else {
+                continue
+            }
+
+            let canon = canonicalOrigins["\(localHostId)#\(displayKey)"]
+            var targetRotationDegrees: Int?
+            if let targetRot = canon?.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees),
+               disp.normalizedRotation != targetRot {
+                targetRotationDegrees = targetRot
+            }
+
+            let roundedBoundsW = disp.bounds.width.isFinite ? Int(disp.bounds.width.rounded()) : 0
+            let roundedBoundsH = disp.bounds.height.isFinite ? Int(disp.bounds.height.rounded()) : 0
+            let curW = roundedBoundsW > 0 ? roundedBoundsW : disp.width
+            let curH = roundedBoundsH > 0 ? roundedBoundsH : disp.height
+
+            var targetLogicalWidth: Int?
+            var targetLogicalHeight: Int?
+
+            if let rw = canon?.logicalWidth, let rh = canon?.logicalHeight, rw > 0, rh > 0 {
+                if targetRotationDegrees != nil || abs(curW - rw) > 8 || abs(curH - rh) > 8 {
+                    targetLogicalWidth = rw
+                    targetLogicalHeight = rh
+                }
+            } else if canon?.logicalWidth == nil
+                && ((disp.nativePixelWidth == 2560 && disp.nativePixelHeight == 1440)
+                    || (disp.nativePixelWidth == 1440 && disp.nativePixelHeight == 2560)) {
+                let effectiveRot = targetRotationDegrees ?? disp.normalizedRotation
+                let portrait = (effectiveRot == 90 || effectiveRot == 270)
+                let expW = portrait ? 1440 : 2560
+                let expH = portrait ? 2560 : 1440
+                if curW > 0 && curH > 0 && max(curW, curH) <= 1920 && min(curW, curH) <= 1080 {
+                    targetLogicalWidth = expW
+                    targetLogicalHeight = expH
+                }
+            }
+
+            if targetRotationDegrees != nil || (targetLogicalWidth != nil && targetLogicalHeight != nil) {
+                actions.append(DisplayRotationModeRecoveryAction(
+                    displayId: disp.id,
+                    displayKey: displayKey,
+                    targetRotationDegrees: targetRotationDegrees,
+                    targetLogicalWidth: targetLogicalWidth,
+                    targetLogicalHeight: targetLogicalHeight
+                ))
+            }
+        }
+        return actions
     }
 }

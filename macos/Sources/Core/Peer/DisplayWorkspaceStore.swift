@@ -26,15 +26,22 @@ struct PersistedDisplayWorkspace: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        self.unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
-        self.rememberedDisplayOrigins = PeerRememberedOrigin.decodeLossyDictionary(
+        let version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        let unifiedLayout = try? c.decodeIfPresent(UnifiedWorkspaceLayout.self, forKey: .unifiedLayout)
+        let rememberedDisplayOrigins = PeerRememberedOrigin.decodeLossyDictionary(
             from: c,
             forKey: .rememberedDisplayOrigins
         )
-        self.manualDiagonalInches = (try? c.decodeIfPresent([String: Double].self, forKey: .manualDiagonalInches)) ?? [:]
+        let manualDiagonalInches = (try? c.decodeIfPresent([String: Double].self, forKey: .manualDiagonalInches)) ?? [:]
         let decodedTopo = try? c.decodeIfPresent(PhysicalTopologyConfig.self, forKey: .physicalTopology)
-        self.physicalTopology = (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
+        let raw = PersistedDisplayWorkspace(
+            version: version,
+            unifiedLayout: unifiedLayout,
+            rememberedDisplayOrigins: rememberedDisplayOrigins,
+            manualDiagonalInches: manualDiagonalInches,
+            physicalTopology: (decodedTopo?.isDefaultEmpty ?? true) ? nil : decodedTopo
+        )
+        self = DisplayWorkspaceStore.sanitize(raw).workspace
     }
 }
 
@@ -62,8 +69,11 @@ final class DisplayWorkspaceStore {
 
     init(storageURL: URL = DisplayWorkspaceStore.defaultStorageURL) {
         self.storageURL = storageURL
-        if let existing = Self.readWorkspace(from: storageURL) {
-            self.workspace = existing
+        if let loaded = Self.readWorkspace(from: storageURL) {
+            self.workspace = loaded.workspace
+            if loaded.hadInvalidKeys {
+                _ = Self.writeWorkspaceAtomically(loaded.workspace, to: storageURL)
+            }
             self.persistedOnDisk = true
         } else {
             self.workspace = PersistedDisplayWorkspace()
@@ -127,11 +137,14 @@ final class DisplayWorkspaceStore {
     @discardableResult
     func loadWorkspace(legacyConfig: PeerPersistedConfig? = nil) -> PersistedDisplayWorkspace {
         lock.lock()
-        if let existing = Self.readWorkspace(from: storageURL) {
-            workspace = existing
+        if let loaded = Self.readWorkspace(from: storageURL) {
+            workspace = loaded.workspace
             persistedOnDisk = true
             lock.unlock()
-            return existing
+            if loaded.hadInvalidKeys {
+                _ = Self.writeWorkspaceAtomically(loaded.workspace, to: storageURL)
+            }
+            return loaded.workspace
         }
 
         let resolvedLegacy: PeerPersistedConfig? = {
@@ -149,12 +162,13 @@ final class DisplayWorkspaceStore {
             let legacyLayout = legacy.unifiedLayout
             let legacyOrigins = legacy.rememberedDisplayOrigins ?? [:]
             if legacyLayout != nil || !legacyOrigins.isEmpty {
-                let migrated = PersistedDisplayWorkspace(
+                var migrated = Self.sanitize(PersistedDisplayWorkspace(
                     version: 1,
                     unifiedLayout: legacyLayout,
-                    rememberedDisplayOrigins: Self.pruneRememberedOrigins(legacyOrigins),
+                    rememberedDisplayOrigins: legacyOrigins,
                     manualDiagonalInches: [:]
-                )
+                )).workspace
+                migrated.rememberedDisplayOrigins = Self.pruneRememberedOrigins(migrated.rememberedDisplayOrigins)
                 workspace = migrated
                 lock.unlock()
                 let saved = Self.writeWorkspaceAtomically(migrated, to: storageURL)
@@ -173,8 +187,8 @@ final class DisplayWorkspaceStore {
 
     @discardableResult
     func save(_ snapshot: PersistedDisplayWorkspace) -> Bool {
-        var normalized = snapshot
-        normalized.rememberedDisplayOrigins = Self.pruneRememberedOrigins(snapshot.rememberedDisplayOrigins)
+        var normalized = Self.sanitize(snapshot).workspace
+        normalized.rememberedDisplayOrigins = Self.pruneRememberedOrigins(normalized.rememberedDisplayOrigins)
         lock.lock()
         workspace = normalized
         lock.unlock()
@@ -199,9 +213,10 @@ final class DisplayWorkspaceStore {
         _ layout: UnifiedWorkspaceLayout?,
         canonicalStampMs: Int64? = nil
     ) -> Bool {
+        let sanitizedLayout = layout.map(Self.sanitizeLayout)
         lock.lock()
-        workspace.unifiedLayout = layout
-        if let topo = layout?.physicalTopology, !topo.isDefaultEmpty {
+        workspace.unifiedLayout = sanitizedLayout
+        if let topo = sanitizedLayout?.physicalTopology, !topo.isDefaultEmpty {
             if let existing = workspace.physicalTopology {
                 if PhysicalTopologyConfig.shouldAccept(incoming: topo, over: existing) {
                     workspace.physicalTopology = topo
@@ -210,24 +225,24 @@ final class DisplayWorkspaceStore {
                 workspace.physicalTopology = topo
             }
         }
-        if let layout {
+        if let sanitizedLayout {
             let effectiveTopology = Self.effectivePhysicalTopology(
                 stored: workspace.physicalTopology,
-                layout: layout.physicalTopology
+                layout: sanitizedLayout.physicalTopology
             )
-            if let incomingCanonical = layout.canonicalOrigins, !incomingCanonical.isEmpty {
+            if let incomingCanonical = sanitizedLayout.canonicalOrigins, !incomingCanonical.isEmpty {
                 _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
             }
             Self.applyAuthoritativeRememberedOrigins(
-                from: layout,
+                from: sanitizedLayout,
                 canonicalStampMs: canonicalStampMs,
                 physicalTopology: effectiveTopology,
                 into: &workspace.rememberedDisplayOrigins
             )
-            if let incomingCanonical = layout.canonicalOrigins, !incomingCanonical.isEmpty {
+            if let incomingCanonical = sanitizedLayout.canonicalOrigins, !incomingCanonical.isEmpty {
                 _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
             }
-            let activeKeys = Set(layout.displays.map(\.id))
+            let activeKeys = Set(sanitizedLayout.displays.map(\.id))
             let protected = Self.protectedKeysWithMergedSiblings(
                 activeKeys: activeKeys,
                 physicalTopology: effectiveTopology
@@ -237,6 +252,7 @@ final class DisplayWorkspaceStore {
                 protectedKeys: protected
             )
         }
+        workspace = Self.sanitize(workspace).workspace
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
@@ -253,9 +269,10 @@ final class DisplayWorkspaceStore {
     /// - 若携带 `canonicalOrigins`，按每键 LWW 合并（绝不回退本机更新条目）。
     @discardableResult
     func saveRuntimeProjectedLayout(_ layout: UnifiedWorkspaceLayout?) -> Bool {
+        let sanitizedLayout = layout.map(Self.sanitizeLayout)
         lock.lock()
-        workspace.unifiedLayout = layout
-        if let topo = layout?.physicalTopology, !topo.isDefaultEmpty {
+        workspace.unifiedLayout = sanitizedLayout
+        if let topo = sanitizedLayout?.physicalTopology, !topo.isDefaultEmpty {
             if let existing = workspace.physicalTopology {
                 if PhysicalTopologyConfig.shouldAccept(incoming: topo, over: existing) {
                     workspace.physicalTopology = topo
@@ -264,20 +281,20 @@ final class DisplayWorkspaceStore {
                 workspace.physicalTopology = topo
             }
         }
-        if let layout {
+        if let sanitizedLayout {
             let effectiveTopology = Self.effectivePhysicalTopology(
                 stored: workspace.physicalTopology,
-                layout: layout.physicalTopology
+                layout: sanitizedLayout.physicalTopology
             )
-            if let incomingCanonical = layout.canonicalOrigins, !incomingCanonical.isEmpty {
+            if let incomingCanonical = sanitizedLayout.canonicalOrigins, !incomingCanonical.isEmpty {
                 _ = Self.mergeCanonicalOriginMap(incomingCanonical, into: &workspace.rememberedDisplayOrigins)
             }
             Self.seedMissingRememberedOrigins(
-                from: layout,
+                from: sanitizedLayout,
                 physicalTopology: effectiveTopology,
                 into: &workspace.rememberedDisplayOrigins
             )
-            let activeKeys = Set(layout.displays.map(\.id))
+            let activeKeys = Set(sanitizedLayout.displays.map(\.id))
             let protected = Self.protectedKeysWithMergedSiblings(
                 activeKeys: activeKeys,
                 physicalTopology: effectiveTopology
@@ -287,6 +304,7 @@ final class DisplayWorkspaceStore {
                 protectedKeys: protected
             )
         }
+        workspace = Self.sanitize(workspace).workspace
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
@@ -368,6 +386,9 @@ final class DisplayWorkspaceStore {
 
     @discardableResult
     func saveRememberedDisplayOrigins(_ origins: [String: PeerRememberedOrigin]) -> Bool {
+        let filteredOrigins = origins.filter { key, val in
+            !PeerLayoutEngine.isInvalidCompositeOriginKey(key) && val.xMm.isFinite && val.yMm.isFinite
+        }
         lock.lock()
         let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
         let effectiveTopology = Self.effectivePhysicalTopology(
@@ -378,7 +399,8 @@ final class DisplayWorkspaceStore {
             activeKeys: activeKeys,
             physicalTopology: effectiveTopology
         )
-        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(origins, protectedKeys: protected)
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(filteredOrigins, protectedKeys: protected)
+        workspace = Self.sanitize(workspace).workspace
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
@@ -393,6 +415,8 @@ final class DisplayWorkspaceStore {
         guard !origins.isEmpty else { return true }
         lock.lock()
         for (key, value) in origins {
+            guard !PeerLayoutEngine.isInvalidCompositeOriginKey(key),
+                  value.xMm.isFinite, value.yMm.isFinite else { continue }
             workspace.rememberedDisplayOrigins[key] = value
         }
         let activeKeys = Set((workspace.unifiedLayout?.displays ?? []).map(\.id))
@@ -404,6 +428,7 @@ final class DisplayWorkspaceStore {
             activeKeys: activeKeys,
             physicalTopology: effectiveTopology
         )
+        workspace = Self.sanitize(workspace).workspace
         workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(
             workspace.rememberedDisplayOrigins,
             protectedKeys: protected
@@ -420,8 +445,22 @@ final class DisplayWorkspaceStore {
     @discardableResult
     func setManualDiagonalInches(_ inches: Double?, forDisplayKey displayKey: String) -> Bool {
         let trimmedKey = displayKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { return false }
+        if PeerLayoutEngine.isInvalidDisplayKey(trimmedKey) {
+            lock.lock()
+            let cleaned = Self.sanitize(workspace)
+            workspace = cleaned.workspace
+            let snapshot = cleaned.changed ? cleaned.workspace : nil
+            lock.unlock()
+            if let snapshot {
+                let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
+                lock.lock()
+                persistedOnDisk = ok
+                lock.unlock()
+            }
+            return false
+        }
         lock.lock()
+        workspace = Self.sanitize(workspace).workspace
         if let inches, inches.isFinite, inches > 0 {
             workspace.manualDiagonalInches[trimmedKey] = inches
         } else {
@@ -444,7 +483,9 @@ final class DisplayWorkspaceStore {
     ) -> Bool {
         lock.lock()
         workspace.unifiedLayout = unifiedLayout
-        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(rememberedDisplayOrigins)
+        workspace.rememberedDisplayOrigins = rememberedDisplayOrigins
+        workspace = Self.sanitize(workspace).workspace
+        workspace.rememberedDisplayOrigins = Self.pruneRememberedOrigins(workspace.rememberedDisplayOrigins)
         let snapshot = workspace
         lock.unlock()
         let ok = Self.writeWorkspaceAtomically(snapshot, to: storageURL)
@@ -454,7 +495,80 @@ final class DisplayWorkspaceStore {
         return ok
     }
 
-    // MARK: - Internal Helpers
+    // MARK: - Ghost Key Sanitization & Internal Helpers
+
+    static func sanitize(_ workspace: PersistedDisplayWorkspace) -> (workspace: PersistedDisplayWorkspace, changed: Bool) {
+        var out = workspace
+        var changed = false
+
+        let filteredOrigins = out.rememberedDisplayOrigins.filter { key, val in
+            !PeerLayoutEngine.isInvalidCompositeOriginKey(key) && val.xMm.isFinite && val.yMm.isFinite
+        }
+        if filteredOrigins.count != out.rememberedDisplayOrigins.count {
+            out.rememberedDisplayOrigins = filteredOrigins
+            changed = true
+        }
+
+        let filteredDiagonals = out.manualDiagonalInches.filter { key, _ in
+            !PeerLayoutEngine.isInvalidDisplayKey(key)
+        }
+        if filteredDiagonals.count != out.manualDiagonalInches.count {
+            out.manualDiagonalInches = filteredDiagonals
+            changed = true
+        }
+
+        if let layout = out.unifiedLayout {
+            let cleanedLayout = sanitizeLayout(layout)
+            if cleanedLayout != layout {
+                out.unifiedLayout = cleanedLayout
+                changed = true
+            }
+        }
+
+        return (workspace: out, changed: changed)
+    }
+
+    private static func sanitizeLayout(_ layout: UnifiedWorkspaceLayout) -> UnifiedWorkspaceLayout {
+        var cleaned = layout
+        let filteredDisplays = cleaned.displays.filter { !PeerLayoutEngine.isInvalidDisplayKey($0.displayKey) }
+        if filteredDisplays.count != cleaned.displays.count {
+            cleaned.displays = filteredDisplays
+        }
+        if let origins = cleaned.canonicalOrigins {
+            let filteredOrigins = origins.filter { key, val in
+                !PeerLayoutEngine.isInvalidCompositeOriginKey(key) && val.xMm.isFinite && val.yMm.isFinite
+            }
+            if filteredOrigins.count != origins.count {
+                cleaned.canonicalOrigins = filteredOrigins.isEmpty ? nil : filteredOrigins
+            }
+        }
+        return cleaned
+    }
+
+    private static func rawJsonContainsInvalidKeys(_ data: Data) -> Bool {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return false
+        }
+        if let origins = root["rememberedDisplayOrigins"] as? [String: Any],
+           origins.keys.contains(where: PeerLayoutEngine.isInvalidCompositeOriginKey) {
+            return true
+        }
+        if let diagonals = root["manualDiagonalInches"] as? [String: Any],
+           diagonals.keys.contains(where: PeerLayoutEngine.isInvalidDisplayKey) {
+            return true
+        }
+        if let layout = root["unifiedLayout"] as? [String: Any] {
+            if let canonical = layout["canonicalOrigins"] as? [String: Any],
+               canonical.keys.contains(where: PeerLayoutEngine.isInvalidCompositeOriginKey) {
+                return true
+            }
+            if let displays = layout["displays"] as? [[String: Any]],
+               displays.contains(where: { PeerLayoutEngine.isInvalidDisplayKey(($0["displayKey"] as? String) ?? "") }) {
+                return true
+            }
+        }
+        return false
+    }
 
     private static func effectivePhysicalTopology(
         stored: PhysicalTopologyConfig?,
@@ -470,17 +584,27 @@ final class DisplayWorkspaceStore {
         into storage: inout [String: PeerRememberedOrigin]
     ) -> Bool {
         var changed = false
+        let invalidExistingKeys = storage.keys.filter { PeerLayoutEngine.isInvalidCompositeOriginKey($0) }
+        for badKey in invalidExistingKeys {
+            storage.removeValue(forKey: badKey)
+            changed = true
+        }
         for (key, rawInc) in incoming {
-            guard !key.isEmpty, rawInc.xMm.isFinite, rawInc.yMm.isFinite else { continue }
+            guard !PeerLayoutEngine.isInvalidCompositeOriginKey(key),
+                  rawInc.xMm.isFinite, rawInc.yMm.isFinite else { continue }
             let incHasValidSize = (rawInc.widthMm.map { $0.isFinite && $0 > 0 } == true)
                 && (rawInc.heightMm.map { $0.isFinite && $0 > 0 } == true)
+            let incLogicalW = rawInc.logicalWidth.flatMap { $0 > 0 ? $0 : nil }
+            let incLogicalH = rawInc.logicalHeight.flatMap { $0 > 0 ? $0 : nil }
             let inc = PeerRememberedOrigin(
                 xMm: rawInc.xMm,
                 yMm: rawInc.yMm,
                 updatedAtMs: rawInc.updatedAtMs,
                 widthMm: incHasValidSize ? rawInc.widthMm : nil,
                 heightMm: incHasValidSize ? rawInc.heightMm : nil,
-                rotationDegrees: rawInc.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+                rotationDegrees: rawInc.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees),
+                logicalWidth: incLogicalW,
+                logicalHeight: incLogicalH
             )
             guard let local = storage[key] else {
                 storage[key] = inc
@@ -500,6 +624,12 @@ final class DisplayWorkspaceStore {
                     next.widthMm = local.widthMm
                     next.heightMm = local.heightMm
                 }
+                if next.logicalWidth == nil, let lw = local.logicalWidth, lw > 0 {
+                    next.logicalWidth = lw
+                }
+                if next.logicalHeight == nil, let lh = local.logicalHeight, lh > 0 {
+                    next.logicalHeight = lh
+                }
                 if local != next {
                     storage[key] = next
                     changed = true
@@ -514,6 +644,14 @@ final class DisplayWorkspaceStore {
                 if !localHasValidSize && incHasValidSize {
                     merged.widthMm = inc.widthMm
                     merged.heightMm = inc.heightMm
+                    backfilled = true
+                }
+                if merged.logicalWidth == nil, let lw = inc.logicalWidth, lw > 0 {
+                    merged.logicalWidth = lw
+                    backfilled = true
+                }
+                if merged.logicalHeight == nil, let lh = inc.logicalHeight, lh > 0 {
+                    merged.logicalHeight = lh
                     backfilled = true
                 }
                 if backfilled && merged != local {
@@ -531,13 +669,17 @@ final class DisplayWorkspaceStore {
         physicalTopology: PhysicalTopologyConfig? = nil,
         into storage: inout [String: PeerRememberedOrigin]
     ) {
+        let invalidExistingKeys = storage.keys.filter { PeerLayoutEngine.isInvalidCompositeOriginKey($0) }
+        for badKey in invalidExistingKeys {
+            storage.removeValue(forKey: badKey)
+        }
         guard !layout.displays.isEmpty else { return }
         let explicitStamp: Int64? = (canonicalStampMs.flatMap { $0 > 0 ? $0 : nil })
             ?? (layout.updatedAtMs > 0 ? layout.updatedAtMs : nil)
         let activeKeys = Set(layout.displays.map(\.id))
 
         for disp in layout.displays {
-            guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
+            guard !PeerLayoutEngine.isInvalidCompositeOriginKey(disp.id),
                   disp.xMm.isFinite, disp.yMm.isFinite else { continue }
             let prevOwn = storage[disp.id]
             let ownMoved: Bool = prevOwn.map {
@@ -548,13 +690,21 @@ final class DisplayWorkspaceStore {
             let effectiveStamp = explicitStamp ?? (ownMoved ? nil : prevOwn?.updatedAtMs)
             let validW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
             let validH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+            let validLogicalW = (disp.logicalW.isFinite && disp.logicalW > 0)
+                ? Int(disp.logicalW.rounded())
+                : prevOwn?.logicalWidth
+            let validLogicalH = (disp.logicalH.isFinite && disp.logicalH > 0)
+                ? Int(disp.logicalH.rounded())
+                : prevOwn?.logicalHeight
             storage[disp.id] = PeerRememberedOrigin(
                 xMm: disp.xMm,
                 yMm: disp.yMm,
                 updatedAtMs: effectiveStamp,
                 widthMm: validW,
                 heightMm: validH,
-                rotationDegrees: PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
+                rotationDegrees: PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees),
+                logicalWidth: validLogicalW,
+                logicalHeight: validLogicalH
             )
 
             guard let physicalTopology, !physicalTopology.mergedGroups.isEmpty else { continue }
@@ -566,6 +716,7 @@ final class DisplayWorkspaceStore {
                 guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                 if parsed.hostId == disp.hostId && parsed.displayKey == disp.displayKey { continue }
                 let sibKey = "\(parsed.hostId)#\(parsed.displayKey)"
+                guard !PeerLayoutEngine.isInvalidCompositeOriginKey(sibKey) else { continue }
                 if activeKeys.contains(sibKey) { continue }
 
                 let existing = storage[sibKey]
@@ -581,7 +732,9 @@ final class DisplayWorkspaceStore {
                         updatedAtMs: effectiveStamp ?? sib.updatedAtMs,
                         widthMm: sibW,
                         heightMm: sibH,
-                        rotationDegrees: sib.rotationDegrees
+                        rotationDegrees: sib.rotationDegrees,
+                        logicalWidth: sib.logicalWidth,
+                        logicalHeight: sib.logicalHeight
                     )
                 } else {
                     storage[sibKey] = PeerRememberedOrigin(
@@ -590,7 +743,9 @@ final class DisplayWorkspaceStore {
                         updatedAtMs: effectiveStamp ?? existing?.updatedAtMs,
                         widthMm: existing?.widthMm,
                         heightMm: existing?.heightMm,
-                        rotationDegrees: existing?.rotationDegrees
+                        rotationDegrees: existing?.rotationDegrees,
+                        logicalWidth: existing?.logicalWidth,
+                        logicalHeight: existing?.logicalHeight
                     )
                 }
             }
@@ -602,17 +757,23 @@ final class DisplayWorkspaceStore {
         physicalTopology: PhysicalTopologyConfig?,
         into storage: inout [String: PeerRememberedOrigin]
     ) {
+        let invalidExistingKeys = storage.keys.filter { PeerLayoutEngine.isInvalidCompositeOriginKey($0) }
+        for badKey in invalidExistingKeys {
+            storage.removeValue(forKey: badKey)
+        }
         guard !layout.displays.isEmpty else { return }
         let layoutStamp: Int64? = layout.updatedAtMs > 0 ? layout.updatedAtMs : nil
 
         for disp in layout.displays {
-            guard !disp.hostId.isEmpty, !disp.displayKey.isEmpty,
+            guard !PeerLayoutEngine.isInvalidCompositeOriginKey(disp.id),
                   disp.xMm.isFinite, disp.yMm.isFinite else { continue }
             // 已有权威记录：100% 只读，严禁修改任何字段
             guard storage[disp.id] == nil else { continue }
 
             let validW = (disp.widthMm.isFinite && disp.widthMm > 0) ? disp.widthMm : nil
             let validH = (disp.heightMm.isFinite && disp.heightMm > 0) ? disp.heightMm : nil
+            let validLogicalW = (disp.logicalW.isFinite && disp.logicalW > 0) ? Int(disp.logicalW.rounded()) : nil
+            let validLogicalH = (disp.logicalH.isFinite && disp.logicalH > 0) ? Int(disp.logicalH.rounded()) : nil
             let normRot = PeerRememberedOrigin.normalizeRotationDegrees(disp.rotationDegrees)
 
             // 优先从同 mergedGroup 已有权威兄弟槽位中心对齐补种
@@ -625,7 +786,8 @@ final class DisplayWorkspaceStore {
                         guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                         if parsed.hostId == disp.hostId && parsed.displayKey == disp.displayKey { continue }
                         let sibKey = "\(parsed.hostId)#\(parsed.displayKey)"
-                        guard let sib = storage[sibKey], sib.xMm.isFinite, sib.yMm.isFinite else { continue }
+                        guard !PeerLayoutEngine.isInvalidCompositeOriginKey(sibKey),
+                              let sib = storage[sibKey], sib.xMm.isFinite, sib.yMm.isFinite else { continue }
                         if bestSib == nil || (sib.updatedAtMs ?? 0) > (bestSib?.updatedAtMs ?? 0) {
                             bestSib = sib
                         }
@@ -648,7 +810,9 @@ final class DisplayWorkspaceStore {
                             updatedAtMs: sib.updatedAtMs ?? layoutStamp,
                             widthMm: validW,
                             heightMm: validH,
-                            rotationDegrees: normRot
+                            rotationDegrees: normRot,
+                            logicalWidth: validLogicalW,
+                            logicalHeight: validLogicalH
                         )
                     }
                 }
@@ -660,7 +824,9 @@ final class DisplayWorkspaceStore {
                 updatedAtMs: layoutStamp,
                 widthMm: validW,
                 heightMm: validH,
-                rotationDegrees: normRot
+                rotationDegrees: normRot,
+                logicalWidth: validLogicalW,
+                logicalHeight: validLogicalH
             )
         }
     }
@@ -715,7 +881,8 @@ final class DisplayWorkspaceStore {
             for candidateEp in group.endpointKeys {
                 guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                 let fullId = "\(parsed.hostId)#\(parsed.displayKey)"
-                guard storage[fullId] == nil else { continue }
+                guard !PeerLayoutEngine.isInvalidCompositeOriginKey(fullId),
+                      storage[fullId] == nil else { continue }
                 storage[fullId] = PeerRememberedOrigin(
                     xMm: anchor.xMm,
                     yMm: anchor.yMm,
@@ -767,13 +934,15 @@ final class DisplayWorkspaceStore {
         return Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
     }
 
-    private static func readWorkspace(from url: URL) -> PersistedDisplayWorkspace? {
+    private static func readWorkspace(from url: URL) -> (workspace: PersistedDisplayWorkspace, hadInvalidKeys: Bool)? {
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(PersistedDisplayWorkspace.self, from: data) else {
             return nil
         }
-        return decoded
+        let cleaned = Self.sanitize(decoded)
+        let hadInvalid = cleaned.changed || Self.rawJsonContainsInvalidKeys(data)
+        return (workspace: cleaned.workspace, hadInvalidKeys: hadInvalid)
     }
 
     @discardableResult
@@ -882,10 +1051,12 @@ struct WakeTopologyFreezeGate: Equatable, Sendable {
         guard shouldSuppressDestructiveOsResynthesis(nowMs: nowMs) else {
             return false
         }
-        guard !rememberedLocalDisplayKeys.isEmpty else {
+        let validRemembered = rememberedLocalDisplayKeys.filter { !PeerLayoutEngine.isInvalidDisplayKey($0) }
+        guard !validRemembered.isEmpty else {
             return false
         }
-        return activeLocalDisplayKeys.isStrictSubset(of: rememberedLocalDisplayKeys)
+        let validActive = activeLocalDisplayKeys.filter { !PeerLayoutEngine.isInvalidDisplayKey($0) }
+        return validActive.isStrictSubset(of: validRemembered)
     }
 
     func remainingFreezeMs(nowMs: Int64) -> Int64 {

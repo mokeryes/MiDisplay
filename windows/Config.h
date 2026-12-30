@@ -418,6 +418,7 @@ namespace Config
             size_t tab = line.find(L'\t');
             if (tab == std::wstring::npos || tab == 0) continue;
             std::wstring key = line.substr(0, tab);
+            if (PeerProtocol::IsInvalidDisplayKey(DetailP1::WideToUtf8Inline(key))) continue;
             std::wstring valStr = line.substr(tab + 1);
             try
             {
@@ -444,7 +445,7 @@ namespace Config
 
     inline bool SetManualDiagonalInches(std::wstring const& displayKey, double inches)
     {
-        if (displayKey.empty()) return false;
+        if (PeerProtocol::IsInvalidDisplayKey(DetailP1::WideToUtf8Inline(displayKey))) return false;
         auto map = LoadManualDiagonalInchesMap();
         if (std::isfinite(inches) && inches >= 5.0 && inches <= 200.0)
         {
@@ -463,6 +464,13 @@ namespace Config
             oss << DetailP1::SanitizeField(k) << L'\t' << v;
         }
         return DetailP1::WriteWide(DetailP1::kManualDiagMapVal, oss.str());
+    }
+
+    inline bool RawPeerLinkConfigHasInvalidDisplayKeys()
+    {
+        auto raw = DetailP1::ReadWide(L"PeerLinkJson");
+        if (!raw.has_value()) return false;
+        return PeerProtocol::HasInvalidDisplayKeysInPeerLinkConfigJson(DetailP1::WideToUtf8Inline(*raw));
     }
 
     // 每屏强制启用 Tier 4 Alpha 遮罩调光集合

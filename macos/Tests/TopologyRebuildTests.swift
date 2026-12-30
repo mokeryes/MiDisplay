@@ -1210,6 +1210,356 @@ func runTopologyRebuildTests() {
         try trExpectEqual(text, "[竖屏(src=29,locked=29,plugged=23/29), 横屏(src=-,locked=-,plugged=-), 空(src=23,locked=23,plugged=none)]")
     }
 
+    // MARK: - 10. Loop 2A：alreadyConverged 短路、directWakeSingle 无损唤醒与 borrowedPeerRestoreTarget
+
+    check("alreadyConverged：双本机屏均在线 (ext=[2, 3], hdmi=1, dp=1) -> 短路成功且零 hold/release/switch/pulse") {
+        let idA = UUID()
+        let idB = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(
+                id: idA, name: "横屏", currentSource: 23, linkedDisplayId: 2, isReachable: true,
+                expectedOwnership: .local, isDisplayOnlineAndActive: true
+            ),
+            TopologyMonitorCandidate(
+                id: idB, name: "竖屏", currentSource: 29, linkedDisplayId: 3, isReachable: true,
+                expectedOwnership: .local, isDisplayOnlineAndActive: true
+            ),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [2, 3], activeHdmiCount: 1, activeDpCount: 1)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(plan, .alreadyConverged(onlineLocalMonitorIds: [idA, idB]))
+        try trExpect(TopologyRebuildDiagnostics.wakingTarget(of: plan) == nil, "alreadyConverged 无待唤醒屏")
+        try trExpect(TopologyRolePlanner.borrowedPeerRestoreTarget(for: plan, candidates: candidates) == nil, "alreadyConverged 无借用屏")
+
+        // 未显式标注 expectedOwnership 时，extCount >= 2 亦须短路
+        let unspecifiedCandidates = [
+            TopologyMonitorCandidate(id: idA, name: "横屏", currentSource: 23, linkedDisplayId: nil, isReachable: true),
+            TopologyMonitorCandidate(id: idB, name: "竖屏", currentSource: 29, linkedDisplayId: nil, isReachable: true),
+        ]
+        try trExpectEqual(
+            TopologyRolePlanner.plan(candidates: unspecifiedCandidates, snapshot: snapshot),
+            .alreadyConverged(onlineLocalMonitorIds: [idA, idB])
+        )
+
+        let counts = LockedBox((hold: 0, release: 0, sw: 0, pulse: 0, sleep: 0))
+        let phaseBox = LockedBox<[TopologyRebuildPhase]>([])
+        let driver = TopologyRebuildDriver(
+            captureTopology: { snapshot },
+            holdHpd: { _, _, _ in counts.withLock { $0.hold += 1 }; return true },
+            releaseHpd: { _, _ in counts.withLock { $0.release += 1 } },
+            switchSource: { _, _ in counts.withLock { $0.sw += 1 }; return true },
+            pulseHpd: { _, _, _ in counts.withLock { $0.pulse += 1 }; return true },
+            sleepMs: { _ in counts.withLock { $0.sleep += 1 } }
+        )
+        let result = try runAsyncSync {
+            await TopologyRebuildCoordinator.run(plan: plan, driver: driver, timing: .default) { phase in
+                phaseBox.withLock { $0.append(phase) }
+            }
+        }
+        let phases = phaseBox.get()
+        let c = counts.get()
+        try trExpectEqual(result, .succeeded)
+        try trExpectEqual(phases, [.succeeded])
+        try trExpectEqual(c.hold, 0, "alreadyConverged 禁止 holdHpd")
+        try trExpectEqual(c.release, 0, "alreadyConverged 禁止 releaseHpd")
+        try trExpectEqual(c.sw, 0, "alreadyConverged 禁止 switchSource")
+        try trExpectEqual(c.pulse, 0, "alreadyConverged 禁止 pulseHpd")
+        try trExpectEqual(c.sleep, 0, "alreadyConverged 零等待")
+    }
+
+    check("alreadyConverged：1 台 .local 在线 + 1 台 .peer 在 Windows -> 短路且绝不触碰 Windows 屏") {
+        let peerId = UUID()
+        let localId = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(
+                id: peerId, name: "Windows 横屏", currentSource: 23, linkedDisplayId: 2, isReachable: true,
+                expectedOwnership: .peer(returnSourceId: 23), isDisplayOnlineAndActive: false
+            ),
+            TopologyMonitorCandidate(
+                id: localId, name: "Mac 竖屏", currentSource: 29, linkedDisplayId: 3, isReachable: true,
+                expectedOwnership: .local, isDisplayOnlineAndActive: nil
+            ),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [3], activeHdmiCount: 0, activeDpCount: 1)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(plan, .alreadyConverged(onlineLocalMonitorIds: [localId]))
+
+        let touched = LockedBox<[UUID]>([])
+        let driver = TopologyRebuildDriver(
+            captureTopology: { snapshot },
+            holdHpd: { id, _, _ in touched.withLock { $0.append(id) }; return true },
+            releaseHpd: { id, _ in touched.withLock { $0.append(id) } },
+            switchSource: { id, _ in touched.withLock { $0.append(id) }; return true },
+            pulseHpd: { id, _, _ in touched.withLock { $0.append(id) }; return true },
+            sleepMs: { _ in }
+        )
+        let result = try runAsyncSync {
+            await TopologyRebuildCoordinator.run(plan: plan, driver: driver, timing: .default)
+        }
+        try trExpectEqual(result, .succeeded)
+        try trExpectEqual(touched.get(), [], "绝不能触碰 Windows 屏或在线本机屏")
+    }
+
+    check("directWakeSingle：1 台 .local 离线 + 1 台 .peer 在 Windows (ext=[]) -> 无损直醒且零 hold/release") {
+        let peerId = UUID()
+        let localId = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(
+                id: peerId, name: "Windows 横屏", currentSource: 23, linkedDisplayId: nil, isReachable: true,
+                expectedOwnership: .peer(returnSourceId: 23), isDisplayOnlineAndActive: false
+            ),
+            TopologyMonitorCandidate(
+                id: localId, name: "Mac 竖屏", currentSource: 23, linkedDisplayId: 3, isReachable: true,
+                lockedLocalPort: 29, expectedOwnership: .local, isDisplayOnlineAndActive: false
+            ),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [], activeHdmiCount: 0, activeDpCount: 0)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(plan, .directWakeSingle(monitorId: localId, targetSource: 29))
+        let wakeTarget = TopologyRebuildDiagnostics.wakingTarget(of: plan)
+        try trExpect(wakeTarget?.monitorId == localId && wakeTarget?.source == 29, "wakingTarget 应指向单屏直醒目标")
+        try trExpect(TopologyRolePlanner.borrowedPeerRestoreTarget(for: plan, candidates: candidates) == nil, "directWakeSingle 无借用屏")
+
+        struct DirectState {
+            var elapsedMs = 0
+            var pulsed = false
+            var holdCount = 0
+            var releaseCount = 0
+            var switchCalls: [(UUID, Int)] = []
+            var pulseCalls: [(UUID, Int, Int)] = []
+            var phases: [TopologyRebuildPhase] = []
+        }
+
+        // 场景 A：当前源 == 目标源（深睡 DP 屏）-> 首拍即发 pulseHpd 唤醒
+        let stateA = LockedBox(DirectState())
+        let driverA = TopologyRebuildDriver(
+            captureTopology: {
+                let up = stateA.get().pulsed
+                return MacTopologySnapshot(externalDisplayIds: up ? [3] : [], activeHdmiCount: 0, activeDpCount: up ? 1 : 0)
+            },
+            holdHpd: { _, _, _ in stateA.withLock { $0.holdCount += 1 }; return true },
+            releaseHpd: { _, _ in stateA.withLock { $0.releaseCount += 1 } },
+            switchSource: { id, src in stateA.withLock { $0.switchCalls.append((id, src)) }; return true },
+            pulseHpd: { id, src, ms in
+                stateA.withLock { s in
+                    s.pulseCalls.append((id, src, ms))
+                    s.pulsed = true
+                }
+                return true
+            },
+            sleepMs: { ms in stateA.withLock { $0.elapsedMs += ms } }
+        )
+        let resultA = try runAsyncSync {
+            await TopologyRebuildCoordinator.run(
+                plan: plan,
+                driver: driverA,
+                timing: .default,
+                currentSourceByMonitorId: [localId: 29]
+            ) { phase in
+                stateA.withLock { $0.phases.append(phase) }
+            }
+        }
+        let finalA = stateA.get()
+        try trExpectEqual(resultA, .succeeded)
+        try trExpectEqual(finalA.holdCount, 0, "directWakeSingle 禁止 holdHpd")
+        try trExpectEqual(finalA.releaseCount, 0, "directWakeSingle 禁止 releaseHpd")
+        try trExpectEqual(finalA.switchCalls.count, 1)
+        try trExpectEqual(finalA.switchCalls[0].0, localId)
+        try trExpectEqual(finalA.switchCalls[0].1, 29)
+        try trExpectEqual(finalA.pulseCalls.count, 1)
+        try trExpectEqual(finalA.pulseCalls[0].0, localId)
+        try trExpectEqual(finalA.pulseCalls[0].1, 29)
+        try trExpectEqual(finalA.pulseCalls[0].2, 800)
+        try trExpectEqual(finalA.phases, [.wakingDpDisplay, .waitingDpEnumeration, .succeeded])
+
+        // 场景 B：当前源 != 目标源且持续离线 -> 等到 dpRepulseAfterMs 补发 1 次脉冲后上线
+        let stateB = LockedBox(DirectState())
+        let driverB = TopologyRebuildDriver(
+            captureTopology: {
+                let up = stateB.get().pulsed
+                return MacTopologySnapshot(externalDisplayIds: up ? [3] : [], activeHdmiCount: 0, activeDpCount: up ? 1 : 0)
+            },
+            holdHpd: { _, _, _ in stateB.withLock { $0.holdCount += 1 }; return true },
+            releaseHpd: { _, _ in stateB.withLock { $0.releaseCount += 1 } },
+            switchSource: { id, src in stateB.withLock { $0.switchCalls.append((id, src)) }; return true },
+            pulseHpd: { id, src, ms in
+                stateB.withLock { s in
+                    s.pulseCalls.append((id, src, ms))
+                    s.pulsed = true
+                }
+                return true
+            },
+            sleepMs: { ms in stateB.withLock { $0.elapsedMs += ms } }
+        )
+        let resultB = try runAsyncSync {
+            await TopologyRebuildCoordinator.run(
+                plan: plan,
+                driver: driverB,
+                timing: .default,
+                currentSourceByMonitorId: [localId: 23]
+            )
+        }
+        let finalB = stateB.get()
+        try trExpectEqual(resultB, .succeeded)
+        try trExpectEqual(finalB.holdCount, 0)
+        try trExpectEqual(finalB.releaseCount, 0)
+        try trExpectEqual(finalB.pulseCalls.count, 1)
+        try trExpect(finalB.elapsedMs >= TopologyRebuildTiming.default.dpRepulseAfterMs, "非同源应在 dpRepulseAfterMs 后补脉冲")
+    }
+
+    check("borrowedPeerRestoreTarget：借用在线 .peer(returnSourceId: 23) 屏幕拉起离线 .local 屏 -> 精准识别归还目标") {
+        let peerId = UUID()
+        let localId = UUID()
+        let candidates = [
+            TopologyMonitorCandidate(
+                id: peerId, name: "横屏（异机屏在 Mac 在线）", currentSource: 23, linkedDisplayId: 2, isReachable: true,
+                expectedOwnership: .peer(returnSourceId: 23)
+            ),
+            TopologyMonitorCandidate(
+                id: localId, name: "竖屏（本机屏离线）", currentSource: 29, linkedDisplayId: 3, isReachable: true,
+                expectedOwnership: .local
+            ),
+        ]
+        let snapshot = MacTopologySnapshot(externalDisplayIds: [2], activeHdmiCount: 1, activeDpCount: 0)
+        let plan = TopologyRolePlanner.plan(candidates: candidates, snapshot: snapshot)
+        try trExpectEqual(
+            plan,
+            .hdmiAndDp(hdmiMonitorId: peerId, hdmiSource: 23, dpMonitorId: localId, dpTargetSource: 29)
+        )
+        try trExpectEqual(
+            TopologyRolePlanner.borrowedPeerRestoreTarget(for: plan, candidates: candidates),
+            TopologyRolePlanner.BorrowedPeerRestoreTarget(monitorId: peerId, returnPeerSourceId: 23)
+        )
+
+        // 若 .local 离线（linkedDisplayId 仍指旧 ID 99），而 .peer 占用唯一在线 displayId 2 -> 绝不误判 alreadyConverged
+        let staleLocalCandidates = [
+            TopologyMonitorCandidate(
+                id: peerId, name: "横屏", currentSource: 23, linkedDisplayId: 2, isReachable: true,
+                expectedOwnership: .peer(returnSourceId: 23)
+            ),
+            TopologyMonitorCandidate(
+                id: localId, name: "竖屏", currentSource: 29, linkedDisplayId: 99, isReachable: true,
+                expectedOwnership: .local
+            ),
+        ]
+        let stalePlan = TopologyRolePlanner.plan(candidates: staleLocalCandidates, snapshot: snapshot)
+        try trExpectEqual(
+            stalePlan,
+            .hdmiAndDp(hdmiMonitorId: peerId, hdmiSource: 23, dpMonitorId: localId, dpTargetSource: 29)
+        )
+        try trExpectEqual(
+            TopologyRolePlanner.borrowedPeerRestoreTarget(for: stalePlan, candidates: staleLocalCandidates),
+            TopologyRolePlanner.BorrowedPeerRestoreTarget(monitorId: peerId, returnPeerSourceId: 23)
+        )
+    }
+
+    // MARK: - 11. Loop 1：LocalSwitchWakeMonitor
+
+    check("LocalSwitchWakeMonitor 场景 A：超时仍离线 -> 精准补发 1 次 800ms HPD pulse") {
+        let clock = LockedBox(0)
+        let pulses = LockedBox<[Int]>([])
+        let outcome = try runAsyncSync {
+            await LocalSwitchWakeMonitor.monitorAndPulseIfDormant(
+                isDisplayOnlineAndActive: { false },
+                isSoftDisconnected: { false },
+                isTopologyRebuildActive: { false },
+                sendHpdPulse: { holdMs in
+                    pulses.withLock { $0.append(holdMs) }
+                    return true
+                },
+                sleepMs: { ms in clock.withLock { $0 += ms } }
+            )
+        }
+        try trExpectEqual(outcome, .pulsedHpd(succeeded: true, waitedMs: LocalSwitchWakeMonitor.defaultTimeoutMs))
+        try trExpectEqual(pulses.get(), [LocalSwitchWakeMonitor.defaultPulseHoldMs])
+        try trExpectEqual(clock.get(), LocalSwitchWakeMonitor.defaultTimeoutMs)
+    }
+
+    check("LocalSwitchWakeMonitor 场景 B：窗口中途上线 -> 返回 cameOnline 且零 HPD pulse") {
+        let clock = LockedBox(0)
+        let pulses = LockedBox(0)
+        let outcome = try runAsyncSync {
+            await LocalSwitchWakeMonitor.monitorAndPulseIfDormant(
+                isDisplayOnlineAndActive: { clock.get() >= 450 },
+                isSoftDisconnected: { false },
+                isTopologyRebuildActive: { false },
+                sendHpdPulse: { _ in
+                    pulses.withLock { $0 += 1 }
+                    return true
+                },
+                sleepMs: { ms in clock.withLock { $0 += ms } }
+            )
+        }
+        try trExpectEqual(outcome, .cameOnline(waitedMs: 450))
+        try trExpectEqual(pulses.get(), 0)
+    }
+
+    check("LocalSwitchWakeMonitor 场景 C：窗口中途软断开 -> 返回 skippedSoftDisconnected 且零 HPD pulse") {
+        let clock = LockedBox(0)
+        let pulses = LockedBox(0)
+        let outcome = try runAsyncSync {
+            await LocalSwitchWakeMonitor.monitorAndPulseIfDormant(
+                isDisplayOnlineAndActive: { false },
+                isSoftDisconnected: { clock.get() >= 300 },
+                isTopologyRebuildActive: { false },
+                sendHpdPulse: { _ in
+                    pulses.withLock { $0 += 1 }
+                    return true
+                },
+                sleepMs: { ms in clock.withLock { $0 += ms } }
+            )
+        }
+        try trExpectEqual(outcome, .skippedSoftDisconnected)
+        try trExpectEqual(pulses.get(), 0)
+    }
+
+    check("LocalSwitchWakeMonitor 场景 D：拓扑重建启动或 Task 取消 -> 返回 cancelled 且零 HPD pulse") {
+        let clock = LockedBox(0)
+        let pulses = LockedBox(0)
+        let rebuildOutcome = try runAsyncSync {
+            await LocalSwitchWakeMonitor.monitorAndPulseIfDormant(
+                isDisplayOnlineAndActive: { false },
+                isSoftDisconnected: { false },
+                isTopologyRebuildActive: { clock.get() >= 300 },
+                sendHpdPulse: { _ in
+                    pulses.withLock { $0 += 1 }
+                    return true
+                },
+                sleepMs: { ms in clock.withLock { $0 += ms } }
+            )
+        }
+        try trExpectEqual(rebuildOutcome, .cancelled)
+        try trExpectEqual(pulses.get(), 0)
+
+        let started = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let taskOutcome = LockedBox<LocalSwitchWakeOutcome?>(nil)
+        let task = Task.detached {
+            let r = await LocalSwitchWakeMonitor.monitorAndPulseIfDormant(
+                timeoutMs: 60_000,
+                pollIntervalMs: 50,
+                isDisplayOnlineAndActive: { false },
+                isSoftDisconnected: { false },
+                isTopologyRebuildActive: { false },
+                sendHpdPulse: { _ in
+                    pulses.withLock { $0 += 1 }
+                    return true
+                },
+                sleepMs: { _ in
+                    started.signal()
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+            )
+            taskOutcome.withLock { $0 = r }
+            done.signal()
+        }
+        try trExpect(started.wait(timeout: .now() + 2.0) == .success, "应进入监护轮询")
+        task.cancel()
+        try trExpect(done.wait(timeout: .now() + 2.0) == .success, "取消后应迅速退出")
+        try trExpectEqual(taskOutcome.get(), .cancelled)
+        try trExpectEqual(pulses.get(), 0)
+    }
+
     if failed > 0 {
         fputs("❌ TopologyRebuildTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

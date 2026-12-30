@@ -955,7 +955,14 @@ final class MonitorController: ObservableObject, Identifiable {
 
     // MARK: - 切源（乐观状态更新 + 主通道优先 + 单屏恢复软熄屏）
 
-    func switchSource(_ sourceId: Int) {
+    func switchSource(_ sourceId: Int, onCompleted: ((Bool) -> Void)? = nil) {
+        var didComplete = false
+        let finish: (Bool) -> Void = { ok in
+            guard !didComplete else { return }
+            didComplete = true
+            onCompleted?(ok)
+        }
+
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
@@ -965,6 +972,7 @@ final class MonitorController: ObservableObject, Identifiable {
         let sourceLabel = SourceItem.all.first(where: { $0.id == sourceId })?.name ?? "#\(sourceId)"
         guard let primary = selection.primary else {
             AppLogger.shared.warning("[\(profile.displayName)] 切源失败：当前无在线通道（target=\(sourceLabel)）", category: .input)
+            finish(false)
             return
         }
 
@@ -979,7 +987,10 @@ final class MonitorController: ObservableObject, Identifiable {
         switch primary {
         case .bluetooth:
             sendBle(.source(sourceId)) { [weak self] response in
-                guard let self else { return }
+                guard let self else {
+                    finish(false)
+                    return
+                }
                 let isLatest = (self.sourceSwitchGeneration == switchGen)
                 if let response {
                     if response.ok {
@@ -992,6 +1003,7 @@ final class MonitorController: ObservableObject, Identifiable {
                             self.sourceHoldUntil = Date().addingTimeInterval(1.0)
                         }
                         self.handlePortHostSourceSwitched()
+                        finish(true)
                     } else {
                         if response.err == "not_applied" {
                             self.portHostNeedsApkUpgrade = true
@@ -1003,6 +1015,7 @@ final class MonitorController: ObservableObject, Identifiable {
                             guard isLatest else {
                                 let sourceError = self.bluetoothError
                                 self.refreshBleState(after: sourceError)
+                                finish(false)
                                 return
                             }
                             AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))，自动回退无线 ADB", category: .input)
@@ -1012,7 +1025,8 @@ final class MonitorController: ObservableObject, Identifiable {
                                 sourceId,
                                 allowBleFallback: false,
                                 previousSource: previousSource,
-                                switchGeneration: switchGen
+                                switchGeneration: switchGen,
+                                onCompleted: finish
                             )
                             return
                         }
@@ -1022,6 +1036,7 @@ final class MonitorController: ObservableObject, Identifiable {
                             self.sourceHoldUntil = .distantPast
                             self.currentSource = response.source ?? previousSource
                         }
+                        finish(false)
                     }
                     let sourceError = self.bluetoothError
                     self.refreshBleState(after: sourceError)
@@ -1032,7 +1047,8 @@ final class MonitorController: ObservableObject, Identifiable {
                         sourceId,
                         allowBleFallback: false,
                         previousSource: previousSource,
-                        switchGeneration: switchGen
+                        switchGeneration: switchGen,
+                        onCompleted: finish
                     )
                 } else {
                     AppLogger.shared.error("[\(self.profile.displayName)] BLE 切源无应答且无在线备用通道 -> \(sourceLabel)", category: .input)
@@ -1041,6 +1057,7 @@ final class MonitorController: ObservableObject, Identifiable {
                         self.sourceHoldUntil = .distantPast
                         self.currentSource = previousSource
                     }
+                    finish(false)
                 }
             }
         case .adb:
@@ -1048,7 +1065,8 @@ final class MonitorController: ObservableObject, Identifiable {
                 sourceId,
                 allowBleFallback: bluetoothHealth.online,
                 previousSource: previousSource,
-                switchGeneration: switchGen
+                switchGeneration: switchGen,
+                onCompleted: finish
             )
         }
     }
@@ -1057,7 +1075,8 @@ final class MonitorController: ObservableObject, Identifiable {
         _ sourceId: Int,
         allowBleFallback: Bool,
         previousSource: Int?,
-        switchGeneration: Int
+        switchGeneration: Int,
+        onCompleted: ((Bool) -> Void)? = nil
     ) {
         guard let address = profile.adb.normalizedAddress else {
             if sourceSwitchGeneration == switchGeneration {
@@ -1065,6 +1084,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 sourceHoldUntil = .distantPast
                 currentSource = previousSource
             }
+            onCompleted?(false)
             return
         }
         let version = connectionVersion
@@ -1073,7 +1093,10 @@ final class MonitorController: ObservableObject, Identifiable {
             let probe = Adb.probe(address: address)
             guard probe.online else {
                 Task { @MainActor [weak self] in
-                    guard let self, self.connectionVersion == version else { return }
+                    guard let self, self.connectionVersion == version else {
+                        onCompleted?(false)
+                        return
+                    }
                     let isLatest = (self.sourceSwitchGeneration == switchGeneration)
                     AppLogger.shared.warning("[\(self.profile.displayName)] ADB 切源探测离线 (\(address)) -> \(sourceLabel), allowBleFallback=\(allowBleFallback)", category: .input)
                     self.markPrimaryFailed(.adb)
@@ -1081,11 +1104,14 @@ final class MonitorController: ObservableObject, Identifiable {
                         self.currentSource = previousSource
                         self.switchingTargetSource = nil
                         self.sourceHoldUntil = .distantPast
-                        self.switchSource(sourceId)
-                    } else if isLatest {
-                        self.switchingTargetSource = nil
-                        self.sourceHoldUntil = .distantPast
-                        self.currentSource = previousSource
+                        self.switchSource(sourceId, onCompleted: onCompleted)
+                    } else {
+                        if isLatest {
+                            self.switchingTargetSource = nil
+                            self.sourceHoldUntil = .distantPast
+                            self.currentSource = previousSource
+                        }
+                        onCompleted?(false)
                     }
                 }
                 return
@@ -1099,7 +1125,10 @@ final class MonitorController: ObservableObject, Identifiable {
             )
             let succeeded = (startOutput != nil)
             Task { @MainActor [weak self] in
-                guard let self, self.connectionVersion == version else { return }
+                guard let self, self.connectionVersion == version else {
+                    onCompleted?(false)
+                    return
+                }
                 let isLatest = (self.sourceSwitchGeneration == switchGeneration)
                 if let ms = probe.latencyMs {
                     self.adbHealth.recordLatencySample(ms)
@@ -1117,10 +1146,12 @@ final class MonitorController: ObservableObject, Identifiable {
                 self.recomputeRouting()
                 guard succeeded else {
                     AppLogger.shared.warning("[\(self.profile.displayName)] ADB 切源指令执行失败 -> \(sourceLabel)", category: .input)
+                    onCompleted?(false)
                     return
                 }
                 AppLogger.shared.info("[\(self.profile.displayName)] ADB 切源已下发 -> \(sourceLabel) (id=\(sourceId))", category: .input)
                 self.handlePortHostSourceSwitched()
+                onCompleted?(true)
 
                 // 非阻塞延迟回读信号源与画质状态，彻底消除原先阻塞线程的 1.0s Thread.sleep
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) { [weak self] in

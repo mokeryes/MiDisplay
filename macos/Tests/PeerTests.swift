@@ -3150,7 +3150,7 @@ func runPeerTests() {
         try peerExpectEqual(afterLayoutDisk.unifiedLayout, updatedLayout, "回退写入 peer_identity.json 时必须保留最新 unifiedLayout")
         try peerExpectEqual(
             afterLayoutDisk.rememberedDisplayOrigins?["mac-m5#mac-ext"],
-            PeerRememberedOrigin(xMm: 412.5, yMm: -88.0, updatedAtMs: 200_000, widthMm: 597.3, heightMm: 336.1, rotationDegrees: 0)
+            PeerRememberedOrigin(xMm: 412.5, yMm: -88.0, updatedAtMs: 200_000, widthMm: 597.3, heightMm: 336.1, rotationDegrees: 0, logicalWidth: 2560, logicalHeight: 1440)
         )
         try peerExpectEqual(
             afterLayoutDisk.rememberedDisplayOrigins?["mac-m5#mac-extra-offline"],
@@ -3986,6 +3986,482 @@ func runPeerTests() {
         try peerExpectClose(afterAB.displays.first { $0.displayKey == "B" }!.yMm, -40.0, tolerance: 0.05)
         try peerExpectClose(afterAB.displays.first { $0.displayKey == "C" }!.yMm, 300.0, tolerance: 0.05)
         try peerExpectClose(afterAB.displays.first { $0.displayKey == "D" }!.yMm, 300.0, tolerance: 0.05, "D must remain fixed via A-C-D path")
+    }
+
+    // 49. Loop 3: Real-World Ratchet Regression (RedMi Portrait 90° <-> 0° Collapse + Mid-Sequence 0x11 Overwrite)
+    test("Loop 3 实机棘轮回归：RedMi竖屏 (5.0, 574.4, 340.2x599.3, 90°) <-> 三屏塌缩 (598.4x340.7, 0°) 本地与对端双路径零漂移") {
+        let macId = "mac-ratchet"
+        let winId = "win-ratchet"
+        let portraitKey = "REDMI-PORTRAIT"
+        let landKey = "REDMI-LAND"
+        let builtinKey = "MAC-BUILTIN"
+
+        let canonicalOrigins: [String: PeerRememberedOrigin] = [
+            "\(macId)#\(portraitKey)": PeerRememberedOrigin(
+                xMm: 5.0, yMm: 574.4, updatedAtMs: 10_000,
+                widthMm: 340.2, heightMm: 599.3, rotationDegrees: 90,
+                logicalWidth: 1440, logicalHeight: 2560
+            ),
+            "\(macId)#\(landKey)": PeerRememberedOrigin(
+                xMm: 345.2, yMm: 700.0, updatedAtMs: 10_000,
+                widthMm: 598.4, heightMm: 340.7, rotationDegrees: 0,
+                logicalWidth: 2560, logicalHeight: 1440
+            ),
+            "\(macId)#\(builtinKey)": PeerRememberedOrigin(
+                xMm: 943.6, yMm: 840.0, updatedAtMs: 10_000,
+                widthMm: 302.0, heightMm: 196.0, rotationDegrees: 0,
+                logicalWidth: 1512, logicalHeight: 982
+            ),
+            "\(winId)#\(portraitKey)": PeerRememberedOrigin(
+                xMm: 5.0, yMm: 574.4, updatedAtMs: 10_000,
+                widthMm: 340.2, heightMm: 599.3, rotationDegrees: 90,
+                logicalWidth: 1440, logicalHeight: 2560
+            ),
+            "\(winId)#\(landKey)": PeerRememberedOrigin(
+                xMm: 345.2, yMm: 700.0, updatedAtMs: 10_000,
+                widthMm: 598.4, heightMm: 340.7, rotationDegrees: 0,
+                logicalWidth: 2560, logicalHeight: 1440
+            ),
+        ]
+
+        func makeHostTopo(hostId: String, os: String, portraitCollapsed: Bool, includeBuiltin: Bool) -> PeerHostTopology {
+            var displays: [PeerDisplayDescriptor] = [
+                PeerDisplayDescriptor(
+                    displayKey: portraitKey, name: "RedMi竖屏", pnpId: "XMI27B3", serialNumber: 101,
+                    boundsX: portraitCollapsed ? -1920 : -1440, boundsY: 0,
+                    boundsW: portraitCollapsed ? 1920 : 1440, boundsH: portraitCollapsed ? 1080 : 2560,
+                    pixelWidth: portraitCollapsed ? 1920 : 1440, pixelHeight: portraitCollapsed ? 1080 : 2560,
+                    scaleFactor: 1.0,
+                    rotationDegrees: portraitCollapsed ? 0 : 90,
+                    orientedWidthMm: portraitCollapsed ? 598.4 : 340.2,
+                    orientedHeightMm: portraitCollapsed ? 340.7 : 599.3,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: landKey, name: "RedMi横屏", pnpId: "XMI27B3", serialNumber: 102,
+                    boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440,
+                    pixelWidth: 2560, pixelHeight: 1440, scaleFactor: 1.0,
+                    rotationDegrees: 0, orientedWidthMm: 598.4, orientedHeightMm: 340.7,
+                    isActive: true, isBuiltin: false, isPrimary: !includeBuiltin,
+                    isSmartMonitor: true, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+            if includeBuiltin {
+                displays.append(PeerDisplayDescriptor(
+                    displayKey: builtinKey, name: "MacBook", pnpId: "APPA04E", serialNumber: 103,
+                    boundsX: 2560, boundsY: 200, boundsW: 1512, boundsH: 982,
+                    pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0,
+                    rotationDegrees: 0, orientedWidthMm: 302.0, orientedHeightMm: 196.0,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ))
+            }
+            return PeerHostTopology(
+                hostId: hostId, hostName: hostId, os: os,
+                activeDisplayCount: displays.count, displays: displays
+            )
+        }
+
+        // A) Local-display survival path: multi-round 90° -> 0° -> mid-sequence 0x11 poisoned existing -> 90°
+        var localExisting: UnifiedWorkspaceLayout? = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: makeHostTopo(hostId: macId, os: "macos", portraitCollapsed: false, includeBuiltin: true),
+            peerTopology: nil,
+            updatedByHostId: macId,
+            updatedAtMs: 10_100,
+            rememberedOriginRecords: canonicalOrigins
+        )
+        let initLocalP = localExisting!.displays.first { $0.displayKey == portraitKey }!
+        try peerExpectClose(initLocalP.xMm, 5.0, tolerance: 0.001)
+        try peerExpectClose(initLocalP.yMm, 574.4, tolerance: 0.001)
+
+        for round in 1...4 {
+            // Collapse to 0° (598.4 x 340.7) while ALL local displays survive in existing
+            let collapsed = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: localExisting,
+                localTopology: makeHostTopo(hostId: macId, os: "macos", portraitCollapsed: true, includeBuiltin: true),
+                peerTopology: nil,
+                updatedByHostId: macId,
+                updatedAtMs: Int64(11_000 + round * 100),
+                rememberedOriginRecords: canonicalOrigins
+            )
+            let pCollapsed = collapsed.displays.first { $0.displayKey == portraitKey }!
+            try peerExpectClose(pCollapsed.xMm, -124.1, tolerance: 0.001, "Round \(round) local collapse xMm 必须精确为 -124.1")
+            try peerExpectClose(pCollapsed.yMm, 703.7, tolerance: 0.001, "Round \(round) local collapse yMm 必须精确为 703.7")
+
+            // Simulate mid-sequence 0x11 poisoning existing with drifted coordinates (-124.1, 644.3) or (134.1, 445.1)
+            var poisoned = collapsed
+            if let idx = poisoned.displays.firstIndex(where: { $0.displayKey == portraitKey }) {
+                poisoned.displays[idx].xMm = (round % 2 == 1) ? -124.1 : 134.1
+                poisoned.displays[idx].yMm = (round % 2 == 1) ? 644.3 : 445.1
+            }
+
+            // Recovery back to 90° (340.2 x 599.3) while ALL local displays survive in poisoned existing
+            let recovered = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: poisoned,
+                localTopology: makeHostTopo(hostId: macId, os: "macos", portraitCollapsed: false, includeBuiltin: true),
+                peerTopology: nil,
+                updatedByHostId: macId,
+                updatedAtMs: Int64(11_050 + round * 100),
+                rememberedOriginRecords: canonicalOrigins
+            )
+            let pRecovered = recovered.displays.first { $0.displayKey == portraitKey }!
+            try peerExpectClose(pRecovered.xMm, 5.0, tolerance: 0.001, "Round \(round) local recovery xMm 必须 0.0mm 误差回到 5.0")
+            try peerExpectClose(pRecovered.yMm, 574.4, tolerance: 0.001, "Round \(round) local recovery yMm 必须 0.0mm 误差回到 574.4")
+            localExisting = recovered
+        }
+
+        // B) Peer-display survival path: peer RedMi portrait survives in existing across collapse/poison/recovery
+        let macBuiltinOnly = PeerHostTopology(
+            hostId: macId, hostName: macId, os: "macos", activeDisplayCount: 1,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: builtinKey, name: "MacBook", pnpId: "APPA04E", serialNumber: 103,
+                    boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+                    pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0,
+                    rotationDegrees: 0, orientedWidthMm: 302.0, orientedHeightMm: 196.0,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+        var peerExisting: UnifiedWorkspaceLayout? = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: nil,
+            localTopology: macBuiltinOnly,
+            peerTopology: makeHostTopo(hostId: winId, os: "windows", portraitCollapsed: false, includeBuiltin: false),
+            updatedByHostId: macId,
+            updatedAtMs: 20_000,
+            rememberedOriginRecords: canonicalOrigins
+        )
+        for round in 1...4 {
+            let collapsed = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: peerExisting,
+                localTopology: macBuiltinOnly,
+                peerTopology: makeHostTopo(hostId: winId, os: "windows", portraitCollapsed: true, includeBuiltin: false),
+                updatedByHostId: macId,
+                updatedAtMs: Int64(21_000 + round * 100),
+                rememberedOriginRecords: canonicalOrigins
+            )
+            let pCollapsed = collapsed.displays.first { $0.hostId == winId && $0.displayKey == portraitKey }!
+            try peerExpectClose(pCollapsed.xMm, -124.1, tolerance: 0.001, "Round \(round) peer collapse xMm 必须精确为 -124.1")
+            try peerExpectClose(pCollapsed.yMm, 703.7, tolerance: 0.001, "Round \(round) peer collapse yMm 必须精确为 703.7")
+
+            var poisoned = collapsed
+            if let idx = poisoned.displays.firstIndex(where: { $0.hostId == winId && $0.displayKey == portraitKey }) {
+                poisoned.displays[idx].xMm = -124.1
+                poisoned.displays[idx].yMm = 644.3
+            }
+
+            let recovered = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: poisoned,
+                localTopology: macBuiltinOnly,
+                peerTopology: makeHostTopo(hostId: winId, os: "windows", portraitCollapsed: false, includeBuiltin: false),
+                updatedByHostId: macId,
+                updatedAtMs: Int64(21_050 + round * 100),
+                rememberedOriginRecords: canonicalOrigins
+            )
+            let pRecovered = recovered.displays.first { $0.hostId == winId && $0.displayKey == portraitKey }!
+            try peerExpectClose(pRecovered.xMm, 5.0, tolerance: 0.001, "Round \(round) peer recovery xMm 必须 0.0mm 误差回到 5.0")
+            try peerExpectClose(pRecovered.yMm, 574.4, tolerance: 0.001, "Round \(round) peer recovery yMm 必须 0.0mm 误差回到 574.4")
+            peerExisting = recovered
+        }
+    }
+
+    // 50. Loop 3 B2: Sizeless Legacy Sibling Must Never Pretend sameOrientation == true or Pollute ownRem
+    test("Loop 3 B2：无尺寸旧兄弟 #UID4354 不得冒充同方向覆盖 ownRem，且三档优先级 bestSame > bestCrossWithSize > bestSizeless") {
+        let macId = "mac-sizeless"
+        let winId = "win-sizeless"
+        let topo = PhysicalTopologyConfig(
+            revision: 5,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-portrait",
+                    endpointKeys: [
+                        "\(macId)|MAC-PORTRAIT",
+                        "\(winId)|UID4354",
+                        "\(winId)|WIN-LAND-SIZED",
+                    ],
+                    activePortId: "p-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|MAC-PORTRAIT", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|UID4354", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        let portraitItem = UnifiedDisplayPlacement(
+            hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "MAC-PORTRAIT",
+            name: "RedMi竖屏", rotationDegrees: 90,
+            widthMm: 340.2, heightMm: 599.3, logicalW: 1440, logicalH: 2560,
+            xMm: 0, yMm: 0
+        )
+        let transientLandscapeItem = UnifiedDisplayPlacement(
+            hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "MAC-PORTRAIT",
+            name: "RedMi竖屏", rotationDegrees: 0,
+            widthMm: 598.4, heightMm: 340.7, logicalW: 1920, logicalH: 1080,
+            xMm: 0, yMm: 0
+        )
+
+        // 1) ownRem (valid size 340.2x599.3 @ 90°, t=1000) vs newer sizeless legacy sibling #UID4354 (t=2000)
+        let recordsWithSizelessSib: [String: PeerRememberedOrigin] = [
+            "\(macId)#MAC-PORTRAIT": PeerRememberedOrigin(
+                xMm: 5.0, yMm: 574.4, updatedAtMs: 1000,
+                widthMm: 340.2, heightMm: 599.3, rotationDegrees: 90
+            ),
+            "\(winId)#UID4354": PeerRememberedOrigin(
+                xMm: -888.0, yMm: 999.0, updatedAtMs: 2000,
+                widthMm: nil, heightMm: nil
+            ),
+        ]
+        let originPortrait = PeerLayoutEngine.resolveReturningOrigin(
+            for: portraitItem,
+            existingDisplays: [],
+            rememberedOriginRecords: recordsWithSizelessSib,
+            physicalTopology: topo
+        )
+        try peerExpectClose(Double(originPortrait?.x ?? 0), 5.0, tolerance: 0.001, "无尺寸兄弟不得污染同向 ownRem")
+        try peerExpectClose(Double(originPortrait?.y ?? 0), 574.4, tolerance: 0.001)
+
+        let originTransient = PeerLayoutEngine.resolveReturningOrigin(
+            for: transientLandscapeItem,
+            existingDisplays: [],
+            rememberedOriginRecords: recordsWithSizelessSib,
+            physicalTopology: topo
+        )
+        try peerExpectClose(Double(originTransient?.x ?? 0), -124.1, tolerance: 0.001, "瞬态异向帧也不得被无尺寸兄弟劫持，应无状态居中 ownRem")
+        try peerExpectClose(Double(originTransient?.y ?? 0), 703.7, tolerance: 0.001)
+
+        // 2) Without ownRem: bestCrossWithSize (older t=1500) beats bestSizeless (newer t=3000)
+        let recordsNoOwn: [String: PeerRememberedOrigin] = [
+            "\(winId)#UID4354": PeerRememberedOrigin(xMm: -888.0, yMm: 999.0, updatedAtMs: 3000, widthMm: nil, heightMm: nil),
+            "\(winId)#WIN-LAND-SIZED": PeerRememberedOrigin(xMm: 0.0, yMm: 500.0, updatedAtMs: 1500, widthMm: 598.4, heightMm: 340.7),
+        ]
+        let crossAligned = PeerLayoutEngine.resolveReturningOrigin(
+            for: portraitItem,
+            existingDisplays: [],
+            rememberedOriginRecords: recordsNoOwn,
+            physicalTopology: topo
+        )
+        // center of WIN-LAND-SIZED = (299.2, 670.35), portrait 340.2x599.3 -> (129.1, 370.7)
+        try peerExpectClose(Double(crossAligned?.x ?? 0), 129.1, tolerance: 0.1, "有尺寸异向兄弟优先级必须高于更新的无尺寸兄弟")
+        try peerExpectClose(Double(crossAligned?.y ?? 0), 370.7, tolerance: 0.1)
+    }
+
+    // 51. Loop 4: Ghost Key Sanitization in DisplayWorkspaceStore + PeerLayoutEngine + WakeTopologyFreezeGate
+    test("Loop 4 幽灵键清洗：DisplayWorkspaceStore 加载/写入剥离全零 UUID 与 EDID，WakeTopologyFreezeGate 3/3 实屏立即放行") {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("midisplay-ghost-clean-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let wsURL = tmpDir.appendingPathComponent("display_workspace.json", isDirectory: false)
+        let dirtyJson = """
+        {
+          "version": 1,
+          "rememberedDisplayOrigins": {
+            "mac-host#REAL-BUILTIN": {"xMm": 0, "yMm": 0, "updatedAtMs": 1000},
+            "mac-host#REAL-EXT-1": {"xMm": 345, "yMm": 0, "updatedAtMs": 1000},
+            "mac-host#REAL-EXT-2": {"xMm": -340, "yMm": 10, "updatedAtMs": 1000},
+            "mac-host#00000000-0000-0000-0000-000000000000": {"xMm": 100, "yMm": 200, "updatedAtMs": 1000},
+            "mac-host#{00000000-0000-0000-0000-000000000000}": {"xMm": 101, "yMm": 201, "updatedAtMs": 1000},
+            "mac-host#0000:0000:00000000": {"xMm": 102, "yMm": 202, "updatedAtMs": 1000},
+            "no-hash-corrupt": {"xMm": 103, "yMm": 203, "updatedAtMs": 1000}
+          },
+          "manualDiagonalInches": {
+            "REAL-EXT-1": 27.0,
+            "00000000-0000-0000-0000-000000000000": 24.0,
+            "0000:0000:00000000": 24.0,
+            "   ": 22.0
+          },
+          "unifiedLayout": {
+            "v": 2,
+            "updatedAtMs": 1000,
+            "updatedByHostId": "mac-host",
+            "applyToSystem": false,
+            "displays": [
+              {"hostId": "mac-host", "hostOs": "macos", "hostName": "Mac", "displayKey": "REAL-BUILTIN", "name": "Built-in", "widthMm": 302, "heightMm": 196, "logicalW": 1512, "logicalH": 982, "xMm": 0, "yMm": 0},
+              {"hostId": "mac-host", "hostOs": "macos", "hostName": "Mac", "displayKey": "00000000-0000-0000-0000-000000000000", "name": "Ghost", "widthMm": 598, "heightMm": 340, "logicalW": 1920, "logicalH": 1080, "xMm": 100, "yMm": 0}
+            ],
+            "canonicalOrigins": {
+              "mac-host#REAL-BUILTIN": {"xMm": 0, "yMm": 0},
+              "mac-host#0000:0000:00000000": {"xMm": 50, "yMm": 50}
+            }
+          }
+        }
+        """
+        try Data(dirtyJson.utf8).write(to: wsURL, options: .atomic)
+
+        // 1) Loading DisplayWorkspaceStore automatically strips ghost keys in memory AND rewrites cleaned file to disk
+        let store = DisplayWorkspaceStore(storageURL: wsURL)
+        try peerExpectEqual(store.rememberedDisplayOrigins.count, 3)
+        try peerExpectEqual(store.rememberedDisplayOrigins["mac-host#00000000-0000-0000-0000-000000000000"], nil)
+        try peerExpectEqual(store.rememberedDisplayOrigins["mac-host#0000:0000:00000000"], nil)
+        try peerExpectEqual(store.manualDiagonalInches, ["REAL-EXT-1": 27.0])
+        try peerExpectEqual(store.unifiedLayout?.displays.map(\.displayKey), ["REAL-BUILTIN"])
+        try peerExpectEqual(store.unifiedLayout?.canonicalOrigins?.keys.sorted(), ["mac-host#REAL-BUILTIN"])
+
+        let rewrittenRaw = try String(contentsOf: wsURL, encoding: .utf8)
+        try peerExpect(!rewrittenRaw.contains("00000000-0000-0000-0000-000000000000"), "落盘文件应已自动清理全零 UUID")
+        try peerExpect(!rewrittenRaw.contains("0000:0000:00000000"), "落盘文件应已自动清理全零 EDID")
+
+        // 2) Write guards reject ghost keys on all mutation APIs
+        try peerExpectEqual(store.setManualDiagonalInches(27.0, forDisplayKey: "00000000-0000-0000-0000-000000000000"), false)
+        try peerExpectEqual(store.setManualDiagonalInches(27.0, forDisplayKey: "0000:0000:00000000"), false)
+        store.upsertRememberedDisplayOrigins([
+            "mac-host#00000000-0000-0000-0000-000000000000": PeerRememberedOrigin(xMm: 1, yMm: 2),
+        ])
+        try peerExpectEqual(store.rememberedDisplayOrigins.count, 3)
+
+        var mergeStorage: [String: PeerRememberedOrigin] = [
+            "mac-host#0000:0000:00000000": PeerRememberedOrigin(xMm: 1, yMm: 2),
+        ]
+        _ = DisplayWorkspaceStore.mergeCanonicalOriginMap([
+            "mac-host#00000000-0000-0000-0000-000000000000": PeerRememberedOrigin(xMm: 3, yMm: 4),
+            "mac-host#REAL-EXT-1": PeerRememberedOrigin(xMm: 350, yMm: 10, updatedAtMs: 2000),
+        ], into: &mergeStorage)
+        try peerExpectEqual(Array(mergeStorage.keys), ["mac-host#REAL-EXT-1"])
+
+        // 3) PeerLayoutEngine key validators and topology conversion skip ghost displays
+        try peerExpectEqual(PeerLayoutEngine.isInvalidDisplayKey("00000000-0000-0000-0000-000000000000"), true)
+        try peerExpectEqual(PeerLayoutEngine.isInvalidCompositeOriginKey("mac#0000:0000:00000000"), true)
+        try peerExpectEqual(PeerLayoutEngine.isInvalidCompositeOriginKey("#REAL-EXT-1"), true)
+        try peerExpectEqual(PeerLayoutEngine.isInvalidEndpointKey("mac|00000000-0000-0000-0000-000000000000"), true)
+        try peerExpectEqual(PeerLayoutEngine.isInvalidEndpointKey("mac|REAL-EXT-1"), false)
+
+        let topoWithGhost = PeerHostTopology(
+            hostId: "mac-host", hostName: "Mac", os: "macos", activeDisplayCount: 2,
+            displays: [
+                PeerDisplayDescriptor(
+                    displayKey: "REAL-BUILTIN", name: "Built-in", pnpId: "APPA04E", serialNumber: 1,
+                    boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982,
+                    pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0,
+                    rotationDegrees: 0, orientedWidthMm: 302, orientedHeightMm: 196,
+                    isActive: true, isBuiltin: true, isPrimary: true,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+                PeerDisplayDescriptor(
+                    displayKey: "00000000-0000-0000-0000-000000000000", name: "Ghost", pnpId: "", serialNumber: 0,
+                    boundsX: 1512, boundsY: 0, boundsW: 1920, boundsH: 1080,
+                    pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1.0,
+                    rotationDegrees: 0, orientedWidthMm: 598, orientedHeightMm: 340,
+                    isActive: true, isBuiltin: false, isPrimary: false,
+                    isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+                ),
+            ]
+        )
+        let converted = PeerLayoutEngine.convertHostTopologyToMmPlacements(topology: topoWithGhost)
+        try peerExpectEqual(converted.map(\.displayKey), ["REAL-BUILTIN"])
+
+        // 4) WakeTopologyFreezeGate with filtered rememberedLocalDisplayKeys (3 real displays) passes immediately when 3/3 online
+        var gate = WakeTopologyFreezeGate()
+        gate.handleWake(nowMs: 50_000)
+        let rememberedLocalKeys = Set(
+            store.rememberedDisplayOrigins.keys.compactMap { key -> String? in
+                guard key.hasPrefix("mac-host#") else { return nil }
+                return String(key.dropFirst("mac-host#".count))
+            }
+        )
+        try peerExpectEqual(rememberedLocalKeys, ["REAL-BUILTIN", "REAL-EXT-1", "REAL-EXT-2"])
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["REAL-BUILTIN", "REAL-EXT-1", "REAL-EXT-2"],
+                rememberedLocalDisplayKeys: rememberedLocalKeys,
+                nowMs: 50_500
+            ),
+            false,
+            "清洗幽灵键后 3/3 实屏在线必须立即放行，绝不卡死 8 秒"
+        )
+        // Defense-in-depth: even if caller passes a ghost key directly to WakeTopologyFreezeGate
+        try peerExpectEqual(
+            gate.shouldDeferPartialTopologyBroadcast(
+                activeLocalDisplayKeys: ["REAL-BUILTIN", "REAL-EXT-1", "REAL-EXT-2"],
+                rememberedLocalDisplayKeys: ["REAL-BUILTIN", "REAL-EXT-1", "REAL-EXT-2", "00000000-0000-0000-0000-000000000000"],
+                nowMs: 50_500
+            ),
+            false,
+            "WakeTopologyFreezeGate 内置防御过滤幽灵键后 3/3 实屏应立即放行"
+        )
+    }
+
+    // 52. Loop 2B: PeerRememberedOrigin logicalWidth/logicalHeight Codable & LWW Merge/Sibling Preservation
+    test("Loop 2B：PeerRememberedOrigin logicalWidth/Height 编解码向后兼容与 DisplayWorkspaceStore 合并/兄弟隔离") {
+        // 1) Round-trip with logicalWidth & logicalHeight
+        let withLogical = PeerRememberedOrigin(
+            xMm: 5.0, yMm: 574.4, updatedAtMs: 5000,
+            widthMm: 340.2, heightMm: 599.3, rotationDegrees: 90,
+            logicalWidth: 1440, logicalHeight: 2560
+        )
+        let encoded = try JSONEncoder().encode(withLogical)
+        let decoded = try JSONDecoder().decode(PeerRememberedOrigin.self, from: encoded)
+        try peerExpectEqual(decoded, withLogical)
+
+        // 2) Legacy JSON without logicalWidth/logicalHeight decodes to nil cleanly
+        let legacyJson = #"{"xMm":5.0,"yMm":574.4,"updatedAtMs":5000,"widthMm":340.2,"heightMm":599.3,"rotationDegrees":90}"#
+        let decodedLegacy = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(legacyJson.utf8))
+        try peerExpectEqual(decodedLegacy.logicalWidth, nil)
+        try peerExpectEqual(decodedLegacy.logicalHeight, nil)
+
+        // 3) Zero/negative logical dimensions sanitized to nil and omitted on encode
+        let invalidLogicalJson = #"{"xMm":1.0,"yMm":2.0,"logicalWidth":0,"logicalHeight":-1080}"#
+        let decodedInvalid = try JSONDecoder().decode(PeerRememberedOrigin.self, from: Data(invalidLogicalJson.utf8))
+        try peerExpectEqual(decodedInvalid.logicalWidth, nil)
+        try peerExpectEqual(decodedInvalid.logicalHeight, nil)
+        let encodedMinimal = String(data: try JSONEncoder().encode(decodedInvalid), encoding: .utf8) ?? ""
+        try peerExpect(!encodedMinimal.contains("logicalWidth"))
+        try peerExpect(!encodedMinimal.contains("logicalHeight"))
+
+        // 4) mergeCanonicalOriginMap preserves local logical dims when incoming omits them & backfills on equal ts
+        var merged: [String: PeerRememberedOrigin] = [
+            "mac#disp1": PeerRememberedOrigin(xMm: 0, yMm: 0, updatedAtMs: 100, logicalWidth: 1440, logicalHeight: 2560),
+            "mac#disp2": PeerRememberedOrigin(xMm: 10, yMm: 20, updatedAtMs: 200),
+        ]
+        let changed = DisplayWorkspaceStore.mergeCanonicalOriginMap([
+            "mac#disp1": PeerRememberedOrigin(xMm: 5, yMm: 10, updatedAtMs: 300), // newer, omits logicalWidth/Height
+            "mac#disp2": PeerRememberedOrigin(xMm: 10, yMm: 20, updatedAtMs: 200, logicalWidth: 2560, logicalHeight: 1440), // equal ts, backfills
+        ], into: &merged)
+        try peerExpectEqual(changed, true)
+        try peerExpectEqual(merged["mac#disp1"]?.logicalWidth, 1440)
+        try peerExpectEqual(merged["mac#disp1"]?.logicalHeight, 2560)
+        try peerExpectEqual(merged["mac#disp2"]?.logicalWidth, 2560)
+        try peerExpectEqual(merged["mac#disp2"]?.logicalHeight, 1440)
+
+        // 5) applyAuthoritativeRememberedOrigins does NOT overwrite inactive sibling's logicalWidth/Height
+        let topo = PhysicalTopologyConfig(
+            revision: 1,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "g1",
+                    endpointKeys: ["mac#shared".replacingOccurrences(of: "#", with: "|"), "win|shared"],
+                    activePortId: "p-mac",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: "mac", endpointKey: "mac|shared", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: "win", endpointKey: "win|shared", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+        var storage: [String: PeerRememberedOrigin] = [
+            "win#shared": PeerRememberedOrigin(xMm: 0, yMm: 0, updatedAtMs: 100, widthMm: 597, heightMm: 336, rotationDegrees: 0, logicalWidth: 3840, logicalHeight: 2160),
+        ]
+        let authLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 500,
+            updatedByHostId: "mac",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "mac", hostOs: "macos", hostName: "Mac", displayKey: "shared",
+                    name: "Shared", rotationDegrees: 0, widthMm: 599, heightMm: 338,
+                    logicalW: 2560, logicalH: 1440, xMm: 10, yMm: 20
+                ),
+            ],
+            physicalTopology: topo
+        )
+        DisplayWorkspaceStore.applyAuthoritativeRememberedOrigins(from: authLayout, canonicalStampMs: 500, physicalTopology: topo, into: &storage)
+        try peerExpectEqual(storage["mac#shared"]?.logicalWidth, 2560)
+        try peerExpectEqual(storage["mac#shared"]?.logicalHeight, 1440)
+        try peerExpectEqual(storage["win#shared"]?.logicalWidth, 3840, "非活跃兄弟 logicalWidth 不得被活跃端覆写")
+        try peerExpectEqual(storage["win#shared"]?.logicalHeight, 2160, "非活跃兄弟 logicalHeight 不得被活跃端覆写")
     }
 
     if failed > 0 {

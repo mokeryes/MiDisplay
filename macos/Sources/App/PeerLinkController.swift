@@ -83,6 +83,12 @@ final class PeerLinkController: ObservableObject {
     var isSynergyPageVisibleProvider: (() -> Bool)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
     var onApplyLocalDisplayOrigins: (([(displayId: CGDirectDisplayID, x: Int32, y: Int32)], CGConfigureOption) -> Bool)?
+    /// 将权威旋转角写回 macOS 显示器（由 `AppState` 注入 `displayManager.setDisplayRotation`）
+    var onApplyLocalDisplayRotation: ((CGDirectDisplayID, Int) -> Bool)?
+    /// 将权威逻辑分辨率模式写回 macOS 显示器（由 `AppState` 注入 `displayManager.restoreDisplayMode`）
+    var onRestoreLocalDisplayMode: ((CGDirectDisplayID, Int, Int, CGConfigureOption) -> Bool)?
+    /// 旋转/模式自愈或拓扑重建后立即重采本机系统屏幕快照（由 `AppState` 注入）
+    var onRefreshSystemDisplaysSnapshot: (() -> [SystemDisplayInfo])?
     /// 实屏校准会话是否处于激活态（用于延长防回环抑制与拦截入站 0x11 的即时系统提交）
     var isCalibrationActiveProvider: () -> Bool = { false }
     /// 收到对端 `0x14 CalibrationStateSync` 时交给 `ScreenCalibrationController` 处理
@@ -153,6 +159,7 @@ final class PeerLinkController: ObservableObject {
     private var lastExternalControllersSnapshot: [ExternalDisplayController] = []
     private var lastSmartMonitorBindingsSnapshot: [PeerSmartMonitorBinding] = []
     private var lastSmartPortClaimsSnapshot: [PeerSmartPortClaim] = []
+    private var lastBuiltinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:]
     private var cachedLocalDisplayMetadata: [String: PeerDisplayDescriptor] = [:]
     private var lastReconciledTopologyRevision: UInt64 = 0
     private var lastMergedPhysicalGroupId: String? = nil
@@ -809,7 +816,39 @@ final class PeerLinkController: ObservableObject {
 
         case .readyToProject(let isSandwiched):
             clearPendingOsProjectionAfterConvergence()
-            guard activeLocalDisplayKeys.count >= 2 else { return }
+            let healed = healLocalRotationAndModesFromCanonical(suppressWindowMs: 3500)
+            var effectiveLocalTopo = localTopo
+            if healed {
+                let rebuilt = buildLocalHostTopologyFromSnapshots(
+                    systemDisplays: lastSystemDisplaysSnapshot,
+                    externalControllers: lastExternalControllersSnapshot,
+                    smartMonitorBindings: lastSmartMonitorBindingsSnapshot,
+                    smartPortClaims: lastSmartPortClaimsSnapshot,
+                    builtinBrightnessByDisplayId: lastBuiltinBrightnessByDisplayId
+                )
+                effectiveLocalTopo = rebuilt
+                localTopology = rebuilt
+                rebuildLocalDdcIdentitiesAndMatch()
+                lastLocalOsBoundsSignature = Self.activeBoundsSignature(for: rebuilt.displays)
+                hasInitializedLocalOsBoundsSignature = true
+                let healedActiveKeys = Set(rebuilt.displays.filter(\.isActive).map(\.displayKey))
+                var healedRotations: [String: Int] = [:]
+                for desc in rebuilt.displays where desc.isActive {
+                    healedRotations[desc.displayKey] = desc.rotationDegrees
+                }
+                writeGateState = DisplayWriteGateState(
+                    hasInitialized: true,
+                    lastStableActiveDisplayKeys: healedActiveKeys,
+                    lastStableRotations: healedRotations
+                )
+            }
+            let effectiveActiveLocalDisplayKeys = Set(effectiveLocalTopo.displays.filter(\.isActive).map(\.displayKey))
+            guard effectiveActiveLocalDisplayKeys.count >= 2 else {
+                if healed && isConnected {
+                    sendLocalTopologyWithCurrentTransport()
+                }
+                return
+            }
             let existingStamp = unifiedLayout?.updatedAtMs ?? canonicalNowMs()
             let existingBy = unifiedLayout?.updatedByHostId ?? identityStore.hostId
             let peerOnlyExisting: UnifiedWorkspaceLayout? = unifiedLayout.map { current in
@@ -824,7 +863,7 @@ final class PeerLinkController: ObservableObject {
             }
             let deterministicLayout = PeerLayoutEngine.reconcileUnifiedLayout(
                 existingLayout: peerOnlyExisting,
-                localTopology: localTopo,
+                localTopology: effectiveLocalTopo,
                 peerTopology: peerTopology,
                 updatedByHostId: existingBy,
                 updatedAtMs: existingStamp,
@@ -840,39 +879,156 @@ final class PeerLinkController: ObservableObject {
             _ = applyUnifiedLayoutToLocalSystem(
                 deterministicLayout,
                 configureOption: .forSession,
-                suppressWindowMs: 2500,
+                suppressWindowMs: healed ? 3500 : 2500,
                 forceApplyEvenIfUnchanged: false
             )
+            if healed && isConnected {
+                sendLocalTopologyWithCurrentTransport()
+            }
             AppLogger.shared.info(
-                "PeerLink 终态收敛完成，已按权威常量确定性投影 OS 排列 (active=\(activeLocalDisplayKeys.count), sandwiched=\(isSandwiched), option=forSession)",
+                "PeerLink 终态收敛完成，已按权威常量确定性投影 OS 排列 (active=\(effectiveActiveLocalDisplayKeys.count), sandwiched=\(isSandwiched), healed=\(healed), option=forSession)",
                 category: .peer
             )
         }
     }
 
-    // MARK: - 拓扑构建、多屏统一布局同步与 macOS 系统排列写回
+    /// 严格边界旋转与分辨率自愈：仅由终态收敛 `.readyToProject` 或手动拓扑重建收尾触发，绝不在稳态系统设置编辑分支调用。
+    @discardableResult
+    private func healLocalRotationAndModesFromCanonical(suppressWindowMs: Int64 = 3500) -> Bool {
+        let actions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: identityStore.hostId,
+            activeDisplays: lastSystemDisplaysSnapshot,
+            canonicalOrigins: identityStore.rememberedDisplayOriginRecords
+        )
+        guard !actions.isEmpty else { return false }
 
-    func updateLocalTopology(
-        systemDisplays: [SystemDisplayInfo],
-        externalControllers: [ExternalDisplayController],
-        smartMonitorBindings: [PeerSmartMonitorBinding] = [],
-        smartPortClaims: [PeerSmartPortClaim] = [],
-        builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:],
-        fromOsDisplayChange: Bool = false
-    ) {
-        lastSystemDisplaysSnapshot = systemDisplays
-        lastExternalControllersSnapshot = externalControllers
-        lastSmartMonitorBindingsSnapshot = smartMonitorBindings
-        lastSmartPortClaimsSnapshot = smartPortClaims
-
-        // A leased HPD intentionally removes the other display. Keep that
-        // transient subset out of the saved layout and the peer's workspace.
-        // The handoff observer reads live CG/IOKit state independently.
-        if handoff.transaction?.kind == .begin {
-            hasDeferredPartialTopologyBroadcast = true
-            return
+        // 写回前先延长防回环抑制窗口，确保随后的 CGDisplayReconfiguration 回调绝不被误判为稳态用户编辑
+        let targetSuppressUntil = PeerLayoutEngine.currentEpochMs() + max(suppressWindowMs, 3500)
+        if targetSuppressUntil > suppressOsLayoutCallbackUntilMs {
+            suppressOsLayoutCallbackUntilMs = targetSuppressUntil
         }
 
+        var appliedAny = false
+        for action in actions {
+            var rotOk: Bool? = nil
+            if let targetRot = action.targetRotationDegrees {
+                let ok = onApplyLocalDisplayRotation?(action.displayId, targetRot) ?? false
+                rotOk = ok
+                if ok {
+                    appliedAny = true
+                }
+            }
+            var modeOk: Bool? = nil
+            if let targetW = action.targetLogicalWidth, let targetH = action.targetLogicalHeight {
+                let ok = onRestoreLocalDisplayMode?(action.displayId, targetW, targetH, .forSession) ?? false
+                modeOk = ok
+                if ok {
+                    appliedAny = true
+                }
+            }
+            let rotDesc = action.targetRotationDegrees.map { "\($0)°(ok=\(rotOk == true))" } ?? "unchanged"
+            let modeDesc: String = {
+                if let w = action.targetLogicalWidth, let h = action.targetLogicalHeight {
+                    return "\(w)x\(h)(ok=\(modeOk == true))"
+                }
+                return "unchanged"
+            }()
+            AppLogger.shared.info(
+                "[Peer] 权威常量旋转/模式自愈: displayId=\(action.displayId) key=\(action.displayKey) rotation=\(rotDesc) mode=\(modeDesc)",
+                category: .peer
+            )
+        }
+
+        if appliedAny, let refreshed = onRefreshSystemDisplaysSnapshot?() {
+            lastSystemDisplaysSnapshot = refreshed
+        }
+        return appliedAny
+    }
+
+    /// 手动显示拓扑重建短路（`.alreadyConverged`）或成功（`.succeeded`）后触发：
+    /// 刷新快照 -> 旋转/分辨率自愈 -> 按权威常量只读重算确定性布局 -> 投影回 macOS（`.forSession`）。
+    func performPostRebuildConvergenceSelfHeal() {
+        clearPendingOsProjectionAfterConvergence()
+        if let refreshed = onRefreshSystemDisplaysSnapshot?() {
+            lastSystemDisplaysSnapshot = refreshed
+        }
+        let healed = healLocalRotationAndModesFromCanonical(suppressWindowMs: 3500)
+        let localTopo = buildLocalHostTopologyFromSnapshots(
+            systemDisplays: lastSystemDisplaysSnapshot,
+            externalControllers: lastExternalControllersSnapshot,
+            smartMonitorBindings: lastSmartMonitorBindingsSnapshot,
+            smartPortClaims: lastSmartPortClaimsSnapshot,
+            builtinBrightnessByDisplayId: lastBuiltinBrightnessByDisplayId
+        )
+        let topologyChanged = (localTopo != localTopology)
+        if topologyChanged {
+            localTopology = localTopo
+            rebuildLocalDdcIdentitiesAndMatch()
+        }
+        lastLocalOsBoundsSignature = Self.activeBoundsSignature(for: localTopo.displays)
+        hasInitializedLocalOsBoundsSignature = true
+        let activeKeys = Set(localTopo.displays.filter(\.isActive).map(\.displayKey))
+        var activeRotations: [String: Int] = [:]
+        for desc in localTopo.displays where desc.isActive {
+            activeRotations[desc.displayKey] = desc.rotationDegrees
+        }
+        writeGateState = DisplayWriteGateState(
+            hasInitialized: true,
+            lastStableActiveDisplayKeys: activeKeys,
+            lastStableRotations: activeRotations
+        )
+
+        let canonicalOrigins = identityStore.rememberedDisplayOriginRecords
+        let existingStamp = unifiedLayout?.updatedAtMs ?? canonicalNowMs()
+        let existingBy = unifiedLayout?.updatedByHostId ?? identityStore.hostId
+        let peerOnlyExisting: UnifiedWorkspaceLayout? = unifiedLayout.map { current in
+            UnifiedWorkspaceLayout(
+                v: current.v,
+                updatedAtMs: current.updatedAtMs,
+                updatedByHostId: current.updatedByHostId,
+                applyToSystem: false,
+                displays: current.displays.filter { $0.hostId != identityStore.hostId },
+                physicalTopology: current.physicalTopology
+            )
+        }
+        let deterministicLayout = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: peerOnlyExisting,
+            localTopology: localTopo,
+            peerTopology: peerTopology,
+            updatedByHostId: existingBy,
+            updatedAtMs: existingStamp,
+            rememberedOriginRecords: canonicalOrigins,
+            physicalTopology: physicalTopology
+        )
+        if deterministicLayout != unifiedLayout {
+            unifiedLayout = deterministicLayout
+            identityStore.saveRuntimeProjectedLayout(deterministicLayout)
+            syncTopologyToRustBridge()
+        }
+        _ = applyUnifiedLayoutToLocalSystem(
+            deterministicLayout,
+            configureOption: .forSession,
+            suppressWindowMs: 3500,
+            forceApplyEvenIfUnchanged: false
+        )
+        if isConnected && (healed || topologyChanged) {
+            sendLocalTopologyWithCurrentTransport()
+        }
+        AppLogger.shared.info(
+            "[Peer] 拓扑重建后收敛自愈完成 (active=\(activeKeys.count), healed=\(healed), option=forSession)",
+            category: .peer
+        )
+    }
+
+    // MARK: - 拓扑构建、多屏统一布局同步与 macOS 系统排列写回
+
+    private func buildLocalHostTopologyFromSnapshots(
+        systemDisplays: [SystemDisplayInfo],
+        externalControllers: [ExternalDisplayController],
+        smartMonitorBindings: [PeerSmartMonitorBinding],
+        smartPortClaims: [PeerSmartPortClaim],
+        builtinBrightnessByDisplayId: [CGDirectDisplayID: Int]
+    ) -> PeerHostTopology {
         let extByDisplayId = Dictionary(uniqueKeysWithValues: externalControllers.map { ($0.displayId, $0) })
         let bindingByDisplayId = Dictionary(
             smartMonitorBindings.map { ($0.displayId, $0) },
@@ -884,6 +1040,9 @@ final class PeerLinkController: ObservableObject {
         descriptors.reserveCapacity(workspaceDisplays.count)
 
         for display in workspaceDisplays {
+            guard !PeerLayoutEngine.isInvalidDisplayKey(display.stableSettingsKey) else {
+                continue
+            }
             let ext = extByDisplayId[display.id]
             let binding = bindingByDisplayId[display.id]
             let cached = cachedLocalDisplayMetadata[display.stableSettingsKey]
@@ -984,7 +1143,7 @@ final class PeerLinkController: ObservableObject {
             descriptors.append(descriptor)
         }
 
-        let topology = PeerHostTopology(
+        return PeerHostTopology(
             hostId: identityStore.hostId,
             hostName: localHostName,
             os: "macos",
@@ -995,6 +1154,38 @@ final class PeerLinkController: ObservableObject {
             advertisedEndpoints: buildLocalAdvertisedEndpoints(),
             smartPortClaims: PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims)
         )
+    }
+
+    func updateLocalTopology(
+        systemDisplays: [SystemDisplayInfo],
+        externalControllers: [ExternalDisplayController],
+        smartMonitorBindings: [PeerSmartMonitorBinding] = [],
+        smartPortClaims: [PeerSmartPortClaim] = [],
+        builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:],
+        fromOsDisplayChange: Bool = false
+    ) {
+        lastSystemDisplaysSnapshot = systemDisplays
+        lastExternalControllersSnapshot = externalControllers
+        lastSmartMonitorBindingsSnapshot = smartMonitorBindings
+        lastSmartPortClaimsSnapshot = smartPortClaims
+        lastBuiltinBrightnessByDisplayId = builtinBrightnessByDisplayId
+
+        // A leased HPD intentionally removes the other display. Keep that
+        // transient subset out of the saved layout and the peer's workspace.
+        // The handoff observer reads live CG/IOKit state independently.
+        if handoff.transaction?.kind == .begin {
+            hasDeferredPartialTopologyBroadcast = true
+            return
+        }
+
+        let topology = buildLocalHostTopologyFromSnapshots(
+            systemDisplays: systemDisplays,
+            externalControllers: externalControllers,
+            smartMonitorBindings: smartMonitorBindings,
+            smartPortClaims: smartPortClaims,
+            builtinBrightnessByDisplayId: builtinBrightnessByDisplayId
+        )
+        let descriptors = topology.displays
 
         let topologyChanged = (topology != localTopology)
         if topologyChanged {
@@ -1027,12 +1218,15 @@ final class PeerLinkController: ObservableObject {
         var rememberedLocalDisplayKeys = Set(
             identityStore.rememberedDisplayOriginRecords.keys.compactMap { key -> String? in
                 guard key.hasPrefix(localPrefix) else { return nil }
-                return String(key.dropFirst(localPrefix.count))
+                let displayKey = String(key.dropFirst(localPrefix.count))
+                return PeerLayoutEngine.isInvalidDisplayKey(displayKey) ? nil : displayKey
             }
         )
         if let existing = unifiedLayout {
             for disp in existing.displays where disp.hostId == identityStore.hostId {
-                rememberedLocalDisplayKeys.insert(disp.displayKey)
+                if !PeerLayoutEngine.isInvalidDisplayKey(disp.displayKey) {
+                    rememberedLocalDisplayKeys.insert(disp.displayKey)
+                }
             }
         }
         let shouldDeferPartialBroadcast = wakeFreezeGate.shouldDeferPartialTopologyBroadcast(

@@ -3,6 +3,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import IOKit
+import ObjectiveC
 
 /// 外接屏视频链路族：HDMI 输入口（23/24）或 DisplayPort / USB-C 输入口（29/30）
 enum DisplayTransportFamily: String, Codable, Equatable, Sendable {
@@ -156,8 +157,7 @@ struct SystemDisplayInfo: Identifiable, Equatable {
         self.serialNumber = serialNumber
         self.manufactureWeek = manufactureWeek
         self.manufactureYear = manufactureYear
-        let trimmedUUID = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        self.displayUUID = (trimmedUUID?.isEmpty ?? true) ? nil : trimmedUUID
+        self.displayUUID = DisplayIdentityMapper.normalizeUUID(displayUUID)
         self.transportFamily = transportFamily
         self.isConfirmedDpDownstream = isConfirmedDpDownstream
         let cleanWidthMm = (widthMm.isFinite && widthMm > 0) ? widthMm : 0
@@ -270,6 +270,10 @@ struct SystemDisplayInfo: Identifiable, Equatable {
     }
 
     /// 规范化旋转角度为 0 / 90 / 180 / 270
+    var normalizedRotation: Int {
+        Self.normalizeRotation(rotationDegrees)
+    }
+
     static func normalizeRotation(_ rawDegrees: Int) -> Int {
         let mod = ((rawDegrees % 360) + 360) % 360
         return (((mod + 45) / 90) * 90) % 360
@@ -726,10 +730,23 @@ enum DisplayIdentityMapper {
         options: []
     )
 
-    /// 规范化 UUID（去空白 + 大写）；空串返回 nil
+    /// 判定显示器标识键是否为全零/空串等非法幽灵键（纯函数，与 Windows 侧 1:1 对齐）。
+    static func isInvalidDisplayKey(_ raw: String) -> Bool {
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if normalized.hasPrefix("{") && normalized.hasSuffix("}") && normalized.count >= 2 {
+            normalized = String(normalized.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if normalized.isEmpty { return true }
+        return normalized == "00000000-0000-0000-0000-000000000000"
+            || normalized == "0000:0000:00000000"
+    }
+
+    /// 规范化 UUID（去空白 + 大写）；空串或全零幽灵 UUID 返回 nil（回退至 EDID 键）
     static func normalizeUUID(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-              !trimmed.isEmpty else { return nil }
+              !trimmed.isEmpty,
+              !isInvalidDisplayKey(trimmed) else { return nil }
         return trimmed
     }
 
@@ -1250,6 +1267,69 @@ struct HeadlessRecoveryReport: Equatable {
     let attempts: [DisplayRecoveryAttempt]
     let activatedDisplayId: CGDirectDisplayID?
     var succeeded: Bool { activatedDisplayId != nil }
+}
+
+/// CoreGraphics 显示模式候选摘要（纯值类型，供 `DisplayModeSelectionPolicy` 单元测试）。
+struct DisplayModeCandidate: Equatable, Sendable {
+    let index: Int
+    let width: Int
+    let height: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let refreshRate: Double
+    let isUsableForDesktopGUI: Bool
+}
+
+/// 逻辑分辨率恢复时的最优模式选择策略（纯函数，可单元测试）：
+/// 1. 严格匹配 `isUsableForDesktopGUI && width == targetLogicalWidth && height == targetLogicalHeight`；
+/// 2. 优先 HiDPI (`pixelWidth >= width * 2 && pixelHeight >= height * 2`)，其次缩放模式 (`pixelWidth > width`)，最后 1x；
+/// 3. 同级按最高刷新率优先（`<= 0` 视作 0）；
+/// 4. 刷新率相同按最高像素总数 `pixelWidth * pixelHeight` 优先。
+enum DisplayModeSelectionPolicy {
+    static func selectBestModeIndex(
+        from candidates: [DisplayModeCandidate],
+        targetLogicalWidth: Int,
+        targetLogicalHeight: Int
+    ) -> Int? {
+        guard targetLogicalWidth > 0, targetLogicalHeight > 0 else { return nil }
+        let matching = candidates.filter {
+            $0.isUsableForDesktopGUI
+                && $0.width == targetLogicalWidth
+                && $0.height == targetLogicalHeight
+        }
+        guard !matching.isEmpty else { return nil }
+
+        func hidpiRank(_ c: DisplayModeCandidate) -> Int {
+            if c.pixelWidth >= c.width * 2 && c.pixelHeight >= c.height * 2 {
+                return 2
+            }
+            if c.pixelWidth > c.width || c.pixelHeight > c.height {
+                return 1
+            }
+            return 0
+        }
+
+        func normalizedRefresh(_ rate: Double) -> Double {
+            (rate.isFinite && rate > 0) ? rate : 0.0
+        }
+
+        let best = matching.max { lhs, rhs in
+            let lRank = hidpiRank(lhs)
+            let rRank = hidpiRank(rhs)
+            if lRank != rRank { return lRank < rRank }
+
+            let lRate = normalizedRefresh(lhs.refreshRate)
+            let rRate = normalizedRefresh(rhs.refreshRate)
+            if abs(lRate - rRate) > 0.01 { return lRate < rRate }
+
+            let lPixels = lhs.pixelWidth * lhs.pixelHeight
+            let rPixels = rhs.pixelWidth * rhs.pixelHeight
+            if lPixels != rPixels { return lPixels < rPixels }
+
+            return lhs.index > rhs.index
+        }
+        return best?.index
+    }
 }
 
 /// 基于 SkyLight / CoreGraphics 的独立显示器软开关（类似 BetterDisplay 的 Disconnect / Connect，支持外接屏与内置屏）
@@ -2327,6 +2407,173 @@ final class SystemDisplayManager {
             return true
         }
         AppLogger.shared.warning("applyDisplayOrigins CGCompleteDisplayConfiguration 失败: \(commitStatus.rawValue)", category: .peer)
+        return false
+    }
+
+    private static let monitorPanelLock = NSLock()
+    private static var monitorPanelLoaded = false
+    private static var monitorPanelHandle: UnsafeMutableRawPointer?
+
+    private static func loadMonitorPanelFramework() -> Bool {
+        monitorPanelLock.lock()
+        defer { monitorPanelLock.unlock() }
+        if !monitorPanelLoaded {
+            monitorPanelLoaded = true
+            monitorPanelHandle = dlopen(
+                "/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel",
+                RTLD_LAZY
+            )
+        }
+        return monitorPanelHandle != nil
+    }
+
+    /// 通过动态加载 `MonitorPanel.framework` (`MPDisplayMgr` / `MPDisplay`) 安全恢复外接屏旋转角度（0/90/180/270）；
+    /// 任意私有符号/类缺失时安全返回 `false`，绝不崩溃。
+    @discardableResult
+    func setDisplayRotation(_ displayId: CGDirectDisplayID, degrees: Int) -> Bool {
+        guard displayId != 0 else { return false }
+        let normalized = SystemDisplayInfo.normalizeRotation(Double(degrees))
+        if SystemDisplayInfo.normalizeRotation(CGDisplayRotation(displayId)) == normalized {
+            return true
+        }
+        guard Self.loadMonitorPanelFramework() else {
+            AppLogger.shared.warning("setDisplayRotation: MonitorPanel.framework 加载失败", category: .displayPower)
+            return false
+        }
+        guard let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
+            AppLogger.shared.warning("setDisplayRotation: 未找到 MPDisplayMgr", category: .displayPower)
+            return false
+        }
+        let mgr = mgrClass.init()
+        let displayWithIDSel = NSSelectorFromString("displayWithID:")
+        guard let mgrCls = object_getClass(mgr),
+              let displayWithIDMethod = class_getInstanceMethod(mgrCls, displayWithIDSel) else {
+            AppLogger.shared.warning("setDisplayRotation: MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
+            return false
+        }
+        typealias DisplayWithIDFn = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
+        let displayWithIDImp = unsafeBitCast(
+            method_getImplementation(displayWithIDMethod),
+            to: DisplayWithIDFn.self
+        )
+        guard let mpDisplay = displayWithIDImp(mgr, displayWithIDSel, Int32(bitPattern: displayId)) else {
+            AppLogger.shared.warning("setDisplayRotation: displayWithID(\(displayId)) 返回 nil", category: .displayPower)
+            return false
+        }
+        guard let dispCls = object_getClass(mpDisplay) else {
+            return false
+        }
+        let canChangeSel = NSSelectorFromString("canChangeOrientation")
+        if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
+            typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
+            let canChangeImp = unsafeBitCast(
+                method_getImplementation(canChangeMethod),
+                to: CanChangeFn.self
+            )
+            if !canChangeImp(mpDisplay, canChangeSel) {
+                AppLogger.shared.warning("setDisplayRotation: display=\(displayId) 不支持旋转 (canChangeOrientation=false)", category: .displayPower)
+                return false
+            }
+        }
+        let setOrientationSel = NSSelectorFromString("setOrientation:")
+        guard let setOrientationMethod = class_getInstanceMethod(dispCls, setOrientationSel) else {
+            AppLogger.shared.warning("setDisplayRotation: MPDisplay 不支持 setOrientation:", category: .displayPower)
+            return false
+        }
+        typealias SetOrientationFn = @convention(c) (AnyObject, Selector, Int32) -> Void
+        let setOrientationImp = unsafeBitCast(
+            method_getImplementation(setOrientationMethod),
+            to: SetOrientationFn.self
+        )
+        setOrientationImp(mpDisplay, setOrientationSel, Int32(normalized))
+        AppLogger.shared.info("setDisplayRotation: display=\(displayId) 已设置旋转角 \(normalized)°", category: .displayPower)
+        return true
+    }
+
+    /// 按目标逻辑分辨率恢复显示器模式（优先 HiDPI 与高刷新率）；若当前已匹配最优模式则直接跳过避免闪烁。
+    @discardableResult
+    func restoreDisplayMode(
+        _ displayId: CGDirectDisplayID,
+        targetLogicalWidth: Int,
+        targetLogicalHeight: Int,
+        configureOption: CGConfigureOption = .forSession
+    ) -> Bool {
+        guard displayId != 0, targetLogicalWidth > 0, targetLogicalHeight > 0 else { return false }
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let allModes = (CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode]) ?? []
+        let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
+            DisplayModeCandidate(
+                index: idx,
+                width: mode.width,
+                height: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight,
+                refreshRate: mode.refreshRate,
+                isUsableForDesktopGUI: mode.isUsableForDesktopGUI()
+            )
+        }
+        let bestIndex = DisplayModeSelectionPolicy.selectBestModeIndex(
+            from: candidates,
+            targetLogicalWidth: targetLogicalWidth,
+            targetLogicalHeight: targetLogicalHeight
+        )
+
+        if let currentMode = CGDisplayCopyDisplayMode(displayId),
+           currentMode.width == targetLogicalWidth,
+           currentMode.height == targetLogicalHeight {
+            if let bestIndex {
+                let bestMode = allModes[bestIndex]
+                let currentIsHiDPI = currentMode.pixelWidth >= currentMode.width * 2
+                    && currentMode.pixelHeight >= currentMode.height * 2
+                let bestIsHiDPI = bestMode.pixelWidth >= bestMode.width * 2
+                    && bestMode.pixelHeight >= bestMode.height * 2
+                if currentIsHiDPI || !bestIsHiDPI {
+                    return true
+                }
+            } else {
+                return true
+            }
+        }
+
+        guard let bestIndex else {
+            AppLogger.shared.warning(
+                "restoreDisplayMode: display=\(displayId) 未找到可用模式 \(targetLogicalWidth)×\(targetLogicalHeight)",
+                category: .displayPower
+            )
+            return false
+        }
+
+        let chosenMode = allModes[bestIndex]
+        var configRef: CGDisplayConfigRef?
+        let beginStatus = CGBeginDisplayConfiguration(&configRef)
+        guard beginStatus == .success, let config = configRef else {
+            AppLogger.shared.warning(
+                "restoreDisplayMode: CGBeginDisplayConfiguration 失败: \(beginStatus.rawValue)",
+                category: .displayPower
+            )
+            return false
+        }
+        let cfgStatus = CGConfigureDisplayWithDisplayMode(config, displayId, chosenMode, nil)
+        guard cfgStatus == .success else {
+            CGCancelDisplayConfiguration(config)
+            AppLogger.shared.warning(
+                "restoreDisplayMode: CGConfigureDisplayWithDisplayMode 失败: \(cfgStatus.rawValue)",
+                category: .displayPower
+            )
+            return false
+        }
+        let commitStatus = CGCompleteDisplayConfiguration(config, configureOption)
+        if commitStatus == .success {
+            AppLogger.shared.info(
+                "restoreDisplayMode: display=\(displayId) 已切换至 \(chosenMode.width)×\(chosenMode.height) (px \(chosenMode.pixelWidth)×\(chosenMode.pixelHeight) @ \(Int(chosenMode.refreshRate.rounded()))Hz)",
+                category: .displayPower
+            )
+            return true
+        }
+        AppLogger.shared.warning(
+            "restoreDisplayMode: CGCompleteDisplayConfiguration 失败: \(commitStatus.rawValue)",
+            category: .displayPower
+        )
         return false
     }
 
