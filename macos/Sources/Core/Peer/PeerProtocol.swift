@@ -2035,6 +2035,14 @@ struct WorkspaceSeamResolution: Equatable, Sendable {
     }
 }
 
+struct SeamFixedMovingResolution: Equatable, Sendable {
+    let rootIdx: Int
+    let fixedIdx: Int
+    let movingIdx: Int
+    let fixedIsA: Bool
+    let movingSubtree: Set<Int>
+}
+
 enum PeerLayoutEngine {
     static let seamTouchGapMaxMm: Double = 15.0
     static let seamMinOverlapMm: Double = 20.0
@@ -3660,10 +3668,191 @@ enum PeerLayoutEngine {
         return WorkspaceSeamResolution(seams: seams, borders: borders)
     }
 
-    /// 仅沿接缝切向（竖缝改 `yMm`、横缝改 `xMm`）平移目标屏：
-    /// - 以靠近主屏 / 发起端（`anchorHostId`）一侧的屏作为固定锚点，另一侧作为平移目标屏；
+    /// 基于单根锚点屏 + 全量蓝缝连通图的固定/平移判定与下游刚体子树求解：
+    /// 1. 用全量活跃蓝缝构建无向图（强制纳入被拖缝 `(anchorIdx, targetIdx)`）；
+    /// 2. 选定唯一全局根锚点屏 `rootIdx`（优先 `anchorHostId` 主屏，再字典序兜底）；
+    /// 3. 从 `rootIdx` 做 BFS，按最短跳数与确定性 tie-breaker 判定 `(fixedIdx, movingIdx)`；
+    /// 4. 割点隔离移除 `movingIdx` 求解 `anchoredSet`，再从 `movingIdx` 禁入 `anchoredSet` 求解 `movingSubtree`。
+    static func resolveSeamFixedAndMovingSubtree(
+        layout: UnifiedWorkspaceLayout,
+        seam: WorkspaceSeamDescriptor,
+        anchorHostId: String,
+        allSeams: [WorkspaceSeamDescriptor]? = nil
+    ) -> SeamFixedMovingResolution? {
+        struct DisplayNodeKey: Hashable {
+            let hostId: String
+            let displayKey: String
+        }
+
+        let displays = layout.displays
+        guard !displays.isEmpty else { return nil }
+
+        var indexByKey: [DisplayNodeKey: Int] = [:]
+        indexByKey.reserveCapacity(displays.count)
+        for (idx, disp) in displays.enumerated() {
+            let key = DisplayNodeKey(hostId: disp.hostId, displayKey: disp.displayKey)
+            if indexByKey[key] == nil {
+                indexByKey[key] = idx
+            }
+        }
+
+        guard let anchorIdx = indexByKey[DisplayNodeKey(hostId: seam.anchorHostId, displayKey: seam.anchorDisplayKey)],
+              let targetIdx = indexByKey[DisplayNodeKey(hostId: seam.targetHostId, displayKey: seam.targetDisplayKey)],
+              anchorIdx != targetIdx else {
+            return nil
+        }
+
+        let seams = allSeams ?? resolveAllWorkspaceSeams(
+            layout: layout,
+            localTopology: nil,
+            peerTopology: nil
+        ).seams
+
+        var adj = Array(repeating: Set<Int>(), count: displays.count)
+        for item in seams {
+            guard let u = indexByKey[DisplayNodeKey(hostId: item.anchorHostId, displayKey: item.anchorDisplayKey)],
+                  let v = indexByKey[DisplayNodeKey(hostId: item.targetHostId, displayKey: item.targetDisplayKey)],
+                  u != v else {
+                continue
+            }
+            adj[u].insert(v)
+            adj[v].insert(u)
+        }
+        // 强制保证被拖缝位于无向图中（兼容 preResolvedSeam 调用）
+        adj[anchorIdx].insert(targetIdx)
+        adj[targetIdx].insert(anchorIdx)
+
+        let rootIdx: Int = {
+            if !anchorHostId.isEmpty {
+                let hostIndices = displays.indices.filter { displays[$0].hostId == anchorHostId }
+                if !hostIndices.isEmpty {
+                    let primaryIndices = hostIndices.filter { displays[$0].isPrimary }
+                    let candidates = primaryIndices.isEmpty ? hostIndices : primaryIndices
+                    if let picked = candidates.min(by: { displays[$0].displayKey < displays[$1].displayKey }) {
+                        return picked
+                    }
+                }
+            }
+            let globalPrimary = displays.indices.filter { displays[$0].isPrimary }
+            if let picked = globalPrimary.min(by: {
+                let lhs = displays[$0]
+                let rhs = displays[$1]
+                if lhs.hostId != rhs.hostId { return lhs.hostId < rhs.hostId }
+                return lhs.displayKey < rhs.displayKey
+            }) {
+                return picked
+            }
+            return 0
+        }()
+
+        // 从 rootIdx 做无权 BFS 计算最短跳数
+        var hopDist = Array(repeating: Int.max, count: displays.count)
+        hopDist[rootIdx] = 0
+        var queue: [Int] = [rootIdx]
+        queue.reserveCapacity(displays.count)
+        var head = 0
+        while head < queue.count {
+            let u = queue[head]
+            head += 1
+            let nextDist = hopDist[u] + 1
+            for v in adj[u] where hopDist[v] == Int.max {
+                hopDist[v] = nextDist
+                queue.append(v)
+            }
+        }
+
+        let fixedIsA: Bool = {
+            let hopA = hopDist[anchorIdx]
+            let hopB = hopDist[targetIdx]
+            if hopA != hopB {
+                return hopA < hopB
+            }
+            let root = displays[rootIdx]
+            let dispA = displays[anchorIdx]
+            let dispB = displays[targetIdx]
+            let distA = hypot(dispA.midXMm - root.midXMm, dispA.midYMm - root.midYMm)
+            let distB = hypot(dispB.midXMm - root.midXMm, dispB.midYMm - root.midYMm)
+            if abs(distA - distB) > 1e-6 {
+                return distA < distB
+            }
+            if !anchorHostId.isEmpty {
+                let aMatches = (dispA.hostId == anchorHostId)
+                let bMatches = (dispB.hostId == anchorHostId)
+                if aMatches != bMatches {
+                    return aMatches
+                }
+            }
+            if dispA.isPrimary != dispB.isPrimary {
+                return dispA.isPrimary
+            }
+            return true
+        }()
+
+        let fixedIdx = fixedIsA ? anchorIdx : targetIdx
+        let movingIdx = fixedIsA ? targetIdx : anchorIdx
+
+        // 割点隔离：移除 movingIdx（及其所有关联边，含 (fixedIdx, movingIdx)），求解 anchoredSet
+        var anchoredSet = Set<Int>()
+        var anchorQueue: [Int] = []
+        anchorQueue.reserveCapacity(displays.count)
+        if rootIdx != movingIdx {
+            anchoredSet.insert(rootIdx)
+            anchorQueue.append(rootIdx)
+        }
+        if anchoredSet.insert(fixedIdx).inserted {
+            anchorQueue.append(fixedIdx)
+        }
+        head = 0
+        while head < anchorQueue.count {
+            let u = anchorQueue[head]
+            head += 1
+            for v in adj[u] where v != movingIdx && !(u == fixedIdx && v == movingIdx) {
+                if anchoredSet.insert(v).inserted {
+                    anchorQueue.append(v)
+                }
+            }
+        }
+
+        // 从 movingIdx 出发、禁入 anchoredSet 求解下游刚体平移子树
+        var movingSubtree: Set<Int> = [movingIdx]
+        var movingQueue: [Int] = [movingIdx]
+        movingQueue.reserveCapacity(displays.count)
+        head = 0
+        while head < movingQueue.count {
+            let u = movingQueue[head]
+            head += 1
+            for v in adj[u] where !anchoredSet.contains(v) {
+                if movingSubtree.insert(v).inserted {
+                    movingQueue.append(v)
+                }
+            }
+        }
+
+        return SeamFixedMovingResolution(
+            rootIdx: rootIdx,
+            fixedIdx: fixedIdx,
+            movingIdx: movingIdx,
+            fixedIsA: fixedIsA,
+            movingSubtree: movingSubtree
+        )
+    }
+
+    static func resolveFixedIsA(
+        layout: UnifiedWorkspaceLayout,
+        seam: WorkspaceSeamDescriptor,
+        anchorHostId: String
+    ) -> Bool {
+        resolveSeamFixedAndMovingSubtree(
+            layout: layout,
+            seam: seam,
+            anchorHostId: anchorHostId
+        )?.fixedIsA ?? true
+    }
+
+    /// 仅沿接缝切向（竖缝改 `yMm`、横缝改 `xMm`）平移目标屏及其下游蓝缝连通子树：
+    /// - 通过 `resolveSeamFixedAndMovingSubtree` 统一以唯一根锚点屏 BFS 判定固定侧、平移侧与下游刚体子树；
     /// - 限制目标屏保持至少 `seamMinOverlapMm`（20mm）公共重叠段，防止拖脱接缝；
-    /// - 调用 `pushOverlappingDisplaysOutward` 推离任何因平移而产生 `> 1mm` 重叠的第三块屏幕。
+    /// - 对其余非固定且不在下游子树内的屏幕调用 `pushOverlappingDisplaysOutward` 推离 `> 1mm` 重叠。
     static func applySeamTangentDelta(
         layout: UnifiedWorkspaceLayout,
         seamId: String,
@@ -3673,53 +3862,31 @@ enum PeerLayoutEngine {
     ) -> UnifiedWorkspaceLayout {
         guard deltaMm.isFinite, abs(deltaMm) > 1e-9 else { return layout }
         let seam: WorkspaceSeamDescriptor
+        let allSeams: [WorkspaceSeamDescriptor]?
         if let preResolvedSeam, preResolvedSeam.seamId == seamId {
             seam = preResolvedSeam
+            allSeams = nil
         } else {
             let resolution = resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
             guard let resolved = resolution.seams.first(where: { $0.seamId == seamId }) else {
                 return layout
             }
             seam = resolved
+            allSeams = resolution.seams
         }
 
-        guard let anchorIdx = layout.displays.firstIndex(where: {
-            $0.hostId == seam.anchorHostId && $0.displayKey == seam.anchorDisplayKey
-        }),
-        let targetIdx = layout.displays.firstIndex(where: {
-            $0.hostId == seam.targetHostId && $0.displayKey == seam.targetDisplayKey
-        }) else {
+        guard let resolved = resolveSeamFixedAndMovingSubtree(
+            layout: layout,
+            seam: seam,
+            anchorHostId: anchorHostId,
+            allSeams: allSeams
+        ) else {
             return layout
         }
 
-        let dispA = layout.displays[anchorIdx]
-        let dispB = layout.displays[targetIdx]
-
-        let fixedIsA: Bool = {
-            if dispA.hostId != dispB.hostId {
-                if !anchorHostId.isEmpty {
-                    if dispA.hostId == anchorHostId { return true }
-                    if dispB.hostId == anchorHostId { return false }
-                }
-                if dispA.isPrimary != dispB.isPrimary { return dispA.isPrimary }
-                return true
-            }
-            // 同机接缝：主屏固定；若均非主屏，则距离本机主屏中心更近者固定
-            if dispA.isPrimary != dispB.isPrimary {
-                return dispA.isPrimary
-            }
-            if let hostPrimary = layout.displays.first(where: { $0.hostId == dispA.hostId && $0.isPrimary }) {
-                let distA = hypot(dispA.midXMm - hostPrimary.midXMm, dispA.midYMm - hostPrimary.midYMm)
-                let distB = hypot(dispB.midXMm - hostPrimary.midXMm, dispB.midYMm - hostPrimary.midYMm)
-                if abs(distA - distB) > 1e-6 {
-                    return distA < distB
-                }
-            }
-            return true
-        }()
-
-        let fixedIdx = fixedIsA ? anchorIdx : targetIdx
-        let movingIdx = fixedIsA ? targetIdx : anchorIdx
+        let fixedIdx = resolved.fixedIdx
+        let movingIdx = resolved.movingIdx
+        let movingSubtree = resolved.movingSubtree
 
         let fixedDisp = layout.displays[fixedIdx]
         let oldMovingDisp = layout.displays[movingIdx]
@@ -3746,6 +3913,7 @@ enum PeerLayoutEngine {
 
         let appliedDxMm = movedDisp.xMm - oldMovingDisp.xMm
         let appliedDyMm = movedDisp.yMm - oldMovingDisp.yMm
+        let didTranslate = abs(appliedDxMm) > 1e-9 || abs(appliedDyMm) > 1e-9
 
         var updatedDisplays = layout.displays
         updatedDisplays[fixedIdx] = fixedDisp
@@ -3755,22 +3923,16 @@ enum PeerLayoutEngine {
         var others: [(index: Int, display: UnifiedDisplayPlacement)] = []
         others.reserveCapacity(max(0, layout.displays.count - 2))
 
-        if seam.kind == .crossHost {
-            // 跨机蓝缝拖动：对 movingHostId 名下全部屏幕同步施加刚体平移，绝不撕裂同机多屏相对间距
-            let movingHostId = movedDisp.hostId
-            for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
-                if disp.hostId == movingHostId {
-                    var rigidSibling = disp
+        for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
+            if movingSubtree.contains(idx) {
+                var rigidSibling = disp
+                if didTranslate {
                     rigidSibling.xMm = round1(disp.xMm + appliedDxMm)
                     rigidSibling.yMm = round1(disp.yMm + appliedDyMm)
-                    updatedDisplays[idx] = rigidSibling
-                    fixedGroup.append(rigidSibling)
-                } else {
-                    others.append((idx, disp))
                 }
-            }
-        } else {
-            for (idx, disp) in layout.displays.enumerated() where idx != fixedIdx && idx != movingIdx {
+                updatedDisplays[idx] = rigidSibling
+                fixedGroup.append(rigidSibling)
+            } else {
                 others.append((idx, disp))
             }
         }

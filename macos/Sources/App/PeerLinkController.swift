@@ -1194,6 +1194,15 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
+    /// 实屏校准收尾（如入站 `0x14 user_commit`）时仅将当前布局写入权威物理常量层（不广播、不改 `updatedAtMs`）。
+    func persistAuthoritativeCalibrationLayout(_ layout: UnifiedWorkspaceLayout) {
+        var stamped = layout
+        if stamped.physicalTopology == nil && !physicalTopology.isDefaultEmpty {
+            stamped.physicalTopology = physicalTopology
+        }
+        identityStore.saveAuthoritativeUserLayout(stamped, canonicalStampMs: stamped.updatedAtMs)
+    }
+
     // MARK: - 物理显示器连接拓扑（PhysicalTopologyConfig）解析、变更与 0x11 同步
 
     var lastMergedTopologyGroupId: String? {
@@ -3401,11 +3410,11 @@ final class PeerLinkController: ObservableObject {
 
         // 2. 执行 UnifiedWorkspaceLayout 坐标 LWW 仲裁与去重
         let localBefore = unifiedLayout
-        let isAuthoritativeRemote = remote.applyToSystem
+        let isAuthoritativeRemote = remote.applyToSystem || isCalibrationActiveProvider()
         let resolved = PeerLayoutEngine.resolveConflict(local: localBefore, remote: remote)
         if resolved == remote {
             if isAuthoritativeRemote {
-                // 仅将对端显式 applyToSystem=true 的布局写入权威常量（避免本机运行时视图污染无关常量）
+                // 显式 applyToSystem=true 或校准期对端 0x11（含跨机缝 applyToSystem=false 松手帧）均写入权威常量与 mergedGroup 兄弟槽位
                 var authoritativeRemote = remote
                 authoritativeRemote.physicalTopology = physicalTopology.isDefaultEmpty ? nil : physicalTopology
                 identityStore.saveAuthoritativeUserLayout(authoritativeRemote, canonicalStampMs: remote.updatedAtMs)
@@ -3436,7 +3445,7 @@ final class PeerLinkController: ObservableObject {
             }
             stored.canonicalOrigins = nil
             unifiedLayout = stored
-            // 非 applyToSystem 的 0x11 仅靠步骤 1b 的 canonicalOrigins 每键 LWW 合并传递权威常量，运行时视图绝不调用 saveAuthoritativeUserLayout
+            // 非校准期且 applyToSystem=false 的 0x11 仅靠步骤 1b 的 canonicalOrigins 每键 LWW 合并传递权威常量，运行时投影写绝不覆盖已有常量
             identityStore.saveRuntimeProjectedLayout(stored)
             if isCalibrationActiveProvider() {
                 onIncomingCalibrationLayoutApplied?(stored, remote.applyToSystem)
