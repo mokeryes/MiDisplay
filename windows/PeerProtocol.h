@@ -2762,6 +2762,65 @@ namespace PeerProtocol
     inline constexpr size_t kMaxRememberedDisplayOrigins = 32;
     inline constexpr double kSiblingRelocationThresholdMm = 15.0;
 
+    // 拦截空串、全零 UUID（含花括号变体）与全零 EDID 键（如 "0000:0000:00000000"），防止幽灵显示器污染布局与记忆表。
+    inline bool IsInvalidDisplayKey(std::string_view raw) noexcept
+    {
+        auto isWs = [](char ch) noexcept {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        };
+        size_t start = 0;
+        size_t end = raw.size();
+        while (start < end && isWs(raw[start])) ++start;
+        while (end > start && isWs(raw[end - 1])) --end;
+        if (start >= end) return true;
+        std::string_view trimmed = raw.substr(start, end - start);
+        if (trimmed.size() >= 2 && trimmed.front() == '{' && trimmed.back() == '}')
+        {
+            trimmed.remove_prefix(1);
+            trimmed.remove_suffix(1);
+        }
+        if (trimmed.empty()) return true;
+        auto eqAsciiIgnoreCase = [](std::string_view a, std::string_view b) noexcept {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                unsigned char ca = static_cast<unsigned char>(a[i]);
+                if (ca >= 'a' && ca <= 'z') ca = static_cast<unsigned char>(ca - 'a' + 'A');
+                if (static_cast<char>(ca) != b[i]) return false;
+            }
+            return true;
+        };
+        return eqAsciiIgnoreCase(trimmed, "00000000-0000-0000-0000-000000000000")
+            || eqAsciiIgnoreCase(trimmed, "0000:0000:00000000");
+    }
+
+    inline bool IsInvalidCompositeDisplayKey(std::string_view compositeKey, char sepChar) noexcept
+    {
+        size_t const sep = compositeKey.find(sepChar);
+        if (sep == std::string_view::npos) return true;
+        std::string_view host = compositeKey.substr(0, sep);
+        std::string_view disp = compositeKey.substr(sep + 1);
+        auto isWs = [](char ch) noexcept {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        };
+        size_t hStart = 0;
+        size_t hEnd = host.size();
+        while (hStart < hEnd && isWs(host[hStart])) ++hStart;
+        while (hEnd > hStart && isWs(host[hEnd - 1])) --hEnd;
+        if (hStart >= hEnd) return true;
+        return IsInvalidDisplayKey(disp);
+    }
+
+    inline bool IsInvalidRememberedDisplayOriginKey(std::string_view compositeKey) noexcept
+    {
+        return IsInvalidCompositeDisplayKey(compositeKey, '#');
+    }
+
+    inline bool IsInvalidEndpointKey(std::string_view endpointKey) noexcept
+    {
+        return IsInvalidCompositeDisplayKey(endpointKey, '|');
+    }
+
     inline std::string MakeRememberedDisplayOriginKey(std::string_view hostId, std::string_view displayKey)
     {
         std::string key;
@@ -2898,7 +2957,7 @@ namespace PeerProtocol
         if (auto const* p = v.Get("logicalH")) d.logicalH = p->AsDouble(1080.0);
         if (auto const* p = v.Get("xMm")) d.xMm = p->AsDouble(0.0);
         if (auto const* p = v.Get("yMm")) d.yMm = p->AsDouble(0.0);
-        if (d.hostId.empty() || d.displayKey.empty()) return std::nullopt;
+        if (d.hostId.empty() || IsInvalidDisplayKey(d.displayKey)) return std::nullopt;
         return d;
     }
 
@@ -2914,6 +2973,7 @@ namespace PeerProtocol
         arr.reserve(layout.displays.size());
         for (auto const& d : layout.displays)
         {
+            if (IsInvalidDisplayKey(d.displayKey)) continue;
             arr.push_back(ToJson(d));
         }
         obj["displays"] = std::move(arr);
@@ -2926,7 +2986,7 @@ namespace PeerProtocol
             Json::Object origins;
             for (auto const& [k, v] : *layout.canonicalOrigins)
             {
-                if (k.empty() || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
+                if (IsInvalidRememberedDisplayOriginKey(k) || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
                 origins[k] = ToJson(v);
             }
             if (!origins.empty())
@@ -2974,7 +3034,7 @@ namespace PeerProtocol
                 std::unordered_map<std::string, UnifiedDisplayOriginMm> parsed;
                 for (auto const& [k, val] : *mapObj)
                 {
-                    if (k.empty()) continue;
+                    if (IsInvalidRememberedDisplayOriginKey(k)) continue;
                     if (auto entry = ParseUnifiedDisplayOriginMm(val))
                     {
                         parsed[k] = *entry;
@@ -3928,8 +3988,8 @@ namespace PeerProtocol
         // 拆分 "hostId|displayKey" 端点键并转换为 "hostId#displayKey" 记忆键；非法端点返回空串。
         inline std::string EndpointToOriginKey(std::string const& endpoint)
         {
+            if (IsInvalidEndpointKey(endpoint)) return {};
             size_t const sep = endpoint.find('|');
-            if (sep == std::string::npos || sep == 0 || sep + 1 >= endpoint.size()) return {};
             return MakeRememberedDisplayOriginKey(
                 std::string_view(endpoint.data(), sep),
                 std::string_view(endpoint.data() + sep + 1, endpoint.size() - sep - 1));
@@ -3992,9 +4052,21 @@ namespace PeerProtocol
             snapshotBefore = localOrigins;
         }
         bool changed = false;
+        for (auto it = localOrigins.begin(); it != localOrigins.end(); )
+        {
+            if (IsInvalidRememberedDisplayOriginKey(it->first))
+            {
+                it = localOrigins.erase(it);
+                changed = true;
+            }
+            else
+            {
+                ++it;
+            }
+        }
         for (auto const& [key, inc] : incoming)
         {
-            if (key.empty() || !std::isfinite(inc.xMm) || !std::isfinite(inc.yMm)) continue;
+            if (IsInvalidRememberedDisplayOriginKey(key) || !std::isfinite(inc.xMm) || !std::isfinite(inc.yMm)) continue;
             UnifiedDisplayOriginMm cand = inc;
             cand.rotationDegrees = NormalizeOptionalRotationDegrees(inc.rotationDegrees);
             if (!DisplayConstantsDetail::HasValidSize(cand.widthMm, cand.heightMm))
@@ -4056,10 +4128,10 @@ namespace PeerProtocol
                 {
                     for (auto const& ep : g.endpointKeys)
                     {
-                        auto const bar = ep.find('|');
-                        if (bar != std::string::npos && bar > 0 && bar + 1 < ep.size())
+                        std::string const origKey = DisplayConstantsDetail::EndpointToOriginKey(ep);
+                        if (!origKey.empty())
                         {
-                            protectedKeys.insert(MakeRememberedDisplayOriginKey(ep.substr(0, bar), ep.substr(bar + 1)));
+                            protectedKeys.insert(origKey);
                         }
                     }
                 }
@@ -4083,6 +4155,18 @@ namespace PeerProtocol
         PhysicalTopologyConfig const* effectiveTopology =
             DisplayConstantsDetail::PickTopology(layout, fallbackTopology);
 
+        for (auto it = origins.begin(); it != origins.end(); )
+        {
+            if (IsInvalidRememberedDisplayOriginKey(it->first))
+            {
+                it = origins.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
         int64_t const incomingStamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : 0;
         int64_t const baseStamp = authoritativeStampMs > 0 ? authoritativeStampMs : incomingStamp;
         std::unordered_set<std::string> activeKeys;
@@ -4097,7 +4181,7 @@ namespace PeerProtocol
 
         for (auto const& d : layout.displays)
         {
-            if (d.hostId.empty() || d.displayKey.empty()) continue;
+            if (d.hostId.empty() || IsInvalidDisplayKey(d.displayKey)) continue;
             if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
             std::string const key = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
             activeKeys.insert(key);
@@ -4186,12 +4270,25 @@ namespace PeerProtocol
     {
         PhysicalTopologyConfig const* effectiveTopology =
             DisplayConstantsDetail::PickTopology(layout, fallbackTopology);
+
+        for (auto it = origins.begin(); it != origins.end(); )
+        {
+            if (IsInvalidRememberedDisplayOriginKey(it->first))
+            {
+                it = origins.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
         int64_t const incomingStamp = layout.updatedAtMs > 0 ? layout.updatedAtMs : 0;
         std::unordered_set<std::string> protectedKeys;
 
         for (auto const& d : layout.displays)
         {
-            if (d.hostId.empty() || d.displayKey.empty()) continue;
+            if (d.hostId.empty() || IsInvalidDisplayKey(d.displayKey)) continue;
             if (!std::isfinite(d.xMm) || !std::isfinite(d.yMm)) continue;
             std::string const key = MakeRememberedDisplayOriginKey(d.hostId, d.displayKey);
             protectedKeys.insert(key);
@@ -4314,7 +4411,7 @@ namespace PeerProtocol
             size_t count = 0;
             for (auto const& [k, v] : cfg.rememberedDisplayOrigins)
             {
-                if (k.empty() || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
+                if (IsInvalidRememberedDisplayOriginKey(k) || !std::isfinite(v.xMm) || !std::isfinite(v.yMm)) continue;
                 if (count >= kMaxRememberedDisplayOrigins) break;
                 origins[k] = ToJson(v);
                 ++count;
@@ -4374,7 +4471,7 @@ namespace PeerProtocol
                 for (auto const& [k, val] : *mapObj)
                 {
                     if (count >= kMaxRememberedDisplayOrigins) break;
-                    if (k.empty() || !val.IsObject()) continue;
+                    if (IsInvalidRememberedDisplayOriginKey(k) || !val.IsObject()) continue;
                     auto parsedEntry = ParseUnifiedDisplayOriginMm(val);
                     if (!parsedEntry) continue;
                     UnifiedDisplayOriginMm const entry = *parsedEntry;
@@ -4391,5 +4488,46 @@ namespace PeerProtocol
             }
         }
         return cfg;
+    }
+
+    inline bool HasInvalidDisplayKeysInPeerLinkConfigJson(std::string_view json)
+    {
+        auto root = Json::Parse(json);
+        if (!root || !root->IsObject()) return false;
+        if (auto const* ro = root->Get("rememberedDisplayOrigins"); ro && ro->IsObject())
+        {
+            if (auto const* mapObj = ro->AsObject())
+            {
+                for (auto const& [k, val] : *mapObj)
+                {
+                    (void)val;
+                    if (IsInvalidRememberedDisplayOriginKey(k)) return true;
+                }
+            }
+        }
+        if (auto const* ul = root->Get("unifiedLayout"); ul && ul->IsObject())
+        {
+            if (auto const* displaysVal = ul->Get("displays"); displaysVal && displaysVal->AsArray())
+            {
+                for (auto const& item : *displaysVal->AsArray())
+                {
+                    if (!item.IsObject()) continue;
+                    auto const* dk = item.Get("displayKey");
+                    if (!dk || IsInvalidDisplayKey(dk->AsString())) return true;
+                }
+            }
+            if (auto const* co = ul->Get("canonicalOrigins"); co && co->IsObject())
+            {
+                if (auto const* mapObj = co->AsObject())
+                {
+                    for (auto const& [k, val] : *mapObj)
+                    {
+                        (void)val;
+                        if (IsInvalidRememberedDisplayOriginKey(k)) return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 } // namespace PeerProtocol

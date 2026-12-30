@@ -1043,7 +1043,7 @@ namespace PeerLayout
         std::vector<PeerProtocol::PeerDisplayDescriptor const*> active;
         for (auto const& d : topo.displays)
         {
-            if (d.isActive && !d.displayKey.empty())
+            if (d.isActive && !PeerProtocol::IsInvalidDisplayKey(d.displayKey))
             {
                 active.push_back(&d);
             }
@@ -1351,17 +1351,28 @@ namespace PeerLayout
 
         constexpr double kSiblingRelocationThresholdMm = PeerProtocol::kSiblingRelocationThresholdMm;
 
+        struct LiveSiblingCandidate
+        {
+            PeerProtocol::UnifiedDisplayOriginMm origin{};
+            bool sameOrientation{ false };
+            bool hasCenter{ false };
+            double centerX{ 0.0 };
+            double centerY{ 0.0 };
+        };
+
         auto findLiveSiblingOrigin = [&](std::string const& hostId, std::string const& displayKey,
                                          double widthMm, double heightMm)
-            -> std::optional<PeerProtocol::UnifiedDisplayOriginMm> {
+            -> std::optional<LiveSiblingCandidate> {
             if (effectivePhysicalTopology == nullptr || !existing.has_value()) return std::nullopt;
             auto const epKey = PhysicalTopology::MakeEndpointKey(hostId, displayKey);
             auto const* group = PhysicalTopology::FindMergedGroupContaining(*effectivePhysicalTopology, epKey);
             if (group == nullptr) return std::nullopt;
+            bool const wantSizeValid = std::isfinite(widthMm) && std::isfinite(heightMm)
+                && widthMm > 0.0 && heightMm > 0.0;
             bool const wantLandscape = (widthMm >= heightMm);
-            // 同朝向兄弟优先；仅存在异朝向兄弟（如 Windows 唤醒后瞬时上报错误旋转）时，
-            // 仍按兄弟规范槽位的物理中心对齐，避免退化为 .osInferred。
-            std::optional<PeerProtocol::UnifiedDisplayOriginMm> fallback;
+            // 同朝向有尺寸兄弟优先；其次异朝向有尺寸兄弟（按物理中心对齐）；最后无尺寸兄弟（永不假装同朝向）。
+            std::optional<LiveSiblingCandidate> fallbackWithSize;
+            std::optional<LiveSiblingCandidate> fallbackSizeless;
             for (auto const& ep : group->endpointKeys)
             {
                 auto parsed = PhysicalTopology::ParseEndpointKey(ep);
@@ -1369,22 +1380,45 @@ namespace PeerLayout
                 if (parsed->first == hostId && parsed->second == displayKey) continue;
                 if (auto const* sib = findExisting(parsed->first, parsed->second))
                 {
-                    bool const sibLandscape = (sib->widthMm >= sib->heightMm);
-                    PeerProtocol::UnifiedDisplayOriginMm const aligned{
-                        UnifiedDetail::Round1(sib->xMm + (sib->widthMm - widthMm) * 0.5),
-                        UnifiedDetail::Round1(sib->yMm + (sib->heightMm - heightMm) * 0.5)
-                    };
-                    if (sibLandscape == wantLandscape) return aligned;
-                    if (!fallback.has_value()) fallback = aligned;
+                    bool const sibHasSize = std::isfinite(sib->widthMm) && std::isfinite(sib->heightMm)
+                        && sib->widthMm > 0.0 && sib->heightMm > 0.0;
+                    LiveSiblingCandidate cand{};
+                    cand.origin = PeerProtocol::UnifiedDisplayOriginMm{ sib->xMm, sib->yMm };
+                    if (sibHasSize)
+                    {
+                        bool const sibLandscape = (sib->widthMm >= sib->heightMm);
+                        cand.sameOrientation = wantSizeValid && (sibLandscape == wantLandscape);
+                        cand.hasCenter = true;
+                        cand.centerX = sib->xMm + sib->widthMm * 0.5;
+                        cand.centerY = sib->yMm + sib->heightMm * 0.5;
+                        if (wantSizeValid)
+                        {
+                            cand.origin.xMm = UnifiedDetail::Round1(sib->xMm + (sib->widthMm - widthMm) * 0.5);
+                            cand.origin.yMm = UnifiedDetail::Round1(sib->yMm + (sib->heightMm - heightMm) * 0.5);
+                        }
+                        if (cand.sameOrientation) return cand;
+                        if (!fallbackWithSize.has_value()) fallbackWithSize = cand;
+                    }
+                    else
+                    {
+                        cand.sameOrientation = false;
+                        cand.hasCenter = false;
+                        if (!fallbackSizeless.has_value()) fallbackSizeless = cand;
+                    }
                 }
             }
-            return fallback;
+            if (fallbackWithSize.has_value()) return fallbackWithSize;
+            return fallbackSizeless;
         };
 
         struct RememberedSiblingCandidate
         {
             PeerProtocol::UnifiedDisplayOriginMm origin{};
             int64_t updatedAtMs{ 0 };
+            bool sameOrientation{ false };
+            bool hasCenter{ false };
+            double centerX{ 0.0 };
+            double centerY{ 0.0 };
         };
 
         auto findRememberedSiblingOrigin = [&](std::string const& hostId, std::string const& displayKey,
@@ -1395,9 +1429,12 @@ namespace PeerLayout
             auto const epKey = PhysicalTopology::MakeEndpointKey(hostId, displayKey);
             auto const* group = PhysicalTopology::FindMergedGroupContaining(*effectivePhysicalTopology, epKey);
             if (group == nullptr) return std::nullopt;
+            bool const wantSizeValid = std::isfinite(itemWidthMm) && std::isfinite(itemHeightMm)
+                && itemWidthMm > 0.0 && itemHeightMm > 0.0;
             bool const wantLandscape = (itemWidthMm >= itemHeightMm);
-            std::optional<RememberedSiblingCandidate> best;
-            std::optional<RememberedSiblingCandidate> bestOtherOrientation;
+            std::optional<RememberedSiblingCandidate> bestSame;
+            std::optional<RememberedSiblingCandidate> bestCrossWithSize;
+            std::optional<RememberedSiblingCandidate> bestSizeless;
             for (auto const& ep : group->endpointKeys)
             {
                 auto parsed = PhysicalTopology::ParseEndpointKey(ep);
@@ -1408,29 +1445,36 @@ namespace PeerLayout
 
                 bool const hasSize = std::isfinite(rem->widthMm) && std::isfinite(rem->heightMm)
                     && rem->widthMm > 0.0 && rem->heightMm > 0.0;
-                bool otherOrientation = false;
+                bool sameOrientation = false;
+                bool hasCenter = false;
+                double centerX = 0.0;
+                double centerY = 0.0;
+                PeerProtocol::UnifiedDisplayOriginMm resolved = *rem;
                 if (hasSize)
                 {
                     bool const sibLandscape = (rem->widthMm >= rem->heightMm);
-                    otherOrientation = (sibLandscape != wantLandscape);
+                    sameOrientation = wantSizeValid && (sibLandscape == wantLandscape);
+                    hasCenter = true;
+                    centerX = rem->xMm + rem->widthMm * 0.5;
+                    centerY = rem->yMm + rem->heightMm * 0.5;
+                    if (wantSizeValid)
+                    {
+                        resolved.xMm = UnifiedDetail::Round1(rem->xMm + (rem->widthMm - itemWidthMm) * 0.5);
+                        resolved.yMm = UnifiedDetail::Round1(rem->yMm + (rem->heightMm - itemHeightMm) * 0.5);
+                    }
                 }
                 int64_t const stamp = rem->updatedAtMs > 0 ? rem->updatedAtMs : 0;
-                PeerProtocol::UnifiedDisplayOriginMm resolved = *rem;
-                if (hasSize && std::isfinite(itemWidthMm) && std::isfinite(itemHeightMm)
-                    && itemWidthMm > 0.0 && itemHeightMm > 0.0)
-                {
-                    resolved.xMm = UnifiedDetail::Round1(rem->xMm + (rem->widthMm - itemWidthMm) * 0.5);
-                    resolved.yMm = UnifiedDetail::Round1(rem->yMm + (rem->heightMm - itemHeightMm) * 0.5);
-                }
-                auto& slot = otherOrientation ? bestOtherOrientation : best;
+                auto& slot = sameOrientation
+                    ? bestSame
+                    : (hasSize ? bestCrossWithSize : bestSizeless);
                 if (!slot.has_value() || stamp > slot->updatedAtMs)
                 {
-                    slot = RememberedSiblingCandidate{ resolved, stamp };
+                    slot = RememberedSiblingCandidate{ resolved, stamp, sameOrientation, hasCenter, centerX, centerY };
                 }
             }
-            // 同朝向兄弟优先；仅有异朝向兄弟时按其规范槽位中心对齐（瞬时错误旋转不降级为 .osInferred）。
-            if (best.has_value()) return best;
-            return bestOtherOrientation;
+            if (bestSame.has_value()) return bestSame;
+            if (bestCrossWithSize.has_value()) return bestCrossWithSize;
+            return bestSizeless;
         };
 
         auto resolveReturningOrigin = [&](PeerProtocol::UnifiedDisplayPlacement const& p)
@@ -1438,48 +1482,96 @@ namespace PeerLayout
             auto const* ownRem = findRemembered(p.hostId, p.displayKey);
             auto const liveSib = findLiveSiblingOrigin(p.hostId, p.displayKey, p.widthMm, p.heightMm);
             auto const remSib = findRememberedSiblingOrigin(p.hostId, p.displayKey, p.widthMm, p.heightMm);
+            bool const wantSizeValid = std::isfinite(p.widthMm) && std::isfinite(p.heightMm)
+                && p.widthMm > 0.0 && p.heightMm > 0.0;
             bool const wantLandscape = (p.widthMm >= p.heightMm);
-            bool const ownOrientationMismatched = (ownRem != nullptr)
+            bool const ownHasSize = (ownRem != nullptr)
                 && std::isfinite(ownRem->widthMm) && std::isfinite(ownRem->heightMm)
-                && ownRem->widthMm > 0.0 && ownRem->heightMm > 0.0
-                && ((ownRem->widthMm >= ownRem->heightMm) != wantLandscape);
+                && ownRem->widthMm > 0.0 && ownRem->heightMm > 0.0;
+            double const ownCenterX = ownHasSize ? (ownRem->xMm + ownRem->widthMm * 0.5) : 0.0;
+            double const ownCenterY = ownHasSize ? (ownRem->yMm + ownRem->heightMm * 0.5) : 0.0;
+            bool ownOrientationMismatched = false;
             if (ownRem != nullptr)
             {
-                if (liveSib.has_value()
-                    && (ownOrientationMismatched
-                        || std::fabs(liveSib->xMm - ownRem->xMm) > kSiblingRelocationThresholdMm
-                        || std::fabs(liveSib->yMm - ownRem->yMm) > kSiblingRelocationThresholdMm))
+                if (ownRem->rotationDegrees >= 0)
                 {
-                    return *liveSib;
+                    int const canonRot = PeerProtocol::NormalizeRotationDegrees(ownRem->rotationDegrees);
+                    bool const canonPortrait = (canonRot == 90 || canonRot == 270);
+                    int const normItemRot = PeerProtocol::NormalizeRotationDegrees(p.rotationDegrees);
+                    bool const itemPortrait = (normItemRot == 90 || normItemRot == 270)
+                        || (wantSizeValid && p.heightMm > p.widthMm);
+                    if (canonPortrait != itemPortrait)
+                    {
+                        ownOrientationMismatched = true;
+                    }
+                }
+                if (ownHasSize && wantSizeValid && ((ownRem->widthMm >= ownRem->heightMm) != wantLandscape))
+                {
+                    ownOrientationMismatched = true;
+                }
+            }
+
+            auto isDisplacedFromOwn = [&](PeerProtocol::UnifiedDisplayOriginMm const& origin,
+                                            bool sameOrientation,
+                                            bool hasCenter,
+                                            double centerX,
+                                            double centerY) -> bool {
+                if (ownRem == nullptr) return false;
+                if (sameOrientation)
+                {
+                    return std::fabs(origin.xMm - ownRem->xMm) > kSiblingRelocationThresholdMm
+                        || std::fabs(origin.yMm - ownRem->yMm) > kSiblingRelocationThresholdMm;
+                }
+                if (ownHasSize && hasCenter)
+                {
+                    return std::fabs(centerX - ownCenterX) > kSiblingRelocationThresholdMm
+                        || std::fabs(centerY - ownCenterY) > kSiblingRelocationThresholdMm;
+                }
+                return false;
+            };
+
+            if (ownRem != nullptr)
+            {
+                if (liveSib.has_value())
+                {
+                    bool const displaced = isDisplacedFromOwn(
+                        liveSib->origin, liveSib->sameOrientation,
+                        liveSib->hasCenter, liveSib->centerX, liveSib->centerY);
+                    if ((liveSib->sameOrientation && (ownOrientationMismatched || displaced)) || displaced)
+                    {
+                        return liveSib->origin;
+                    }
                 }
                 int64_t const ownStamp = ownRem->updatedAtMs > 0 ? ownRem->updatedAtMs : 0;
-                if (remSib.has_value()
-                    && remSib->updatedAtMs > ownStamp
-                    && remSib->updatedAtMs > 0
-                    && (ownOrientationMismatched
-                        || std::fabs(remSib->origin.xMm - ownRem->xMm) > kSiblingRelocationThresholdMm
-                        || std::fabs(remSib->origin.yMm - ownRem->yMm) > kSiblingRelocationThresholdMm))
+                if (remSib.has_value() && remSib->updatedAtMs > ownStamp && remSib->updatedAtMs > 0)
                 {
-                    return remSib->origin;
+                    bool const displaced = isDisplacedFromOwn(
+                        remSib->origin, remSib->sameOrientation,
+                        remSib->hasCenter, remSib->centerX, remSib->centerY);
+                    if ((remSib->sameOrientation && (ownOrientationMismatched || displaced)) || displaced)
+                    {
+                        return remSib->origin;
+                    }
                 }
                 if (ownOrientationMismatched)
                 {
-                    if (liveSib.has_value()) return *liveSib;
-                    if (remSib.has_value()) return remSib->origin;
-                    if (std::isfinite(p.widthMm) && std::isfinite(p.heightMm) && p.widthMm > 0.0 && p.heightMm > 0.0)
+                    if (ownHasSize && wantSizeValid)
                     {
-                        // 瞬时错误朝向：锚定在自身规范槽位的物理中心，而非左上角。
+                        // 瞬时错误朝向：无状态锚定在自身规范槽位的物理中心，而非左上角或较旧/无尺寸兄弟。
                         PeerProtocol::UnifiedDisplayOriginMm centered = *ownRem;
                         centered.xMm = UnifiedDetail::Round1(ownRem->xMm + (ownRem->widthMm - p.widthMm) * 0.5);
                         centered.yMm = UnifiedDetail::Round1(ownRem->yMm + (ownRem->heightMm - p.heightMm) * 0.5);
                         return centered;
                     }
                 }
-                return *ownRem;
+                PeerProtocol::UnifiedDisplayOriginMm anchored = *ownRem;
+                anchored.xMm = UnifiedDetail::Round1(ownRem->xMm);
+                anchored.yMm = UnifiedDetail::Round1(ownRem->yMm);
+                return anchored;
             }
             if (liveSib.has_value())
             {
-                return *liveSib;
+                return liveSib->origin;
             }
             if (remSib.has_value())
             {
@@ -1488,8 +1580,19 @@ namespace PeerLayout
             return std::nullopt;
         };
 
-        // 存活屏沿用既有坐标；若本次上报朝向与既有记录相反（如 Windows 唤醒瞬时错误旋转 / 回归正确旋转），
-        // 以既有槽位的物理中心对齐，保证瞬时旋转抖动不移动规范槽位中心，也不产生累积漂移。
+        // 仅当 rememberedOrigins 中存在权威记录（自身或合并组兄弟）时才无状态解析，消除 existing 状态棘轮。
+        auto resolveAuthoritativeOrigin = [&](PeerProtocol::UnifiedDisplayPlacement const& p)
+            -> std::optional<PeerProtocol::UnifiedDisplayOriginMm> {
+            auto const* ownRem = findRemembered(p.hostId, p.displayKey);
+            auto const remSib = findRememberedSiblingOrigin(p.hostId, p.displayKey, p.widthMm, p.heightMm);
+            if (ownRem == nullptr && !remSib.has_value())
+            {
+                return std::nullopt;
+            }
+            return resolveReturningOrigin(p);
+        };
+
+        // 无权威记忆记录的存活屏回退沿用既有坐标；若朝向翻转，按物理中心对齐并保留 0.1 mm 精度。
         auto anchorToExisting = [](PeerProtocol::UnifiedDisplayPlacement& p,
                                    PeerProtocol::UnifiedDisplayPlacement const& prev) {
             p.xMm = prev.xMm;
@@ -1499,8 +1602,8 @@ namespace PeerLayout
                 && prev.widthMm > 0.0 && prev.heightMm > 0.0 && p.widthMm > 0.0 && p.heightMm > 0.0;
             if (sizesValid && ((prev.widthMm >= prev.heightMm) != (p.widthMm >= p.heightMm)))
             {
-                p.xMm = prev.xMm + (prev.widthMm - p.widthMm) * 0.5;
-                p.yMm = prev.yMm + (prev.heightMm - p.heightMm) * 0.5;
+                p.xMm = UnifiedDetail::Round1(prev.xMm + (prev.widthMm - p.widthMm) * 0.5);
+                p.yMm = UnifiedDetail::Round1(prev.yMm + (prev.heightMm - p.heightMm) * 0.5);
             }
         };
 
@@ -1604,7 +1707,15 @@ namespace PeerLayout
                 auto p = std::move(rawLocals[i]);
                 if (auto const* prev = findExisting(p.hostId, p.displayKey))
                 {
-                    anchorToExisting(p, *prev);
+                    if (auto auth = resolveAuthoritativeOrigin(p))
+                    {
+                        p.xMm = auth->xMm;
+                        p.yMm = auth->yMm;
+                    }
+                    else
+                    {
+                        anchorToExisting(p, *prev);
+                    }
                     calibratedLocalDisplayKeys.insert(p.displayKey);
                 }
                 else
@@ -1671,7 +1782,15 @@ namespace PeerLayout
                     auto p = std::move(rawPeers[i]);
                     if (auto const* prev = findExisting(p.hostId, p.displayKey))
                     {
-                        anchorToExisting(p, *prev);
+                        if (auto auth = resolveAuthoritativeOrigin(p))
+                        {
+                            p.xMm = auth->xMm;
+                            p.yMm = auth->yMm;
+                        }
+                        else
+                        {
+                            anchorToExisting(p, *prev);
+                        }
                         peerFromCalibrated[i] = true;
                     }
                     else

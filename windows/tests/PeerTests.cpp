@@ -3569,6 +3569,117 @@ namespace
             EXPECT_TRUE(!withLocalKey.monitors[0].needsSmartPairing);
         }
     }
+
+    void TestGhostDisplayKeyAndStatelessAnchoring()
+    {
+        // Ghost key helpers
+        EXPECT_TRUE(PeerProtocol::IsInvalidDisplayKey(""));
+        EXPECT_TRUE(PeerProtocol::IsInvalidDisplayKey("   \t"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidDisplayKey("00000000-0000-0000-0000-000000000000"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidDisplayKey("{00000000-0000-0000-0000-000000000000}"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidDisplayKey("0000:0000:00000000"));
+        EXPECT_TRUE(!PeerProtocol::IsInvalidDisplayKey("E8A1B2C3-1234-5678-9ABC-DEF012345678"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidRememberedDisplayOriginKey("mac-host#00000000-0000-0000-0000-000000000000"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidRememberedDisplayOriginKey("win-host#0000:0000:00000000"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidRememberedDisplayOriginKey("#valid-key"));
+        EXPECT_TRUE(PeerProtocol::IsInvalidRememberedDisplayOriginKey("no-hash"));
+        EXPECT_TRUE(!PeerProtocol::IsInvalidRememberedDisplayOriginKey("mac-host#valid-key"));
+
+        // Strip ghost entries from PeerLinkConfig & UnifiedWorkspaceLayout while keeping valid records
+        std::string const rawCfg = R"({
+            "v": 2,
+            "localHostId": "win-1",
+            "rememberedDisplayOrigins": {
+                "mac-1#00000000-0000-0000-0000-000000000000": {"xMm": 10, "yMm": 20},
+                "win-1#0000:0000:00000000": {"xMm": 30, "yMm": 40},
+                "win-1#UID4354": {"xMm": 5, "yMm": 574.4, "widthMm": 340.2, "heightMm": 599.3, "rotationDegrees": 90, "updatedAtMs": 1000}
+            },
+            "unifiedLayout": {
+                "displays": [
+                    {"hostId": "mac-1", "displayKey": "{00000000-0000-0000-0000-000000000000}", "xMm": 0, "yMm": 0},
+                    {"hostId": "win-1", "displayKey": "UID4354", "name": "0000:0000:00000000", "xMm": 5, "yMm": 574.4, "widthMm": 340.2, "heightMm": 599.3}
+                ],
+                "canonicalOrigins": {
+                    "mac-1#00000000-0000-0000-0000-000000000000": {"xMm": 1, "yMm": 2},
+                    "win-1#UID4354": {"xMm": 5, "yMm": 574.4, "widthMm": 340.2, "heightMm": 599.3, "rotationDegrees": 90}
+                }
+            }
+        })";
+        EXPECT_TRUE(PeerProtocol::HasInvalidDisplayKeysInPeerLinkConfigJson(rawCfg));
+        auto parsed = PeerProtocol::ParsePeerLinkConfig(rawCfg);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->rememberedDisplayOrigins.size(), 1u);
+        EXPECT_EQ(parsed->unifiedLayout.displays.size(), 1u);
+        EXPECT_TRUE(parsed->unifiedLayout.canonicalOrigins.has_value());
+        EXPECT_EQ(parsed->unifiedLayout.canonicalOrigins->size(), 1u);
+        std::string const cleanJson = PeerProtocol::SerializePeerLinkConfig(*parsed);
+        EXPECT_TRUE(!PeerProtocol::HasInvalidDisplayKeysInPeerLinkConfigJson(cleanJson));
+
+        // Merge & Record reject ghost keys and scrub pre-existing ghost keys
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> origins;
+        origins["mac-1#00000000-0000-0000-0000-000000000000"] = { 1, 2, 100 };
+        std::unordered_map<std::string, PeerProtocol::UnifiedDisplayOriginMm> incoming;
+        incoming["win-1#0000:0000:00000000"] = { 3, 4, 200 };
+        incoming["win-1#UID4354"] = { 5, 574.4, 200, 340.2, 599.3, 90 };
+        EXPECT_TRUE(PeerProtocol::MergeCanonicalDisplayOrigins(origins, incoming));
+        EXPECT_EQ(origins.size(), 1u);
+        EXPECT_EQ(origins.count("win-1#UID4354"), 1u);
+
+        // Stateless anchoring under mid-sequence 0x11 overwrite (RedMi portrait <-> 0 deg collapse)
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-1";
+        winTopo.os = "windows";
+        PeerProtocol::PeerDisplayDescriptor land{};
+        land.displayKey = "UID4352";
+        land.boundsW = 3840; land.boundsH = 2160; land.pixelWidth = 3840; land.pixelHeight = 2160;
+        land.orientedWidthMm = 597.0; land.orientedHeightMm = 336.0; land.isActive = true; land.isPrimary = true;
+        PeerProtocol::PeerDisplayDescriptor port90{};
+        port90.displayKey = "UID4354";
+        port90.boundsW = 2160; port90.boundsH = 3840; port90.pixelWidth = 2160; port90.pixelHeight = 3840;
+        port90.rotationDegrees = 90; port90.orientedWidthMm = 340.2; port90.orientedHeightMm = 599.3; port90.isActive = true;
+        PeerProtocol::PeerDisplayDescriptor port0 = port90;
+        port0.boundsW = 3840; port0.boundsH = 2160; port0.pixelWidth = 3840; port0.pixelHeight = 2160;
+        port0.rotationDegrees = 0; port0.orientedWidthMm = 598.4; port0.orientedHeightMm = 340.7;
+        winTopo.displays = { land, port90 };
+        winTopo.activeDisplayCount = 2;
+        origins["win-1#UID4352"] = { 400.0, 0.0, 200, 597.0, 336.0, 0 };
+
+        auto stale = PeerLayout::SynthesizeOrMergeUnifiedLayout(std::nullopt, winTopo, std::nullopt, 300, false, &origins, nullptr);
+        for (auto& d : stale.displays)
+        {
+            if (d.displayKey == "UID4354")
+            {
+                d.xMm = 5.0; d.yMm = 574.4; d.widthMm = 598.4; d.heightMm = 340.7; d.rotationDegrees = 0;
+            }
+        }
+        winTopo.displays = { land, port0 };
+        auto collapsed = PeerLayout::SynthesizeOrMergeUnifiedLayout(stale, winTopo, std::nullopt, 310, false, &origins, nullptr);
+        bool sawCollapsed = false;
+        for (auto const& d : collapsed.displays)
+        {
+            if (d.displayKey == "UID4354")
+            {
+                sawCollapsed = true;
+                EXPECT_NEAR(d.xMm, -124.1, 0.001);
+                EXPECT_NEAR(d.yMm, 703.7, 0.001);
+            }
+        }
+        EXPECT_TRUE(sawCollapsed);
+
+        winTopo.displays = { land, port90 };
+        auto recovered = PeerLayout::SynthesizeOrMergeUnifiedLayout(stale, winTopo, std::nullopt, 320, false, &origins, nullptr);
+        bool sawRecovered = false;
+        for (auto const& d : recovered.displays)
+        {
+            if (d.displayKey == "UID4354")
+            {
+                sawRecovered = true;
+                EXPECT_NEAR(d.xMm, 5.0, 0.001);
+                EXPECT_NEAR(d.yMm, 574.4, 0.001);
+            }
+        }
+        EXPECT_TRUE(sawRecovered);
+    }
 } // namespace
 
 int main()
@@ -3605,6 +3716,7 @@ int main()
     RunTest("Sanitized DiagnosticReportBuilder: Completeness & Zero Privacy Leak Redaction", TestSanitizedDiagnosticReportBuilder);
     RunTest("0x16/0x17 DisplayBrightness Wire Codecs & PeerDisplayDescriptor::brightnessPercent", TestDisplayBrightnessWireCodecsAndDescriptorPercent);
     RunTest("PhysicalTopology HardwareSwitchKind, remoteLight, anchoredVcp60 Labels & SoftDisconnect Guards", TestPhysicalTopologySwitchKindRemoteLightAnchoredLabelsAndGuards);
+    RunTest("Ghost DisplayKey Sanitization & Stateless Authoritative Anchoring", TestGhostDisplayKeyAndStatelessAnchoring);
 
     std::cout << "\n结果: " << g_passed << "/" << (g_passed + g_failed) << " 通过\n";
     return g_failed == 0 ? 0 : 1;
