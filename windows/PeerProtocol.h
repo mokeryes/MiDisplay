@@ -1796,6 +1796,65 @@ namespace PeerProtocol
         return static_cast<uint64_t>(raw);
     }
 
+    // One versioned value per pair. A missing stamp means the user has never
+    // adjusted the slider; never let an implicit 1.00 overwrite a real edit.
+    struct CrossMouseSpeed
+    {
+        uint32_t percent{ 100 };
+        int64_t updatedAtMs{};
+        std::string updatedBy;
+        bool operator==(CrossMouseSpeed const&) const = default;
+
+        bool IsValid() const noexcept
+        {
+            return percent >= 25 && percent <= 200 && updatedAtMs > 0
+                && updatedAtMs < 9007199254740991LL && !updatedBy.empty() && updatedBy.size() <= 128;
+        }
+
+        bool ShouldReplace(CrossMouseSpeed const& current, std::string_view local, std::string_view peer) const noexcept
+        {
+            return IsValid() && !local.empty() && !peer.empty() && (updatedBy == local || updatedBy == peer)
+                && (updatedAtMs > current.updatedAtMs || (updatedAtMs == current.updatedAtMs && updatedBy > current.updatedBy));
+        }
+    };
+
+    inline void AddCrossMouseSpeed(Json::Object& obj, CrossMouseSpeed const& speed)
+    {
+        if (!speed.IsValid()) return;
+        obj["crossMouseSpeedScale"] = speed.percent / 100.0;
+        obj["crossMouseSpeedUpdatedAtMs"] = speed.updatedAtMs;
+        obj["crossMouseSpeedUpdatedBy"] = speed.updatedBy;
+    }
+
+    inline std::optional<CrossMouseSpeed> ParseCrossMouseSpeed(Json::Value const& obj)
+    {
+        auto const* scale = obj.Get("crossMouseSpeedScale");
+        auto const* stamp = obj.Get("crossMouseSpeedUpdatedAtMs");
+        auto const* author = obj.Get("crossMouseSpeedUpdatedBy");
+        if (!scale || !scale->IsNumber() || !stamp || !stamp->IsInt() || !author) return std::nullopt;
+        double const value = scale->AsDouble();
+        if (!std::isfinite(value) || value < 0.25 || value > 2.0) return std::nullopt;
+        CrossMouseSpeed speed{ static_cast<uint32_t>(std::lround(value * 100.0)), stamp->AsInt64(), author->AsString() };
+        if (!speed.IsValid()) return std::nullopt;
+        return speed;
+    }
+
+    // Nominal Windows pointer gain with acceleration disabled. This is a
+    // reference marker only, independent of the actual injection multiplier.
+    inline std::optional<double> WindowsMouseSpeedScale(uint32_t speed) noexcept
+    {
+        constexpr double gains[]{ 1.0 / 32, 1.0 / 16, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0,
+            1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5 };
+        if (speed < 1 || speed > 20) return std::nullopt;
+        return gains[speed - 1];
+    }
+
+    inline std::optional<uint32_t> MouseSpeedMarker(std::optional<double> scale) noexcept
+    {
+        if (!scale || !std::isfinite(*scale) || *scale <= 0.0) return std::nullopt;
+        return static_cast<uint32_t>(std::lround(std::clamp(*scale, 0.25, 2.0) * 100.0));
+    }
+
     struct PeerHostTopology
     {
         std::string hostId;
@@ -1819,6 +1878,9 @@ namespace PeerProtocol
         bool supportsDisplayIdentify{ false };
         bool supportsDisplayHandoff{ false };
         bool supportsRebuildProxy{ false };
+        bool rawUnscaledMouseDeltaSupported{ false };
+        std::optional<double> systemMouseSpeedScale;
+        std::optional<CrossMouseSpeed> crossMouseSpeed;
         bool operator==(PeerHostTopology const&) const = default;
     };
 
@@ -2101,6 +2163,10 @@ namespace PeerProtocol
         if (topo.supportsDisplayHandoff) obj["supportsDisplayHandoff"] = true;
         if (topo.supportsDisplayHandoff && topo.supportsRebuildProxy) obj["supportsRebuildProxy"] = true;
         if (topo.supportsDisplayIdentify) obj["supportsDisplayIdentify"] = true;
+        if (topo.rawUnscaledMouseDeltaSupported) obj["rawUnscaledMouseDeltaSupported"] = true;
+        if (auto speed = topo.systemMouseSpeedScale; speed && *speed > 0.0 && std::isfinite(*speed))
+            obj["systemMouseSpeedScale"] = *speed;
+        if (topo.crossMouseSpeed) AddCrossMouseSpeed(obj, *topo.crossMouseSpeed);
         if ((topo.hasClipboardClock || topo.clipboardClock) && topo.clipboardClock <= kMaxClipboardClock)
             obj["clipboardClock"] = topo.clipboardClock;
         if (topo.clipboardClockRequest && topo.clipboardClockRequest <= kMaxClipboardClockId)
@@ -2161,6 +2227,12 @@ namespace PeerProtocol
             topo.supportsRebuildProxy = topo.supportsDisplayHandoff && flag->IsBool() && flag->AsBool(false);
         if (auto const* flag = root->Get("supportsDisplayIdentify"))
             topo.supportsDisplayIdentify = flag->AsBool(false);
+        if (auto const* raw = root->Get("rawUnscaledMouseDeltaSupported"))
+            topo.rawUnscaledMouseDeltaSupported = raw->AsBool(false);
+        if (auto const* speed = root->Get("systemMouseSpeedScale"); speed && speed->IsNumber()
+            && speed->AsDouble() > 0.0 && std::isfinite(speed->AsDouble()))
+            topo.systemMouseSpeedScale = speed->AsDouble();
+        topo.crossMouseSpeed = ParseCrossMouseSpeed(*root);
         if (auto clock = ParseClipboardClockValue(root->Get("clipboardClock")))
         {
             topo.clipboardClock = *clock;

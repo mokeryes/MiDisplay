@@ -314,6 +314,7 @@ struct MockCollabBackend final : ICollaborationBackend
         return true;
     }
     bool ToggleKvmCrossing() override { calls.push_back("cross"); return true; }
+    bool SetCrossMouseSpeed(uint32_t percent) override { calls.push_back(std::to_string(percent)); return true; }
     bool LockKvmCursor() override { calls.push_back("lock"); return true; }
     bool UnlockKvmCursor() override { calls.push_back("unlock"); return true; }
     bool ReclaimKvmCursor() override { calls.push_back("reclaim"); return true; }
@@ -637,6 +638,44 @@ void TestFullTenListProjectionAndParity()
     assert(state2.active[0].id == state.active[0].id);
     assert(state2.clipboard[0].id == state.clipboard[0].id);
     assert(state2.transfers[0].id == state.transfers[0].id);
+}
+
+void TestPeerMouseSpeed()
+{
+    CollaborationController controller;
+    CollaborationHostSnapshot in{};
+    MockCollabBackend backend;
+    auto set = [&](uint32_t value) {
+        return controller.HandleCommand(MakePeerCmd("peer.mouse_speed", value), backend);
+    };
+    in.active.emplace();
+    in.active->connected = true;
+    in.kvm.crossingActive = true;
+    const auto legacy = controller.BuildState(in);
+    assert(!legacy.mouseSpeed && !legacy.sourceMouseSpeed && set(100) == "denied");
+
+    in.kvm.mouseSpeed = 100;
+    in.kvm.sourceMouseSpeed = 69;
+    const auto state = controller.BuildState(in);
+    JsonWriter writer;
+    SerializeCollaborationSection(writer, state);
+    const auto json = writer.Take();
+    assert(IsValidJson(json));
+    assert(json.find(R"("mouse_speed":100)") != std::string::npos);
+    assert(json.find(R"("source_mouse_speed":69)") != std::string::npos);
+    assert(set(25) == "ok" && set(69) == "ok" && set(200) == "ok");
+    assert(set(24) == "denied" && set(201) == "denied");
+    auto wrong = MakePeerCmd("peer.mouse_speed", 125);
+    wrong.key = 1;
+    assert(controller.HandleCommand(wrong, backend) == "denied");
+    in.active->connected = false;
+    controller.BuildState(in);
+    assert(set(100) == "denied");
+    in.active->connected = true;
+    in.kvm.crossingActive = false;
+    controller.BuildState(in);
+    assert(set(100) == "denied");
+    assert((backend.calls == std::vector<std::string>{ "25", "69", "200" }));
 }
 
 void TestCrossSwitchTracksCursorLockAndSessionStop()
@@ -1136,11 +1175,12 @@ int main()
 {
     TestFullTenListProjectionAndParity();
     TestCrossSwitchTracksCursorLockAndSessionStop();
+    TestPeerMouseSpeed();
     TestK06InputServiceAndKvmVariantsAndCaps();
     TestInputServiceUpgradeAcrossPages();
     TestOrderedTrimmingInSnapshotSerializer();
     TestSharedHistoryAndPeerIdentity();
     TestStrictActionAllowlistAndBackendDispatch();
-    std::printf("test_wave2_collaboration: all 7 suites passed\n");
+    std::printf("test_wave2_collaboration: all 8 suites passed\n");
     return 0;
 }

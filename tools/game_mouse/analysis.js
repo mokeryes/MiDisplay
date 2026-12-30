@@ -2,7 +2,7 @@
 function mouseAnalysis() {
   'use strict';
   const stages = {1:'Mac 回调',2:'Mac 入队',3:'开始发送',4:'发送返回',5:'Windows 收包',
-    6:'注入入队',7:'提交注入',8:'注入返回',9:'直连输入',10:'净零抵消',90:'开始',91:'结束',92:'缓冲区溢出'};
+    6:'注入入队',7:'提交注入',8:'注入返回',9:'直连输入',10:'净零抵消',11:'助手批次',12:'迟到确认',90:'开始',91:'结束',92:'缓冲区溢出'};
   const labels = {
     tap:'Mac 事件 → 回调', prepare:'回调 → 入队', queue:'入队 → 开始发送', send:'发送调用',
     wire:'发送 → 收包估计', err:'双端时钟误差窗', accept:'收包 → 注入入队',
@@ -10,9 +10,12 @@ function mouseAnalysis() {
     inject:'注入提交 → 返回', helper:'底层批次发送耗时', local:'首条收包 → 注入返回',
     total:'原始事件 → 注入返回估计', click:'按键入发送队列 → 注入返回估计',
     rawGap:'Mac 事件间隔', outGap:'发送间隔', inGap:'收包间隔', endGap:'注入返回间隔',
+    pipeToHelper:'提交 → 助手收到',helperQueue:'助手排队',desktop:'助手桌面检查',
+    preSend:'助手出队 → 首次注入',sendSpan:'批内首次开始 → 最后返回',postSend:'助手注入返回 → 回复',
+    ackReturn:'助手回复 → 客户端完成',helperGap:'助手批次开始注入间隔',
     directGap:'直连 WM_INPUT 间隔', frame:'帧时间'
   };
-  const bits = {seq:1, sync:2, error:4, button:8, down:16};
+  const bits = {seq:1, sync:2, error:4, button:8, down:16, rawMove:32, unconfirmed:64};
   const metrics = Object.keys(labels);
   const num64 = (v,o) => v.getInt32(o+4,true)*4294967296+v.getUint32(o,true);
   const human = {mac:'Mac',win:'Windows',direct:'直连'};
@@ -46,7 +49,7 @@ function mouseAnalysis() {
       if(r.stage>=2 && r.stage<=8 && !(r.flags&bits.seq)) f.unsequenced++;
       if((r.flags&bits.sync) && r.u>0 && f.offset===null) f.offset=r.u-r.t;
       if(r.flags&bits.button) f.buttons++;
-      else f.motion++;
+      else if(r.stage!==11 && r.stage!==12) f.motion++;
       f.counts[r.stage]=(f.counts[r.stage]||0)+1;
       f.first=Math.min(f.first,r.t); f.last=Math.max(f.last,r.t);
     }
@@ -146,7 +149,9 @@ function mouseAnalysis() {
     const paths={}, last={}, q={invalid:0,matched:0,unmatched:0,unreliable:0,uncertain:0,
       wireMoves:0,netZero:0,groups:0,inputs:0,checked:0,unchecked:0,mismatch:0,opposed:0,
       queueMax:0,queueSamples:0,queueSum:0,frameFPS:null,
-      pathBefore:0,pathAfter:0,missingOrigin:0,clicks:0,largestGroup:0};
+      pathBefore:0,pathAfter:0,missingOrigin:0,clicks:0,largestGroup:0,
+      scaledGroups:0,helperBatches:0,unconfirmedBatches:0,lateBatches:0,lateFailures:0};
+    const unconfirmed=new Set(), late=new Set();
     for(const key of metrics)distributions[key]=histogram();
     function add(key,d,t){
       if(d<0||!Number.isSafeInteger(d)){q.invalid++;return;}
@@ -192,7 +197,14 @@ function mouseAnalysis() {
         if(v.x*sx<0||v.y*sy<0)opposed=true;
         sx=v.x||sx;sy=v.y||sy;x+=v.x;y+=v.y;len+=Math.hypot(v.x,v.y);
       }
-      if(x!==r.x||y!==r.y){q.mismatch++;return false;}
+      if(r.flags&bits.rawMove){
+        // The difference of two consecutive half-unit residuals is at most
+        // one. Validate the output, but compare merge distance in raw units.
+        const gain=r.aux/1e6;
+        if(gain<0.25||gain>2)return false;
+        if(Math.abs(x*gain-r.x)>1.000001||Math.abs(y*gain-r.y)>1.000001){q.mismatch++;return false;}
+        q.scaledGroups++;
+      }else if(x!==r.x||y!==r.y){q.mismatch++;return false;}
       q.checked++; q.pathBefore+=len; q.pathAfter+=Math.hypot(x,y);
       if(opposed)q.opposed++;
       return true;
@@ -200,6 +212,24 @@ function mouseAnalysis() {
     function visit(r,f){
       const {stage:s,flags,sid,seq}=r, t=r.t-f.base, button=!!(flags&bits.button);
       const usable=!!(flags&bits.seq);
+      if(s===11){
+        q.helperBatches++;
+        add('pipeToHelper',r.t-r.aux,t);
+        add('helperQueue',r.x,t);
+        add('desktop',r.y,t);
+        add('preSend',r.seq,t);
+        add('sendSpan',r.last,t);
+        add('postSend',r.n,t);
+        add('ackReturn',r.eps,t);
+        gap('helperGap',r.t+r.x+r.seq,t,sid);
+        return;
+      }
+      if(s===12){
+        late.add(r.id);
+        if(r.y>0)q.lateFailures++;
+        return;
+      }
+      if(s===8 && (flags&bits.unconfirmed) && r.id)unconfirmed.add(r.id);
       if(s===1 && !button){
         if(r.aux>0 && r.aux<=r.t){
           add('tap',r.t-r.aux,t); gap('rawGap',r.aux,t,sid);
@@ -261,6 +291,10 @@ function mouseAnalysis() {
         if(r.stage<90)visit(r,f);
       }
     }
+    q.lateBatches=late.size;
+    for(const id of unconfirmed)if(!late.has(id))q.unconfirmedBatches++;
+    if(q.lateBatches)warnings.push(q.lateBatches+' 批确认迟到，其中 '+q.lateFailures+' 批报告注入失败。');
+    if(q.unconfirmedBatches)warnings.push(q.unconfirmedBatches+' 批截至采集结束未确认，无法据此确定输入是否执行。');
     for(const [t,d] of frame)add('frame',d,t);
     if(frame.length)q.frameFPS=frame.length*1e6/frame.reduce((sum,row)=>sum+row[1],0);
     for(const k of metrics){const h=distributions[k].summary();if(h)summary[k]=h;}

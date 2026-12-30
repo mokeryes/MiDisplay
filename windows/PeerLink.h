@@ -238,6 +238,7 @@ namespace PeerLink
             std::string_view jsonPayload,
             uint16_t streamId = 0);
 
+        bool SendTopologyHello(std::string_view jsonPayload, uint64_t generation, std::string_view peerId);
         bool SendDisplayHandoff(std::string_view jsonPayload, uint64_t generation, std::string_view peerId);
         bool SendDisplayIdentify(std::string_view jsonPayload, uint64_t generation, std::string_view peerId);
 

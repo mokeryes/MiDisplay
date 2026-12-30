@@ -162,6 +162,8 @@ namespace Config
     // 跨屏键鼠共享 (Soft KVM Symmetric v2) 偏好（注册表 SoftKvmJson；旧 role/controllerHostId/roleUpdatedAtMs 向后兼容忽略）
     SoftKvm::SoftKvmConfig LoadSoftKvmConfig();
     bool SaveSoftKvmConfig(SoftKvm::SoftKvmConfig const& config);
+    PeerProtocol::CrossMouseSpeed LoadCrossMouseSpeed(std::string const& localId, std::string const& peerId);
+    bool SaveCrossMouseSpeed(std::string const& localId, std::string const& peerId, PeerProtocol::CrossMouseSpeed const& speed);
 
     // 首次启动系统授权提示标记（注册表 FirstRunSystemAuthPrompted REG_DWORD，默认 false）
     bool FirstRunSystemAuthPrompted();

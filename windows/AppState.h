@@ -144,6 +144,8 @@ public:
     std::function<void(std::optional<uint32_t>)> OnScheduleOffHostTimer;
     // 跨机文件传输进度胶囊 / 3s 完成态清理定时节拍按需启停回调
     std::function<void(bool)> OnTransferTimerNeeded;
+    std::function<bool(bool)> OnMouseSpeedTimerNeeded;
+    std::function<void()> OnMouseSpeedChanged;
 
     // —— 物理屏幕拓扑 ——
     // 重新枚举物理屏幕并与显示器配置做一对一智能匹配（显示器热插拔 / WM_DISPLAYCHANGE 时调用）
@@ -391,6 +393,11 @@ public:
     bool KvmCrossingActive() const noexcept;
     bool KvmCursorLockedOnPeer() const noexcept;
     bool KvmCanToggle() const noexcept;
+    std::optional<uint32_t> CrossMouseSpeedPercent() const noexcept;
+    std::optional<uint32_t> SourceMouseSpeedPercent() const noexcept;
+    bool SetCrossMouseSpeedPercent(uint32_t percent);
+    void RefreshSystemMouseSpeed();
+    void FlushMouseSpeedChanges(bool force = false);
     int KvmPollingRateHz() const noexcept;
     std::wstring KvmPeerDisplayName() const;
     int ActiveTransferProgressPercent() const;
@@ -815,6 +822,9 @@ private:
         uint64_t suppressMs = PeerProtocol::kOsLayoutSuppressionMs,
         bool forcePersist = false);
     void SyncSoftKvmContext();
+    void SelectMouseSpeedPeer(std::string const& peerId);
+    void PublishMouseSpeed();
+    void ScheduleMouseSpeedChange(bool local);
     void SyncSoftKvmPollingQuality();
     void MaybePromptFirstRunSystemAuth();
     void MaybeNotifySoftKvmAfterSwitchAway(MonitorEntry const& entry, int sourceId, bool isDdcSwitch = false);
@@ -1009,6 +1019,12 @@ private:
     std::function<void()> m_onClipboardHistoryChanged;
     std::unique_ptr<SoftKvm::Engine> m_softKvm;
     SoftKvm::SoftKvmConfig m_softKvmConfig{};
+    std::optional<double> m_systemMouseSpeedScale;
+    std::string m_mouseSpeedPeerId;
+    PeerProtocol::CrossMouseSpeed m_crossMouseSpeed{};
+    std::optional<PeerProtocol::PeerHostTopology> m_lastSentMouseTopology;
+    uint64_t m_mouseSpeedSaveDeadlineMs{};
+    bool m_mouseSpeedPublishPending{};
     bool m_softKvmHotkeySuspended{ false };
     bool m_kvmEngineV3Enabled{ true };
 

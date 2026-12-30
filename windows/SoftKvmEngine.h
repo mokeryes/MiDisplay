@@ -151,6 +151,8 @@ namespace SoftKvm
 
         // 双端对齐规范时钟（毫秒，源自 PeerLink::Manager::CanonicalNowMs）；默认空回退本机墙钟
         std::function<int64_t()> canonicalNowMs;
+        // Worker thread notification, only on a change of physical mouse host.
+        std::function<void()> onMouseSourceChanged;
     };
 
     class Engine
@@ -196,6 +198,8 @@ namespace SoftKvm
         std::string ActiveFocusHostId() const;
         std::string ActiveLeaseOwnerHostId() const;
         bool IsPeerHoldingMouseLease() const noexcept;
+        bool IsPeerMouseSource() const noexcept;
+        void SetCrossMouseSpeedScale(double scale) noexcept;
         int EffectivePollingRateHz() const noexcept;
         bool IsPointHittingCrossDeviceSeam(double cursorX, double cursorY) const noexcept;
         void UpdateTopologyContext(

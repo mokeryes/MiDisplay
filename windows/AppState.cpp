@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <utility>
 
 namespace
 {
@@ -10046,6 +10047,7 @@ void AppState::PrepareForShutdown()
     AlphaDimmingOverlay::OverlayManager::Instance().RestoreAll();
     SystemDisplay::CcdSoftDisconnectManager::Instance().RestoreAll();
 
+    FlushMouseSpeedChanges(true);
     // Keep both transports alive through the bounded release and verified rollback.
     if (m_handoffThread.joinable()) m_handoffThread.join();
     m_handoff.reset();
@@ -10503,6 +10505,8 @@ void AppState::StartPeerLink()
                 : nullptr);
     }
     m_peerState = m_peerLink->GetStateSnapshot();
+    RefreshSystemMouseSpeed();
+    SelectMouseSpeedPeer(m_peerState.paired ? m_peerState.peerHostId : std::string{});
 }
 
 int64_t AppState::CanonicalNowMs() const
@@ -10522,6 +10526,10 @@ PeerProtocol::PeerHostTopology AppState::BuildLocalPeerTopology() const
     topo.supportsDisplayIdentify = true;
     topo.supportsDisplayHandoff = true;
     topo.supportsRebuildProxy = true;
+    topo.rawUnscaledMouseDeltaSupported = true;
+    topo.systemMouseSpeedScale = m_systemMouseSpeedScale;
+    if (m_peerState.controlConnected && m_mouseSpeedPeerId == m_peerState.peerHostId && m_crossMouseSpeed.IsValid())
+        topo.crossMouseSpeed = m_crossMouseSpeed;
     topo.hostId = m_peerConfig.localHostId;
     topo.hostName = m_peerState.localHostName.empty()
         ? Config::LocalComputerNameUtf8()
@@ -10928,7 +10936,14 @@ void AppState::SendPeerTopologyIfConnected(uint64_t clipboardClockRequest, uint6
         topo.clipboardClockReply = clipboardClockReply;
     }
     std::string json = PeerProtocol::SerializePeerHostTopology(topo);
-    m_peerLink->SendControlJson(PeerProtocol::PeerMessageType::TopologyHello, json);
+    if (m_peerLink->SendTopologyHello(json, m_lastPeerControlSessionGen, m_peerState.peerHostId))
+    {
+        // A drag must not enumerate displays/adapters, change KVM state, or
+        // resend clipboard handshake IDs. Keep only the last published base.
+        topo.hasClipboardClock = false;
+        topo.clipboardClock = topo.clipboardClockRequest = topo.clipboardClockReply = 0;
+        m_lastSentMouseTopology = std::move(topo);
+    }
 }
 
 void AppState::ArmSwitchOsLayoutSuppression(uint64_t durationMs)
@@ -11910,9 +11925,17 @@ void AppState::HandlePeerStateChanged(PeerLink::StateSnapshot const& snap)
     m_lastPeerControlSessionGen = snap.controlConnected ? snap.controlSessionGeneration : 0u;
     m_peerControlConnectedAtomic.store(snap.controlConnected, std::memory_order_release);
     m_peerState = snap;
-    if (justConnected || controlSessionReplaced || justDisconnected) m_lastClipboardClockRequest = 0;
+    SelectMouseSpeedPeer(snap.paired ? snap.peerHostId : std::string{});
     if (justConnected || controlSessionReplaced || justDisconnected)
     {
+        m_lastClipboardClockRequest = 0;
+        m_lastSentMouseTopology.reset();
+        if (m_peerTopology)
+        {
+            // Wait for the new session to explicitly advertise its capabilities.
+            m_peerTopology->rawUnscaledMouseDeltaSupported = false;
+            m_peerTopology->systemMouseSpeedScale.reset();
+        }
         m_displayIdentifySession = 0;
         m_handoffSession = 0;
         m_handoffRequests.clear();
@@ -12144,6 +12167,12 @@ void AppState::HandlePeerControlMessage(
     {
         if (auto topo = PeerProtocol::ParsePeerHostTopology(json))
         {
+            if (topo->hostId != m_peerState.peerHostId || !m_peerState.controlConnected)
+            {
+                topo->rawUnscaledMouseDeltaSupported = false;
+                topo->systemMouseSpeedScale.reset();
+                topo->crossMouseSpeed.reset();
+            }
             m_displayIdentifySession = topo->supportsDisplayIdentify && topo->hostId == m_peerState.peerHostId
                 ? m_lastPeerControlSessionGen : 0;
             auto const previousSession = m_handoffSession;
@@ -12169,9 +12198,32 @@ void AppState::HandlePeerControlMessage(
             // 握手字段只对本次接收有效。拓扑未变时跳过屏幕、音频与 UI 的重复刷新。
             topo->hasClipboardClock = false;
             topo->clipboardClock = topo->clipboardClockRequest = topo->clipboardClockReply = 0;
-            if (clockExchange && m_peerTopology && *m_peerTopology == *topo)
+            bool const mouseUpdate = topo->crossMouseSpeed.has_value();
+            bool mouseChanged = false;
+            if (m_peerState.controlConnected && topo->hostId == m_mouseSpeedPeerId && topo->hostId == m_peerState.peerHostId)
+            {
+                if (topo->crossMouseSpeed && topo->crossMouseSpeed->ShouldReplace(
+                    m_crossMouseSpeed, LocalPeerHostId(), m_mouseSpeedPeerId))
+                {
+                    // Incoming edits are not echoed. Reconnects exchange the
+                    // last persisted version; concurrent edits have one winner.
+                    m_crossMouseSpeed = *topo->crossMouseSpeed;
+                    if (m_softKvm) m_softKvm->SetCrossMouseSpeedScale(m_crossMouseSpeed.percent / 100.0);
+                    ScheduleMouseSpeedChange(false);
+                    mouseChanged = true;
+                }
+                if (m_peerTopology && m_peerTopology->hostId == topo->hostId
+                    && m_peerTopology->systemMouseSpeedScale != topo->systemMouseSpeedScale)
+                {
+                    m_peerTopology->systemMouseSpeedScale = topo->systemMouseSpeedScale;
+                    mouseChanged = true;
+                }
+            }
+            topo->crossMouseSpeed.reset();
+            if ((clockExchange || mouseUpdate || mouseChanged) && m_peerTopology && *m_peerTopology == *topo)
             {
                 if (publishCatalog) PublishHardwareInputs(true);
+                if (mouseChanged && OnMouseSpeedChanged) OnMouseSpeedChanged();
                 break;
             }
             // 对端带内通告的物理网卡端点与连接介质：交给 PeerLink 做有线升轨与快照暴露
@@ -13652,6 +13704,12 @@ void AppState::StartSoftKvm()
             });
         }
     };
+    cbs.onMouseSourceChanged = [weakSelf, dispatch] {
+        if (dispatch) dispatch([weakSelf] {
+            if (auto self = weakSelf.lock(); self && !self->m_shutdownPrepared && self->OnMouseSpeedChanged)
+                self->OnMouseSpeedChanged();
+        });
+    };
     cbs.onCrossingModeChanged = [weakSelf, dispatch](bool /*crossingActive*/, bool /*cursorLockedOnPeer*/) {
         if (dispatch)
         {
@@ -13943,6 +14001,7 @@ void AppState::StartSoftKvm()
         });
 
     m_softKvm->Start(m_softKvmConfig, m_peerConfig.localHostId, std::move(cbs));
+    m_softKvm->SetCrossMouseSpeedScale(m_crossMouseSpeed.percent / 100.0);
     m_softKvm->SetBrightnessHotkeyMatcher(m_brightnessHotkeyMatcher);
     m_softKvm->SetCaptureVolumeKeys(m_captureVolumeKeysEnabled);
     if (m_peerLink)
@@ -14044,6 +14103,98 @@ void AppState::ReclaimKvmCursor()
     if (!m_softKvm) return;
     m_softKvm->ReclaimCursorToController();
     Notify();
+}
+
+void AppState::SelectMouseSpeedPeer(std::string const& peerId)
+{
+    if (peerId == m_mouseSpeedPeerId) return;
+    m_mouseSpeedPublishPending = false;
+    FlushMouseSpeedChanges(true);
+    m_lastSentMouseTopology.reset();
+    m_mouseSpeedPeerId = peerId;
+    m_crossMouseSpeed = Config::LoadCrossMouseSpeed(LocalPeerHostId(), peerId);
+    if (m_softKvm) m_softKvm->SetCrossMouseSpeedScale(m_crossMouseSpeed.percent / 100.0);
+}
+
+void AppState::ScheduleMouseSpeedChange(bool local)
+{
+    // A newer inbound edit supersedes a pending local one. Never echo it.
+    m_mouseSpeedPublishPending = local;
+    bool const alreadyScheduled = m_mouseSpeedSaveDeadlineMs != 0;
+    m_mouseSpeedSaveDeadlineMs = MonotonicNowMs() + 250;
+    if (!alreadyScheduled && (!OnMouseSpeedTimerNeeded || !OnMouseSpeedTimerNeeded(true)))
+        FlushMouseSpeedChanges(true);
+}
+
+void AppState::FlushMouseSpeedChanges(bool force)
+{
+    if (!m_mouseSpeedSaveDeadlineMs) return;
+    if (std::exchange(m_mouseSpeedPublishPending, false) && !m_shutdownPrepared) PublishMouseSpeed();
+    if (!force && MonotonicNowMs() < m_mouseSpeedSaveDeadlineMs) return;
+    m_mouseSpeedSaveDeadlineMs = 0;
+    if (OnMouseSpeedTimerNeeded) OnMouseSpeedTimerNeeded(false);
+    if (!Config::SaveCrossMouseSpeed(LocalPeerHostId(), m_mouseSpeedPeerId, m_crossMouseSpeed))
+        MiDisplay::AppLogger::Shared().Warn("Failed to persist peer mouse speed", MiDisplay::LogCategory::Topology);
+}
+
+void AppState::PublishMouseSpeed()
+{
+    if (!m_peerLink || !m_peerState.controlConnected || m_mouseSpeedPeerId.empty()
+        || m_mouseSpeedPeerId != m_peerState.peerHostId) return;
+    if (!m_lastSentMouseTopology)
+    {
+        SendPeerTopologyIfConnected();
+        return;
+    }
+    auto& topo = *m_lastSentMouseTopology;
+    topo.systemMouseSpeedScale = m_systemMouseSpeedScale;
+    if (m_crossMouseSpeed.IsValid()) topo.crossMouseSpeed = m_crossMouseSpeed;
+    m_peerLink->SendTopologyHello(PeerProtocol::SerializePeerHostTopology(topo),
+        m_lastPeerControlSessionGen, m_mouseSpeedPeerId);
+}
+
+void AppState::RefreshSystemMouseSpeed()
+{
+    int speed{};
+    if (!SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0)) return;
+    auto scale = PeerProtocol::WindowsMouseSpeedScale(static_cast<uint32_t>(speed));
+    if (!scale || scale == m_systemMouseSpeedScale) return;
+    m_systemMouseSpeedScale = scale;
+    PublishMouseSpeed();
+    if (OnMouseSpeedChanged) OnMouseSpeedChanged();
+}
+
+std::optional<uint32_t> AppState::CrossMouseSpeedPercent() const noexcept
+{
+    if (!m_peerTopology || !m_peerTopology->rawUnscaledMouseDeltaSupported
+        || m_peerTopology->hostId != m_mouseSpeedPeerId || m_mouseSpeedPeerId.empty()
+        || m_mouseSpeedPeerId != m_peerState.peerHostId || !KvmCanToggle()) return std::nullopt;
+    return m_crossMouseSpeed.percent;
+}
+
+std::optional<uint32_t> AppState::SourceMouseSpeedPercent() const noexcept
+{
+    if (m_softKvm && m_peerState.controlConnected && m_softKvm->IsPeerMouseSource())
+    {
+        if (!m_peerTopology || m_peerTopology->hostId != m_peerState.peerHostId) return std::nullopt;
+        return PeerProtocol::MouseSpeedMarker(m_peerTopology->systemMouseSpeedScale);
+    }
+    return PeerProtocol::MouseSpeedMarker(m_systemMouseSpeedScale);
+}
+
+bool AppState::SetCrossMouseSpeedPercent(uint32_t percent)
+{
+    if (percent < 25 || percent > 200 || !CrossMouseSpeedPercent() || !KvmCrossingActive()
+        || !m_peerLink || !m_peerLink->IsCurrentSession(false, m_lastPeerControlSessionGen)) return false;
+    if (percent == m_crossMouseSpeed.percent) return true;
+    auto const local = LocalPeerHostId();
+    PeerProtocol::CrossMouseSpeed next{ percent, m_peerLink->CanonicalNowMs(m_crossMouseSpeed.updatedAtMs), local };
+    if (!next.ShouldReplace(m_crossMouseSpeed, local, m_mouseSpeedPeerId)) return false;
+    m_crossMouseSpeed = std::move(next);
+    m_softKvm->SetCrossMouseSpeedScale(percent / 100.0);
+    ScheduleMouseSpeedChange(true);
+    if (OnMouseSpeedChanged) OnMouseSpeedChanged();
+    return true;
 }
 
 bool AppState::KvmCrossingActive() const noexcept

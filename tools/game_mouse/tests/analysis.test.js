@@ -102,3 +102,30 @@ test('a missing send record must not make a full-chain sample',()=>{
   assert.equal(r.q.matched,0);
   assert.equal(r.summary.total,undefined);
 });
+
+test('raw moves compare in original units and allow fractional carry, not arbitrary changes',()=>{
+  const rows=[[6,1,1000,1,0,35],[10,1,1100,0,0,35,1,250000],
+              [6,2,1200,1,0,35],[7,2,1300,1,0,35,1,250000],[8,2,1500,1,0,35,1,120,4]];
+  const r=analyze([trace(rows)]);
+  assert.equal(r.q.scaledGroups,2);
+  assert.equal(r.q.netZero,1);
+  assert.equal(r.q.mismatch,0);
+  assert.equal(r.paths.injected.x,1);
+  rows[3][3]=4;
+  assert.equal(analyze([trace(rows)]).q.mismatch,1);
+});
+test('one helper timing record, multiple S8 rows per batch and out-of-order late ACK',()=>{
+  const f=trace([[7,2,1000,1],[8,2,1600,1,0,3,1,100,27],
+      [11,60,2001200,40,10,0,10,2001000,27],
+      [8,3,1800,1,0,71,1,0,28],[8,4,1800,1,0,71,1,0,28],
+      [12,0,2002000,2,0,0,1,100,28],[8,5,2000,1,0,71,1,0,29]]);
+  f.writeUInt32LE(200,64*3+16);
+  f.writeUInt32LE(90,64*3+56);
+  const r=analyze([f]),s=r.summary;
+  assert.equal(r.rows[0].motion,5);
+  assert.equal(r.q.helperBatches,1);
+  assert.equal(r.q.lateBatches,1);
+  assert.equal(r.q.unconfirmedBatches,1);
+  assert.deepEqual([s.pipeToHelper,s.helperQueue,s.desktop,s.preSend,s.sendSpan,s.postSend,s.ackReturn].map(h=>h.mean),
+    [200,40,10,60,200,10,90]);
+});
