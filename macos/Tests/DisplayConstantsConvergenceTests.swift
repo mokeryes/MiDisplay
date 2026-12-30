@@ -177,7 +177,7 @@ func runDisplayConstantsConvergenceTests() {
 
         let baselineOrigins = store.rememberedDisplayOrigins
         try convExpectEqual(baselineOrigins.count, 5, "所有 5 个端点的权威常量必须完整保留")
-        try convExpectEqual(baselineOrigins["\(winId)#win-portrait"]?.rotationDegrees, 90)
+        try convExpectEqual(baselineOrigins["\(winId)#win-portrait"]?.rotationDegrees, 270, "Strict Display Custody: 同组兄弟强制同步共享物理旋转角 270°")
         try convExpectEqual(baselineOrigins["\(macId)#mac-portrait"]?.rotationDegrees, 270)
         try convExpectClose(baselineOrigins["\(winId)#win-landscape"]?.xMm ?? 0, 44.1, tolerance: 0.1)
 
@@ -441,12 +441,12 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectClose(updatedMacLand.heightMm ?? 0, 600.0)
         try convExpect(yBefore.isFinite)
 
-        // Inactive sibling win#win-land MUST NOT be erased and MUST preserve its own size/rotation while synced to shared slot!
+        // Inactive sibling win#win-land MUST NOT be erased and MUST force-sync rotation 90° & transpose physical size 597x336 -> 336x597!
         let syncedWinLand = rotRes.updatedCanonicalOrigins["\(winId)#win-land"]
         try convExpect(syncedWinLand != nil, "非活跃同组兄弟绝不可被抹除")
-        try convExpectEqual(syncedWinLand?.widthMm, 597.0)
-        try convExpectEqual(syncedWinLand?.heightMm, 336.0)
-        try convExpectEqual(syncedWinLand?.rotationDegrees, 0)
+        try convExpectEqual(syncedWinLand?.widthMm, 336.0)
+        try convExpectEqual(syncedWinLand?.heightMm, 597.0)
+        try convExpectEqual(syncedWinLand?.rotationDegrees, 90)
         try convExpectEqual(syncedWinLand?.updatedAtMs, 300)
     }
 
@@ -1156,7 +1156,7 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectClose(winOrigin?.yMm ?? 0, 54.0, tolerance: 0.1)
         try convExpectEqual(winOrigin?.updatedAtMs, 2500)
 
-        // mergedGroup 非活跃兄弟端点按中心对齐同步共享槽位，同时保留自身尺寸与旋转角
+        // mergedGroup 非活跃兄弟端点按中心对齐同步共享槽位，并强制同步旋转角 0°（599x338 保持横屏方向）
         // win-mid center = (3.0 + 298.5, 54.0 + 168.0) = (301.5, 222.0)
         // mac-mid (599x338) -> (301.5 - 299.5, 222.0 - 169.0) = (2.0, 53.0)
         let sibOrigin = origins["\(macId)#mac-mid"]
@@ -1164,7 +1164,7 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectClose(sibOrigin?.yMm ?? 0, 53.0, tolerance: 0.1, "非活跃兄弟 Y 应中心对齐同步")
         try convExpectClose(sibOrigin?.widthMm ?? 0, 599.0, tolerance: 0.1)
         try convExpectClose(sibOrigin?.heightMm ?? 0, 338.0, tolerance: 0.1)
-        try convExpectEqual(sibOrigin?.rotationDegrees, 270)
+        try convExpectEqual(sibOrigin?.rotationDegrees, 0)
         try convExpectEqual(sibOrigin?.updatedAtMs, 2500)
 
         // 模拟后续信号源切回 Mac（mac-mid 激活、win-mid 失活）：100% 保留校准后的毫米坐标
@@ -1174,7 +1174,7 @@ func runDisplayConstantsConvergenceTests() {
         let switchedMacTopo = PeerHostTopology(
             hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
             displays: [
-                makeConvDisplay(key: "mac-mid", name: "Mid Mac", boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440, rotation: 270, widthMm: 599.0, heightMm: 338.0, isPrimary: false),
+                makeConvDisplay(key: "mac-mid", name: "Mid Mac", boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440, rotation: 0, widthMm: 599.0, heightMm: 338.0, isPrimary: false),
                 makeConvDisplay(key: "mac-main", name: "MacBook", pnpId: "APPA04E", boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, rotation: 0, widthMm: 345.0, heightMm: 223.0, isBuiltin: true, isPrimary: true),
             ]
         )
@@ -1292,30 +1292,284 @@ func runDisplayConstantsConvergenceTests() {
             actions[0],
             DisplayRotationModeRecoveryAction(
                 displayId: 2, displayKey: "REDMI-PORTRAIT",
-                targetRotationDegrees: 90, targetLogicalWidth: 1440, targetLogicalHeight: 2560
+                targetRotationDegrees: 90, effectiveRotationDegrees: 90,
+                targetLogicalWidth: 1440, targetLogicalHeight: 2560
             )
         )
         try convExpectEqual(
             actions[1],
             DisplayRotationModeRecoveryAction(
                 displayId: 3, displayKey: "REDMI-LAND",
-                targetRotationDegrees: nil, targetLogicalWidth: 2560, targetLogicalHeight: 1440
+                targetRotationDegrees: nil, effectiveRotationDegrees: 0,
+                targetLogicalWidth: 2560, targetLogicalHeight: 1440
             )
         )
         try convExpectEqual(
             actions[2],
             DisplayRotationModeRecoveryAction(
                 displayId: 4, displayKey: "LEGACY-2K-PORTRAIT",
-                targetRotationDegrees: 90, targetLogicalWidth: 1440, targetLogicalHeight: 2560
+                targetRotationDegrees: 90, effectiveRotationDegrees: 90,
+                targetLogicalWidth: 1440, targetLogicalHeight: 2560,
+                preferHiDPI: true
             )
         )
         try convExpectEqual(
             actions[3],
             DisplayRotationModeRecoveryAction(
                 displayId: 5, displayKey: "UNRECORDED-2K-LAND",
-                targetRotationDegrees: nil, targetLogicalWidth: 2560, targetLogicalHeight: 1440
+                targetRotationDegrees: nil, effectiveRotationDegrees: 0,
+                targetLogicalWidth: 2560, targetLogicalHeight: 1440,
+                preferHiDPI: true
             )
         )
+    }
+
+    test("7. Pillar B: planRotationAndModeRecovery 单屏覆盖、144Hz->60Hz/HiDPI 跌落、90°未转置自动转置与 4K/2K 防塌缩") {
+        let macId = "mac-pillar-b"
+
+        // 1) Single display (activeCount == 1) with refresh rate drop 144Hz -> 60Hz at matching 2560x1440 HiDPI
+        let singleHzDropCanon: [String: PeerRememberedOrigin] = [
+            "\(macId)#SINGLE-4K": PeerRememberedOrigin(
+                xMm: 0, yMm: 0, updatedAtMs: 1000,
+                widthMm: 599, heightMm: 337, rotationDegrees: 0,
+                logicalWidth: 2560, logicalHeight: 1440,
+                pixelWidth: 5120, pixelHeight: 2880,
+                preferHiDPI: true, refreshRateHz: 144
+            ),
+        ]
+        let singleHzDropDisp = SystemDisplayInfo(
+            id: 101, name: "4K Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 60,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "SINGLE-4K",
+            nativePixelWidth: 5120, nativePixelHeight: 2880,
+            panelMaxPixelWidth: 3840, panelMaxPixelHeight: 2160
+        )
+        let hzActions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: macId, activeDisplays: [singleHzDropDisp], canonicalOrigins: singleHzDropCanon
+        )
+        try convExpectEqual(hzActions.count, 1, "单屏 144Hz -> 60Hz 跌落必须触发 Stage 2 恢复")
+        try convExpectEqual(hzActions[0].targetRotationDegrees, nil)
+        try convExpectEqual(hzActions[0].effectiveRotationDegrees, 0)
+        try convExpectEqual(hzActions[0].targetLogicalWidth, 2560)
+        try convExpectEqual(hzActions[0].targetLogicalHeight, 1440)
+        try convExpectEqual(hzActions[0].preferHiDPI, true)
+        try convExpectEqual(hzActions[0].targetRefreshRateHz, 144)
+
+        // 2) HiDPI drop (2560x1440 @ 144Hz 1x instead of HiDPI 2x) triggers recovery even when W/H & Hz match!
+        let hidpiDropDisp = SystemDisplayInfo(
+            id: 102, name: "4K Monitor", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 2560, height: 1440, rotationDegrees: 0, refreshRateHz: 144,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "SINGLE-4K",
+            nativePixelWidth: 2560, nativePixelHeight: 1440,
+            panelMaxPixelWidth: 3840, panelMaxPixelHeight: 2160
+        )
+        let hidpiActions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: macId, activeDisplays: [hidpiDropDisp], canonicalOrigins: singleHzDropCanon
+        )
+        try convExpectEqual(hidpiActions.count, 1, "HiDPI 丢失必须触发 Stage 2 恢复")
+        try convExpectEqual(hidpiActions[0].preferHiDPI, true)
+
+        // 3) Untransposed canonical dims (2560x1440) under 90°/270° rotation auto-transpose to 1440x2560!
+        let untransposedCanon: [String: PeerRememberedOrigin] = [
+            "\(macId)#PORTRAIT-UNTRANSPOSED": PeerRememberedOrigin(
+                xMm: 0, yMm: 0, updatedAtMs: 1000,
+                widthMm: 337, heightMm: 599, rotationDegrees: 270,
+                logicalWidth: 2560, logicalHeight: 1440,
+                pixelWidth: 5120, pixelHeight: 2880,
+                preferHiDPI: true, refreshRateHz: 144
+            ),
+        ]
+        let collapsedPortrait = SystemDisplayInfo(
+            id: 103, name: "Portrait", isBuiltin: false, isActive: true, isOnline: true, isMain: false,
+            width: 1920, height: 1080, rotationDegrees: 0, refreshRateHz: 60,
+            bounds: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+            vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "PORTRAIT-UNTRANSPOSED",
+            nativePixelWidth: 1920, nativePixelHeight: 1080,
+            panelMaxPixelWidth: 3840, panelMaxPixelHeight: 2160
+        )
+        let transposeActions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: macId, activeDisplays: [collapsedPortrait], canonicalOrigins: untransposedCanon
+        )
+        try convExpectEqual(transposeActions.count, 1)
+        try convExpectEqual(transposeActions[0].targetRotationDegrees, 270)
+        try convExpectEqual(transposeActions[0].effectiveRotationDegrees, 270)
+        try convExpectEqual(transposeActions[0].targetLogicalWidth, 1440, "270° 下未转置的 2560x1440 必须自动转置为 1440x2560")
+        try convExpectEqual(transposeActions[0].targetLogicalHeight, 2560)
+        try convExpectEqual(transposeActions[0].targetPixelWidth, 2880)
+        try convExpectEqual(transposeActions[0].targetPixelHeight, 5120)
+
+        // 4) 4K panel anti-collapse (no canonical record):
+        // 4a. Collapsed 1920x1080 non-HiDPI (nativePixel=1920x1080, panelMax=3840x2160) -> recovers to 2560x1440 HiDPI!
+        let collapsed4k = SystemDisplayInfo(
+            id: 104, name: "4K Collapsed", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 1920, height: 1080, rotationDegrees: 0, refreshRateHz: 60,
+            bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "FOURK-COLLAPSED",
+            nativePixelWidth: 1920, nativePixelHeight: 1080,
+            panelMaxPixelWidth: 3840, panelMaxPixelHeight: 2160
+        )
+        let antiCollapseActions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: macId, activeDisplays: [collapsed4k], canonicalOrigins: [:]
+        )
+        try convExpectEqual(antiCollapseActions.count, 1, "4K 面板 1920x1080 非 HiDPI 塌缩必须恢复至 2560x1440 HiDPI")
+        try convExpectEqual(antiCollapseActions[0].targetLogicalWidth, 2560)
+        try convExpectEqual(antiCollapseActions[0].targetLogicalHeight, 1440)
+        try convExpectEqual(antiCollapseActions[0].preferHiDPI, true)
+
+        // 4b. Intentional 1920x1080 2x HiDPI on 4K (nativePixel=3840x2160) -> NOT collapsed, no recovery!
+        let intentional1080HiDPI = SystemDisplayInfo(
+            id: 105, name: "4K 1080p HiDPI", isBuiltin: false, isActive: true, isOnline: true, isMain: true,
+            width: 1920, height: 1080, rotationDegrees: 0, refreshRateHz: 144,
+            bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            vendorId: 0x61A9, modelId: 0x27B3, displayUUID: "FOURK-1080-HIDPI",
+            nativePixelWidth: 3840, nativePixelHeight: 2160,
+            panelMaxPixelWidth: 3840, panelMaxPixelHeight: 2160
+        )
+        let intentionalActions = DisplayConvergenceEvaluator.planRotationAndModeRecovery(
+            localHostId: macId, activeDisplays: [intentional1080HiDPI], canonicalOrigins: [:]
+        )
+        try convExpectEqual(intentionalActions.count, 0, "4K 面板 1920x1080 2x HiDPI 不属于塌缩，不得误覆写")
+
+        // 5) seedMissingRememberedOrigins anti-collapse guard: never persists 1920x1080 non-HiDPI on 4K panel
+        var seededStorage: [String: PeerRememberedOrigin] = [:]
+        let collapsedLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 500,
+            updatedByHostId: macId,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "FOURK-NEW",
+                    name: "4K", rotationDegrees: 90,
+                    widthMm: 337, heightMm: 599,
+                    logicalW: 1080, logicalH: 1920,
+                    xMm: 0, yMm: 0
+                ),
+            ]
+        )
+        let collapsedHints: [String: DisplayModeCustody] = [
+            "\(macId)#FOURK-NEW": DisplayModeCustody(
+                logicalWidth: 1080, logicalHeight: 1920,
+                pixelWidth: 1080, pixelHeight: 1920,
+                preferHiDPI: false, refreshRateHz: 60,
+                nativePixelWidth: 3840, nativePixelHeight: 2160,
+                fallbackRefreshRateHz: 144
+            ),
+        ]
+        DisplayWorkspaceStore.seedMissingRememberedOrigins(
+            from: collapsedLayout,
+            physicalTopology: nil,
+            modeHints: collapsedHints,
+            into: &seededStorage
+        )
+        let seededRec = seededStorage["\(macId)#FOURK-NEW"]!
+        try convExpectEqual(seededRec.logicalWidth, 1440, "缺失端点初次补种遇 1080p 非 HiDPI 塌缩必须升格为 1440x2560 (90°)")
+        try convExpectEqual(seededRec.logicalHeight, 2560)
+        try convExpectEqual(seededRec.preferHiDPI, true)
+        try convExpectEqual(seededRec.refreshRateHz, 144)
+    }
+
+    test("8. Pillar B: 稳态 OS 编辑检测 Hz / HiDPI / 分辨率变化（即使 bounds 未变）并持久化 Layer 2") {
+        var gate = DisplayWriteGateState()
+        let baseSig = DisplayModeSignature(
+            logicalWidth: 2560, logicalHeight: 1440,
+            pixelWidth: 5120, pixelHeight: 2880,
+            isHiDPI: true, refreshRateHz: 60
+        )
+        _ = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-ext"],
+            currentRotations: ["mac-ext": 0],
+            currentModeSignatures: ["mac-ext": baseSig],
+            isSuppressed: false
+        )
+
+        // Stationary refresh-rate change (60Hz -> 144Hz, identical bounds!) -> detected via lastModeChangedKeys!
+        let hz144Sig = DisplayModeSignature(
+            logicalWidth: 2560, logicalHeight: 1440,
+            pixelWidth: 5120, pixelHeight: 2880,
+            isHiDPI: true, refreshRateHz: 144
+        )
+        let dHz = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-ext"],
+            currentRotations: ["mac-ext": 0],
+            currentModeSignatures: ["mac-ext": hz144Sig],
+            isSuppressed: false
+        )
+        try convExpectEqual(dHz, .allowStationaryOsEdit(rotationChangedKeys: []))
+        try convExpectEqual(gate.lastModeChangedKeys, ["mac-ext"], "稳态 60Hz -> 144Hz 变更必须被 lastModeChangedKeys 捕获")
+
+        // Suppressed window must NOT overwrite lastStableModeSignatures
+        let suppressed1xSig = DisplayModeSignature(
+            logicalWidth: 2560, logicalHeight: 1440,
+            pixelWidth: 2560, pixelHeight: 1440,
+            isHiDPI: false, refreshRateHz: 144
+        )
+        let dSup = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-ext"],
+            currentRotations: ["mac-ext": 0],
+            currentModeSignatures: ["mac-ext": suppressed1xSig],
+            isSuppressed: true
+        )
+        try convExpectEqual(dSup, .suppressedWindow)
+        try convExpectEqual(gate.lastStableModeSignatures["mac-ext"], hz144Sig)
+
+        // After suppression ends, HiDPI toggle (2x -> 1x) is detected!
+        let dHiDPI = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-ext"],
+            currentRotations: ["mac-ext": 0],
+            currentModeSignatures: ["mac-ext": suppressed1xSig],
+            isSuppressed: false
+        )
+        try convExpectEqual(dHiDPI, .allowStationaryOsEdit(rotationChangedKeys: []))
+        try convExpectEqual(gate.lastModeChangedKeys, ["mac-ext"], "稳态 HiDPI 切换必须被 lastModeChangedKeys 捕获")
+
+        // Resolution change (2560x1440 -> 3008x1692) is detected!
+        let resSig = DisplayModeSignature(
+            logicalWidth: 3008, logicalHeight: 1692,
+            pixelWidth: 6016, pixelHeight: 3384,
+            isHiDPI: true, refreshRateHz: 144
+        )
+        let dRes = gate.evaluateOsDisplayChange(
+            currentActiveDisplayKeys: ["mac-ext"],
+            currentRotations: ["mac-ext": 0],
+            currentModeSignatures: ["mac-ext": resSig],
+            isSuppressed: false
+        )
+        try convExpectEqual(dRes, .allowStationaryOsEdit(rotationChangedKeys: []))
+        try convExpectEqual(gate.lastModeChangedKeys, ["mac-ext"])
+
+        // applyStationaryOsChange persists modeHints into updatedCanonicalOrigins
+        let localTopo = PeerHostTopology(
+            hostId: "mac-s", hostName: "Mac", os: "macos", activeDisplayCount: 1,
+            displays: [
+                makeConvDisplay(
+                    key: "mac-ext", name: "4K", boundsX: 0, boundsY: 0, boundsW: 3008, boundsH: 1692,
+                    rotation: 0, widthMm: 599, heightMm: 337, isPrimary: true
+                ),
+            ]
+        )
+        let editRes = DisplayConvergenceEvaluator.applyStationaryOsChange(
+            existingLayout: nil,
+            localTopology: localTopo,
+            peerTopology: nil,
+            canonicalOrigins: [:],
+            physicalTopology: nil,
+            updatedAtMs: 9000,
+            modeHints: [
+                "mac-s#mac-ext": DisplayModeCustody(
+                    logicalWidth: 3008, logicalHeight: 1692,
+                    pixelWidth: 6016, pixelHeight: 3384,
+                    preferHiDPI: true, refreshRateHz: 144
+                ),
+            ]
+        )
+        let updated = editRes.updatedCanonicalOrigins["mac-s#mac-ext"]!
+        try convExpectEqual(updated.logicalWidth, 3008)
+        try convExpectEqual(updated.logicalHeight, 1692)
+        try convExpectEqual(updated.pixelWidth, 6016)
+        try convExpectEqual(updated.pixelHeight, 3384)
+        try convExpectEqual(updated.preferHiDPI, true)
+        try convExpectEqual(updated.refreshRateHz, 144)
     }
 
     print("DisplayConstantsConvergence summary: \(passed) passed, \(failed) failed")

@@ -88,14 +88,38 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
     var rotationDegrees: Int?
     var logicalWidth: Int?
     var logicalHeight: Int?
+    var pixelWidth: Int?
+    var pixelHeight: Int?
+    var preferHiDPI: Bool?
+    var refreshRateHz: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case xMm, yMm, updatedAtMs, widthMm, heightMm, rotationDegrees, logicalWidth, logicalHeight
+        case xMm, yMm, updatedAtMs, widthMm, heightMm, rotationDegrees
+        case logicalWidth, logicalHeight, pixelWidth, pixelHeight, preferHiDPI, refreshRateHz
     }
 
     static func normalizeRotationDegrees(_ deg: Int) -> Int {
         let v = ((deg % 360) + 360) % 360
         return ((v + 45) / 90 % 4) * 90
+    }
+
+    static func isPortraitRotation(_ deg: Int) -> Bool {
+        let norm = normalizeRotationDegrees(deg)
+        return norm == 90 || norm == 270
+    }
+
+    static func alignedDimensions(_ w: Int, _ h: Int, forRotation deg: Int) -> (Int, Int) {
+        guard w > 0, h > 0, w != h else { return (w, h) }
+        let wantPortrait = isPortraitRotation(deg)
+        let currentlyPortrait = h > w
+        return (wantPortrait != currentlyPortrait) ? (h, w) : (w, h)
+    }
+
+    static func alignedPhysicalSize(_ w: Double, _ h: Double, forRotation deg: Int) -> (Double, Double) {
+        guard w.isFinite, h.isFinite, w > 0, h > 0, abs(w - h) > 1e-6 else { return (w, h) }
+        let wantPortrait = isPortraitRotation(deg)
+        let currentlyPortrait = h > w
+        return (wantPortrait != currentlyPortrait) ? (h, w) : (w, h)
     }
 
     init(
@@ -106,16 +130,24 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         heightMm: Double? = nil,
         rotationDegrees: Int? = nil,
         logicalWidth: Int? = nil,
-        logicalHeight: Int? = nil
+        logicalHeight: Int? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        preferHiDPI: Bool? = nil,
+        refreshRateHz: Int? = nil
     ) {
         self.xMm = xMm
         self.yMm = yMm
         self.updatedAtMs = updatedAtMs
-        self.widthMm = widthMm
-        self.heightMm = heightMm
+        self.widthMm = (widthMm.map { $0.isFinite && $0 > 0 } == true) ? widthMm : nil
+        self.heightMm = (heightMm.map { $0.isFinite && $0 > 0 } == true) ? heightMm : nil
         self.rotationDegrees = rotationDegrees.map(Self.normalizeRotationDegrees)
         self.logicalWidth = logicalWidth.flatMap { $0 > 0 ? $0 : nil }
         self.logicalHeight = logicalHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.pixelWidth = pixelWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.pixelHeight = pixelHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.preferHiDPI = preferHiDPI
+        self.refreshRateHz = refreshRateHz.flatMap { $0 > 0 ? $0 : nil }
     }
 
     private struct DynamicStringCodingKey: CodingKey {
@@ -169,6 +201,13 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         let lh = try c.decodeIfPresent(Int.self, forKey: .logicalHeight)
         self.logicalWidth = (lw.map { $0 > 0 } == true) ? lw : nil
         self.logicalHeight = (lh.map { $0 > 0 } == true) ? lh : nil
+        let pw = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
+        let ph = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
+        self.pixelWidth = (pw.map { $0 > 0 } == true) ? pw : nil
+        self.pixelHeight = (ph.map { $0 > 0 } == true) ? ph : nil
+        self.preferHiDPI = try c.decodeIfPresent(Bool.self, forKey: .preferHiDPI)
+        let hz = try c.decodeIfPresent(Int.self, forKey: .refreshRateHz)
+        self.refreshRateHz = (hz.map { $0 > 0 } == true) ? hz : nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -190,6 +229,18 @@ struct PeerRememberedOrigin: Codable, Equatable, Sendable {
         }
         if let lh = logicalHeight, lh > 0 {
             try c.encode(lh, forKey: .logicalHeight)
+        }
+        if let pw = pixelWidth, pw > 0 {
+            try c.encode(pw, forKey: .pixelWidth)
+        }
+        if let ph = pixelHeight, ph > 0 {
+            try c.encode(ph, forKey: .pixelHeight)
+        }
+        if let hidpi = preferHiDPI {
+            try c.encode(hidpi, forKey: .preferHiDPI)
+        }
+        if let hz = refreshRateHz, hz > 0 {
+            try c.encode(hz, forKey: .refreshRateHz)
         }
     }
 }
@@ -408,8 +459,16 @@ final class PeerIdentityStore {
         saveAuthoritativeUserLayout(layout)
     }
 
-    func saveAuthoritativeUserLayout(_ layout: UnifiedWorkspaceLayout?, canonicalStampMs: Int64? = nil) {
-        let workspaceSaved = workspaceStore.saveAuthoritativeUserLayout(layout, canonicalStampMs: canonicalStampMs)
+    func saveAuthoritativeUserLayout(
+        _ layout: UnifiedWorkspaceLayout?,
+        canonicalStampMs: Int64? = nil,
+        modeHints: [String: DisplayModeCustody] = [:]
+    ) {
+        let workspaceSaved = workspaceStore.saveAuthoritativeUserLayout(
+            layout,
+            canonicalStampMs: canonicalStampMs,
+            modeHints: modeHints
+        )
         let synced = workspaceStore.currentWorkspace
         lock.lock()
         config.unifiedLayout = synced.unifiedLayout
@@ -423,8 +482,11 @@ final class PeerIdentityStore {
         }
     }
 
-    func saveRuntimeProjectedLayout(_ layout: UnifiedWorkspaceLayout?) {
-        let workspaceSaved = workspaceStore.saveRuntimeProjectedLayout(layout)
+    func saveRuntimeProjectedLayout(
+        _ layout: UnifiedWorkspaceLayout?,
+        modeHints: [String: DisplayModeCustody] = [:]
+    ) {
+        let workspaceSaved = workspaceStore.saveRuntimeProjectedLayout(layout, modeHints: modeHints)
         let synced = workspaceStore.currentWorkspace
         lock.lock()
         config.unifiedLayout = synced.unifiedLayout

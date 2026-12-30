@@ -1218,9 +1218,41 @@ final class AppState: ObservableObject {
             guard let self else { return false }
             return self.displayManager.setDisplayRotation(displayId, degrees: degrees)
         }
-        peerLink.onRestoreLocalDisplayMode = { [weak self] displayId, w, h, option in
+        peerLink.onRestoreLocalDisplayMode = { [weak self] req in
             guard let self else { return false }
-            return self.displayManager.restoreDisplayMode(displayId, targetLogicalWidth: w, targetLogicalHeight: h, configureOption: option)
+            return self.displayManager.restoreDisplayMode(
+                req.displayId,
+                targetLogicalWidth: req.targetLogicalWidth,
+                targetLogicalHeight: req.targetLogicalHeight,
+                targetPixelWidth: req.targetPixelWidth,
+                targetPixelHeight: req.targetPixelHeight,
+                preferHiDPI: req.preferHiDPI,
+                targetRefreshRateHz: req.targetRefreshRateHz,
+                effectiveRotationDegrees: req.effectiveRotationDegrees,
+                configureOption: req.configureOption
+            )
+        }
+        peerLink.onCheckDisplayOrientationModeReady = { [weak self] displayId, targetRot in
+            guard let self else { return false }
+            let liveRot = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(displayId))
+            guard liveRot == PeerRememberedOrigin.normalizeRotationDegrees(targetRot) else {
+                return false
+            }
+            let wantPortrait = PeerRememberedOrigin.isPortraitRotation(targetRot)
+            return self.displayManager.hasAvailableModeWithOrientation(displayId, portrait: wantPortrait)
+        }
+        peerLink.onBuildModeCustodyHint = { [weak self] display in
+            guard let self else {
+                return DisplayModeCustody(
+                    logicalWidth: display.width > 0 ? display.width : nil,
+                    logicalHeight: display.height > 0 ? display.height : nil,
+                    pixelWidth: display.nativePixelWidth > 0 ? display.nativePixelWidth : nil,
+                    pixelHeight: display.nativePixelHeight > 0 ? display.nativePixelHeight : nil,
+                    preferHiDPI: display.isCurrentModeHiDPI,
+                    refreshRateHz: display.refreshRateHz
+                )
+            }
+            return self.displayManager.buildModeCustodyHint(for: display)
         }
         peerLink.onRefreshSystemDisplaysSnapshot = { [weak self] in
             guard let self else { return [] }
@@ -2691,6 +2723,9 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
             self.refreshSystemDisplays()
+            if ok && enabled {
+                self.peerLink.scheduleSoftReconnectCustodyPipeline()
+            }
             if deferredManualToggleSync,
                let key = self.systemDisplays.first(where: { $0.id == displayId })?.stableSettingsKey,
                !key.isEmpty,
@@ -2698,6 +2733,143 @@ final class AppState: ObservableObject {
                 self.peerLink.noteManualLocalDisplayPowerChanged(displayKey: key, enabled: true)
             }
         }
+    }
+
+    // MARK: - Pillar C: Inspector 显示器直控（旋转 / 分辨率与 HiDPI / 刷新率）
+
+    /// Inspector 直接修改外接活跃物理屏旋转角度（0/90/180/270）：
+    /// 权威更新 `canonicalOrigins`（含同 `mergedGroup` 兄弟物理方向与宽高转置）、广播 `0x11` 并异步跑完 Stage 1–3 托管流水线。
+    @discardableResult
+    func setDisplayRotationFromInspector(
+        displayId: CGDirectDisplayID,
+        degrees: Int,
+        completion: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        guard [0, 90, 180, 270].contains(degrees),
+              let display = systemDisplays.first(where: { $0.id == displayId }),
+              display.isPhysical,
+              !display.isBuiltin,
+              display.isActive,
+              display.isOnline,
+              !displayManager.isTrackedDisabled(displayId),
+              displayManager.canRotateDisplay(displayId) else {
+            return false
+        }
+
+        return peerLink.commitInspectorDisplayRotation(display: display, degrees: degrees) { [weak self] ok in
+            self?.refreshSystemDisplays()
+            completion?(ok)
+        }
+    }
+
+    /// Inspector 直接修改本机活跃物理屏分辨率与 HiDPI 模式（`packedModeId = ((w & 0x7FFF) << 16) | ((h & 0x7FFF) << 1) | (hidpi ? 1 : 0)`）：
+    /// 保持当前刷新率（若不可用则自动选同桶最高可用 Hz），以 `.permanently` 写回并权威持久化 + 广播 `0x11`。
+    @discardableResult
+    func setDisplayModeFromInspector(
+        displayId: CGDirectDisplayID,
+        packedModeId: UInt32
+    ) -> Bool {
+        let unpacked = DisplayModeOptionSnapshot.unpackId(packedModeId)
+        guard unpacked.width > 0, unpacked.height > 0,
+              let display = systemDisplays.first(where: { $0.id == displayId }),
+              display.isPhysical,
+              display.isActive,
+              display.isOnline,
+              !displayManager.isTrackedDisabled(displayId) else {
+            return false
+        }
+
+        peerLink.suppressOsLayoutPush(for: 3.5)
+        let ok = displayManager.restoreDisplayMode(
+            displayId,
+            targetLogicalWidth: unpacked.width,
+            targetLogicalHeight: unpacked.height,
+            preferHiDPI: unpacked.hidpi,
+            targetRefreshRateHz: display.refreshRateHz,
+            effectiveRotationDegrees: display.normalizedRotation,
+            configureOption: .permanently
+        )
+        guard ok else { return false }
+
+        reloadSystemDisplaysSnapshot()
+        let updated = systemDisplays.first(where: { $0.id == displayId }) ?? display
+        let custody = DisplayModeCustody(
+            logicalWidth: unpacked.width,
+            logicalHeight: unpacked.height,
+            pixelWidth: updated.nativePixelWidth > 0 ? updated.nativePixelWidth : nil,
+            pixelHeight: updated.nativePixelHeight > 0 ? updated.nativePixelHeight : nil,
+            preferHiDPI: unpacked.hidpi,
+            refreshRateHz: updated.refreshRateHz ?? display.refreshRateHz,
+            nativePixelWidth: updated.panelMaxPixelWidth,
+            nativePixelHeight: updated.panelMaxPixelHeight
+        )
+        peerLink.commitInspectorDisplayModeCustody(
+            displayKey: updated.stableSettingsKey,
+            updatedSystemDisplays: systemDisplays,
+            modeCustody: custody,
+            reprojectOriginsIfMultiDisplay: true
+        )
+        return true
+    }
+
+    /// Inspector 直接修改本机活跃物理屏刷新率（保持当前逻辑分辨率与 HiDPI 状态）：
+    /// 以 `.permanently` 写回并权威持久化 + 广播 `0x11`。
+    @discardableResult
+    func setDisplayRefreshRateFromInspector(
+        displayId: CGDirectDisplayID,
+        hz: Int
+    ) -> Bool {
+        guard hz > 0,
+              let display = systemDisplays.first(where: { $0.id == displayId }),
+              display.isPhysical,
+              display.isActive,
+              display.isOnline,
+              !displayManager.isTrackedDisabled(displayId) else {
+            return false
+        }
+
+        let liveMode = CGDisplayCopyDisplayMode(displayId)
+        let curW = liveMode?.width ?? ((display.bounds.width > 0) ? Int(display.bounds.width.rounded()) : display.width)
+        let curH = liveMode?.height ?? ((display.bounds.height > 0) ? Int(display.bounds.height.rounded()) : display.height)
+        guard curW > 0, curH > 0 else { return false }
+        let curIsHiDPI: Bool = {
+            if let m = liveMode {
+                return m.pixelWidth >= m.width * 2 && m.pixelHeight >= m.height * 2
+            }
+            return display.isCurrentModeHiDPI
+        }()
+
+        peerLink.suppressOsLayoutPush(for: 3.5)
+        let ok = displayManager.restoreDisplayMode(
+            displayId,
+            targetLogicalWidth: curW,
+            targetLogicalHeight: curH,
+            preferHiDPI: curIsHiDPI,
+            targetRefreshRateHz: hz,
+            effectiveRotationDegrees: display.normalizedRotation,
+            configureOption: .permanently
+        )
+        guard ok else { return false }
+
+        reloadSystemDisplaysSnapshot()
+        let updated = systemDisplays.first(where: { $0.id == displayId }) ?? display
+        let custody = DisplayModeCustody(
+            logicalWidth: curW,
+            logicalHeight: curH,
+            pixelWidth: updated.nativePixelWidth > 0 ? updated.nativePixelWidth : nil,
+            pixelHeight: updated.nativePixelHeight > 0 ? updated.nativePixelHeight : nil,
+            preferHiDPI: curIsHiDPI,
+            refreshRateHz: updated.refreshRateHz ?? hz,
+            nativePixelWidth: updated.panelMaxPixelWidth,
+            nativePixelHeight: updated.panelMaxPixelHeight
+        )
+        peerLink.commitInspectorDisplayModeCustody(
+            displayKey: updated.stableSettingsKey,
+            updatedSystemDisplays: systemDisplays,
+            modeCustody: custody,
+            reprojectOriginsIfMultiDisplay: false
+        )
+        return true
     }
 
     private enum HardwareSwitchDispatchResult {
