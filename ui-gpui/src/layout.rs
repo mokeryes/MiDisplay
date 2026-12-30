@@ -45,7 +45,7 @@ pub fn center_minimum(work: Size<Pixels>, density: f32) -> Size<Pixels> {
 
 // Only the non-resizable popup is drawn to fit its host's clipped bounds.
 pub fn panel_scale(width: Pixels) -> f32 {
-    (f32::from(width) / 388.).clamp(0.75, 1.)
+    (f32::from(width) / PANEL_WIDTH).clamp(0.75, 1.)
 }
 
 // The native popup must clip the same curve as the GPUI background.
@@ -100,7 +100,8 @@ mod scale_tests {
 
     #[test]
     fn popup_follows_clipped_width_independently() {
-        assert_eq!(panel_scale(px(388.)), 1.);
+        assert_eq!(panel_scale(px(super::PANEL_WIDTH)), 1.);
+        assert!((panel_scale(px(super::PANEL_WIDTH * 0.85)) - 0.85).abs() < 0.001);
         assert_eq!(panel_scale(px(194.)), 0.75);
         assert_eq!(panel_scale(px(392.)), 1.);
     }

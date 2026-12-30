@@ -157,7 +157,7 @@ impl Request {
     fn debounced(&self) -> bool {
         matches!(
             self.op,
-            "light" | "contrast" | "audio.volume" | "layout.topo.light"
+            "light" | "contrast" | "audio.volume" | "layout.topo.light" | "peer.mouse_speed"
         )
     }
 }
@@ -307,6 +307,25 @@ impl State {
         self.pending
             .get(&PendingKey::new(key, op))
             .filter(|r| r.op == op)
+    }
+    pub(crate) fn effective_mouse_speed(&self) -> u32 {
+        self.pending_for(0, "peer.mouse_speed")
+            .map(|r| r.value)
+            .or_else(|| {
+                self.snapshot
+                    .collaboration
+                    .as_ref()
+                    .and_then(|p| p.mouse_speed)
+            })
+            .unwrap_or(100)
+            .clamp(25, 200)
+    }
+    pub(crate) fn source_mouse_speed(&self) -> Option<u32> {
+        self.snapshot
+            .collaboration
+            .as_ref()
+            .and_then(|p| p.source_mouse_speed)
+            .map(|v| v.clamp(25, 200))
     }
     fn timeout(&mut self, k: PendingKey, id: u64) {
         if self.pending.get(&k).is_some_and(|r| r.request == id) {

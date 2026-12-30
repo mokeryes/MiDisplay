@@ -61,9 +61,13 @@ pub const NAV: [(&str, &str); 12] = [
     ("settings", "通用设置"),
     ("info", "关于"),
 ];
-pub const TABS: [(&str, &str); 2] = [("monitor", "屏幕"), ("copy", "剪贴板")];
-// Host command 14 still opens the compact mixer directly with value 2.
+// Host commands 14/108 exchange stable panel IDs, not visual positions.
 pub const MIXER_PANEL: usize = 2;
+pub const TABS: [(usize, &str, &str); 3] = [
+    (0, "monitor", "屏幕"),
+    (MIXER_PANEL, "wave", "音频路由"),
+    (1, "copy", "剪贴板"),
+];
 pub const HOSTS: [&str; 2] = ["Windows", "Mac"];
 pub const DEV: [&str; 2] = ["设计主机", "办公笔记本"];
 pub const MODULES: [&str; 4] = ["画面与控光", "音频路由", "屏幕开关", "显示拓扑"];
@@ -456,6 +460,7 @@ impl Model {
         if matches!(a, Action::Page(_) | Action::Modal(90)) {
             self.dismissed = false;
         }
+        let audio_enabled = self.enabled(1);
         let screens = self.screens;
         let can_off = self.screens.iter().filter(|s| !s.off).count() > 1;
         use Action::*;
@@ -695,7 +700,7 @@ impl Model {
             Zoom(v) => self.zoom = v.clamp(65, 160),
 
             Filter(kind) => self.history_filter = kind,
-            Tab(n) if n < TABS.len() || (n == MIXER_PANEL && self.modules & 2 != 0) => {
+            Tab(n) if matches!(n, 0 | 1) || (n == MIXER_PANEL && audio_enabled) => {
                 self.tab = n;
                 self.quick_confirm = None;
             }

@@ -52,6 +52,16 @@ final class MonitorController: ObservableObject, Identifiable {
     @Published var isHdr = false
     @Published var localDimming: LocalDimmingLevel?
 
+    /// 仅当新值与当前值不等时写入 `@Published` 属性，避免稳态/离线轮询触发无意义的 `objectWillChange` 广播
+    func setIfChanged<T: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<MonitorController, T>,
+        to value: T
+    ) {
+        if self[keyPath: keyPath] != value {
+            self[keyPath: keyPath] = value
+        }
+    }
+
     var availableSourceItems: [SourceItem] {
         SourceItem.items(for: supportedInputs)
     }
@@ -275,17 +285,17 @@ final class MonitorController: ObservableObject, Identifiable {
         backlightWriteInFlightCount = 0
 
         jarReady = false
-        adbMissing = false
-        adbError = nil
-        adbNeedsLocalNetwork = false
-        bluetoothError = nil
-        currentSource = nil
-        switchingTargetSource = nil
-        supportedInputs = nil
+        setIfChanged(\.adbMissing, to: false)
+        setIfChanged(\.adbError, to: nil)
+        setIfChanged(\.adbNeedsLocalNetwork, to: false)
+        setIfChanged(\.bluetoothError, to: nil)
+        setIfChanged(\.currentSource, to: nil)
+        setIfChanged(\.switchingTargetSource, to: nil)
+        setIfChanged(\.supportedInputs, to: nil)
         sourceHoldUntil = .distantPast
         sourceSwitchGeneration &+= 1
         lastKnownBacklight = -1
-        isScreenOff = false
+        setIfChanged(\.isScreenOff, to: false)
         lastKnownVolume = -1
         isDraggingBacklight = false
         isDraggingVolume = false
@@ -297,14 +307,14 @@ final class MonitorController: ObservableObject, Identifiable {
         pendingPreviewVolume = nil
         backlightHoldUntil = .distantPast
         volumeHoldUntil = .distantPast
-        volume = 0
-        volumeMax = 100
-        backlight = 0
-        isMuted = false
-        pictureMode = nil
-        rawPictureMode = nil
-        isHdr = false
-        localDimming = nil
+        setIfChanged(\.volume, to: 0)
+        setIfChanged(\.volumeMax, to: 100)
+        setIfChanged(\.backlight, to: 0)
+        setIfChanged(\.isMuted, to: false)
+        setIfChanged(\.pictureMode, to: nil)
+        setIfChanged(\.rawPictureMode, to: nil)
+        setIfChanged(\.isHdr, to: false)
+        setIfChanged(\.localDimming, to: nil)
         pictureHoldUntil = .distantPast
         dimmingHoldUntil = .distantPast
         confirmedBleVolume = nil
@@ -315,8 +325,8 @@ final class MonitorController: ObservableObject, Identifiable {
         portHostBlePlugged = nil
         portHostAdbSnapshot = nil
 
-        bluetoothHealth = TransportHealth(configured: profile.hasBluetooth, online: false, latencyMs: nil, detail: "")
-        adbHealth = TransportHealth(configured: profile.hasAdb, online: false, latencyMs: nil, detail: "")
+        setIfChanged(\.bluetoothHealth, to: TransportHealth(configured: profile.hasBluetooth, online: false, latencyMs: nil, detail: ""))
+        setIfChanged(\.adbHealth, to: TransportHealth(configured: profile.hasAdb, online: false, latencyMs: nil, detail: ""))
 
         if profile.hasBluetooth {
             let target = BleTarget(
@@ -328,7 +338,7 @@ final class MonitorController: ObservableObject, Identifiable {
             bleManager.setTarget(target)
         } else {
             bleManager.removeTarget(monitorId: id)
-            bluetoothStatus = .stopped
+            setIfChanged(\.bluetoothStatus, to: .stopped)
         }
 
         if let address = profile.adb.normalizedAddress, profile.hasAdb {
@@ -352,7 +362,7 @@ final class MonitorController: ObservableObject, Identifiable {
         let displayBindingChanged =
             newProfile.linkedDisplayUUID != profile.linkedDisplayUUID ||
             newProfile.linkedDisplayId != profile.linkedDisplayId
-        profile = newProfile
+        setIfChanged(\.profile, to: newProfile)
         if transportChanged {
             start()
         } else {
@@ -382,7 +392,7 @@ final class MonitorController: ObservableObject, Identifiable {
         volumePreviewTimer?.cancel()
         volumePreviewTimer = nil
         backlightWriteInFlightCount = 0
-        switchingTargetSource = nil
+        setIfChanged(\.switchingTargetSource, to: nil)
         sourceHoldUntil = .distantPast
         sourceSwitchGeneration &+= 1
         isDraggingBacklight = false
@@ -396,7 +406,7 @@ final class MonitorController: ObservableObject, Identifiable {
         stopHoldCountdownTimer()
         brightnessStateMachine.reset()
         restoreBlankingForSelf()
-        isScreenOff = false
+        setIfChanged(\.isScreenOff, to: false)
         activeHpdLeaseTransport = nil
         autoSoftDisconnectPin = nil
         stopPortHostSync()
@@ -419,7 +429,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 guard let self, !self.isDraggingVolume else { return }
                 if let correctedValue {
                     self.lastKnownVolume = correctedValue
-                    self.volume = Double(correctedValue)
+                    self.setIfChanged(\.volume, to: Double(correctedValue))
                 }
                 self.volumeHoldUntil = max(self.volumeHoldUntil, Date().addingTimeInterval(1.5))
             }
@@ -456,8 +466,8 @@ final class MonitorController: ObservableObject, Identifiable {
                 guard let self, let queue, self.bleVolumeQueue === queue,
                       !self.isDraggingVolume, let correctedValue else { return }
                 self.lastKnownVolume = correctedValue
-                self.volume = Double(correctedValue)
-                self.isMuted = self.confirmedBleMuted
+                self.setIfChanged(\.volume, to: Double(correctedValue))
+                self.setIfChanged(\.isMuted, to: self.confirmedBleMuted)
             }
         }
         bleVolumeQueue = queue
@@ -475,20 +485,21 @@ final class MonitorController: ObservableObject, Identifiable {
 
     private func recomputeRouting(failedPrimary: TransportKind? = nil) {
         let previous = selection
-        selection = TransportRouter.selectSticky(
+        let next = TransportRouter.selectSticky(
             bluetooth: bluetoothHealth,
             adb: adbHealth,
             failedPrimary: failedPrimary,
             currentPrimary: previous.primary
         )
-        if selection != previous {
-            if selection.primary != previous.primary {
+        if next != previous {
+            selection = next
+            if next.primary != previous.primary {
                 AppLogger.shared.info(
-                    "[\(profile.displayName)] 活跃传输通道变更: \(previous.primary?.displayName ?? "无") -> \(selection.primary?.displayName ?? "无")",
+                    "[\(profile.displayName)] 活跃传输通道变更: \(previous.primary?.displayName ?? "无") -> \(next.primary?.displayName ?? "无")",
                     category: .app
                 )
             }
-            if selection.primary == nil && previous.primary != nil {
+            if next.primary == nil && previous.primary != nil {
                 backlightDebounceItem?.cancel()
                 backlightDebounceItem = nil
             }
@@ -500,35 +511,41 @@ final class MonitorController: ObservableObject, Identifiable {
         AppLogger.shared.warning("[\(profile.displayName)] 主通道 \(kind.displayName) 指令失败，尝试故障转移", category: kind == .bluetooth ? .ble : .adb)
         switch kind {
         case .bluetooth:
-            bluetoothHealth.online = false
-            bluetoothHealth.latencyMs = nil
-            bluetoothHealth.smoothedLatencyMs = nil
+            var next = bluetoothHealth
+            next.online = false
+            next.latencyMs = nil
+            next.smoothedLatencyMs = nil
+            setIfChanged(\.bluetoothHealth, to: next)
         case .adb:
-            adbHealth.online = false
-            adbHealth.latencyMs = nil
-            adbHealth.smoothedLatencyMs = nil
+            var next = adbHealth
+            next.online = false
+            next.latencyMs = nil
+            next.smoothedLatencyMs = nil
+            setIfChanged(\.adbHealth, to: next)
         }
         recomputeRouting(failedPrimary: kind)
     }
 
     func handleBleStatus(_ status: BleStatus, latencyMs: Int?) {
         let previousStatus = bluetoothStatus
-        bluetoothStatus = status
+        setIfChanged(\.bluetoothStatus, to: status)
         if status != .ready {
-            bluetoothError = nil
+            setIfChanged(\.bluetoothError, to: nil)
         }
         let wasOnline = bluetoothHealth.online
-        bluetoothHealth.configured = profile.hasBluetooth
-        bluetoothHealth.online = (status == .ready)
+        var nextBleHealth = bluetoothHealth
+        nextBleHealth.configured = profile.hasBluetooth
+        nextBleHealth.online = (status == .ready)
         if status == .ready {
             if let latencyMs {
-                bluetoothHealth.recordLatencySample(latencyMs)
+                nextBleHealth.recordLatencySample(latencyMs)
             }
         } else {
-            bluetoothHealth.latencyMs = nil
-            bluetoothHealth.smoothedLatencyMs = nil
+            nextBleHealth.latencyMs = nil
+            nextBleHealth.smoothedLatencyMs = nil
         }
-        bluetoothHealth.detail = status.label
+        nextBleHealth.detail = status.label
+        setIfChanged(\.bluetoothHealth, to: nextBleHealth)
 
         if status != previousStatus {
             if status == .authFailed {
@@ -690,19 +707,21 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 
     private func recordBleCommandError(response: BleProtocol.Response?, commandName: BleProtocol.CommandName) {
+        let nextError: String?
         switch response?.err {
         case "unsupported":
-            bluetoothError = "显示器不支持此蓝牙操作"
+            nextError = "显示器不支持此蓝牙操作"
         case "not_applied":
-            bluetoothError = "显示器未应用 \(commandName.rawValue)"
+            nextError = "显示器未应用 \(commandName.rawValue)"
         case let err? where BleProtocol.isUnknownCommandError(err):
-            bluetoothError = "显示器蓝牙服务版本较旧，请升级蓝牙服务或启用无线 ADB"
+            nextError = "显示器蓝牙服务版本较旧，请升级蓝牙服务或启用无线 ADB"
         case nil:
-            bluetoothError = response == nil ? "蓝牙指令未完成" : nil
+            nextError = response == nil ? "蓝牙指令未完成" : nil
         default:
-            bluetoothError = "蓝牙指令失败（\(commandName.rawValue)）"
+            nextError = "蓝牙指令失败（\(commandName.rawValue)）"
         }
-        if let errText = bluetoothError {
+        setIfChanged(\.bluetoothError, to: nextError)
+        if let errText = nextError {
             AppLogger.shared.warning("[\(profile.displayName)] 蓝牙指令 \(commandName.rawValue) 异常: \(response?.err ?? "no_response") (\(errText))", category: .ble)
         }
     }
@@ -712,7 +731,7 @@ final class MonitorController: ObservableObject, Identifiable {
             guard let self else { return }
             if let response, response.ok {
                 self.applyBleState(response)
-                self.bluetoothError = commandError
+                self.setIfChanged(\.bluetoothError, to: commandError)
                 // 连接未升级的旧版 BLE APK（STATE 无画面与控光字段）且配置了无线 ADB 时，自动用 ADB 补齐状态
                 if (response.pictureMode == nil || response.localDimming == nil),
                    self.profile.hasAdb,
@@ -729,25 +748,25 @@ final class MonitorController: ObservableObject, Identifiable {
     }
 
     private func applyPictureModeState(_ state: PictureModeState) {
-        rawPictureMode = state.rawValue
-        pictureMode = state.mode
-        isHdr = state.isHdr
+        setIfChanged(\.rawPictureMode, to: state.rawValue)
+        setIfChanged(\.pictureMode, to: state.mode)
+        setIfChanged(\.isHdr, to: state.isHdr)
     }
 
     private func applyBleState(_ response: BleProtocol.Response) {
         if let src = response.source, Date() >= sourceHoldUntil || src == switchingTargetSource {
-            currentSource = src
+            setIfChanged(\.currentSource, to: src)
         }
         if let value = response.backlight, !isBacklightBusy, Date() >= backlightHoldUntil {
             // 若已通过旧版 APK 的 ADB 回退进入主动熄屏态，忽略旧版 APK STATE 回传的非零持久值
             if !(lastKnownBacklight == 0 && blankedDisplayId != nil && value > 0) {
                 lastKnownBacklight = value
-                isScreenOff = (value == 0)
-                backlight = Double(value)
+                setIfChanged(\.isScreenOff, to: (value == 0))
+                setIfChanged(\.backlight, to: Double(value))
             }
         } else if lastKnownBacklight < 0 && !isBacklightBusy {
-            backlight = 0
-            isScreenOff = false
+            setIfChanged(\.backlight, to: 0)
+            setIfChanged(\.isScreenOff, to: false)
         }
         if let rawPic = response.pictureMode, Date() >= pictureHoldUntil {
             applyPictureModeState(PictureModeState(rawValue: rawPic))
@@ -755,15 +774,15 @@ final class MonitorController: ObservableObject, Identifiable {
         if let rawDim = response.localDimming,
            let level = LocalDimmingLevel(rawValue: rawDim),
            Date() >= dimmingHoldUntil {
-            localDimming = level
+            setIfChanged(\.localDimming, to: level)
         }
         recordBlePortHosts(response)
         recordBleAudio(response)
-        if let value = response.volumeMax { volumeMax = Double(value) }
+        if let value = response.volumeMax { setIfChanged(\.volumeMax, to: Double(value)) }
         if !isVolumeBusy, Date() >= volumeHoldUntil, let value = confirmedBleVolume {
             lastKnownVolume = value
-            volume = Double(value)
-            isMuted = confirmedBleMuted
+            setIfChanged(\.volume, to: Double(value))
+            setIfChanged(\.isMuted, to: confirmedBleMuted)
         }
     }
 
@@ -777,10 +796,12 @@ final class MonitorController: ObservableObject, Identifiable {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionVersion == version else { return }
                     let wasMissing = self.adbMissing
-                    self.adbMissing = true
-                    self.adbHealth.online = false
-                    self.adbHealth.latencyMs = nil
-                    self.adbHealth.smoothedLatencyMs = nil
+                    self.setIfChanged(\.adbMissing, to: true)
+                    var nextAdbHealth = self.adbHealth
+                    nextAdbHealth.online = false
+                    nextAdbHealth.latencyMs = nil
+                    nextAdbHealth.smoothedLatencyMs = nil
+                    self.setIfChanged(\.adbHealth, to: nextAdbHealth)
                     if !wasMissing {
                         AppLogger.shared.error("[\(self.profile.displayName)] 未找到 adb 可执行文件，ADB 通道不可用", category: .adb)
                     }
@@ -794,18 +815,20 @@ final class MonitorController: ObservableObject, Identifiable {
                 guard let self, self.connectionVersion == version else { return }
                 let wasOnline = self.adbHealth.online
                 let wasNeedsLN = self.adbNeedsLocalNetwork
-                self.adbMissing = false
-                self.adbHealth.online = probe.online
+                self.setIfChanged(\.adbMissing, to: false)
+                var nextAdbHealth = self.adbHealth
+                nextAdbHealth.online = probe.online
                 if probe.online {
                     if let ms = probe.latencyMs {
-                        self.adbHealth.recordLatencySample(ms)
+                        nextAdbHealth.recordLatencySample(ms)
                     }
                 } else {
-                    self.adbHealth.latencyMs = nil
-                    self.adbHealth.smoothedLatencyMs = nil
+                    nextAdbHealth.latencyMs = nil
+                    nextAdbHealth.smoothedLatencyMs = nil
                 }
-                self.adbError = probe.errorDetail
-                self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                self.setIfChanged(\.adbHealth, to: nextAdbHealth)
+                self.setIfChanged(\.adbError, to: probe.errorDetail)
+                self.setIfChanged(\.adbNeedsLocalNetwork, to: probe.needsLocalNetworkPermission)
                 if wasOnline != probe.online || wasNeedsLN != probe.needsLocalNetworkPermission {
                     let detail = probe.errorDetail.map { ", detail=\($0)" } ?? ""
                     let latency = probe.latencyMs.map { ", \($0)ms" } ?? ""
@@ -832,10 +855,12 @@ final class MonitorController: ObservableObject, Identifiable {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionVersion == version else { return }
                     let wasMissing = self.adbMissing
-                    self.adbMissing = true
-                    self.adbHealth.online = false
-                    self.adbHealth.latencyMs = nil
-                    self.adbHealth.smoothedLatencyMs = nil
+                    self.setIfChanged(\.adbMissing, to: true)
+                    var nextAdbHealth = self.adbHealth
+                    nextAdbHealth.online = false
+                    nextAdbHealth.latencyMs = nil
+                    nextAdbHealth.smoothedLatencyMs = nil
+                    self.setIfChanged(\.adbHealth, to: nextAdbHealth)
                     if !wasMissing {
                         AppLogger.shared.error("[\(self.profile.displayName)] 未找到 adb 可执行文件，ADB 同步跳过", category: .adb)
                     }
@@ -877,18 +902,20 @@ final class MonitorController: ObservableObject, Identifiable {
                 guard let self, self.connectionVersion == version else { return }
                 let wasOnline = self.adbHealth.online
                 let wasNeedsLN = self.adbNeedsLocalNetwork
-                self.adbMissing = false
-                self.adbHealth.online = probe.online
+                self.setIfChanged(\.adbMissing, to: false)
+                var nextAdbHealth = self.adbHealth
+                nextAdbHealth.online = probe.online
                 if probe.online {
                     if let ms = probe.latencyMs {
-                        self.adbHealth.recordLatencySample(ms)
+                        nextAdbHealth.recordLatencySample(ms)
                     }
                 } else {
-                    self.adbHealth.latencyMs = nil
-                    self.adbHealth.smoothedLatencyMs = nil
+                    nextAdbHealth.latencyMs = nil
+                    nextAdbHealth.smoothedLatencyMs = nil
                 }
-                self.adbError = probe.errorDetail
-                self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                self.setIfChanged(\.adbHealth, to: nextAdbHealth)
+                self.setIfChanged(\.adbError, to: probe.errorDetail)
+                self.setIfChanged(\.adbNeedsLocalNetwork, to: probe.needsLocalNetworkPermission)
                 if wasOnline != probe.online || wasNeedsLN != probe.needsLocalNetworkPermission {
                     let detail = probe.errorDetail.map { ", detail=\($0)" } ?? ""
                     let latency = probe.latencyMs.map { ", \($0)ms" } ?? ""
@@ -914,7 +941,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 }
                 if fillMissingPictureOnly || self.localDimming == nil {
                     if let polledDimming, Date() >= self.dimmingHoldUntil {
-                        self.localDimming = polledDimming
+                        self.setIfChanged(\.localDimming, to: polledDimming)
                     }
                 }
 
@@ -923,29 +950,29 @@ final class MonitorController: ObservableObject, Identifiable {
                 guard shouldApplyState else { return }
 
                 if let source, Date() >= self.sourceHoldUntil || source == self.switchingTargetSource {
-                    self.currentSource = source
+                    self.setIfChanged(\.currentSource, to: source)
                 }
                 if let polledBacklight,
                    !self.isBacklightBusy,
                    Date() >= self.backlightHoldUntil,
                    !(self.lastKnownBacklight == 0 && polledBacklight > 0) {
-                    self.backlight = Double(polledBacklight)
+                    self.setIfChanged(\.backlight, to: Double(polledBacklight))
                     self.lastKnownBacklight = polledBacklight
-                    self.isScreenOff = (polledBacklight == 0)
+                    self.setIfChanged(\.isScreenOff, to: (polledBacklight == 0))
                 }
                 if let polledPicture, Date() >= self.pictureHoldUntil {
                     self.applyPictureModeState(polledPicture)
                 }
                 if let polledDimming, Date() >= self.dimmingHoldUntil {
-                    self.localDimming = polledDimming
+                    self.setIfChanged(\.localDimming, to: polledDimming)
                 }
                 if let polledVolume {
-                    self.volumeMax = Double(polledVolume.max)
+                    self.setIfChanged(\.volumeMax, to: Double(polledVolume.max))
                     if !self.isVolumeBusy && Date() >= self.volumeHoldUntil {
                         if self.isMuted && polledVolume.value > 0 && polledVolume.value != self.lastKnownVolume {
-                            self.isMuted = false
+                            self.setIfChanged(\.isMuted, to: false)
                         }
-                        self.volume = Double(polledVolume.value)
+                        self.setIfChanged(\.volume, to: Double(polledVolume.value))
                         self.lastKnownVolume = polledVolume.value
                     }
                 }
@@ -979,8 +1006,8 @@ final class MonitorController: ObservableObject, Identifiable {
         let previousSource = currentSource
         sourceSwitchGeneration &+= 1
         let switchGen = sourceSwitchGeneration
-        switchingTargetSource = sourceId
-        currentSource = sourceId
+        setIfChanged(\.switchingTargetSource, to: sourceId)
+        setIfChanged(\.currentSource, to: sourceId)
         sourceHoldUntil = Date().addingTimeInterval(2.5)
 
         AppLogger.shared.info("[\(profile.displayName)] 请求切换信号源 -> \(sourceLabel) (id=\(sourceId), via=\(primary.displayName))", category: .input)
@@ -996,9 +1023,9 @@ final class MonitorController: ObservableObject, Identifiable {
                     if response.ok {
                         AppLogger.shared.info("[\(self.profile.displayName)] BLE 切源成功 -> \(sourceLabel) (id=\(response.source ?? sourceId))", category: .input)
                         if isLatest {
-                            self.switchingTargetSource = nil
+                            self.setIfChanged(\.switchingTargetSource, to: nil)
                             if let confirmed = response.source {
-                                self.currentSource = confirmed
+                                self.setIfChanged(\.currentSource, to: confirmed)
                             }
                             self.sourceHoldUntil = Date().addingTimeInterval(1.0)
                         }
@@ -1032,9 +1059,9 @@ final class MonitorController: ObservableObject, Identifiable {
                         }
                         AppLogger.shared.warning("[\(self.profile.displayName)] BLE 切源返回失败 -> \(sourceLabel) (err=\(response.err ?? "unknown"))", category: .input)
                         if isLatest {
-                            self.switchingTargetSource = nil
+                            self.setIfChanged(\.switchingTargetSource, to: nil)
                             self.sourceHoldUntil = .distantPast
-                            self.currentSource = response.source ?? previousSource
+                            self.setIfChanged(\.currentSource, to: response.source ?? previousSource)
                         }
                         finish(false)
                     }
@@ -1053,9 +1080,9 @@ final class MonitorController: ObservableObject, Identifiable {
                 } else {
                     AppLogger.shared.error("[\(self.profile.displayName)] BLE 切源无应答且无在线备用通道 -> \(sourceLabel)", category: .input)
                     if isLatest {
-                        self.switchingTargetSource = nil
+                        self.setIfChanged(\.switchingTargetSource, to: nil)
                         self.sourceHoldUntil = .distantPast
-                        self.currentSource = previousSource
+                        self.setIfChanged(\.currentSource, to: previousSource)
                     }
                     finish(false)
                 }
@@ -1080,9 +1107,9 @@ final class MonitorController: ObservableObject, Identifiable {
     ) {
         guard let address = profile.adb.normalizedAddress else {
             if sourceSwitchGeneration == switchGeneration {
-                switchingTargetSource = nil
+                setIfChanged(\.switchingTargetSource, to: nil)
                 sourceHoldUntil = .distantPast
-                currentSource = previousSource
+                setIfChanged(\.currentSource, to: previousSource)
             }
             onCompleted?(false)
             return
@@ -1101,15 +1128,15 @@ final class MonitorController: ObservableObject, Identifiable {
                     AppLogger.shared.warning("[\(self.profile.displayName)] ADB 切源探测离线 (\(address)) -> \(sourceLabel), allowBleFallback=\(allowBleFallback)", category: .input)
                     self.markPrimaryFailed(.adb)
                     if allowBleFallback && self.bluetoothHealth.online && isLatest {
-                        self.currentSource = previousSource
-                        self.switchingTargetSource = nil
+                        self.setIfChanged(\.currentSource, to: previousSource)
+                        self.setIfChanged(\.switchingTargetSource, to: nil)
                         self.sourceHoldUntil = .distantPast
                         self.switchSource(sourceId, onCompleted: onCompleted)
                     } else {
                         if isLatest {
-                            self.switchingTargetSource = nil
+                            self.setIfChanged(\.switchingTargetSource, to: nil)
                             self.sourceHoldUntil = .distantPast
-                            self.currentSource = previousSource
+                            self.setIfChanged(\.currentSource, to: previousSource)
                         }
                         onCompleted?(false)
                     }
@@ -1131,16 +1158,18 @@ final class MonitorController: ObservableObject, Identifiable {
                 }
                 let isLatest = (self.sourceSwitchGeneration == switchGeneration)
                 if let ms = probe.latencyMs {
-                    self.adbHealth.recordLatencySample(ms)
+                    var nextAdbHealth = self.adbHealth
+                    nextAdbHealth.recordLatencySample(ms)
+                    self.setIfChanged(\.adbHealth, to: nextAdbHealth)
                 }
                 if isLatest {
-                    self.switchingTargetSource = nil
+                    self.setIfChanged(\.switchingTargetSource, to: nil)
                     if succeeded {
-                        self.currentSource = sourceId
+                        self.setIfChanged(\.currentSource, to: sourceId)
                         self.sourceHoldUntil = Date().addingTimeInterval(1.5)
                     } else {
                         self.sourceHoldUntil = .distantPast
-                        self.currentSource = previousSource
+                        self.setIfChanged(\.currentSource, to: previousSource)
                     }
                 }
                 self.recomputeRouting()
@@ -1162,14 +1191,14 @@ final class MonitorController: ObservableObject, Identifiable {
                     Task { @MainActor [weak self] in
                         guard let self, self.connectionVersion == version else { return }
                         if self.sourceSwitchGeneration == switchGeneration, let confirmedSource {
-                            self.currentSource = confirmedSource
+                            self.setIfChanged(\.currentSource, to: confirmedSource)
                             self.sourceHoldUntil = .distantPast
                         }
                         if let updatedPicture, Date() >= self.pictureHoldUntil {
                             self.applyPictureModeState(updatedPicture)
                         }
                         if let updatedDimming, Date() >= self.dimmingHoldUntil {
-                            self.localDimming = updatedDimming
+                            self.setIfChanged(\.localDimming, to: updatedDimming)
                         }
                     }
                 }
@@ -1219,10 +1248,10 @@ final class MonitorController: ObservableObject, Identifiable {
         let target = min(max(current + direction * step, 0), maxVol)
         let wasMuted = isMuted
         if target > 0 || (wasMuted && direction > 0) {
-            isMuted = false
+            setIfChanged(\.isMuted, to: false)
         }
         lastKnownVolume = target
-        volume = Double(target)
+        setIfChanged(\.volume, to: Double(target))
         volumeHoldUntil = Date().addingTimeInterval(2.0)
 
         VolumeHUDController.shared.show(
@@ -1254,9 +1283,9 @@ final class MonitorController: ObservableObject, Identifiable {
         isDraggingVolume = true
         volumeHoldUntil = .distantFuture
         let predicted = min(max(target, 0), max(Int(volumeMax), 1))
-        if predicted > 0 { isMuted = false }
+        if predicted > 0 { setIfChanged(\.isMuted, to: false) }
         lastKnownVolume = predicted
-        volume = Double(predicted)
+        setIfChanged(\.volume, to: Double(predicted))
         pendingPreviewVolume = predicted
 
         guard selection.isOnline else { return }
@@ -1311,9 +1340,9 @@ final class MonitorController: ObservableObject, Identifiable {
         let wasMuted = isMuted
         let hasUnsentPreview = hadPendingPreview && (lastSent != predicted)
         guard predicted != current || wasMuted || hasUnsentPreview else { return }
-        if predicted > 0 { isMuted = false }
+        if predicted > 0 { setIfChanged(\.isMuted, to: false) }
         lastKnownVolume = predicted
-        volume = Double(predicted)
+        setIfChanged(\.volume, to: Double(predicted))
         enqueueVolume(predicted, debounce: 0)
     }
 
@@ -1347,10 +1376,10 @@ final class MonitorController: ObservableObject, Identifiable {
                 guard let self else { return }
                 if let reply {
                     self.recordBleAudio(reply)
-                    self.isMuted = self.confirmedBleMuted
+                    self.setIfChanged(\.isMuted, to: self.confirmedBleMuted)
                     if !self.isVolumeBusy, let actual = self.confirmedBleVolume {
                         self.lastKnownVolume = actual
-                        self.volume = Double(actual)
+                        self.setIfChanged(\.volume, to: Double(actual))
                     }
                     if showHUD {
                         VolumeHUDController.shared.show(
@@ -1410,10 +1439,10 @@ final class MonitorController: ObservableObject, Identifiable {
         let predicted = min(max(target, 1), 100)
         if target > 0 && (isScreenOff || blankedDisplayId != nil) {
             handleExternalBacklightExitFromScreenOff(predicted)
-            isScreenOff = false
+            setIfChanged(\.isScreenOff, to: false)
         }
         lastKnownBacklight = predicted
-        backlight = Double(predicted)
+        setIfChanged(\.backlight, to: Double(predicted))
         pendingPreviewBacklight = predicted
 
         guard selection.isOnline else { return }
@@ -1464,8 +1493,8 @@ final class MonitorController: ObservableObject, Identifiable {
         guard selection.isOnline else { return }
         handleExternalBacklightExitFromScreenOff(predicted)
         lastKnownBacklight = predicted
-        isScreenOff = false
-        backlight = Double(predicted)
+        setIfChanged(\.isScreenOff, to: false)
+        setIfChanged(\.backlight, to: Double(predicted))
         commitBacklight(predicted)
     }
 
@@ -1603,8 +1632,8 @@ final class MonitorController: ObservableObject, Identifiable {
         backlightDebounceItem?.cancel()
         backlightDebounceItem = nil
         lastKnownBacklight = 0
-        isScreenOff = true
-        backlight = 0
+        setIfChanged(\.isScreenOff, to: true)
+        setIfChanged(\.backlight, to: 0)
         backlightHoldUntil = Date().addingTimeInterval(3.0)
         commitBacklight(0)
     }
@@ -1626,8 +1655,8 @@ final class MonitorController: ObservableObject, Identifiable {
                 restoreBlankingForSelf(preferredDisplayId: displayId)
             }
             lastKnownBacklight = target
-            isScreenOff = (target == 0)
-            backlight = Double(target)
+            setIfChanged(\.isScreenOff, to: (target == 0))
+            setIfChanged(\.backlight, to: Double(target))
             backlightHoldUntil = Date().addingTimeInterval(2.5)
             if showHUD {
                 VolumeHUDController.shared.showBrightness(
@@ -1778,8 +1807,8 @@ final class MonitorController: ObservableObject, Identifiable {
                   self.backlightWriteInFlightCount == 0 else { return }
             if let confirmedValue, (0...100).contains(confirmedValue) {
                 self.lastKnownBacklight = confirmedValue
-                self.isScreenOff = (confirmedValue == 0)
-                self.backlight = Double(confirmedValue)
+                self.setIfChanged(\.isScreenOff, to: (confirmedValue == 0))
+                self.setIfChanged(\.backlight, to: Double(confirmedValue))
             }
             self.backlightHoldUntil = max(self.backlightHoldUntil, Date().addingTimeInterval(1.5))
         }
@@ -1792,7 +1821,7 @@ final class MonitorController: ObservableObject, Identifiable {
                     if let reply {
                         if reply.ok {
                             if self.bluetoothHealth.online {
-                                self.bluetoothError = nil
+                                self.setIfChanged(\.bluetoothError, to: nil)
                             }
                             finish(reply.backlight ?? predicted)
                             return
@@ -1802,7 +1831,7 @@ final class MonitorController: ObservableObject, Identifiable {
                            self.adbHealth.online {
                             // 旧版显示器端 APK 不接受 BACKLIGHT 0 时，静默回退在线 ADB 写 0，不把蓝牙主通道标为故障
                             if self.bluetoothHealth.online {
-                                self.bluetoothError = nil
+                                self.setIfChanged(\.bluetoothError, to: nil)
                             }
                             self.writeBacklightViaAdb(0, completion: finish)
                             return
@@ -1857,15 +1886,15 @@ final class MonitorController: ObservableObject, Identifiable {
     func setPictureMode(_ mode: PictureMode) {
         guard let primary = selection.primary else { return }
         let targetRaw = mode.targetRawValue(isHdr: isHdr)
-        pictureMode = mode
-        rawPictureMode = targetRaw
+        setIfChanged(\.pictureMode, to: mode)
+        setIfChanged(\.rawPictureMode, to: targetRaw)
         pictureHoldUntil = Date().addingTimeInterval(2.0)
         // 切换画面模式会联动加载该模式对应的背光与控光参数，释放旧保持窗口以同步最新值
         backlightDebounceItem?.cancel()
         backlightDebounceItem = nil
         if isScreenOff || blankedDisplayId != nil {
             handleExternalBacklightExitFromScreenOff(1)
-            isScreenOff = false
+            setIfChanged(\.isScreenOff, to: false)
         }
         backlightHoldUntil = .distantPast
         dimmingHoldUntil = .distantPast
@@ -1877,7 +1906,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if let response, response.ok {
-                        self.bluetoothError = nil
+                        self.setIfChanged(\.bluetoothError, to: nil)
                         self.pictureHoldUntil = .distantPast
                         self.applyBleState(response)
                         // 主动触发一次完整状态刷新，同步新模式下的最新背光与控光档位
@@ -1886,14 +1915,14 @@ final class MonitorController: ObservableObject, Identifiable {
                     }
                     switch TransportRouter.decideBleFallback(response: response, adb: self.adbHealth) {
                     case .fallbackViaAdbKeepingBle:
-                        self.bluetoothError = nil
+                        self.setIfChanged(\.bluetoothError, to: nil)
                         self.setPictureModeViaAdb(mode, allowBleFallback: false)
                     case .failoverToAdb:
                         self.markPrimaryFailed(.bluetooth)
                         self.setPictureModeViaAdb(mode, allowBleFallback: false)
                     case .none:
                         if BleProtocol.isUnknownCommandError(response?.err), self.profile.hasAdb {
-                            self.bluetoothError = nil
+                            self.setIfChanged(\.bluetoothError, to: nil)
                             self.setPictureModeViaAdb(mode, allowBleFallback: false)
                         } else {
                             self.recordBleCommandError(response: response, commandName: command.name)
@@ -1934,19 +1963,21 @@ final class MonitorController: ObservableObject, Identifiable {
 
             Task { @MainActor [weak self] in
                 guard let self, self.connectionVersion == version else { return }
-                self.adbHealth.online = true
+                var nextAdbHealth = self.adbHealth
+                nextAdbHealth.online = true
                 if let ms = probe.latencyMs {
-                    self.adbHealth.recordLatencySample(ms)
+                    nextAdbHealth.recordLatencySample(ms)
                 }
+                self.setIfChanged(\.adbHealth, to: nextAdbHealth)
                 self.pictureHoldUntil = .distantPast
                 self.applyPictureModeState(updatedPic)
                 if let updatedBacklight, (1...100).contains(updatedBacklight), !self.isBacklightBusy {
                     self.lastKnownBacklight = updatedBacklight
-                    self.isScreenOff = false
-                    self.backlight = Double(updatedBacklight)
+                    self.setIfChanged(\.isScreenOff, to: false)
+                    self.setIfChanged(\.backlight, to: Double(updatedBacklight))
                 }
                 if let updatedDimming {
-                    self.localDimming = updatedDimming
+                    self.setIfChanged(\.localDimming, to: updatedDimming)
                 }
                 self.recomputeRouting()
             }
@@ -1955,7 +1986,7 @@ final class MonitorController: ObservableObject, Identifiable {
 
     func setLocalDimming(_ level: LocalDimmingLevel) {
         guard let primary = selection.primary else { return }
-        localDimming = level
+        setIfChanged(\.localDimming, to: level)
         dimmingHoldUntil = Date().addingTimeInterval(2.0)
 
         switch primary {
@@ -1965,23 +1996,23 @@ final class MonitorController: ObservableObject, Identifiable {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if let response, response.ok {
-                        self.bluetoothError = nil
+                        self.setIfChanged(\.bluetoothError, to: nil)
                         if let rawDim = response.localDimming,
                            let confirmed = LocalDimmingLevel(rawValue: rawDim) {
-                            self.localDimming = confirmed
+                            self.setIfChanged(\.localDimming, to: confirmed)
                         }
                         return
                     }
                     switch TransportRouter.decideBleFallback(response: response, adb: self.adbHealth) {
                     case .fallbackViaAdbKeepingBle:
-                        self.bluetoothError = nil
+                        self.setIfChanged(\.bluetoothError, to: nil)
                         self.setLocalDimmingViaAdb(level, allowBleFallback: false)
                     case .failoverToAdb:
                         self.markPrimaryFailed(.bluetooth)
                         self.setLocalDimmingViaAdb(level, allowBleFallback: false)
                     case .none:
                         if BleProtocol.isUnknownCommandError(response?.err), self.profile.hasAdb {
-                            self.bluetoothError = nil
+                            self.setIfChanged(\.bluetoothError, to: nil)
                             self.setLocalDimmingViaAdb(level, allowBleFallback: false)
                         } else {
                             self.recordBleCommandError(response: response, commandName: command.name)
@@ -2022,11 +2053,13 @@ final class MonitorController: ObservableObject, Identifiable {
                 if needDeployJar {
                     self.jarReady = true
                 }
-                self.adbHealth.online = true
+                var nextAdbHealth = self.adbHealth
+                nextAdbHealth.online = true
                 if let ms = probe.latencyMs {
-                    self.adbHealth.recordLatencySample(ms)
+                    nextAdbHealth.recordLatencySample(ms)
                 }
-                self.localDimming = verified
+                self.setIfChanged(\.adbHealth, to: nextAdbHealth)
+                self.setIfChanged(\.localDimming, to: verified)
                 self.dimmingHoldUntil = Date().addingTimeInterval(1.0)
                 self.recomputeRouting()
             }
@@ -2080,24 +2113,28 @@ final class MonitorController: ObservableObject, Identifiable {
                 adbBox.finished = true
                 guard let self, self.connectionVersion == version else { return }
                 if !outcome.adbFound {
-                    self.adbMissing = true
-                    self.adbHealth.online = false
-                    self.adbHealth.latencyMs = nil
-                    self.adbHealth.smoothedLatencyMs = nil
+                    self.setIfChanged(\.adbMissing, to: true)
+                    var nextAdbHealth = self.adbHealth
+                    nextAdbHealth.online = false
+                    nextAdbHealth.latencyMs = nil
+                    nextAdbHealth.smoothedLatencyMs = nil
+                    self.setIfChanged(\.adbHealth, to: nextAdbHealth)
                     self.recomputeRouting()
                 } else if let probe = outcome.probe {
-                    self.adbMissing = false
-                    self.adbHealth.online = probe.online
+                    self.setIfChanged(\.adbMissing, to: false)
+                    var nextAdbHealth = self.adbHealth
+                    nextAdbHealth.online = probe.online
                     if probe.online {
                         if let ms = probe.latencyMs {
-                            self.adbHealth.recordLatencySample(ms)
+                            nextAdbHealth.recordLatencySample(ms)
                         }
                     } else {
-                        self.adbHealth.latencyMs = nil
-                        self.adbHealth.smoothedLatencyMs = nil
+                        nextAdbHealth.latencyMs = nil
+                        nextAdbHealth.smoothedLatencyMs = nil
                     }
-                    self.adbError = probe.errorDetail
-                    self.adbNeedsLocalNetwork = probe.needsLocalNetworkPermission
+                    self.setIfChanged(\.adbHealth, to: nextAdbHealth)
+                    self.setIfChanged(\.adbError, to: probe.errorDetail)
+                    self.setIfChanged(\.adbNeedsLocalNetwork, to: probe.needsLocalNetworkPermission)
                     self.recomputeRouting()
                 }
             }
@@ -2153,7 +2190,7 @@ final class MonitorController: ObservableObject, Identifiable {
                 }
             }
             if adbHealth.online, let polledSource = adbBox.polledSource {
-                currentSource = polledSource
+                setIfChanged(\.currentSource, to: polledSource)
             }
         }
     }
@@ -2182,7 +2219,7 @@ final class MonitorController: ObservableObject, Identifiable {
             let response = await sendBleRawAsync(.hpdHold(source: effectiveSource, leaseMs: clampedLease))
             if response?.ok == true {
                 if bluetoothHealth.online {
-                    bluetoothError = nil
+                    setIfChanged(\.bluetoothError, to: nil)
                 }
                 activeHpdLeaseTransport = .bluetooth
                 return (true, "BLE")
@@ -2212,13 +2249,15 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         guard outcome.ok else { return (false, "ADB") }
         if connectionVersion == version {
-            adbMissing = false
-            adbHealth.online = true
+            setIfChanged(\.adbMissing, to: false)
+            var nextAdbHealth = adbHealth
+            nextAdbHealth.online = true
             if let ms = outcome.latencyMs {
-                adbHealth.recordLatencySample(ms)
+                nextAdbHealth.recordLatencySample(ms)
             }
-            adbError = nil
-            adbNeedsLocalNetwork = false
+            setIfChanged(\.adbHealth, to: nextAdbHealth)
+            setIfChanged(\.adbError, to: nil)
+            setIfChanged(\.adbNeedsLocalNetwork, to: false)
             recomputeRouting()
             activeHpdLeaseTransport = .adb(mode: outcome.mode ?? HpdAdbRunner.mode(for: effectiveSource))
         }
@@ -2271,7 +2310,7 @@ final class MonitorController: ObservableObject, Identifiable {
             let response = await sendBleRawAsync(.hpdRelease(source: effectiveSource))
             if response?.ok == true {
                 if bluetoothHealth.online {
-                    bluetoothError = nil
+                    setIfChanged(\.bluetoothError, to: nil)
                 }
                 return (true, "BLE")
             }
@@ -2316,7 +2355,7 @@ final class MonitorController: ObservableObject, Identifiable {
             let response = await sendBleRawAsync(.hpdPulse(source: effectiveSource, holdMs: clampedHold))
             if response?.ok == true {
                 if bluetoothHealth.online {
-                    bluetoothError = nil
+                    setIfChanged(\.bluetoothError, to: nil)
                 }
                 return (true, "BLE")
             }
@@ -2345,13 +2384,15 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         guard outcome.ok else { return (false, "ADB") }
         if connectionVersion == version {
-            adbMissing = false
-            adbHealth.online = true
+            setIfChanged(\.adbMissing, to: false)
+            var nextAdbHealth = adbHealth
+            nextAdbHealth.online = true
             if let ms = outcome.latencyMs {
-                adbHealth.recordLatencySample(ms)
+                nextAdbHealth.recordLatencySample(ms)
             }
-            adbError = nil
-            adbNeedsLocalNetwork = false
+            setIfChanged(\.adbHealth, to: nextAdbHealth)
+            setIfChanged(\.adbError, to: nil)
+            setIfChanged(\.adbNeedsLocalNetwork, to: false)
             recomputeRouting()
         }
         return (true, "ADB")
@@ -2379,9 +2420,9 @@ final class MonitorController: ObservableObject, Identifiable {
             let response = await sendBleRawAsync(.source(sourceId))
             if response?.ok == true {
                 if bluetoothHealth.online {
-                    bluetoothError = nil
+                    setIfChanged(\.bluetoothError, to: nil)
                 }
-                currentSource = response?.source ?? sourceId
+                setIfChanged(\.currentSource, to: response?.source ?? sourceId)
                 AppLogger.shared.info("[\(profile.displayName)] 拓扑重建 BLE 切源成功 (id=\(currentSource ?? sourceId))", category: .input)
                 handlePortHostSourceSwitched()
                 return true
@@ -2392,7 +2433,7 @@ final class MonitorController: ObservableObject, Identifiable {
         // 仅当蓝牙未在线或蓝牙返回失败时，回退无线 ADB 切源
         if profile.hasAdb, let address = profile.adb.normalizedAddress {
             if await forceSwitchSourceViaAdb(sourceId, address: address, allowConnect: true) {
-                currentSource = sourceId
+                setIfChanged(\.currentSource, to: sourceId)
                 AppLogger.shared.info("[\(profile.displayName)] 拓扑重建 ADB 切源成功 (id=\(sourceId))", category: .input)
                 handlePortHostSourceSwitched()
                 return true
@@ -2455,13 +2496,15 @@ final class MonitorController: ObservableObject, Identifiable {
         }
         guard outcome.ok else { return false }
         if connectionVersion == version {
-            adbMissing = false
-            adbHealth.online = true
+            setIfChanged(\.adbMissing, to: false)
+            var nextAdbHealth = adbHealth
+            nextAdbHealth.online = true
             if let ms = outcome.latencyMs {
-                adbHealth.recordLatencySample(ms)
+                nextAdbHealth.recordLatencySample(ms)
             }
-            adbError = nil
-            adbNeedsLocalNetwork = false
+            setIfChanged(\.adbHealth, to: nextAdbHealth)
+            setIfChanged(\.adbError, to: nil)
+            setIfChanged(\.adbNeedsLocalNetwork, to: false)
             recomputeRouting()
         }
         return true

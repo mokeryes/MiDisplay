@@ -149,7 +149,7 @@ impl Kit {
                     .child(
                         row()
                             .gap(ui(5.))
-                            .child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
+                            .child(div().size(ui(6.)).rounded_full().bg(self.jade))
                             .child(txt(format!("{} · 已连接", HOSTS[h]), 12.).text_color(self.sub)),
                     ),
             )
@@ -464,7 +464,7 @@ impl Kit {
                                 .text_color(self.sub),
                         )
                         .when(s.host == h && !s.off && !s.internal(), |d| {
-                            d.child(div().size(ui(6.)).rounded_full().bg(rgb(0x15996a)))
+                            d.child(div().size(ui(6.)).rounded_full().bg(self.jade))
                         })
                         .child(div().flex_1())
                         .child(self.logo(h, 20.))
@@ -532,13 +532,7 @@ impl Kit {
             .flex_1()
             .h(ui(track_height))
             .rounded_full()
-            .bg(if soft {
-                self.pad
-            } else if self.m.dark {
-                rgb(0x525c5c)
-            } else {
-                rgb(0xcdd5d4)
-            })
+            .bg(self.level_track())
             .shadow(self.shadow(true))
             .child(
                 div()
@@ -562,7 +556,7 @@ impl Kit {
                             .shadow(if soft {
                                 self.shadow(false)
                             } else {
-                                vec![shade(1., 5., 0x102c2436)]
+                                vec![shade(1., 5., 0x14233136)]
                             }),
                     ),
             );
@@ -595,7 +589,7 @@ impl Kit {
                     .h(ui(61.))
                     .rounded(ui(5.))
                     .border(ui(3.))
-                    .border_color(rgb(0x1a2022))
+                    .border_color(rgb(0x20252a))
                     .overflow_hidden()
                     .shadow(vec![shade(3., 8., 0x0a172533)])
                     .child(art(11).size_full().object_fit(ObjectFit::Cover)),
@@ -612,7 +606,7 @@ impl Kit {
                     .border_1()
                     .border_color(self.line)
                     .shadow(self.shadow(false))
-                    .child(self.icon("sun", 18.).text_color(self.accent))
+                    .child(self.icon("sun", 18.).text_color(self.ink))
                     .child(rail)
                     .child(self.icon("wave", 18.).text_color(self.sub)),
             )
@@ -657,11 +651,7 @@ impl Kit {
                             .w_full()
                             .px(ui(5.))
                             .justify_between()
-                            .child(bold(name, 14.).text_color(if on {
-                                self.accent
-                            } else {
-                                self.ink
-                            }))
+                            .child(bold(name, 14.).text_color(self.ink))
                             .child(
                                 row()
                                     .justify_center()
@@ -944,7 +934,7 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(ui(14.)).h(ui(4.)).bg(rgb(0x34d399)))
+                            .child(div().w(ui(14.)).h(ui(4.)).bg(self.jade))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(
@@ -969,7 +959,7 @@ impl Kit {
     fn overlay_caption(&self) -> Rgba {
         // Secondary labels need extra contrast over a translucent desktop.
         if self.liquid() {
-            rgb(if self.m.dark { 0xdce9e7 } else { 0x35464a })
+            motion::mix(self.sub, self.ink, 0.2)
         } else {
             self.sub
         }
@@ -1030,15 +1020,15 @@ impl Kit {
                             .rounded_full()
                             .border_2()
                             .border_color(self.face)
-                            .bg(if i == 2 { rgb(0xae4836) } else { self.accent })
+                            .bg(if i == 2 { rgb(0xae4836) } else { self.ink })
                             .justify_center()
-                            .child(icon(["folder", "link", "monitor"][i], 12.).text_color(
-                                if i == 2 {
+                            .child(
+                                icon(["folder", "link", "monitor"][i], 12.).text_color(if i == 2 {
                                     rgb(0xffffff)
                                 } else {
-                                    self.primary_ink()
-                                },
-                            )),
+                                    self.face
+                                }),
+                            ),
                     ),
             )
             .child(
@@ -1161,7 +1151,7 @@ impl Kit {
                 self.bubble(42.)
                     .bg(self.surface(Finish::Highlight))
                     .rounded_full()
-                    .child(icon(state.icon, 21.).text_color(self.accent)),
+                    .child(icon(state.icon, 21.).text_color(self.ink)),
             )
             .child(
                 col()
@@ -1337,7 +1327,7 @@ impl Kit {
                             .child(self.icon(if m.muted { "silent" } else { "sound" }, 17.))
                             .child(bold("音量", 13.)),
                     )
-                    .child(self.slider("vol", m.volume, Volume))
+                    .child(self.audio_slider("vol", m.volume, m.muted, Volume))
                     .child(bold(format!("{}%", m.volume), 13.)),
             )
             .child(txt("拖动滑块预览，点击喇叭切换静音。", 12.).text_color(self.sub))

@@ -11,9 +11,18 @@ pub fn cancel() {
 #[derive(Clone)]
 pub enum Kind {
     Choice,
-    Toggle { on: bool, directional: bool },
+    Toggle {
+        on: bool,
+        directional: bool,
+    },
     Dial,
     Range(Rc<dyn Fn(u32) -> Action>),
+    BoundedRange {
+        min: u32,
+        max: u32,
+        snap: Option<Rc<dyn Fn(u32) -> u32>>,
+        action: Rc<dyn Fn(u32) -> Action>,
+    },
 }
 #[derive(Clone)]
 struct Target {
@@ -61,10 +70,24 @@ struct Session {
 fn dial_offset(b: Bounds<Pixels>, p: Point<Pixels>) -> Point<Pixels> {
     (p - b.center()) / (f32::from(b.size.width).max(1.) / 174.)
 }
-fn percent(b: Bounds<Pixels>, x: Pixels) -> u32 {
+fn range_ratio(b: Bounds<Pixels>, x: Pixels) -> f32 {
     let edge = (b.size.height * 0.50).min(b.size.width * 0.28);
-    (((x - b.left() - edge) / (b.size.width - edge * 2.).max(px(1.))).clamp(0., 1.) * 100.).round()
-        as u32
+    ((x - b.left() - edge) / (b.size.width - edge * 2.).max(px(1.))).clamp(0., 1.)
+}
+fn percent(b: Bounds<Pixels>, x: Pixels) -> u32 {
+    (range_ratio(b, x) * 100.).round() as u32
+}
+fn bounded_value(
+    b: Bounds<Pixels>,
+    x: Pixels,
+    min: u32,
+    max: u32,
+    snap: Option<&Rc<dyn Fn(u32) -> u32>>,
+) -> u32 {
+    let hi = max.max(min);
+    let raw = (min as f32 + range_ratio(b, x) * (hi - min) as f32).round() as u32;
+    let clamped = raw.clamp(min, hi);
+    snap.as_ref().map_or(clamped, |s| s(clamped).clamp(min, hi))
 }
 impl Session {
     fn down(&mut self, g: &str, id: &str, p: Point<Pixels>) -> Option<Action> {
@@ -91,19 +114,28 @@ impl Session {
             cancelled: false,
             epoch: CANCEL.get(),
         };
-        let action = if let Kind::Range(f) = &press.source.kind {
-            let v = percent(press.source.bounds, p.x);
-            press.value = Some(v);
-            Some(f(v))
-        } else {
-            None
-        };
-        let action = if matches!(press.source.kind, Kind::Dial) {
-            let d = dial_offset(press.source.bounds, p);
-            press.value = crate::kit::dial_value(d.x.into(), d.y.into());
-            press.value.map(Action::Gain)
-        } else {
-            action
+        let action = match &press.source.kind {
+            Kind::Range(f) => {
+                let v = percent(press.source.bounds, p.x);
+                press.value = Some(v);
+                Some(f(v))
+            }
+            Kind::BoundedRange {
+                min,
+                max,
+                snap,
+                action,
+            } => {
+                let v = bounded_value(press.source.bounds, p.x, *min, *max, snap.as_ref());
+                press.value = Some(v);
+                Some(action(v))
+            }
+            Kind::Dial => {
+                let d = dial_offset(press.source.bounds, p);
+                press.value = crate::kit::dial_value(d.x.into(), d.y.into());
+                press.value.map(Action::Gain)
+            }
+            _ => None,
         };
         self.press = Some(press);
         action
@@ -120,7 +152,10 @@ impl Session {
         let dy = f32::from(delta.y).abs();
         let vertical = dy > 5. * scale
             && dy > dx.abs()
-            && !matches!(press.source.kind, Kind::Range(_) | Kind::Dial);
+            && !matches!(
+                press.source.kind,
+                Kind::Range(_) | Kind::BoundedRange { .. } | Kind::Dial
+            );
         if changed || press.cancelled || press.epoch != CANCEL.get() || vertical {
             press.cancelled = true;
             press.hot = None;
@@ -154,6 +189,18 @@ impl Session {
                     return None;
                 }
                 Some(f(v))
+            }
+            Kind::BoundedRange {
+                min,
+                max,
+                snap,
+                action,
+            } => {
+                let v = bounded_value(src.bounds, p.x, *min, *max, snap.as_ref());
+                if press.value.replace(v) == Some(v) {
+                    return None;
+                }
+                Some(action(v))
             }
             Kind::Toggle { on, directional } => {
                 if !src.clip.contains(&p) {
@@ -214,11 +261,21 @@ pub struct Gestures {
     pub(crate) audio: Option<crate::center::AudioFocus>,
     session: Rc<RefCell<Session>>,
     pub(crate) sources: crate::live::SourcePicker,
+    // Local to this tray window. Never write open/closed state to audio preferences.
+    pub(crate) tray_master: Rc<std::cell::Cell<Option<u32>>>,
+    pub(crate) tray_output: Rc<std::cell::Cell<bool>>,
+    pub(crate) tray_filter: Rc<std::cell::Cell<bool>>,
 }
 pub(crate) fn epoch() -> u64 {
     CANCEL.get()
 }
 impl Gestures {
+    pub(crate) fn dismiss_popup(&self) -> bool {
+        self.sources.dismiss()
+            | self.tray_master.take().is_some()
+            | self.tray_output.take()
+            | self.tray_filter.take()
+    }
     #[cfg(feature = "snapshots")]
     pub fn test_target(&self, id: &str) -> Option<Bounds<Pixels>> {
         self.session
@@ -322,9 +379,13 @@ impl Gestures {
         };
         let down = self.clone();
         let g = group.clone();
+        // These standalone groups stay adjacent and mounted as their content
+        // changes. Keep keyboard focus in step with the selected segment.
+        let follow_focus = matches!(group.as_ref(), "layout-view" | "tray-tabs" | "tray-kind");
         let k = key.clone();
         let keys = self.clone();
-        let keyboard_action = if matches!(kind, Kind::Range(_) | Kind::Dial) {
+        let keyboard_action = if matches!(kind, Kind::Range(_) | Kind::BoundedRange { .. } | Kind::Dial)
+        {
             None
         } else {
             a
@@ -355,9 +416,7 @@ impl Gestures {
                     dispatch(a);
                 }
                 w.refresh();
-                // Keep GPUI's default mouse-to-keyboard focus transfer for
-                // the standalone view switcher. Nested controls still capture.
-                if g.as_ref() != "layout-view" {
+                if !follow_focus {
                     cx.stop_propagation();
                 }
             })
@@ -386,9 +445,7 @@ impl Gestures {
                             let mut j = i as i32 + direction;
                             while let Some(entry) = group_items.get(j as usize) {
                                 if let Some(a) = entry.action {
-                                    // The always-enabled workbench tabs stay adjacent
-                                    // in the focus chain and persist across pages.
-                                    if group.as_ref() == "layout-view" {
+                                    if follow_focus {
                                         if direction > 0 {
                                             w.focus_next(cx);
                                         } else {
@@ -409,7 +466,7 @@ impl Gestures {
                             dispatch(a);
                         }
                     }
-                    Kind::Range(_) | Kind::Dial => return,
+                    Kind::Range(_) | Kind::BoundedRange { .. } | Kind::Dial => return,
                 }
                 cx.stop_propagation();
             })
@@ -488,6 +545,23 @@ mod tests {
         s.down("g", "0", pos(30., 10.));
         s
     }
+    #[test]
+    fn audio_picker_dismissal_is_scoped_to_the_window() {
+        let tray = super::Gestures::default();
+        let center = super::Gestures::default();
+        tray.tray_output.set(true);
+        assert!(!center.dismiss_popup());
+        assert!(tray.tray_output.get());
+        assert!(tray.dismiss_popup());
+        assert!(!tray.dismiss_popup());
+        tray.tray_filter.set(true);
+        assert!(tray.dismiss_popup());
+        assert!(!tray.dismiss_popup());
+        tray.tray_master.set(Some(12));
+        assert!(tray.dismiss_popup());
+        assert!(!tray.dismiss_popup());
+    }
+
     #[test]
     fn a_native_press_is_seen_once_per_click_even_after_a_slow_frame() {
         let gestures = super::Gestures::default();
@@ -586,5 +660,46 @@ mod tests {
             assert_eq!(percent(b, b.center().x), 50);
             assert_eq!(percent(b, b.right() + px(500.)), 100);
         }
+    }
+    #[test]
+    fn bounded_range_maps_snaps_deduplicates_and_ignores_vertical_cancel() {
+        use std::rc::Rc;
+        let mut s = Session::default();
+        let b = Bounds::new(pos(0., 0.), size(px(203.), px(28.)));
+        // edge = 14., usable width = 175. -> 1px per unit in 25..=200.
+        s.items.push(Target {
+            group: "spd".into(),
+            id: "spd".into(),
+            action: None,
+            kind: Kind::BoundedRange {
+                min: 25,
+                max: 200,
+                snap: Some(Rc::new(|raw| {
+                    if raw.abs_diff(69) <= 3 {
+                        69
+                    } else if raw.abs_diff(100) <= 3 {
+                        100
+                    } else {
+                        raw
+                    }
+                })),
+                action: Rc::new(Action::Gain),
+            },
+            bounds: b,
+            clip: b,
+        });
+        // raw = 25 + 47 = 72 -> snaps to 69
+        assert_eq!(s.down("spd", "spd", pos(14. + 47., 14.)), Some(Action::Gain(69)));
+        // raw = 68 -> still snaps to 69, deduplicated
+        assert_eq!(s.update(pos(14. + 43., 14.), 1., false), None);
+        // large vertical excursion must not cancel range drag; raw = 25 + 77 = 102 -> snaps to 100
+        assert_eq!(
+            s.update(pos(14. + 77., 120.), 1., false),
+            Some(Action::Gain(100))
+        );
+        // out-of-bounds right clamps to 200
+        assert_eq!(s.update(pos(500., 14.), 1., false), Some(Action::Gain(200)));
+        // out-of-bounds left clamps to 25
+        assert_eq!(s.update(pos(-50., 14.), 1., true), Some(Action::Gain(25)));
     }
 }

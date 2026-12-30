@@ -186,7 +186,9 @@ import Combine
   let perfTelemetry = GpuiPerfTelemetryTracker()
   private(set) var openWindowRoles: UInt32 = 0
   private var needsPublishOnPresent = false
-  private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool)?
+  private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool, Bool)?
+  var cachedMacMouseSpeedScale: Double = 1.0
+  var lastMacMouseSpeedReadUptime: TimeInterval = -10.0
 
   func setOpenWindowRoles(_ roles: UInt32) {
     let wasHidden = openWindowRoles == 0
@@ -212,7 +214,8 @@ import Combine
       progressBucket = -1
     }
     let kvmActive = state.softKvm.isCrossingActive
-    let signature = (visualState, progressBucket, kvmActive)
+    let kvmLockedOnPeer = state.softKvm.isCursorLockedOnPeer
+    let signature = (visualState, progressBucket, kvmActive, kvmLockedOnPeer)
     if let last = lastMenuBarSignature, last == signature { return }
     lastMenuBarSignature = signature
     host.refreshStatusBarIcon()

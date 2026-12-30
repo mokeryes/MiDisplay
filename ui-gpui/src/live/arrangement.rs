@@ -855,6 +855,22 @@ fn op(name: &'static str) -> Action {
     Device(Op::Setting(0, name, 0))
 }
 
+const SEAM_GAP_TOLERANCE_MM: f32 = 15.0;
+const SEAM_MIN_OVERLAP_MM: f32 = 20.0;
+
+#[derive(Clone, Copy)]
+struct PlacedTile<'a> {
+    tile: &'a Tile,
+    mm_x: f32,
+    mm_y: f32,
+    mm_w: f32,
+    mm_h: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Seam {
     Vertical { x: f32, top: f32, height: f32 },
@@ -871,35 +887,47 @@ fn is_cross_host_seam(a: &Tile, b: &Tile) -> bool {
 
 // Use the rendered bounds (including transient drag offsets and spring positions)
 // so moving the leftmost / topmost screen never uncovers an empty part of the wallpaper.
-fn panorama_bounds(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Bounds<f32> {
+fn panorama_bounds(tiles: &[PlacedTile<'_>]) -> Bounds<f32> {
     tiles
         .iter()
-        .map(|&(_, x, y, w, h)| Bounds::new(point(x, y), size(w, h)))
+        .map(|p| Bounds::new(point(p.x, p.y), size(p.w, p.h)))
         .reduce(|a, b| a.union(&b))
         .unwrap_or_default()
 }
 
-fn cross_host_seams(tiles: &[(&Tile, f32, f32, f32, f32)]) -> Vec<Seam> {
+fn cross_host_seams(tiles: &[PlacedTile<'_>]) -> Vec<Seam> {
     let mut seams = Vec::new();
-    for &(t1, x, y, w, h) in tiles {
-        for &(t2, a, b, c, d) in tiles {
-            if !is_cross_host_seam(t1, t2) {
+    for p1 in tiles {
+        for p2 in tiles {
+            if !is_cross_host_seam(p1.tile, p2.tile) {
                 continue;
             }
-            let (left, top) = (x.max(a), y.max(b));
-            let (dx, dy) = ((x + w).min(a + c) - left, (y + h).min(b + d) - top);
-            if (x + w - a).abs() < 1. && dy > 5. {
-                seams.push(Seam::Vertical {
-                    x: a,
-                    top,
-                    height: dy,
-                });
-            } else if (y + h - b).abs() < 1. && dx > 5. {
-                seams.push(Seam::Horizontal {
-                    left,
-                    y: b,
-                    width: dx,
-                });
+            let mm_overlap_x = (p1.mm_x + p1.mm_w).min(p2.mm_x + p2.mm_w) - p1.mm_x.max(p2.mm_x);
+            let mm_overlap_y = (p1.mm_y + p1.mm_h).min(p2.mm_y + p2.mm_h) - p1.mm_y.max(p2.mm_y);
+            if (p2.mm_x - (p1.mm_x + p1.mm_w)).abs() <= SEAM_GAP_TOLERANCE_MM
+                && mm_overlap_y >= SEAM_MIN_OVERLAP_MM
+            {
+                let top = p1.y.max(p2.y);
+                let height = ((p1.y + p1.h).min(p2.y + p2.h) - top).max(0.);
+                if height > 0. {
+                    seams.push(Seam::Vertical {
+                        x: ((p1.x + p1.w) + p2.x) * 0.5,
+                        top,
+                        height,
+                    });
+                }
+            } else if (p2.mm_y - (p1.mm_y + p1.mm_h)).abs() <= SEAM_GAP_TOLERANCE_MM
+                && mm_overlap_x >= SEAM_MIN_OVERLAP_MM
+            {
+                let left = p1.x.max(p2.x);
+                let width = ((p1.x + p1.w).min(p2.x + p2.w) - left).max(0.);
+                if width > 0. {
+                    seams.push(Seam::Horizontal {
+                        left,
+                        y: ((p1.y + p1.h) + p2.y) * 0.5,
+                        width,
+                    });
+                }
             }
         }
     }
@@ -1082,11 +1110,29 @@ impl Kit {
             let (mx, my) = self.tile_position(t.id, (target_x, target_y), moving);
             let x = (mx - minx - w / 2.) * scale + width / 2.;
             let y = (my - miny - h / 2.) * scale + center_y;
-            tiles.push((t, x, y, t.w as f32 * scale, t.h as f32 * scale));
+            tiles.push(PlacedTile {
+                tile: t,
+                mm_x: mx,
+                mm_y: my,
+                mm_w: t.w as f32,
+                mm_h: t.h as f32,
+                x,
+                y,
+                w: t.w as f32 * scale,
+                h: t.h as f32 * scale,
+            });
         }
-        tiles.sort_by_key(|(t, ..)| drag.is_some_and(|d| d.key == t.id));
+        tiles.sort_by_key(|p| drag.is_some_and(|d| d.key == p.tile.id));
         let panorama = panorama_bounds(&tiles);
-        for &(t, x, y, w, h) in &tiles {
+        for &PlacedTile {
+            tile: t,
+            x,
+            y,
+            w,
+            h,
+            ..
+        } in &tiles
+        {
             let id = t.id;
             let host = host_label(t.host);
             let tile = col()
@@ -1105,7 +1151,7 @@ impl Kit {
                 let rim = (w.min(h) * 0.05).min(4.);
                 let trim = rim * 0.8;
                 tile.rounded(ui(radius))
-                    .bg(rgb(0x122421))
+                    .bg(rgb(desk::SCREEN_BEZEL))
                     .child(
                         div()
                             .absolute()
@@ -1133,11 +1179,15 @@ impl Kit {
                             .size_full()
                             .rounded(ui(radius))
                             .border(ui(rim))
-                            .border_color(if moving { self.jade } else { rgb(0x222a29) }),
+                            .border_color(if moving {
+                                self.jade
+                            } else {
+                                rgb(desk::SCREEN_BEZEL)
+                            }),
                     )
                     .when(!l.active, |d| {
-                        d.shadow(vec![shade(3., 8., 0x0d171630)])
-                            .hover(|s| s.shadow(vec![shade(3., 14., 0x03b08050)]))
+                        d.shadow(vec![shade(3., 8., 0x0d131a30)])
+                            .hover(|s| s.shadow(vec![shade(3., 14., desk::SCREEN_SHADOW)]))
                     })
             } else {
                 let badge = if host.is_empty() || w < 56. || h < 68. {
@@ -1200,11 +1250,7 @@ impl Kit {
             );
         }
         for seam_geom in cross_host_seams(&tiles) {
-            let seam = div().absolute().rounded_full().when_else(
-                self.m.soft,
-                |d| d.bg(self.jade),
-                |d| d.bg(rgb(0x34d399)).shadow(vec![shade(0., 8., 0x34d399aa)]),
-            );
+            let seam = div().absolute().rounded_full().bg(self.jade);
             stage = stage.child(match seam_geom {
                 Seam::Vertical { x, top, height } => seam
                     .left(relative(x / width))
@@ -1223,7 +1269,13 @@ impl Kit {
             });
         }
         if let Some(d) = drag
-            && let Some(&(_, x, y, dw, dh)) = tiles.iter().find(|(t, ..)| t.id == d.key)
+            && let Some(&PlacedTile {
+                x,
+                y,
+                w: dw,
+                h: dh,
+                ..
+            }) = tiles.iter().find(|p| p.tile.id == d.key)
         {
             for s in &d.slots {
                 if s.id == d.key {
@@ -1343,11 +1395,7 @@ impl Kit {
                     )
                     .child(
                         row()
-                            .child(div().w(ui(14.)).h(ui(4.)).bg(if self.m.soft {
-                                self.jade
-                            } else {
-                                rgb(0x34d399)
-                            }))
+                            .child(div().w(ui(14.)).h(ui(4.)).bg(self.jade))
                             .child(txt("可跨接缝", 12.)),
                     )
                     .child(
@@ -1385,9 +1433,46 @@ impl Kit {
 #[cfg(test)]
 mod tests {
     use super::{
-        CommitMove, Drag, Layout, Op, PendingKey, Seam, Snapshot, State, Tile, cross_host_seams,
-        first_overlap, host_label, is_cross_host_seam,
+        CommitMove, Drag, Layout, Op, PendingKey, PlacedTile, Seam, Snapshot, State, Tile,
+        cross_host_seams, first_overlap, host_label, is_cross_host_seam,
     };
+
+    fn placed(tile: &Tile, x: f32, y: f32, w: f32, h: f32) -> PlacedTile<'_> {
+        PlacedTile {
+            tile,
+            mm_x: x,
+            mm_y: y,
+            mm_w: w,
+            mm_h: h,
+            x,
+            y,
+            w,
+            h,
+        }
+    }
+
+    fn placed_scaled(
+        tile: &Tile,
+        mm_x: f32,
+        mm_y: f32,
+        mm_w: f32,
+        mm_h: f32,
+        ox: f32,
+        oy: f32,
+        scale: f32,
+    ) -> PlacedTile<'_> {
+        PlacedTile {
+            tile,
+            mm_x,
+            mm_y,
+            mm_w,
+            mm_h,
+            x: ox + mm_x * scale,
+            y: oy + mm_y * scale,
+            w: mm_w * scale,
+            h: mm_h * scale,
+        }
+    }
 
     fn tile(id: u32, host: usize) -> Tile {
         Tile {
@@ -1873,7 +1958,8 @@ mod tests {
     #[test]
     fn panorama_follows_dragged_extents_including_gaps_and_portrait_tiles() {
         let (a, b) = (tile(1, 0), tile(2, 1));
-        let view = super::panorama_bounds(&[(&a, -67., -40., 60., 108.), (&b, 13., 0., 160., 90.)]);
+        let view =
+            super::panorama_bounds(&[placed(&a, -67., -40., 60., 108.), placed(&b, 13., 0., 160., 90.)]);
         assert_eq!((view.origin.x, view.origin.y), (-67., -40.));
         assert_eq!((view.size.width, view.size.height), (240., 130.));
         assert_eq!(super::panorama_bounds(&[]).size.width, 0.);
@@ -1891,21 +1977,24 @@ mod tests {
         assert!(is_cross_host_seam(&mac_a, &win_a));
         assert!(
             cross_host_seams(&[
-                (&win_a, 0., 0., 100., 100.),
-                (&win_b, 100., 0., 100., 100.),
-                (&mac_a, 0., 200., 100., 100.),
-                (&mac_b, 0., 300., 100., 100.),
+                placed(&win_a, 0., 0., 100., 100.),
+                placed(&win_b, 100., 0., 100., 100.),
+                placed(&mac_a, 0., 200., 100., 100.),
+                placed(&mac_b, 0., 300., 100., 100.),
             ])
             .is_empty()
         );
     }
 
     #[test]
-    fn cross_host_adjacent_tiles_require_overlap_over_five() {
+    fn cross_host_adjacent_tiles_require_physical_gap_and_overlap_bounds() {
         let win = tile(1, 0);
         let mac = tile(2, 1);
         assert_eq!(
-            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 100., 20., 100., 100.)]),
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 100., 20., 100., 100.),
+            ]),
             vec![Seam::Vertical {
                 x: 100.,
                 top: 20.,
@@ -1913,20 +2002,71 @@ mod tests {
             }]
         );
         assert_eq!(
-            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 40., 100., 100., 100.)]),
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 40., 100., 100., 100.),
+            ]),
             vec![Seam::Horizontal {
                 left: 40.,
                 y: 100.,
                 width: 60.,
             }]
         );
+        // Physical overlap < 20mm is rejected; exactly 20mm is accepted.
         assert!(
-            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 100., 95., 100., 100.)])
-                .is_empty()
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 100., 80.1, 100., 100.),
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 100., 80., 100., 100.),
+            ]),
+            vec![Seam::Vertical {
+                x: 100.,
+                top: 80.,
+                height: 20.,
+            }]
         );
         assert!(
-            cross_host_seams(&[(&win, 0., 0., 100., 100.), (&mac, 95., 100., 100., 100.)])
-                .is_empty()
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 95., 100., 100., 100.),
+            ])
+            .is_empty()
+        );
+        // Physical gap boundary: 15mm accepted, 15.1mm rejected; slight physical overlap (-4mm) accepted.
+        assert_eq!(
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 115., 0., 100., 100.),
+            ]),
+            vec![Seam::Vertical {
+                x: 107.5,
+                top: 0.,
+                height: 100.,
+            }]
+        );
+        assert!(
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 115.1, 0., 100., 100.),
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            cross_host_seams(&[
+                placed(&win, 0., 0., 100., 100.),
+                placed(&mac, 0., 96., 100., 100.),
+            ]),
+            vec![Seam::Horizontal {
+                left: 0.,
+                y: 98.,
+                width: 100.,
+            }]
         );
     }
 
@@ -1938,10 +2078,10 @@ mod tests {
         let m2 = tile(4, 1);
         assert_eq!(
             cross_host_seams(&[
-                (&w1, 0., 0., 100., 60.),
-                (&w2, 100., 0., 100., 60.),
-                (&m1, 200., 0., 100., 60.),
-                (&m2, 300., 0., 100., 60.),
+                placed(&w1, 0., 0., 100., 60.),
+                placed(&w2, 100., 0., 100., 60.),
+                placed(&m1, 200., 0., 100., 60.),
+                placed(&m2, 300., 0., 100., 60.),
             ]),
             vec![Seam::Vertical {
                 x: 200.,
@@ -1949,5 +2089,42 @@ mod tests {
                 height: 60.,
             }]
         );
+    }
+
+    #[test]
+    fn three_screen_sandwich_with_2mm_gaps_keeps_both_seams_at_large_scales() {
+        let left = tile(1, 0);
+        let middle = tile(2, 1);
+        let right = tile(3, 0);
+        let (ox, oy) = (48., 32.);
+        for scale in [0.65_f32, 1.2_f32] {
+            let seams = cross_host_seams(&[
+                placed_scaled(&left, -342., 0., 340., 599., ox, oy, scale),
+                placed_scaled(&middle, 0., 60., 599., 340., ox, oy, scale),
+                placed_scaled(&right, 601., 60., 340., 599., ox, oy, scale),
+            ]);
+            assert_eq!(seams.len(), 2, "expected both seams at scale={scale}");
+            let expected_left = ox + (-2. + 0.) * 0.5 * scale;
+            let expected_right = ox + (599. + 601.) * 0.5 * scale;
+            let expected_top = oy + 60. * scale;
+            let expected_height = 340. * scale;
+            for (actual, expected_x) in seams.iter().zip([expected_left, expected_right]) {
+                let Seam::Vertical { x, top, height } = *actual else {
+                    panic!("expected vertical seam at scale={scale}, got {actual:?}");
+                };
+                assert!(
+                    (x - expected_x).abs() < 1e-3,
+                    "x={x} != {expected_x} at scale={scale}"
+                );
+                assert!(
+                    (top - expected_top).abs() < 1e-3,
+                    "top={top} != {expected_top} at scale={scale}"
+                );
+                assert!(
+                    (height - expected_height).abs() < 1e-3,
+                    "height={height} != {expected_height} at scale={scale}"
+                );
+            }
+        }
     }
 }

@@ -145,9 +145,15 @@ final class GPUIHost: NSObject {
   // Mirror Model::prefs bits 7 and 8, including changes while a popup is visible.
   private var softControls = false
   private var darkOverlays = false
+  private enum StatusBarIconSignature: Equatable {
+    case normal(MenuBarVisualState, Int?)
+    case kvmSteadyOn
+    case kvmBlinking
+  }
   private var kvmBlinkTimer: Timer?
   private var kvmArrowBlinkOn = true
   private var cachedKvmBlinkImages: (on: NSImage, off: NSImage)?
+  private var lastStatusBarIconSignature: StatusBarIconSignature?
   private static let kvmBlinkInterval: TimeInterval = 0.7
   var openWindowRoles: UInt32 = 0
   var activeCenterPage: Int = 0
@@ -287,9 +293,8 @@ final class GPUIHost: NSObject {
           self.stopKvmBlinkTimer()
           return
         }
-        let frames = self.ensureCachedKvmBlinkImages()
         self.kvmArrowBlinkOn.toggle()
-        button.image = self.kvmArrowBlinkOn ? frames.on : frames.off
+        button.alphaValue = self.kvmArrowBlinkOn ? 1.0 : 0.42
       }
     }
     RunLoop.main.add(timer, forMode: .common)
@@ -300,6 +305,9 @@ final class GPUIHost: NSObject {
     kvmBlinkTimer?.invalidate()
     kvmBlinkTimer = nil
     kvmArrowBlinkOn = true
+    if let button = status?.button, button.alphaValue != 1.0 {
+      button.alphaValue = 1.0
+    }
   }
 
   @MainActor
@@ -307,11 +315,13 @@ final class GPUIHost: NSObject {
     if let rustStatus { lastRustStatus = rustStatus }
     guard let b = status?.button else {
       stopKvmBlinkTimer()
+      lastStatusBarIconSignature = nil
       return
     }
     let visualState: MenuBarVisualState
     let transferProgress: Double?
     let kvmCrossingActive: Bool
+    let kvmCursorLockedOnPeer: Bool
 
     if let state = hardware?.state {
       visualState = state.menuBarVisualState
@@ -323,6 +333,7 @@ final class GPUIHost: NSObject {
         transferProgress = nil
       }
       kvmCrossingActive = state.softKvm.isCrossingActive || lastRustStatus == 3
+      kvmCursorLockedOnPeer = state.softKvm.isCursorLockedOnPeer
     } else {
       switch lastRustStatus {
       case 1:
@@ -342,27 +353,45 @@ final class GPUIHost: NSObject {
         transferProgress = nil
         kvmCrossingActive = false
       }
+      kvmCursorLockedOnPeer = false
     }
 
-    b.title = ""
-    b.imagePosition = .imageOnly
-    let shouldBlink = kvmCrossingActive && transferProgress == nil && !isShuttingDown
-    if shouldBlink {
+    if !b.title.isEmpty { b.title = "" }
+    if b.imagePosition != .imageOnly { b.imagePosition = .imageOnly }
+    if b.toolTip != "MiDisplay" { b.toolTip = "MiDisplay" }
+
+    if kvmCrossingActive && kvmCursorLockedOnPeer && transferProgress == nil && !isShuttingDown {
+      stopKvmBlinkTimer()
+      if b.alphaValue != 1.0 { b.alphaValue = 1.0 }
       let frames = ensureCachedKvmBlinkImages()
+      if b.image !== frames.on {
+        b.image = frames.on
+      }
+      lastStatusBarIconSignature = .kvmSteadyOn
+    } else if kvmCrossingActive && !kvmCursorLockedOnPeer && transferProgress == nil && !isShuttingDown {
+      let frames = ensureCachedKvmBlinkImages()
+      if b.image !== frames.on {
+        b.image = frames.on
+      }
+      lastStatusBarIconSignature = .kvmBlinking
       if kvmBlinkTimer == nil {
         kvmArrowBlinkOn = true
+        if b.alphaValue != 1.0 { b.alphaValue = 1.0 }
         startKvmBlinkTimer()
       }
-      b.image = kvmArrowBlinkOn ? frames.on : frames.off
     } else {
       stopKvmBlinkTimer()
-      b.image = MenuBarIcon.image(
-        for: visualState,
-        transferProgress: transferProgress,
-        kvmCrossingActive: false
-      )
+      let progressBucket = transferProgress.map { Int((min(max($0, 0.08), 1.0) * 100.0).rounded()) }
+      let nextSignature = StatusBarIconSignature.normal(visualState, progressBucket)
+      if lastStatusBarIconSignature != nextSignature {
+        b.image = MenuBarIcon.image(
+          for: visualState,
+          transferProgress: transferProgress,
+          kvmCrossingActive: false
+        )
+        lastStatusBarIconSignature = nextSignature
+      }
     }
-    b.toolTip = "MiDisplay"
   }
 
   func updateIcon(_ value: UInt32) {
@@ -520,6 +549,10 @@ final class GPUIHost: NSObject {
               return nil
             }
             if e.keyCode == 53 && self.modal == 30 { send(18, 0); return nil }
+            // Let the tray close its own popover before dismissing the window.
+            if e.keyCode == 53, let window = e.window, window == self.panel, self.modal == 0 {
+              return e
+            }
             // GPUI dismisses the topmost display/audio menu or inspector
             // first. With no overlay it handles the ordinary Escape path.
             if e.keyCode == 53, let window = e.window, window == self.center,
@@ -937,8 +970,9 @@ final class GPUIHost: NSObject {
           check(panel?.isKeyWindow == true, "panel accepts keyboard")
           testKey("\t", 48)
           later(0.08) { [self] in testKey("\t", 48) }
-          later(0.16) { [self] in testKey("\r", 36) }
-          later(0.32) { [self] in
+          later(0.16) { [self] in testKey("\t", 48) }
+          later(0.24) { [self] in testKey("\r", 36) }
+          later(0.40) { [self] in
             check(activeTab == 1, "keyboard selects clipboard")
             let saved = center
             route(contextMenu().items[2])

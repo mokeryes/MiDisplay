@@ -504,6 +504,8 @@ enum Config {
     static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
     static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
     static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
+    static let softKvmCrossMouseSpeedByPeerKey = "MiDisplay.synergy.softKvmCrossMouseSpeedByPeer"
+    static let softKvmCrossMouseSpeedGlobalKey = "MiDisplay.synergy.softKvmCrossMouseSpeedGlobal"
     /// 旧版主从角色配置键（Soft KVM v2 已彻底对等无主从，仅保留只读兼容解码并静默忽略）
     static let softKvmRoleKey = "MiDisplay.synergy.softKvmRole"
     static let softKvmControllerHostIdKey = "MiDisplay.synergy.softKvmControllerHostId"
@@ -1106,6 +1108,47 @@ enum Config {
     static var softKvmSwitchFocusFollow: Bool {
         get { softKvmSwitchFocusFollow() }
         set { setSoftKvmSwitchFocusFollow(newValue) }
+    }
+
+    /// 跨屏鼠标速度倍率（按对端 `peerId` 持久化，含全局兜底，范围 `0.25...2.00`，默认 `1.0`）
+    static func crossMouseSpeedScale(forPeerId peerId: String?, in defaults: UserDefaults = .standard) -> Double {
+        let trimmed = peerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty,
+           let map = defaults.dictionary(forKey: softKvmCrossMouseSpeedByPeerKey),
+           let num = map[trimmed] as? NSNumber {
+            return KvmRelativeMouseScaler.clampScale(num.doubleValue)
+        }
+        if let global = defaults.object(forKey: softKvmCrossMouseSpeedGlobalKey) as? NSNumber {
+            return KvmRelativeMouseScaler.clampScale(global.doubleValue)
+        }
+        return 1.0
+    }
+
+    static func setCrossMouseSpeedScale(_ scale: Double, forPeerId peerId: String?, in defaults: UserDefaults = .standard) {
+        let clamped = KvmRelativeMouseScaler.clampScale(scale)
+        defaults.set(clamped, forKey: softKvmCrossMouseSpeedGlobalKey)
+        let trimmed = peerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            var map: [String: Double] = [:]
+            if let raw = defaults.dictionary(forKey: softKvmCrossMouseSpeedByPeerKey) {
+                for (key, value) in raw {
+                    if let num = value as? NSNumber {
+                        map[key] = num.doubleValue
+                    }
+                }
+            }
+            map[trimmed] = clamped
+            defaults.set(map, forKey: softKvmCrossMouseSpeedByPeerKey)
+        }
+    }
+
+    static func mouseSpeedPercent(from scale: Double) -> Int {
+        let clamped = KvmRelativeMouseScaler.clampScale(scale)
+        return min(200, max(25, Int((clamped * 100.0).rounded())))
+    }
+
+    static func mouseSpeedScale(fromPercent percent: Int) -> Double {
+        KvmRelativeMouseScaler.clampScale(Double(min(200, max(25, percent))) / 100.0)
     }
 
     /// 兼容旧版偏好存储中的 `softKvmRole` 键：v2 运行时彻底对等无主从，旧角色键仅静默兼容读取/保留，不再门控任何跨屏能力。

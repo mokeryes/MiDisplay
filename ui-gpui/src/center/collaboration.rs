@@ -52,6 +52,10 @@ pub(crate) struct Peers {
     directory: Vec<Entry>,
     scanning: bool,
     status: String,
+    #[serde(default)]
+    pub(crate) mouse_speed: Option<u32>,
+    #[serde(default)]
+    pub(crate) source_mouse_speed: Option<u32>,
 }
 impl Peers {
     fn devices(&self) -> Vec<(&Entry, Option<&Entry>)> {
@@ -87,6 +91,9 @@ impl Peers {
 
 fn command(op: &'static str, id: u32) -> Action {
     Device(live::Op::Setting(0, op, id))
+}
+pub(crate) fn mouse_speed(val: u32) -> Action {
+    command("peer.mouse_speed", val.clamp(25, 200))
 }
 fn control(op: &str, id: u32) -> Option<(&'static str, Action)> {
     if op == "reveal" {
@@ -364,7 +371,7 @@ impl Kit {
                             Finish::Control
                         }))
                         .child(icon(glyph, 36.).text_color(if local || linked {
-                            self.accent
+                            self.ink
                         } else {
                             self.sub
                         })),
@@ -392,7 +399,7 @@ impl Kit {
                     .items_center()
                     .gap(ui(8.))
                     .child(icon("transfer", 24.).text_color(if linked {
-                        self.accent
+                        self.jade
                     } else {
                         self.sub
                     }))
@@ -472,5 +479,34 @@ mod tests {
         assert!(c.connected().is_none());
         c.active[0].link = "wifi".into();
         assert_eq!(c.connected().unwrap().id, 5);
+    }
+    #[test]
+    fn mouse_speed_fields_default_and_command_clamps() {
+        let legacy: Peers = serde_json::from_str(
+            r#"{"active":[],"nearby":[],"trusted":[],"relay":[],"keyboard":[],"sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],"scanning":false,"status":""}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.mouse_speed, None);
+        assert_eq!(legacy.source_mouse_speed, None);
+
+        let modern: Peers = serde_json::from_str(
+            r#"{"active":[],"nearby":[],"trusted":[],"relay":[],"keyboard":[],"sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],"scanning":false,"status":"","mouse_speed":135,"source_mouse_speed":69}"#,
+        )
+        .unwrap();
+        assert_eq!(modern.mouse_speed, Some(135));
+        assert_eq!(modern.source_mouse_speed, Some(69));
+
+        assert!(matches!(
+            super::mouse_speed(10),
+            Device(live::Op::Setting(0, "peer.mouse_speed", 25))
+        ));
+        assert!(matches!(
+            super::mouse_speed(125),
+            Device(live::Op::Setting(0, "peer.mouse_speed", 125))
+        ));
+        assert!(matches!(
+            super::mouse_speed(500),
+            Device(live::Op::Setting(0, "peer.mouse_speed", 200))
+        ));
     }
 }

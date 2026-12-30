@@ -86,7 +86,7 @@ fn fixture() -> Vec<u8> {
     let collaboration = if std::env::var_os("MIDISPLAY_RESIZE_CHECK").is_some() {
         json!({"active":[peer],"nearby":[],"trusted":[],"relay":[],"keyboard":[keyboard],
             "sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],
-            "scanning":false,"status":"已连接"})
+            "scanning":false,"status":"已连接","mouse_speed":100,"source_mouse_speed":69})
     } else {
         peer["device"] = json!(2);
         json!({"active":[peer],"nearby":[],
@@ -101,7 +101,7 @@ fn fixture() -> Vec<u8> {
                 {"id":25,"title":"项目资料","host":1,"detail":"Mac · 14:26","stamp":12,"link":"","actions":[],"kind":"folder"},
                 {"id":26,"title":"界面说明.pdf","host":1,"detail":"Mac · 14:25","stamp":11,"link":"","actions":[],"kind":"file"}],
             "transfers":[{"id":27,"title":"设计稿.zip","host":0,"detail":"接收 · 4.2 MB · 已完成 · Windows · 14:31","stamp":17,"link":"","actions":["dismiss","reveal"]}],
-            "directory":[{"id":28,"title":"默认接收目录","host":-1,"detail":"Downloads","link":"","actions":["open","choose"]}],"scanning":false,"status":"已连接"})
+            "directory":[{"id":28,"title":"默认接收目录","host":-1,"detail":"Downloads","link":"","actions":["open","choose"]}],"scanning":false,"status":"已连接","mouse_speed":100,"source_mouse_speed":69})
     };
     json!({
         "version":1,"session":1,"generation":1,"ack":0,"result":"ok","overflow":false,
@@ -121,7 +121,6 @@ fn fixture() -> Vec<u8> {
 // entry point. Each topology change increments the generation.
 fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
     let mut sample: serde_json::Value = serde_json::from_slice(&fixture()).unwrap();
-    sample["generation"] = json!(kind);
     let monitors = &mut sample["layout"]["topology"]["monitors"];
     if matches!(kind, sources::MENU | sources::LONG_MENU) {
         sources::configure(
@@ -183,7 +182,12 @@ fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
     load_fixture(sample, rx);
 }
 
-fn load_fixture(sample: serde_json::Value, rx: &async_channel::Receiver<Message>) {
+fn load_fixture(mut sample: serde_json::Value, rx: &async_channel::Receiver<Message>) {
+    // All scenes share one live session. Even restoring a previous dataset
+    // needs a new generation, or the real late-snapshot guard discards it.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GENERATION: AtomicU64 = AtomicU64::new(2);
+    sample["generation"] = json!(GENERATION.fetch_add(1, Ordering::Relaxed));
     let bytes = sample.to_string().into_bytes();
     while rx.try_recv().is_ok() {}
     assert!(unsafe { live::md_live_snapshot(bytes.as_ptr(), bytes.len()) });
@@ -310,14 +314,20 @@ fn check_controls(
     };
     actions();
     if role == PANEL {
-        let start = bounds("route-topo-1-2").center();
-        let end = bounds("route-topo-1-3").center();
+        let trigger = bounds("quick-trigger-topo-1").center();
+        drag(win, cx, trigger, trigger);
+        assert!(actions().is_empty());
+        let start = bounds("desk-route-topo-1-2").center();
+        let end = bounds("desk-route-topo-1-3").center();
         assert!(end.y > start.y && (end.x - start.x).abs() < px(1.));
-        drag(win, cx, start, end);
+        drag(win, cx, start, point(px(-10.), px(-10.)));
         assert!(
             actions().is_empty(),
             "scrolling across inputs must not switch screens"
         );
+        if gestures.test_target("desk-route-topo-1-3").is_none() {
+            drag(win, cx, trigger, trigger);
+        }
         drag(win, cx, end, end);
         assert_eq!(
             actions(),
@@ -540,6 +550,10 @@ pub fn run() {
                 };
                 jobs = vec![(CENTER, page, 0, key.contains("dark"))];
             }
+            if std::env::var("MIDISPLAY_TRAY_CHECK").as_deref() == Ok("1") {
+                assert!(!tones && !check_handoff && !check_audio && bench.is_none());
+                jobs.retain(|&(role, ..)| role == PANEL);
+            }
             let count = 2 * jobs.len();
             // Render the same snapshot in both materials, never just the settings swatch.
             for ((role, page, tab, dark), soft) in
@@ -552,7 +566,8 @@ pub fn run() {
                 let handoff_scene = check_handoff.then(|| handoff::SCENES[tab]);
                 let history = (role == CENTER && matches!(page, 5 | 6) && tab == 0)
                     || (role == PANEL && tab == 1);
-                buttons::begin(check_handoff || history);
+                let tray_audio = role == PANEL && (2..=4).contains(&tab) && !check_handoff;
+                buttons::begin(check_handoff || history || tray_audio);
                 if !check_handoff && audio_scene.is_none() && tab >= 5 {
                     change_fixture(tab, &rx);
                 }
@@ -577,19 +592,27 @@ pub fn run() {
                     dark,
                     ..model
                 };
+                if tray_audio {
+                    let scene = match tab {
+                        3 => audio::Scene::Dial,
+                        4 => audio::Scene::Microphones,
+                        _ => audio::Scene::Matrix,
+                    };
+                    scene.configure(&mut model, &rx);
+                }
                 let (mut opts, rem) =
                     cx.update(|cx| options(role, cx.primary_display().unwrap().as_ref()));
                 opts.show = false;
                 // Resize checks exercise production density even in the CI harness.
                 let static_reference = (tones || check_audio || check_handoff) && bench.is_none();
                 if let Some(scene) = handoff_scene {
-                    scene.configure(tab, &mut model, &rx, cx);
+                    scene.configure(&mut model, &rx, cx);
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(0.), px(0.)),
                         size: scene.size(),
                     }));
                 } else if let Some(scene) = audio_scene {
-                    scene.configure(tab, &mut model, &rx);
+                    scene.configure(&mut model, &rx);
                     opts.window_bounds = Some(WindowBounds::Windowed(Bounds {
                         origin: point(px(0.), px(0.)),
                         size: scene.size(),
@@ -598,7 +621,7 @@ pub fn run() {
                     // Match the Swift reference in logical points, independent of
                     // the CI display's taskbar, DPI and available desktop size.
                     let extent = if role == PANEL {
-                        size(px(392.), px(616.))
+                        size(px(layout::PANEL_WIDTH), px(layout::PANEL_HEIGHT))
                     } else {
                         size(px(1216.), px(802.))
                     };
@@ -798,10 +821,10 @@ pub fn run() {
                             if role == CENTER && page == 0 {
                                 let paper = frame.get_pixel(frame.width() / 2, frame.height() / 24);
                                 let expected: [u8; 3] = match (soft, dark) {
-                                    (false, false) => [240, 244, 245],
-                                    (false, true) => [20, 24, 27],
-                                    (true, false) => [246, 247, 248],
-                                    (true, true) => [24, 26, 29],
+                                    (false, false) => [241, 243, 245],
+                                    (false, true) => [22, 24, 27],
+                                    (true, false) => [246, 247, 249],
+                                    (true, true) => [26, 28, 32],
                                 };
                                 println!("Window sample: {name} {:?}", paper.0);
                                 assert!(
@@ -843,7 +866,15 @@ pub fn run() {
                                 rx.try_recv().unwrap(),
                                 Message::Ui(Action::Device(live::Op::Setting(0, "peer.copy", 22)))
                             );
-                            if role == CENTER {
+                            if role == PANEL {
+                                let filter =
+                                    buttons::target("tray-source-filter").unwrap().center();
+                                drag(w, cx, filter, filter);
+                                assert!(gestures.tray_filter.get());
+                                sources::key(w, cx, "escape");
+                                assert!(!gestures.tray_filter.get());
+                                assert!(rx.try_recv().is_err(), "closing a filter cannot copy");
+                            } else {
                                 let filter = gestures
                                     .test_target("图片与视频")
                                     .expect("media filter")
@@ -861,29 +892,17 @@ pub fn run() {
                         if matches!(tab, sources::MENU | sources::LONG_MENU) {
                             sources::select_last(&gestures, w, cx, &rx, tab == sources::LONG_MENU);
                         }
-                        if role == PANEL && (tab == 0 || tab == 2) {
-                            mixer::verify(w, cx, &rx, tab);
-                        }
-                        if role == PANEL && tab == 3 {
-                            let b = gestures
-                                .test_target("gain-dial-0-0-Some(13)")
-                                .expect("audio dial");
-                            let center = b.center();
-                            while rx.try_recv().is_ok() {}
-                            drag(w, cx, center, center);
-                            assert_eq!(rx.try_recv().unwrap(), Message::Ui(Action::ToggleGain(2)));
-                            drag(w, cx, point(center.x, b.top() + px(7.)), center);
-                            assert_eq!(rx.try_recv().unwrap(), Message::Ui(Action::Gain(50)));
-                            assert!(
-                                rx.try_recv().is_err(),
-                                "dragging in from the ring must not mute"
-                            );
+                        if role == PANEL && (tab == 0 || tray_audio) {
+                            mixer::verify(&gestures, w, cx, &rx, tab);
                         }
                         println!("ok {name} requests={requests}");
                         w.remove_window();
                     })
                 })
                 .unwrap();
+                if tray_audio {
+                    load_fixture(serde_json::from_slice(&data).unwrap(), &rx);
+                }
             }
             if tones {
                 println!("{count} static theme captures passed");

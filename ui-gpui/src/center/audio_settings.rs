@@ -213,8 +213,7 @@ impl Kit {
             String::new()
         };
         let expanded = self.m.audio_diagnostics;
-        let accent = self.accent;
-        let color = if expanded { accent } else { self.ink };
+        let color = self.ink;
         section
             .child(
                 self.audio_setting_row("声学延迟校准", target)
@@ -224,7 +223,7 @@ impl Kit {
                 d.child(
                     txt(result, 12.)
                         .whitespace_normal()
-                        .text_color(accent)
+                        .text_color(self.ink)
                         .pb(ui(10.)),
                 )
             })
@@ -238,7 +237,7 @@ impl Kit {
                     .border_t_1()
                     .border_color(self.line)
                     .text_color(color)
-                    .hover(move |s| s.text_color(accent))
+                    .hover(|s| s.bg(self.pad))
                     .active(|s| s.opacity(0.7))
                     .child(icon("wave", 16.).text_color(color))
                     .child(

@@ -7,12 +7,15 @@
 
 namespace md {
 
+// Shared with gallery::ControlKind. Muting changes only the fill on the same lens.
+enum ControlKind { Toggle = 6, Slider = 7, MutedSlider = 8 };
+
 // KitGallery's Switch and Slider own the track, resting thumb and lifted
 // LiquidLens. GPUI gesture handlers remain the sole source of input.
 inline std::shared_ptr<uiui::View> makeControl(int kind) {
     std::shared_ptr<uiui::Control> control;
-    if (kind == 6) control = std::make_shared<uiui::Switch>();
-    else if (kind == 7) control = std::make_shared<uiui::Slider>();
+    if (kind == Toggle) control = std::make_shared<uiui::Switch>();
+    else if (kind == Slider || kind == MutedSlider) control = std::make_shared<uiui::Slider>();
     else return nullptr;
     control->setUserInteractionEnabled(false);
     return control;
@@ -28,7 +31,7 @@ inline void updateControl(const std::shared_ptr<uiui::View>& view, int kind, ipr
     // The switch's internal well is always 63 × 28. Scale its entire local
     // coordinate system, including its lens, without distorting the thumb.
     // The slider uses the available width and its intrinsic height of 34.
-    const bool toggle = kind == 6;
+    const bool toggle = kind == Toggle;
     const double scale = std::min({1., frame.size.height / (toggle ? 28. : 34.),
                                    frame.size.width / (toggle ? 63. : 37.)});
     const ipr::Rect bounds{0, 0, toggle ? 63. : frame.size.width / scale, toggle ? 28. : 34.};
@@ -50,10 +53,13 @@ inline void updateControl(const std::shared_ptr<uiui::View>& view, int kind, ipr
         lens = button->liquidLensView();
     } else {
         const auto slider = std::static_pointer_cast<uiui::Slider>(view);
-        // Flatten the reference's 25% white / 19% graphite on the card
-        // before refraction. The transparent atlas has no underlying card.
-        const auto track = dark ? uiui::Color{.364f,.3745f,.38575f} : uiui::Color::withWhite(.8328f);
-        if (slider->minimumTrackTintColor() != accent) slider->setMinimumTrackTintColor(accent);
+        // Match the GPUI track before refraction, including the muted state.
+        const auto track = dark ? uiui::Color{69.f/255, 73.f/255, 80.f/255}
+                                : uiui::Color{211.f/255, 215.f/255, 220.f/255};
+        const auto muted = dark ? uiui::Color{184.f/255, 191.f/255, 199.f/255}
+                                : uiui::Color{79.f/255, 86.f/255, 94.f/255};
+        const auto fill = kind == MutedSlider ? muted : accent;
+        if (slider->minimumTrackTintColor() != fill) slider->setMinimumTrackTintColor(fill);
         if (slider->maximumTrackTintColor() != track) slider->setMaximumTrackTintColor(track);
         // Track the pointer directly. Spring only programmatic value changes.
         const float position = static_cast<float>(std::clamp(value, 0., 1.));

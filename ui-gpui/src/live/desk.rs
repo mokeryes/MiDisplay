@@ -55,6 +55,15 @@ impl State {
         all_rows(self, power, light)
             .into_iter()
             .map(|mut r| {
+                // Match the workbench menu. Provisional reports on a merged
+                // screen are not confirmed inputs. Keep all host actions intact.
+                if r.needs_choice
+                    && let V27Routes::Switch(routes) = &mut r.card.routes
+                {
+                    for route in routes {
+                        route.active = false;
+                    }
+                }
                 let size = r
                     .millimetres
                     .map(|(w, h)| (w as f32, h as f32))
@@ -398,6 +407,10 @@ impl Scene {
     }
 }
 
+// The bezel surrounds a dark panorama in both appearances.
+pub(super) const SCREEN_BEZEL: u32 = 0x20252a;
+pub(super) const SCREEN_SHADOW: u32 = 0x14233127;
+
 // A single texture spans the complete calibrated desktop including empty space.
 // Workbench and spatial arrangement clip that texture inside each physical bezel.
 pub(super) fn panorama(dx: f32, dy: f32, width: f32, height: f32) -> Img {
@@ -418,6 +431,11 @@ fn wallpaper_alpha(brightness: &V27Brightness) -> f32 {
 }
 
 impl Kit {
+    // Let the same low-chroma wash follow each material's content surface.
+    pub(super) fn display_selection_tint(&self) -> Rgba {
+        self.ink.opacity(if self.m.dark { 0.05 } else { 0.065 })
+    }
+
     fn desk_choice(&self, id: &str, action: Action, selected: bool) -> Button {
         if self.m.soft && selected {
             self.pressable(act_plain(id, action), true)
@@ -463,7 +481,7 @@ impl Kit {
             .px(ui(3. + 10. * space))
             .py(ui(if tight { 3. } else { 6. }))
             .when(!self.m.soft && !self.liquid(), |d| {
-                d.shadow(vec![shade(1., 3., 0x10181822)])
+                d.shadow(vec![shade(1., 3., 0x14182022)])
             })
             .child(bold(title.to_owned(), 14.).max_w_full().truncate())
             .when(!detail.is_empty() && h >= 52., |d| {
@@ -528,8 +546,7 @@ impl Kit {
                         .border_t_1()
                         .border_color(self.line)
                         .when(r.selected, |d| {
-                            d.bg(self.surface(Finish::Highlight))
-                                .text_color(self.accent)
+                            d.bg(self.surface(Finish::Highlight)).text_color(self.ink)
                         })
                         .child(
                             icon(
@@ -643,9 +660,9 @@ impl Kit {
                 .rounded(ui(radius))
                 .when(!self.comfort.contrast, |d| {
                     d.shadow(if lit {
-                        vec![shade(3., 14., 0x03b08050), shade(2., 5., 0x0e191433)]
+                        vec![shade(3., 14., SCREEN_SHADOW), shade(2., 5., 0x19302a20)]
                     } else {
-                        vec![shade(3., 8., 0x0d171640)]
+                        vec![shade(3., 8., 0x0d131a40)]
                     })
                 })
                 .on_hover(move |v, _, _| dispatch(Device(Op::DeskHover(key, *v))))
@@ -672,7 +689,7 @@ impl Kit {
                 .justify_center()
                 .rounded(ui(radius))
                 .overflow_hidden()
-                .bg(rgb(0x122421))
+                .bg(rgb(SCREEN_BEZEL))
                 .when(!r.card.asleep, |d| {
                     d.child(
                         panorama(dx + trim, dy + trim, image.w as f32, image.h as f32)
@@ -697,7 +714,7 @@ impl Kit {
                     .w(ui(136.))
                     .h(ui(96.))
                     .with_transformation(gpui::Transformation::scale(gpui::size(scale, scale)))
-                    .text_color(rgb(0x001411)));
+                    .text_color(rgb(0x0b111c)));
             }
             if w >= 62. && h >= 38. {
                 surface = surface.child(self.screen_badge(&r.host, &r.port, w, h));
@@ -713,13 +730,13 @@ impl Kit {
                         .rounded_full()
                         .justify_center()
                         .bg(if lit {
-                            rgb(0xd0ffee).into()
+                            rgb(0xf1f4f6).into()
                         } else {
                             self.surface(Finish::Badge)
                         })
                         .border_1()
                         .border_color(rgba(0xffffff50))
-                        .text_color(rgb(if lit { 0x12382b } else { 0xffffff }))
+                        .text_color(rgb(if lit { 0x181b20 } else { 0xffffff }))
                         .child(bold(r.number.to_string(), 11.)),
                 );
             }
@@ -729,7 +746,7 @@ impl Kit {
                 .size_full()
                 .rounded(ui(radius))
                 .border(ui(rim))
-                .border_color(rgb(0x222a29));
+                .border_color(rgb(SCREEN_BEZEL));
             tile = tile.child(surface).child(bezel);
             if lit {
                 tile = tile.child(
@@ -739,11 +756,7 @@ impl Kit {
                         .size_full()
                         .rounded(ui(radius))
                         .border(ui(1.8))
-                        .border_color(if self.comfort.contrast {
-                            self.jade
-                        } else {
-                            rgb(0x20c58f)
-                        }),
+                        .border_color(self.jade),
                 );
             }
             if r.card.builtin_host.is_some() && w >= 36. {
@@ -969,7 +982,7 @@ impl Kit {
             } else {
                 Finish::Control
             }))
-            .text_color(if r.selected { self.accent } else { self.sub })
+            .text_color(if r.selected { self.ink } else { self.sub })
             .child(bold(r.number.to_string(), 12.));
         row()
             .w(ui(width))
@@ -1039,14 +1052,14 @@ impl Kit {
                     .border_t_1()
                     .border_color(self.line)
                     .when(r.selected || hover == Some(key), |d| {
-                        // Only the number and the leading marker carry full
-                        // chroma. Gallery paints the same wash over both papers.
+                        // Keep the row neutral so the leading marker and brightness
+                        // fill remain distinct on both materials.
                         if self.comfort.contrast {
                             d.bg(self.surface(Finish::Highlight))
                         } else if hover == Some(key) {
                             d.bg(self.ink.opacity(0.055))
                         } else {
-                            d.bg(rgba(0x3cc9880b))
+                            d.bg(self.display_selection_tint())
                         }
                     })
                     .when(r.selected, |d| {
@@ -1069,6 +1082,31 @@ impl Kit {
     }
 }
 
+pub(crate) fn snap_mouse_speed(raw: u32, source_speed: Option<u32>) -> u32 {
+    let raw = raw.clamp(25, 200);
+    if let Some(src) = source_speed.map(|s| s.clamp(25, 200))
+        && raw.abs_diff(src) <= 3
+    {
+        return src;
+    }
+    if raw.abs_diff(100) <= 3 {
+        return 100;
+    }
+    raw
+}
+
+pub(crate) fn format_mouse_speed(speed: u32) -> String {
+    format!("{:.2}×", speed.clamp(25, 200) as f32 / 100.0)
+}
+
+pub(crate) fn kvm_speed_enabled(l: &State) -> bool {
+    l.snapshot
+        .collaboration
+        .as_ref()
+        .and_then(|p| p.quick_kvm())
+        .is_some_and(|(_, on, _)| on)
+}
+
 impl Kit {
     fn desk_keyboard(&self, l: &State, width: f32, height: f32) -> Div {
         let control = l
@@ -1076,6 +1114,18 @@ impl Kit {
             .collaboration
             .as_ref()
             .and_then(|p| p.quick_kvm());
+        let slider_enabled = kvm_speed_enabled(l);
+        let speed = l.effective_mouse_speed();
+        let source_speed = l.source_mouse_speed();
+        let shown_speed = if slider_enabled {
+            self.gestures
+                .active("desk-kvm-speed")
+                .and_then(|(_, v)| v)
+                .unwrap_or(speed)
+        } else {
+            speed
+        }
+        .clamp(25, 200);
         let sub = control.map_or_else(
             || "连接设备后可用".to_owned(),
             |(peer, _, _)| format!("{} 与 {peer}", model::HOSTS[LOCAL]),
@@ -1085,26 +1135,46 @@ impl Kit {
             .size_full()
             .gap(ui(10.))
             .px(ui(16.))
-            .child(icon("mouse", 19.).text_color(self.sub))
+            .child(icon("mouse", 19.).text_color(self.sub).flex_none())
             .child(
                 self.desk_secondary("desk-keyboard-page", Page(destination))
+                    .w(ui((width * 0.33).clamp(96., 154.)))
+                    .flex_none()
                     .min_w_0()
                     .justify_start()
-                    .flex_1()
                     .rounded(ui(12.))
                     .p(ui(5.))
                     .child(
                         col()
                             .gap(ui(3.))
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 row()
                                     .gap(ui(3.))
                                     .child(bold("键鼠共享", 13.5))
-                                    .child(icon("right", 13.).text_color(self.sub)),
+                                    .child(icon("right", 13.).text_color(self.sub).flex_none()),
                             )
                             .child(txt(sub, 11.5).text_color(self.sub).truncate()),
                     ),
+            )
+            .child(self.speed_slider(
+                "desk-kvm-speed",
+                speed,
+                25,
+                200,
+                source_speed,
+                slider_enabled,
+                move |raw| snap_mouse_speed(raw, source_speed),
+                center::collaboration::mouse_speed,
+            ))
+            .child(
+                txt(format_mouse_speed(shown_speed), 12.)
+                    .text_color(self.sub)
+                    .when(!slider_enabled, |d| d.opacity(0.45))
+                    .w(ui(42.))
+                    .text_right()
+                    .flex_none(),
             );
         body = if let Some((_, on, action)) = control {
             body.child(self.live_switch("desk-cross", on, action))
@@ -1328,7 +1398,7 @@ impl Kit {
         let kvm_w = if stacked {
             width
         } else {
-            (width - gap) * 0.406
+            (width - gap) * 0.5
         };
         let audio_w = if stacked { width } else { width - gap - kvm_w };
         let status = l.status_label();

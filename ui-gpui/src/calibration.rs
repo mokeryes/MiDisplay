@@ -345,8 +345,7 @@ impl Kit {
                     .top(relative(0.5 + ((y - 2800) as f32 * 0.043 * z - 1.) / 505.))
                     .w(relative(if e.hor { len } else { 2.5 } / 804.))
                     .h(relative(if e.hor { 2.5 } else { len } / 505.))
-                    .bg(rgb(GREEN))
-                    .when(!m.soft && !self.comfort.contrast, |d| d.shadow(glow()))
+                    .bg(self.jade)
                     .rounded_full(),
             );
         }
@@ -361,7 +360,7 @@ impl Kit {
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         // Keep the measurement field dark and the ruler geometry invariant.
         // Only its handles, toolbar, readout and picker adopt control materials.
-        let white = rgb(0xecfeff);
+        let white = rgb(0xf4f5f7);
         let chrome = if m.soft { self.ink } else { white };
         let floating = self.surface(if m.soft {
             Finish::Popover
@@ -379,10 +378,10 @@ impl Kit {
                     .absolute()
                     .inset_0()
                     .border(px(3.))
-                    .border_color(rgba(0xb28e868c))
+                    .border_color(rgba(0xa5aab38c))
                     .shadow(vec![BoxShadow {
                         inset: true,
-                        ..shade(0., 20., 0xa66b6066)
+                        ..shade(0., 20., 0x1a1d2166)
                     }]),
             )
             .on_mouse_move(move |ev, _, _| {
@@ -581,7 +580,7 @@ impl Kit {
             } else if m.soft {
                 self.line
             } else {
-                rgba(0xecfeff45)
+                rgba(0xf4f5f745)
             })
             .shadow(self.floating())
             .child(
@@ -589,7 +588,7 @@ impl Kit {
                     .rounded_full()
                     .when(m.soft || self.liquid(), |b| b.h(px(30.)).pr(px(6.)))
                     .when(self.liquid() && c.menu == Some(k), |b| {
-                        b.bg(self.jade.opacity(0.18))
+                        b.bg(white.opacity(0.11))
                     })
                     .when(m.soft && c.menu == Some(k), |b| {
                         b.bg(self.surface(Finish::Highlight))
