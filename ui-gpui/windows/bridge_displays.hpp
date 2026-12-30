@@ -1174,8 +1174,9 @@ private:
                 return { "denied", reqId };
             }
             const auto* target = FindByKey(cmd.key);
-            if (!target || !target->dto.online || target->dto.off || target->dto.builtin ||
-                !target->dto.canRotate || !detail::IsPhysicalDisplay(target->dto))
+            if (!target || target->dto.off || target->dto.builtin ||
+                !target->dto.canRotate || !detail::IsPhysicalDisplay(target->dto) ||
+                target->dto.width <= 1u || target->dto.height <= 1u)
             {
                 return { "denied", reqId };
             }
@@ -1185,7 +1186,8 @@ private:
         {
             if (!cmd.text.empty() || !cmd.text2.empty() || cmd.value == 0u) return { "denied", reqId };
             const auto* target = FindByKey(cmd.key);
-            if (!target || !target->dto.online || target->dto.off || !detail::IsPhysicalDisplay(target->dto))
+            if (!target || target->dto.off || !detail::IsPhysicalDisplay(target->dto) ||
+                target->dto.width <= 1u || target->dto.height <= 1u)
             {
                 return { "denied", reqId };
             }
@@ -1205,7 +1207,8 @@ private:
         {
             if (!cmd.text.empty() || !cmd.text2.empty() || cmd.value == 0u) return { "denied", reqId };
             const auto* target = FindByKey(cmd.key);
-            if (!target || !target->dto.online || target->dto.off || !detail::IsPhysicalDisplay(target->dto))
+            if (!target || target->dto.off || !detail::IsPhysicalDisplay(target->dto) ||
+                target->dto.width <= 1u || target->dto.height <= 1u)
             {
                 return { "denied", reqId };
             }

@@ -105,18 +105,21 @@ pub(super) fn inspector_direct_controls(
                 }
             })
             .collect();
-        InspectorControl {
-            id: format!("inspector-{key}-mode"),
-            title: "分辨率",
-            label,
-            routes: items,
-            pending: pending_mode,
-            disabled: screen_busy && !pending_mode,
-            width_bounds: (216., 300.),
-        }
-    });
+        (items.len() > 1 || items.iter().any(|r| r.action.is_some()) || pending_mode).then(|| {
+            InspectorControl {
+                id: format!("inspector-{key}-mode"),
+                title: "分辨率",
+                label,
+                routes: items,
+                pending: pending_mode,
+                disabled: screen_busy && !pending_mode,
+                width_bounds: (216., 300.),
+            }
+        })
+    })
+    .flatten();
 
-    let hz = active_mode.filter(|m| !m.rates.is_empty()).map(|m| {
+    let hz = active_mode.filter(|m| !m.rates.is_empty()).and_then(|m| {
         let label = if s.hz > 0 {
             format!("{} Hz", s.hz)
         } else {
@@ -140,15 +143,17 @@ pub(super) fn inspector_direct_controls(
                 }
             })
             .collect();
-        InspectorControl {
-            id: format!("inspector-{key}-hz"),
-            title: "刷新率",
-            label,
-            routes: items,
-            pending: pending_hz,
-            disabled: screen_busy && !pending_hz,
-            width_bounds: (168., 240.),
-        }
+        (items.len() > 1 || items.iter().any(|r| r.action.is_some()) || pending_hz).then(|| {
+            InspectorControl {
+                id: format!("inspector-{key}-hz"),
+                title: "刷新率",
+                label,
+                routes: items,
+                pending: pending_hz,
+                disabled: screen_busy && !pending_hz,
+                width_bounds: (168., 240.),
+            }
+        })
     });
 
     [rotation, mode, hz]

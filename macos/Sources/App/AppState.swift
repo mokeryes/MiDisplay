@@ -2723,14 +2723,16 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
             self.refreshSystemDisplays()
-            if ok && enabled {
-                self.peerLink.scheduleSoftReconnectCustodyPipeline()
-            }
+            var triggeredViaManualToggle = false
             if deferredManualToggleSync,
                let key = self.systemDisplays.first(where: { $0.id == displayId })?.stableSettingsKey,
                !key.isEmpty,
                key != "0000:0000:00000000" {
                 self.peerLink.noteManualLocalDisplayPowerChanged(displayKey: key, enabled: true)
+                triggeredViaManualToggle = true
+            }
+            if ok && enabled && !triggeredViaManualToggle {
+                self.peerLink.scheduleSoftReconnectCustodyPipeline()
             }
         }
     }

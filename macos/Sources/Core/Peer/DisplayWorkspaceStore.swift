@@ -750,11 +750,29 @@ final class DisplayWorkspaceStore {
             } else if incTs == locTs {
                 var merged = local
                 var backfilled = false
+                let rotationWasNil = (merged.rotationDegrees == nil)
                 if merged.rotationDegrees == nil, let rot = inc.rotationDegrees {
                     merged.rotationDegrees = rot
                     backfilled = true
                 }
                 let effRot = merged.rotationDegrees
+                if rotationWasNil, let effRot {
+                    if let lw = merged.widthMm, let lh = merged.heightMm, lw.isFinite, lh.isFinite, lw > 0, lh > 0 {
+                        let alignedPhys = PeerRememberedOrigin.alignedPhysicalSize(lw, lh, forRotation: effRot)
+                        merged.widthMm = alignedPhys.0
+                        merged.heightMm = alignedPhys.1
+                    }
+                    if let llw = merged.logicalWidth, let llh = merged.logicalHeight, llw > 0, llh > 0 {
+                        let alignedL = PeerRememberedOrigin.alignedDimensions(llw, llh, forRotation: effRot)
+                        merged.logicalWidth = alignedL.0
+                        merged.logicalHeight = alignedL.1
+                    }
+                    if let lpw = merged.pixelWidth, let lph = merged.pixelHeight, lpw > 0, lph > 0 {
+                        let alignedP = PeerRememberedOrigin.alignedDimensions(lpw, lph, forRotation: effRot)
+                        merged.pixelWidth = alignedP.0
+                        merged.pixelHeight = alignedP.1
+                    }
+                }
                 if !localHasValidSize && incHasValidSize {
                     let alignedPhys = alignedOptionalPhysicalPair(inc.widthMm, inc.heightMm, forRotation: effRot)
                     merged.widthMm = alignedPhys.0
@@ -1102,8 +1120,9 @@ final class DisplayWorkspaceStore {
             if let sib = bestSib {
                 let xMm: Double
                 let yMm: Double
+                let alignedSibPhys = alignedOptionalPhysicalPair(sib.widthMm, sib.heightMm, forRotation: effectiveRot)
                 if let w = validW, let h = validH,
-                   let sibW = sib.widthMm, let sibH = sib.heightMm,
+                   let sibW = alignedSibPhys.0, let sibH = alignedSibPhys.1,
                    sibW.isFinite, sibH.isFinite, sibW > 0, sibH > 0 {
                     xMm = PeerLayoutEngine.round1(sib.xMm + (sibW - w) * 0.5)
                     yMm = PeerLayoutEngine.round1(sib.yMm + (sibH - h) * 0.5)
@@ -1191,6 +1210,8 @@ final class DisplayWorkspaceStore {
             }
 
             guard let anchor = anchorRecord else { continue }
+            let anchorRot = anchor.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+            let alignedAnchorPhys = alignedOptionalPhysicalPair(anchor.widthMm, anchor.heightMm, forRotation: anchorRot)
             for candidateEp in group.endpointKeys {
                 guard let parsed = PhysicalTopologyConfig.parseEndpointKey(candidateEp) else { continue }
                 let fullId = "\(parsed.hostId)#\(parsed.displayKey)"
@@ -1200,9 +1221,9 @@ final class DisplayWorkspaceStore {
                     xMm: anchor.xMm,
                     yMm: anchor.yMm,
                     updatedAtMs: anchor.updatedAtMs,
-                    widthMm: nil,
-                    heightMm: nil,
-                    rotationDegrees: nil
+                    widthMm: alignedAnchorPhys.0,
+                    heightMm: alignedAnchorPhys.1,
+                    rotationDegrees: anchorRot
                 )
             }
         }

@@ -946,6 +946,8 @@ fn active_display_mode(s: &Screen) -> Option<&DisplayModeOption> {
     s.modes
         .iter()
         .find(|m| m.active)
+        .or_else(|| s.modes.iter().find(|m| m.w == s.width && m.h == s.height && !m.hidpi))
+        .or_else(|| s.modes.iter().find(|m| m.px_w == s.width && m.px_h == s.height))
         .or_else(|| s.modes.iter().find(|m| m.w == s.width && m.h == s.height))
 }
 impl Screen {

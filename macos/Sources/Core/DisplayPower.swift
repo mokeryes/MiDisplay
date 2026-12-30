@@ -1326,14 +1326,18 @@ struct DisplayModeOptionSnapshot: Codable, Equatable, Sendable {
 /// 3. 严格优先匹配 `preferHiDPI`（未指定时默认偏好 HiDPI 2x > 缩放 > 1x，不可用时优雅回退）；
 /// 4. 若指定 `targetRefreshRateHz > 0`：优先精确匹配 `±1.0 Hz`，若当前线缆/带宽不可用则自动降级至同桶最高可用刷新率（绝不静默回落 60Hz 或 1080p）。
 enum DisplayModeSelectionPolicy {
-    private static func hidpiRank(_ c: DisplayModeCandidate) -> Int {
-        if c.pixelWidth >= c.width * 2 && c.pixelHeight >= c.height * 2 {
+    static func hidpiRank(logicalW: Int, logicalH: Int, pixelW: Int, pixelH: Int) -> Int {
+        if pixelW >= logicalW * 2 && pixelH >= logicalH * 2 {
             return 2
         }
-        if c.pixelWidth > c.width || c.pixelHeight > c.height {
+        if pixelW > logicalW || pixelH > logicalH {
             return 1
         }
         return 0
+    }
+
+    private static func hidpiRank(_ c: DisplayModeCandidate) -> Int {
+        hidpiRank(logicalW: c.width, logicalH: c.height, pixelW: c.pixelWidth, pixelH: c.pixelHeight)
     }
 
     private static func normalizedRefresh(_ rate: Double) -> Double {
@@ -1557,10 +1561,13 @@ enum DisplayModeSelectionPolicy {
 
         var buckets: [UInt32: Bucket] = [:]
         var maxNativePxArea = 0
-        for c in filtered {
+        func insertCandidate(_ c: DisplayModeCandidate) {
+            guard c.width > 0, c.height > 0, c.width <= 0x7FFF, c.height <= 0x7FFF else { return }
             let isHi = c.pixelWidth >= c.width * 2 && c.pixelHeight >= c.height * 2
             let packed = DisplayModeOptionSnapshot.packId(width: c.width, height: c.height, hidpi: isHi)
-            let rateInt = (c.refreshRate.isFinite && c.refreshRate > 0.5) ? Int(c.refreshRate.rounded()) : 0
+            let rateInt: Int = (c.refreshRate.isFinite && c.refreshRate >= 1.0 && c.refreshRate <= 65535.0)
+                ? Int(c.refreshRate.rounded())
+                : 0
             maxNativePxArea = max(maxNativePxArea, c.pixelWidth * c.pixelHeight)
 
             if var existing = buckets[packed] {
@@ -1583,6 +1590,12 @@ enum DisplayModeSelectionPolicy {
                     rates: rateSet
                 )
             }
+        }
+        for c in filtered {
+            insertCandidate(c)
+        }
+        if let active = activeMode, let activePackedId, buckets[activePackedId] == nil {
+            insertCandidate(active)
         }
 
         let commonLongEdges: Set<Int> = [3840, 3360, 3200, 3008, 2560, 2304, 2048, 1920, 1728, 1680, 1600, 1512, 1440, 1280]
@@ -2821,13 +2834,13 @@ final class SystemDisplayManager {
         }
         guard Self.loadMonitorPanelFramework(),
               let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
-            return true
+            return false
         }
         let mgr = mgrClass.init()
         let displayWithIDSel = NSSelectorFromString("displayWithID:")
         guard let mgrCls = object_getClass(mgr),
               let displayWithIDMethod = class_getInstanceMethod(mgrCls, displayWithIDSel) else {
-            return true
+            return false
         }
         typealias DisplayWithIDFn = @convention(c) (AnyObject, Selector, Int32) -> AnyObject?
         let displayWithIDImp = unsafeBitCast(
@@ -2836,6 +2849,10 @@ final class SystemDisplayManager {
         )
         guard let mpDisplay = displayWithIDImp(mgr, displayWithIDSel, Int32(bitPattern: displayId)),
               let dispCls = object_getClass(mpDisplay) else {
+            return false
+        }
+        let setOrientSel = NSSelectorFromString("setOrientation:")
+        guard class_getInstanceMethod(dispCls, setOrientSel) != nil else {
             return false
         }
         let canChangeSel = NSSelectorFromString("canChangeOrientation")
@@ -3034,12 +3051,20 @@ final class SystemDisplayManager {
         if let currentMode = CGDisplayCopyDisplayMode(displayId),
            currentMode.width == chosenMode.width,
            currentMode.height == chosenMode.height {
-            let currentIsHiDPI = currentMode.pixelWidth >= currentMode.width * 2
-                && currentMode.pixelHeight >= currentMode.height * 2
-            let chosenIsHiDPI = chosenMode.pixelWidth >= chosenMode.width * 2
-                && chosenMode.pixelHeight >= chosenMode.height * 2
+            let currentHiRank = DisplayModeSelectionPolicy.hidpiRank(
+                logicalW: currentMode.width,
+                logicalH: currentMode.height,
+                pixelW: currentMode.pixelWidth,
+                pixelH: currentMode.pixelHeight
+            )
+            let chosenHiRank = DisplayModeSelectionPolicy.hidpiRank(
+                logicalW: chosenMode.width,
+                logicalH: chosenMode.height,
+                pixelW: chosenMode.pixelWidth,
+                pixelH: chosenMode.pixelHeight
+            )
             let pixelMatches: Bool = {
-                if currentIsHiDPI != chosenIsHiDPI { return false }
+                if currentHiRank != chosenHiRank { return false }
                 if targetPixelWidth != nil || targetPixelHeight != nil {
                     return currentMode.pixelWidth == chosenMode.pixelWidth
                         && currentMode.pixelHeight == chosenMode.pixelHeight

@@ -170,10 +170,17 @@ extension DisplaySession {
         publish(c.request, "denied")
         return true
       }
-      let accepted = state.setDisplayRotationFromInspector(displayId: id, degrees: deg) { [weak self] _ in
-        self?.publish(force: true)
+      var acked = false
+      let requestId = c.request
+      let accepted = state.setDisplayRotationFromInspector(displayId: id, degrees: deg) { [weak self] ok in
+        guard !acked else { return }
+        acked = true
+        self?.publish(requestId, ok ? "ok" : "denied", force: true)
       }
-      publish(c.request, accepted ? "ok" : "denied", force: accepted)
+      if !accepted && !acked {
+        acked = true
+        publish(requestId, "denied")
+      }
       return true
     case "displayMode":
       guard let id, let row, !row.off, !switching.contains(c.key),

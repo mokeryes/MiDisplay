@@ -1495,10 +1495,17 @@ void TestRotationModeRefreshRateSnapshotAndWhitelist()
     input.session = kSession;
     input.selectedSlot = 0;
     input.physicalDisplayCount = 4;
-    input.displays.push_back(MakeModeDisplay("ext-a", 0, false, false, true));    // 0: external online
+    input.displays.push_back(MakeModeDisplay("ext-a", 0, false, false, true));    // 0: external smart online
     input.displays.push_back(MakeModeDisplay("builtin", -1, true, false, true));  // 1: builtin
     input.displays.push_back(MakeModeDisplay("ext-off", 1, false, true, true));   // 2: external soft-off
-    input.displays.push_back(MakeModeDisplay("ext-offline", 2, false, false, false)); // 3: offline (not online)
+    // 3: offline profile (kind="offline", width/height = 0)
+    {
+        DisplayDto d = MakeModeDisplay("ext-offline", 2, false, false, false);
+        d.detail.kind = "offline";
+        d.width = 0;
+        d.height = 0;
+        input.displays.push_back(std::move(d));
+    }
     // 4: no active flag -> current mode resolved by (width, height); 2560x1440 @ {144, 60}
     {
         DisplayDto d = MakeModeDisplay("ext-b", 3, false, false, true);
@@ -1516,18 +1523,25 @@ void TestRotationModeRefreshRateSnapshotAndWhitelist()
         d.rotation = 0;
         input.displays.push_back(std::move(d));
     }
-    input.physicalDisplayCount = 6;
+    // 6: unpaired active physical display (phys:..., online=false because no ADB/DDC channel, active video mode)
+    {
+        DisplayDto d = MakeModeDisplay("phys:ext-unpaired", -1, false, false, false);
+        d.rotation = 0;
+        input.displays.push_back(std::move(d));
+    }
+    input.physicalDisplayCount = 7;
 
     DisplayBridge bridge;
     bridge.UpdateState(input);
     const uint32_t gen = bridge.Generation();
-    assert(bridge.Displays().size() == 6u);
+    assert(bridge.Displays().size() == 7u);
     const uint32_t kExt = bridge.Displays()[0].key;
     const uint32_t kBuiltin = bridge.Displays()[1].key;
     const uint32_t kOff = bridge.Displays()[2].key;
     const uint32_t kOffline = bridge.Displays()[3].key;
     const uint32_t kNoActive = bridge.Displays()[4].key;
     const uint32_t kNoModes = bridge.Displays()[5].key;
+    const uint32_t kUnpairedPhys = bridge.Displays()[6].key;
 
     // Snapshot serialization of rotation / canRotate / modes.
     auto snap = bridge.BuildSnapshotJson();
@@ -1537,7 +1551,7 @@ void TestRotationModeRefreshRateSnapshotAndWhitelist()
     assert(snap->find(R"("w":3840,"h":2160,"pxW":3840,"pxH":2160,"hidpi":false,"rates":[160,144,120,60],"active":true})") != std::string::npos);
     assert(snap->find(R"("rotation":0,"canRotate":true,"detail":)") != std::string::npos); // ext-nomodes: no "modes" key at all
     assert(snap->find(R"("rotation":90,"canRotate":false,"modes":[)") != std::string::npos); // builtin
-    assert(CountOccurrences(*snap, "\"modes\":") == 5u);
+    assert(CountOccurrences(*snap, "\"modes\":") == 6u);
 
     Wave1MockBackend backend;
     uint64_t req = 1u;
@@ -1590,6 +1604,11 @@ void TestRotationModeRefreshRateSnapshotAndWhitelist()
     assert(send(kNoModes, "refreshRate", 60).status == "denied");
     assert(send(kOff, "refreshRate", 60).status == "denied");
     assert(send(kOffline, "refreshRate", 60).status == "denied");
+
+    // Unpaired active physical display (online=false, active video mode) MUST allow rotation/displayMode/refreshRate.
+    assert(send(kUnpairedPhys, "rotation", 90).status == "ok");
+    assert(send(kUnpairedPhys, "displayMode", mode1440).status == "ok");
+    assert(send(kUnpairedPhys, "refreshRate", 144).status == "ok");
 }
 
 void TestModesSnapshotCapsAndSizeLimit()

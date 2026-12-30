@@ -16820,6 +16820,7 @@ AppState::SoftDisconnectResult AppState::SetDisplaySoftDisconnectedByKey(
         if (activeMatch != nullptr && !currentlySoftDisconnected)
         {
             enforceCanonicalRotationIfNeeded();
+            EnforceModeAndRotationCustody("soft_reconnect_already_active");
             if (syncTopologyActivePort)
             {
                 SyncManualDisplayToggleToPhysicalTopology(Util::WideToUtf8(targetKey), /*enabled=*/true);

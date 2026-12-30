@@ -154,6 +154,8 @@ final class PeerLinkController: ObservableObject {
     private var convergedProjectionWorkItem: DispatchWorkItem?
     private var custodyPipelineGeneration: UInt64 = 0
     private var custodyPipelineTask: Task<Void, Never>?
+    private var custodyPipelineIsInspectorPriority: Bool = false
+    private var custodyPipelinePendingCompletion: (() -> Void)?
 
     private static let autoReconnectBackoffIntervals: [TimeInterval] = [2.5, 5.0, 10.0, 15.0]
     private var autoReconnectTimer: Timer?
@@ -765,11 +767,25 @@ final class PeerLinkController: ObservableObject {
         }
     }
 
+    private func cancelCustodyPipeline(force: Bool = true) {
+        if !force && custodyPipelineIsInspectorPriority && custodyPipelineTask != nil {
+            return
+        }
+        custodyPipelineGeneration &+= 1
+        custodyPipelineTask?.cancel()
+        custodyPipelineTask = nil
+        custodyPipelineIsInspectorPriority = false
+        if let pending = custodyPipelinePendingCompletion {
+            custodyPipelinePendingCompletion = nil
+            pending()
+        }
+    }
+
     private func clearPendingOsProjectionAfterConvergence() {
         pendingOsProjectionAfterConvergence = false
         convergencePendingSinceMs = nil
         convergedProjectionWorkItem?.cancel()
-        custodyPipelineTask?.cancel()
+        cancelCustodyPipeline(force: false)
         convergedProjectionWorkItem = nil
     }
 
@@ -782,7 +798,7 @@ final class PeerLinkController: ObservableObject {
             // 保持 pendingOsProjectionAfterConvergence = true，但重置等待起点避免阻塞期间 1800ms 超时静默过期
             convergencePendingSinceMs = nil
             convergedProjectionWorkItem?.cancel()
-        custodyPipelineTask?.cancel()
+            cancelCustodyPipeline(force: false)
             convergedProjectionWorkItem = nil
             if blockedByWakeFreeze {
                 let remainingMs = wakeFreezeGate.remainingFreezeMs(nowMs: nowMs)
@@ -826,7 +842,7 @@ final class PeerLinkController: ObservableObject {
         switch readiness {
         case .deferPendingMissing(let missingKeys):
             convergedProjectionWorkItem?.cancel()
-        custodyPipelineTask?.cancel()
+            cancelCustodyPipeline(force: false)
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -843,12 +859,19 @@ final class PeerLinkController: ObservableObject {
 
         case .readyToProject(let isSandwiched):
             clearPendingOsProjectionAfterConvergence()
+            if custodyPipelineIsInspectorPriority && custodyPipelineTask != nil {
+                return
+            }
             runStrictCustodyPipeline(isSandwiched: isSandwiched, reason: "converged")
         }
     }
 
     /// 供软重连路径显式调度 3-Stage 确定性托管恢复。
     func scheduleSoftReconnectCustodyPipeline() {
+        if custodyPipelineTask != nil {
+            // 已有 Stage 1 异步旋转等待进行中，避免重复打断并重启轮询
+            return
+        }
         markPendingOsProjectionAfterConvergence()
         scheduleConvergedOsProjectionIfNeeded()
     }
@@ -909,14 +932,24 @@ final class PeerLinkController: ObservableObject {
     private func runStrictCustodyPipeline(
         isSandwiched: Bool,
         reason: String,
+        isInspectorPriority: Bool = false,
+        preAppliedRotationTargets: [(displayId: CGDirectDisplayID, displayKey: String, targetRot: Int)] = [],
         onComplete: (() -> Void)? = nil
     ) {
-        custodyPipelineGeneration &+= 1
+        cancelCustodyPipeline(force: true)
         let gen = custodyPipelineGeneration
-        custodyPipelineTask?.cancel()
-        custodyPipelineTask = nil
+        custodyPipelineIsInspectorPriority = isInspectorPriority
+        custodyPipelinePendingCompletion = onComplete
 
-        if let refreshed = onRefreshSystemDisplaysSnapshot?() {
+        let finishPipeline: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.custodyPipelineIsInspectorPriority = false
+            let cb = self.custodyPipelinePendingCompletion
+            self.custodyPipelinePendingCompletion = nil
+            cb?()
+        }
+
+        if preAppliedRotationTargets.isEmpty, let refreshed = onRefreshSystemDisplaysSnapshot?() {
             lastSystemDisplaysSnapshot = refreshed
         }
 
@@ -927,8 +960,10 @@ final class PeerLinkController: ObservableObject {
             canonicalOrigins: canonicalOrigins
         )
 
-        var rotatedTargets: [(displayId: CGDirectDisplayID, displayKey: String, targetRot: Int)] = []
-        let rotationActions = actions.filter { $0.targetRotationDegrees != nil }
+        var rotatedTargets = preAppliedRotationTargets
+        let preAppliedIds = Set(preAppliedRotationTargets.map(\.displayId))
+        var failedRotationIds = Set<CGDirectDisplayID>()
+        let rotationActions = actions.filter { $0.targetRotationDegrees != nil && !preAppliedIds.contains($0.displayId) }
         if !rotationActions.isEmpty {
             let suppressUntil = PeerLayoutEngine.currentEpochMs() + 4500
             if suppressUntil > suppressOsLayoutCallbackUntilMs {
@@ -943,17 +978,20 @@ final class PeerLinkController: ObservableObject {
                 )
                 if ok {
                     rotatedTargets.append((displayId: action.displayId, displayKey: action.displayKey, targetRot: targetRot))
+                } else {
+                    failedRotationIds.insert(action.displayId)
                 }
             }
         }
 
+        let runnableActions = actions.filter { !failedRotationIds.contains($0.displayId) }
         if rotatedTargets.isEmpty {
             executeCustodyStage2And3(
-                actions: actions,
+                actions: runnableActions,
                 isSandwiched: isSandwiched,
                 hadRotationChange: false,
                 reason: reason,
-                onComplete: onComplete
+                onComplete: finishPipeline
             )
             return
         }
@@ -1001,15 +1039,15 @@ final class PeerLinkController: ObservableObject {
                 localHostId: self.identityStore.hostId,
                 activeDisplays: self.lastSystemDisplaysSnapshot,
                 canonicalOrigins: self.identityStore.rememberedDisplayOriginRecords
-            )
+            ).filter { !failedRotationIds.contains($0.displayId) }
             // Merge any original mode target whose display just finished rotating with refreshed plan.
-            let finalActions = refreshedActions.isEmpty ? actions : refreshedActions
+            let finalActions = refreshedActions.isEmpty ? runnableActions : refreshedActions
             self.executeCustodyStage2And3(
                 actions: finalActions,
                 isSandwiched: isSandwiched,
                 hadRotationChange: true,
                 reason: reason,
-                onComplete: onComplete
+                onComplete: finishPipeline
             )
         }
     }
@@ -1187,6 +1225,20 @@ final class PeerLinkController: ObservableObject {
         }
         suppressOsLayoutPush(for: 4.8)
 
+        let needsHardwareRotate = (display.normalizedRotation != degrees)
+        var preAppliedTargets: [(displayId: CGDirectDisplayID, displayKey: String, targetRot: Int)] = []
+        if needsHardwareRotate {
+            let applied = onApplyLocalDisplayRotation?(display.id, degrees) ?? false
+            AppLogger.shared.info(
+                "[Peer] Inspector Stage 1 旋转下发: displayId=\(display.id) key=\(display.stableSettingsKey) target=\(degrees)° ok=\(applied)",
+                category: .peer
+            )
+            guard applied else {
+                return false
+            }
+            preAppliedTargets.append((displayId: display.id, displayKey: display.stableSettingsKey, targetRot: degrees))
+        }
+
         let stamp = canonicalNowMs()
         let fullId = "\(identityStore.hostId)#\(display.stableSettingsKey)"
         let currentHint = onBuildModeCustodyHint?(display) ?? DisplayModeCustody(
@@ -1198,17 +1250,17 @@ final class PeerLinkController: ObservableObject {
             refreshRateHz: display.refreshRateHz
         )
 
+        let localTopo = localTopology ?? buildLocalHostTopologyFromSnapshots(
+            systemDisplays: lastSystemDisplaysSnapshot,
+            externalControllers: lastExternalControllersSnapshot,
+            smartMonitorBindings: lastSmartMonitorBindingsSnapshot,
+            smartPortClaims: lastSmartPortClaimsSnapshot,
+            builtinBrightnessByDisplayId: lastBuiltinBrightnessByDisplayId
+        )
         var baseDisplays: [UnifiedDisplayPlacement]
         if let existing = unifiedLayout, !existing.displays.isEmpty {
             baseDisplays = existing.displays
         } else {
-            let localTopo = localTopology ?? buildLocalHostTopologyFromSnapshots(
-                systemDisplays: lastSystemDisplaysSnapshot,
-                externalControllers: lastExternalControllersSnapshot,
-                smartMonitorBindings: lastSmartMonitorBindingsSnapshot,
-                smartPortClaims: lastSmartPortClaimsSnapshot,
-                builtinBrightnessByDisplayId: lastBuiltinBrightnessByDisplayId
-            )
             baseDisplays = PeerLayoutEngine.reconcileUnifiedLayout(
                 existingLayout: unifiedLayout,
                 localTopology: localTopo,
@@ -1220,6 +1272,46 @@ final class PeerLinkController: ObservableObject {
             ).displays
         }
 
+        if !baseDisplays.contains(where: { $0.id == fullId }) {
+            let reconciled = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: unifiedLayout,
+                localTopology: localTopo,
+                peerTopology: peerTopology,
+                updatedByHostId: identityStore.hostId,
+                updatedAtMs: stamp,
+                rememberedOriginRecords: identityStore.rememberedDisplayOriginRecords,
+                physicalTopology: physicalTopology
+            )
+            if let synthesized = reconciled.displays.first(where: { $0.id == fullId }) {
+                baseDisplays.append(synthesized)
+            } else {
+                let lw = display.bounds.width > 0 ? display.bounds.width : Double(display.width)
+                let lh = display.bounds.height > 0 ? display.bounds.height : Double(display.height)
+                let wMm = display.orientedWidthMm > 0 ? display.orientedWidthMm : 597.0
+                let hMm = display.orientedHeightMm > 0 ? display.orientedHeightMm : 336.0
+                baseDisplays.append(UnifiedDisplayPlacement(
+                    hostId: identityStore.hostId,
+                    hostOs: "macos",
+                    hostName: localTopo.hostName,
+                    displayKey: display.stableSettingsKey,
+                    pnpId: display.pnpHardwareId,
+                    serialNumber: display.serialNumber,
+                    name: display.name,
+                    isBuiltin: display.isBuiltin,
+                    isPrimary: display.isMain,
+                    rotationDegrees: display.normalizedRotation,
+                    widthMm: wMm,
+                    heightMm: hMm,
+                    logicalW: lw,
+                    logicalH: lh,
+                    xMm: 0,
+                    yMm: 0,
+                    smartMonitorId: nil
+                ))
+            }
+        }
+
+        var targetPlacement: UnifiedDisplayPlacement?
         if let idx = baseDisplays.firstIndex(where: { $0.id == fullId }) {
             let old = baseDisplays[idx]
             let orientedPhys = PeerRememberedOrigin.alignedPhysicalSize(old.widthMm, old.heightMm, forRotation: degrees)
@@ -1237,6 +1329,7 @@ final class PeerLinkController: ObservableObject {
             baseDisplays[idx].yMm = newY
             baseDisplays[idx].logicalW = Double(alignedL.0)
             baseDisplays[idx].logicalH = Double(alignedL.1)
+            targetPlacement = baseDisplays[idx]
         }
 
         let alignedLogical = (currentHint.logicalWidth != nil && currentHint.logicalHeight != nil)
@@ -1245,8 +1338,7 @@ final class PeerLinkController: ObservableObject {
         let alignedPixel = (currentHint.pixelWidth != nil && currentHint.pixelHeight != nil)
             ? PeerRememberedOrigin.alignedDimensions(currentHint.pixelWidth!, currentHint.pixelHeight!, forRotation: degrees)
             : nil
-        var modeHints = buildLocalModeHints(for: lastSystemDisplaysSnapshot)
-        modeHints[fullId] = DisplayModeCustody(
+        let targetHint = DisplayModeCustody(
             logicalWidth: alignedLogical?.0 ?? currentHint.logicalWidth,
             logicalHeight: alignedLogical?.1 ?? currentHint.logicalHeight,
             pixelWidth: alignedPixel?.0 ?? currentHint.pixelWidth,
@@ -1267,7 +1359,29 @@ final class PeerLinkController: ObservableObject {
             physicalTopology: physicalTopology.isDefaultEmpty ? nil : physicalTopology
         )
         unifiedLayout = stamped
-        identityStore.saveAuthoritativeUserLayout(stamped, canonicalStampMs: stamp, modeHints: modeHints)
+        if let targetPlacement {
+            let targetOnlyLayout = UnifiedWorkspaceLayout(
+                v: PeerWireConstants.protocolVersion,
+                updatedAtMs: stamp,
+                updatedByHostId: identityStore.hostId,
+                applyToSystem: false,
+                displays: [targetPlacement],
+                physicalTopology: physicalTopology.isDefaultEmpty ? nil : physicalTopology
+            )
+            identityStore.saveAuthoritativeUserLayout(
+                targetOnlyLayout,
+                canonicalStampMs: stamp,
+                modeHints: [fullId: targetHint]
+            )
+            // Keep unifiedLayout persisted on disk with full display set without stomping other timestamps.
+            identityStore.saveRuntimeProjectedLayout(stamped, modeHints: [fullId: targetHint])
+        } else {
+            identityStore.saveAuthoritativeUserLayout(
+                stamped,
+                canonicalStampMs: stamp,
+                modeHints: [fullId: targetHint]
+            )
+        }
         syncTopologyToRustBridge()
         sendSharedLayoutSync(stamped)
 
@@ -1283,7 +1397,12 @@ final class PeerLinkController: ObservableObject {
             currentLayout: unifiedLayout,
             physicalTopology: physicalTopology
         )
-        runStrictCustodyPipeline(isSandwiched: sandwich.isSandwiched, reason: "inspector_rotation") {
+        runStrictCustodyPipeline(
+            isSandwiched: sandwich.isSandwiched,
+            reason: "inspector_rotation",
+            isInspectorPriority: true,
+            preAppliedRotationTargets: preAppliedTargets
+        ) {
             onComplete?(true)
         }
         return true
@@ -1329,15 +1448,31 @@ final class PeerLinkController: ObservableObject {
         )
 
         let fullId = "\(identityStore.hostId)#\(displayKey)"
-        var modeHints = buildLocalModeHints(for: updatedSystemDisplays)
-        modeHints[fullId] = modeCustody
-
         var stamped = reconciled
         stamped.updatedAtMs = stamp
         stamped.updatedByHostId = identityStore.hostId
         stamped.applyToSystem = false
         unifiedLayout = stamped
-        identityStore.saveAuthoritativeUserLayout(stamped, canonicalStampMs: stamp, modeHints: modeHints)
+        if let targetDisp = stamped.displays.first(where: { $0.id == fullId }) {
+            let targetOnlyLayout = UnifiedWorkspaceLayout(
+                v: stamped.v,
+                updatedAtMs: stamp,
+                updatedByHostId: identityStore.hostId,
+                applyToSystem: false,
+                displays: [targetDisp],
+                physicalTopology: stamped.physicalTopology
+            )
+            identityStore.saveAuthoritativeUserLayout(
+                targetOnlyLayout,
+                canonicalStampMs: stamp,
+                modeHints: [fullId: modeCustody]
+            )
+            identityStore.saveRuntimeProjectedLayout(stamped, modeHints: [fullId: modeCustody])
+        } else {
+            var modeHints = buildLocalModeHints(for: updatedSystemDisplays)
+            modeHints[fullId] = modeCustody
+            identityStore.saveAuthoritativeUserLayout(stamped, canonicalStampMs: stamp, modeHints: modeHints)
+        }
         syncTopologyToRustBridge()
 
         lastLocalOsBoundsSignature = Self.activeBoundsSignature(for: localTopo.displays)
