@@ -1082,6 +1082,107 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectEqual(narrowOverlapRes, .none, "垂直带重叠 < 20mm 不得误报 X 夹心")
     }
 
+    test("5e. 校准期 applyToSystem == false 权威落盘：同步更新 mergedGroup 非活跃兄弟槽位并抗切源回退") {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midisplay-conv-calib-auth-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let macId = "mac-calib"
+        let winId = "win-calib"
+        let topo = PhysicalTopologyConfig(
+            revision: 3,
+            updatedAtMs: 2000,
+            originHostId: macId,
+            mergedGroups: [
+                PhysicalMergedGroup(
+                    groupId: "grp-mid",
+                    endpointKeys: ["\(macId)|mac-mid", "\(winId)|win-mid"],
+                    activePortId: "p-win",
+                    ports: [
+                        PhysicalPortEntry(portId: "p-mac", kind: "dp", label: "DP", hostId: macId, endpointKey: "\(macId)|mac-mid", confirmed: true, detected: true),
+                        PhysicalPortEntry(portId: "p-win", kind: "hdmi", label: "HDMI", hostId: winId, endpointKey: "\(winId)|win-mid", confirmed: true, detected: true),
+                    ]
+                ),
+            ]
+        )
+
+        let store = DisplayWorkspaceStore(storageURL: tmpDir.appendingPathComponent("display_workspace.json"))
+        // 初始状态：Mac 端 mac-mid 尺寸与旋转角略异于 Win 端 win-mid，记录在旧坐标
+        store.saveRememberedDisplayOrigins([
+            "\(macId)#mac-mid": PeerRememberedOrigin(xMm: 0.0, yMm: 0.0, updatedAtMs: 1000, widthMm: 599.0, heightMm: 338.0, rotationDegrees: 270),
+            "\(winId)#win-mid": PeerRememberedOrigin(xMm: 1.0, yMm: 1.0, updatedAtMs: 1000, widthMm: 597.0, heightMm: 336.0, rotationDegrees: 0),
+            "\(macId)#mac-main": PeerRememberedOrigin(xMm: 600.0, yMm: 100.0, updatedAtMs: 1000, widthMm: 345.0, heightMm: 223.0, rotationDegrees: 0),
+        ])
+
+        // 校准期收到对端跨机缝松手帧（applyToSystem == false），权威落盘到 saveAuthoritativeUserLayout
+        let calibFrame = UnifiedWorkspaceLayout(
+            v: PeerWireConstants.protocolVersion,
+            updatedAtMs: 2500,
+            updatedByHostId: winId,
+            applyToSystem: false,
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: winId, hostOs: "windows", hostName: "Win", displayKey: "win-mid",
+                    pnpId: "XMI27B3", serialNumber: 1, name: "Mid Win", isPrimary: true, rotationDegrees: 0,
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+                    xMm: 3.0, yMm: 54.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: macId, hostOs: "macos", hostName: "Mac", displayKey: "mac-main",
+                    pnpId: "APPA04E", serialNumber: 2, name: "MacBook", isBuiltin: true, isPrimary: true, rotationDegrees: 0,
+                    widthMm: 345.0, heightMm: 223.0, logicalW: 1512, logicalH: 982,
+                    xMm: 600.0, yMm: 100.0
+                ),
+            ],
+            physicalTopology: topo
+        )
+        let saved = store.saveAuthoritativeUserLayout(calibFrame, canonicalStampMs: calibFrame.updatedAtMs)
+        try convExpect(saved, "saveAuthoritativeUserLayout 应成功落盘")
+
+        let origins = store.rememberedDisplayOrigins
+        // 活跃端点更新
+        let winOrigin = origins["\(winId)#win-mid"]
+        try convExpectClose(winOrigin?.xMm ?? 0, 3.0, tolerance: 0.1)
+        try convExpectClose(winOrigin?.yMm ?? 0, 54.0, tolerance: 0.1)
+        try convExpectEqual(winOrigin?.updatedAtMs, 2500)
+
+        // mergedGroup 非活跃兄弟端点按中心对齐同步共享槽位，同时保留自身尺寸与旋转角
+        // win-mid center = (3.0 + 298.5, 54.0 + 168.0) = (301.5, 222.0)
+        // mac-mid (599x338) -> (301.5 - 299.5, 222.0 - 169.0) = (2.0, 53.0)
+        let sibOrigin = origins["\(macId)#mac-mid"]
+        try convExpectClose(sibOrigin?.xMm ?? 0, 2.0, tolerance: 0.1, "非活跃兄弟 X 应中心对齐同步")
+        try convExpectClose(sibOrigin?.yMm ?? 0, 53.0, tolerance: 0.1, "非活跃兄弟 Y 应中心对齐同步")
+        try convExpectClose(sibOrigin?.widthMm ?? 0, 599.0, tolerance: 0.1)
+        try convExpectClose(sibOrigin?.heightMm ?? 0, 338.0, tolerance: 0.1)
+        try convExpectEqual(sibOrigin?.rotationDegrees, 270)
+        try convExpectEqual(sibOrigin?.updatedAtMs, 2500)
+
+        // 模拟后续信号源切回 Mac（mac-mid 激活、win-mid 失活）：100% 保留校准后的毫米坐标
+        var topoSwitched = topo
+        topoSwitched.revision = 4
+        topoSwitched.mergedGroups[0].activePortId = "p-mac"
+        let switchedMacTopo = PeerHostTopology(
+            hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
+            displays: [
+                makeConvDisplay(key: "mac-mid", name: "Mid Mac", boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440, rotation: 270, widthMm: 599.0, heightMm: 338.0, isPrimary: false),
+                makeConvDisplay(key: "mac-main", name: "MacBook", pnpId: "APPA04E", boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, rotation: 0, widthMm: 345.0, heightMm: 223.0, isBuiltin: true, isPrimary: true),
+            ]
+        )
+        let afterSwitch = PeerLayoutEngine.reconcileUnifiedLayout(
+            existingLayout: calibFrame,
+            localTopology: switchedMacTopo,
+            peerTopology: nil,
+            updatedByHostId: macId,
+            updatedAtMs: 3000,
+            rememberedOriginRecords: store.rememberedDisplayOrigins,
+            physicalTopology: topoSwitched
+        )
+        let restoredMacMid = afterSwitch.displays.first { $0.displayKey == "mac-mid" }!
+        try convExpectClose(restoredMacMid.xMm, 2.0, tolerance: 0.2, "切源后应 100% 保留校准后的 X 坐标")
+        try convExpectClose(restoredMacMid.yMm, 53.0, tolerance: 0.2, "切源后应 100% 保留校准后的 Y 坐标")
+    }
+
     print("DisplayConstantsConvergence summary: \(passed) passed, \(failed) failed")
     if failed > 0 {
         fputs("❌ DisplayConstantsConvergence 单元测试失败: \(failed)/\(passed + failed)\n", stderr)
