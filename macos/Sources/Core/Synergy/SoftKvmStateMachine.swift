@@ -1654,6 +1654,10 @@ struct KvmLatencyStats: Equatable, Sendable {
         percentile(0.95)
     }
 
+    public var p99: Double {
+        percentile(0.99)
+    }
+
     func percentile(_ p: Double) -> Double {
         guard !samples.isEmpty else { return 0.0 }
         let sorted = samples.sorted()
@@ -1704,6 +1708,10 @@ struct KvmTelemetryBucket: Equatable, Sendable {
     var emitStallOver40Count: Int = 0
     var emitStallOver80Count: Int = 0
     var emitStallOver150Count: Int = 0
+    public var mainStallOver16Count: Int = 0
+    public var mainStallOver40Count: Int = 0
+    public var mainStallOver80Count: Int = 0
+    public var mainStallMaxMs: Double = 0
     var pushFlushCount: Int = 0
     var timerFlushCount: Int = 0
     var immediateFlushCount: Int = 0
@@ -1738,6 +1746,9 @@ struct KvmTelemetryBucket: Equatable, Sendable {
             || emitStallOver40Count > 0
             || emitStallOver80Count > 0
             || emitStallOver150Count > 0
+            || mainStallOver16Count > 0
+            || mainStallOver40Count > 0
+            || mainStallOver80Count > 0
             || pushFlushCount > 0
             || timerFlushCount > 0
             || immediateFlushCount > 0
@@ -1766,6 +1777,10 @@ struct KvmTelemetryBucket: Equatable, Sendable {
         emitStallOver40Count = 0
         emitStallOver80Count = 0
         emitStallOver150Count = 0
+        mainStallOver16Count = 0
+        mainStallOver40Count = 0
+        mainStallOver80Count = 0
+        mainStallMaxMs = 0
         pushFlushCount = 0
         timerFlushCount = 0
         immediateFlushCount = 0
@@ -1949,6 +1964,35 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
         sessionTotal.wheelEvents += 1
     }
 
+    /// 记录主线程 50ms 快心跳定时器相邻回调实际间隔，量化主线程卡顿（丢弃 >10s 的休眠/唤醒跳变）。
+    public mutating func recordMainThreadHeartbeatInterval(actualDtMs: Double, expectedDtMs: Double) {
+        guard actualDtMs.isFinite, expectedDtMs.isFinite, actualDtMs >= 0.0, expectedDtMs > 0.0 else {
+            return
+        }
+        let stallMs = max(0.0, actualDtMs - expectedDtMs)
+        guard stallMs <= Self.maxPlausibleTapQueueDelayMs else {
+            return
+        }
+        if stallMs > window.mainStallMaxMs {
+            window.mainStallMaxMs = stallMs
+        }
+        if stallMs > sessionTotal.mainStallMaxMs {
+            sessionTotal.mainStallMaxMs = stallMs
+        }
+        if stallMs > 16.0 {
+            window.mainStallOver16Count += 1
+            sessionTotal.mainStallOver16Count += 1
+        }
+        if stallMs > 40.0 {
+            window.mainStallOver40Count += 1
+            sessionTotal.mainStallOver40Count += 1
+        }
+        if stallMs > 80.0 {
+            window.mainStallOver80Count += 1
+            sessionTotal.mainStallOver80Count += 1
+        }
+    }
+
     /// 滚动重置 2 秒窗口（保留会话累计统计与跨窗口相邻事件时间戳，消除窗口边界伪毛刺）。
     mutating func rotateWindow() {
         window.reset()
@@ -2000,9 +2044,10 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
         let tapPart: String
         if bucket.tapQueueDelayMs.count > 0 {
             tapPart = String(
-                format: "tapQ=%.1f/%.1f/%.1fms",
+                format: "tapQ=%.1f/%.1f/%.1f/%.1fms",
                 bucket.tapQueueDelayMs.p50,
                 bucket.tapQueueDelayMs.p95,
+                bucket.tapQueueDelayMs.p99,
                 bucket.tapQueueDelayMs.max
             )
         } else {
@@ -2063,8 +2108,15 @@ struct KvmSessionTelemetryTracker: Equatable, Sendable {
             bucket.emitStallOver150Count,
             bucket.emitMaxActiveGapMs
         )
+        let mainStallPart = String(
+            format: "mainStall(>16/40/80/max)=%d/%d/%d/%.1fms",
+            bucket.mainStallOver16Count,
+            bucket.mainStallOver40Count,
+            bucket.mainStallOver80Count,
+            bucket.mainStallMaxMs
+        )
 
-        return "\(prefix) \(hidPart) \(tapPart) \(emitPart) \(sendQPart) \(sendPart) armed=\(bucket.armedFrames) modFix=\(bucket.modReconcileFixes) ev=k:\(bucket.keyEvents),b:\(bucket.buttonEvents),w:\(bucket.wheelEvents) \(hidStallPart) \(emitStallPart)"
+        return "\(prefix) \(hidPart) \(tapPart) \(emitPart) \(sendQPart) \(sendPart) armed=\(bucket.armedFrames) modFix=\(bucket.modReconcileFixes) ev=k:\(bucket.keyEvents),b:\(bucket.buttonEvents),w:\(bucket.wheelEvents) \(hidStallPart) \(emitStallPart) \(mainStallPart)"
     }
 }
 
