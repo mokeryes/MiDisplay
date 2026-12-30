@@ -216,12 +216,29 @@ final class GPUIHost: NSObject {
     }
     win.setFrameOrigin(NSPoint(x: x, y: y))
   }
+  @objc func handleCenterDidMiniaturize(_ note: Notification) {
+    guard let win = note.object as? NSWindow, win === center else { return }
+    updateOpenWindowRoles(openWindowRoles & ~(1 << 2))
+  }
+
+  @objc func handleCenterDidDeminiaturize(_ note: Notification) {
+    guard let win = note.object as? NSWindow, win === center else { return }
+    updateOpenWindowRoles(openWindowRoles | (1 << 2))
+    MainActor.assumeIsolated { hardware?.publishIfPending() }
+  }
+
   func retireNotice(_ token: Int) {
-    guard token == noticeToken, let win = noticeWindow, win.isVisible else { return }
+    guard token == noticeToken else { return }
+    guard let win = noticeWindow, win.isVisible else {
+      MainActor.assumeIsolated { hardware?.banner = nil }
+      updateOpenWindowRoles(openWindowRoles & ~(1 << 16))
+      return
+    }
     if win.isKeyWindow || win.frame.insetBy(dx: 38, dy: 38).contains(NSEvent.mouseLocation) {
       later(0.5) { [weak self] in self?.retireNotice(token) }
     } else {
       MainActor.assumeIsolated { hardware?.banner = nil }
+      updateOpenWindowRoles(openWindowRoles & ~(1 << 16))
       send(17)
     }
   }
@@ -678,13 +695,29 @@ final class GPUIHost: NSObject {
         forName: NSWindow.willCloseNotification,
         object: win,
         queue: .main
-      ) { [weak self] _ in
+      ) { [weak self] note in
         guard let self else { return }
         if let obs = self.windowCloseObservers.removeValue(forKey: winId) {
           NotificationCenter.default.removeObserver(obs)
         }
         if role == 1 {
           self.removePanelOutsideMonitor()
+        } else if role == 2, let closedWin = note.object as? NSWindow {
+          NotificationCenter.default.removeObserver(self, name: NSWindow.didResizeNotification, object: closedWin)
+          NotificationCenter.default.removeObserver(
+            self, name: NSWindow.didChangeOcclusionStateNotification, object: closedWin)
+          NotificationCenter.default.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: closedWin)
+          NotificationCenter.default.removeObserver(
+            self, name: NSWindow.didDeminiaturizeNotification, object: closedWin)
+        } else if role == 3 {
+          MainActor.assumeIsolated {
+            hardware?.level = nil
+            hardware?.targetScreen = nil
+          }
+        } else if role == 16 {
+          MainActor.assumeIsolated {
+            hardware?.banner = nil
+          }
         }
         self.updateOpenWindowRoles(self.openWindowRoles & ~(1 << role))
       }
@@ -725,6 +758,12 @@ final class GPUIHost: NSObject {
         NotificationCenter.default.addObserver(
           self, selector: #selector(refreshDiscoveryVisibility),
           name: NSWindow.didChangeOcclusionStateNotification, object: win)
+        NotificationCenter.default.addObserver(
+          self, selector: #selector(handleCenterDidMiniaturize(_:)),
+          name: NSWindow.didMiniaturizeNotification, object: win)
+        NotificationCenter.default.addObserver(
+          self, selector: #selector(handleCenterDidDeminiaturize(_:)),
+          name: NSWindow.didDeminiaturizeNotification, object: win)
       }
       center = win
       refreshDiscoveryVisibility()
@@ -1099,7 +1138,12 @@ final class GPUIHost: NSObject {
     case 108:
       activeTab = value
     case 114:
-      activeCenterPage = Int(value)
+      let newPage = Int(value)
+      let changed = activeCenterPage != newPage
+      activeCenterPage = newPage
+      if changed && (newPage == 7 || newPage == 3 || newPage == 4 || newPage == 10 || newPage == 11) {
+        MainActor.assumeIsolated { hardware?.schedule(source: .windowPresent) }
+      }
     case 103:
       if mode == "--gallery" {
         loops += 1

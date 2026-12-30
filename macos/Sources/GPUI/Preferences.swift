@@ -52,6 +52,7 @@ extension DisplaySession {
     targetScreen = screen
     level = Level(
       label: label, value: min(100, max(0, value)), volume: volume, muted: muted, detail: detail)
+    perfTelemetry.recordTrigger(source: .force)
     publish(force: true)
     send(3)
   }
@@ -76,6 +77,7 @@ extension DisplaySession {
     if banner == next && now - noticeTime < 1.0 { return }
     banner = next
     noticeTime = now
+    perfTelemetry.recordTrigger(source: .force)
     publish(force: true)
     send(16)
   }
@@ -243,10 +245,12 @@ extension DisplaySession {
     case "pref.preview":
       targetScreen = nil
       level = Level(label: "亮度预览", value: 72, volume: false, muted: false, detail: nil)
+      perfTelemetry.recordTrigger(source: .force)
       publish(force: true)
       send(3)
     case "pref.test":
       banner = nil
+      perfTelemetry.recordTrigger(source: .force)
       publish(force: true)
       send(16)
     default: return false

@@ -4881,6 +4881,32 @@ func runAudioMixerStateAndGainTests() {
         try amsExpectEqual(fbEmpty.targetIds, [])
     }
 
+    check("P1b-3: testMicLevelUiThrottleVisibilityGating") {
+        var throttle = AudioMicLevelUiThrottle()
+
+        // 1. UI 不可见时无论电平剧烈波动还是归零，一律返回 false 且不推进 lastUiPermille
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 0, isUiVisible: false), false)
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 500, isUiVisible: false), false)
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 800, isUiVisible: false), false)
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 0, isUiVisible: false), false)
+        try amsExpectEqual(throttle.lastUiPermille, 0)
+
+        // 2. 切回可见且与上次已通知值 (0) 不同 -> 立即通知并记录基线 500
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 500, isUiVisible: true), true)
+        try amsExpectEqual(throttle.lastUiPermille, 500)
+
+        // 3. 可见态沿用 >= 8‰ 与归零边沿节流
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 507, isUiVisible: true), false)
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 508, isUiVisible: true), true)
+        try amsExpectEqual(throttle.lastUiPermille, 508)
+
+        // 4. 再次隐藏时即使掉回 0 也不发通知，且保留 lastUiPermille=508；恢复可见时立即补发归零边沿
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 0, isUiVisible: false), false)
+        try amsExpectEqual(throttle.lastUiPermille, 508)
+        try amsExpectEqual(throttle.shouldNotifyUi(currentPermille: 0, isUiVisible: true), true)
+        try amsExpectEqual(throttle.lastUiPermille, 0)
+    }
+
     if failed > 0 {
         fputs("❌ AudioMixerStateAndGainTests: \(failed)/\(passed + failed) 项测试失败\n", stderr)
         exit(1)

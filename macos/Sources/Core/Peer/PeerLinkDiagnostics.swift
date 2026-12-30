@@ -289,6 +289,80 @@ struct PeerLinkDiagnosticReport: Equatable, Sendable {
     }
 }
 
+/// 选择性 UI 刷新去重门控：
+/// 内部状态 / Rust 桥接 / 回调始终实时同步；仅当 UI 可见字段变化，或诊断页可见且中位 RTT 变化 >= 2.0ms 且间隔 >= 3.0s 时才触发 `objectWillChange`。
+struct PeerLinkDiagnosticsUiChangeGate: Equatable, Sendable {
+    static let rttNotifyMinIntervalSeconds: TimeInterval = 3.0
+    static let rttNotifyMinDeltaMs: Double = 2.0
+
+    private var lastNotifiedMedianRttMs: Double?
+    private var lastRttOnlyNotifyUptime: TimeInterval = -.infinity
+
+    init() {}
+
+    private static func effectiveRttMs(for report: PeerLinkDiagnosticReport) -> Double? {
+        if report.rttStats.sampleCount > 0 {
+            return Double(report.rttStats.medianMs)
+        }
+        return report.clockSyncMinRttUs.map { Double($0) / 1000.0 }
+    }
+
+    mutating func shouldNotifyUi(
+        previous: PeerLinkDiagnosticReport,
+        current: PeerLinkDiagnosticReport,
+        isDiagnosticsUiVisible: Bool,
+        nowUptime: TimeInterval
+    ) -> Bool {
+        let substantiveChanged =
+            previous.transport != current.transport
+            || previous.activeInterfaceName != current.activeInterfaceName
+            || previous.localIP != current.localIP
+            || previous.remoteIP != current.remoteIP
+            || previous.isLinkLocal != current.isLinkLocal
+            || previous.peerTransport != current.peerTransport
+            || previous.peerLinkLocal != current.peerLinkLocal
+            || previous.advisory != current.advisory
+            || previous.peerSupportsSymmetricV2 != current.peerSupportsSymmetricV2
+            || previous.clockSyncSynchronized != current.clockSyncSynchronized
+            || previous.connectionMetadataLine != current.connectionMetadataLine
+
+        let currentRttMs = Self.effectiveRttMs(for: current)
+        if substantiveChanged {
+            lastNotifiedMedianRttMs = currentRttMs
+            lastRttOnlyNotifyUptime = nowUptime
+            return true
+        }
+
+        guard isDiagnosticsUiVisible else {
+            return false
+        }
+
+        guard (nowUptime - lastRttOnlyNotifyUptime) >= Self.rttNotifyMinIntervalSeconds else {
+            return false
+        }
+
+        let rttChangedSignificantly: Bool
+        if let prev = lastNotifiedMedianRttMs, let cur = currentRttMs {
+            rttChangedSignificantly = abs(cur - prev) >= Self.rttNotifyMinDeltaMs
+        } else {
+            rttChangedSignificantly = (lastNotifiedMedianRttMs == nil && currentRttMs != nil)
+        }
+
+        guard rttChangedSignificantly else {
+            return false
+        }
+
+        lastNotifiedMedianRttMs = currentRttMs
+        lastRttOnlyNotifyUptime = nowUptime
+        return true
+    }
+
+    mutating func reset() {
+        lastNotifiedMedianRttMs = nil
+        lastRttOnlyNotifyUptime = -.infinity
+    }
+}
+
 enum PeerLinkDiagnosticsEvaluator {
     /// 欧洲 / 英国 / 日本等 ETSI 监管区域 Apple AWDL 5GHz 社交信道为 44；中国 / 北美 / 亚太等区域为 149。
     private static let awdlChannel44Regions: Set<String> = [
