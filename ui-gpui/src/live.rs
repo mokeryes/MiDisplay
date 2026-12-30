@@ -33,6 +33,23 @@ struct Port {
     label: String,
     host: i32,
 }
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeOption {
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+    #[serde(default)]
+    pub px_w: u32,
+    #[serde(default)]
+    pub px_h: u32,
+    #[serde(default)]
+    pub hidpi: bool,
+    #[serde(default)]
+    pub rates: Vec<u16>,
+    #[serde(default)]
+    pub active: bool,
+}
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Screen {
@@ -51,6 +68,12 @@ struct Screen {
     ports: Vec<Port>,
     input: u32,
     writable: bool,
+    #[serde(default)]
+    rotation: u16,
+    #[serde(default)]
+    can_rotate: bool,
+    #[serde(default)]
+    modes: Vec<DisplayModeOption>,
     #[serde(default)]
     detail: management::Detail,
 }
@@ -237,6 +260,11 @@ impl Snapshot {
                     && s.ports
                         .iter()
                         .all(|p| p.code != 0 && (-1..=1).contains(&p.host))
+                    && matches!(s.rotation, 0 | 90 | 180 | 270)
+                    && s.modes.len() <= 24
+                    && s.modes
+                        .iter()
+                        .all(|m| m.id != 0 && m.w > 0 && m.h > 0 && m.rates.len() <= 16)
             })
     }
 }
@@ -779,6 +807,40 @@ impl State {
             self.error = "请等待切源完成，或在硬件切源中回切";
             return None;
         }
+        if matches!(kind, "rotation" | "displayMode" | "refreshRate") {
+            let s = self.screen(key)?;
+            let remote_or_offline = self
+                .topo()
+                .and_then(|t| t.monitors.iter().find(|m| m.display_key == key))
+                .is_some_and(|m| !m.active_on_local || m.offline || m.off);
+            if !s.physical() || s.off || !s.has_mode() || remote_or_offline {
+                self.error = "显示器当前不可调整";
+                return None;
+            }
+            match kind {
+                "rotation" => {
+                    if s.builtin || !s.can_rotate || !matches!(value, 0 | 90 | 180 | 270) {
+                        self.error = "当前显示器不支持旋转";
+                        return None;
+                    }
+                }
+                "displayMode" => {
+                    if !s.modes.iter().any(|m| m.id == value) {
+                        self.error = "分辨率模式不可用，请刷新核对";
+                        return None;
+                    }
+                }
+                "refreshRate" => {
+                    let allowed = value <= u16::MAX as u32
+                        && active_display_mode(s).is_some_and(|m| m.rates.contains(&(value as u16)));
+                    if !allowed {
+                        self.error = "刷新率不可用，请刷新核对";
+                        return None;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
         if let PendingKey::Screen(_) = slot {
             let s = self.screen(key)?;
             if self
@@ -879,6 +941,12 @@ pub fn hud() -> Option<(String, u32)> {
             .map(|s| (s.name.clone(), l.light(s).max(0) as u32))
     })
     .flatten()
+}
+fn active_display_mode(s: &Screen) -> Option<&DisplayModeOption> {
+    s.modes
+        .iter()
+        .find(|m| m.active)
+        .or_else(|| s.modes.iter().find(|m| m.w == s.width && m.h == s.height))
 }
 impl Screen {
     fn attached(&self, remote: bool) -> bool {
@@ -1550,6 +1618,9 @@ mod tests {
                     ports: vec![],
                     input: 0,
                     writable: false,
+                    rotation: 0,
+                    can_rotate: false,
+                    modes: vec![],
                     detail: Default::default(),
                 })
                 .collect(),

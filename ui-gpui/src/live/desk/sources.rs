@@ -112,7 +112,14 @@ impl SourcePicker {
         .size_full()
     }
 
-    fn open(&self, trigger: &str, routes: Rc<[V27Route]>, pointer: bool, w: &mut Window) {
+    fn open(
+        &self,
+        trigger: &str,
+        routes: Rc<[V27Route]>,
+        pointer: bool,
+        bounds: (f32, f32),
+        w: &mut Window,
+    ) {
         let mut picker = self.0.borrow_mut();
         let Some(&anchor) = picker.targets.get(trigger) else {
             return;
@@ -127,7 +134,7 @@ impl SourcePicker {
         picker.menu = Some(Menu {
             trigger: trigger.to_owned(),
             anchor,
-            preferred_width: menu_width(&routes, w),
+            preferred_width: menu_width(&routes, w, bounds.0, bounds.1),
             items: routes,
             hot,
             scroll,
@@ -236,7 +243,7 @@ struct Placement {
 
 // Measure once on open with the platform font. A long host can use more
 // space than the closed control, without widening the table or moving a row.
-fn menu_width(routes: &[V27Route], w: &Window) -> f32 {
+fn menu_width(routes: &[V27Route], w: &Window, min_width: f32, max_width: f32) -> f32 {
     let scale = layout::scale(w);
     let mut style = w.text_style();
     style.font_family = crate::scene::UI_FONT.into();
@@ -260,9 +267,9 @@ fn menu_width(routes: &[V27Route], w: &Window) -> f32 {
     routes
         .iter()
         .map(|r| chrome + measure(&r.host, 13.) + measure(&r.label, 12.))
-        .fold(312., f32::max)
+        .fold(min_width, f32::max)
         .ceil()
-        .min(440.)
+        .min(max_width.max(min_width))
 }
 
 fn place(
@@ -319,6 +326,123 @@ impl ScreenRow {
 }
 
 impl Kit {
+    fn bind_picker(
+        &self,
+        button: Button,
+        id: String,
+        items: Rc<[V27Route]>,
+        bounds: (f32, f32),
+        expanded: bool,
+        hover: Hsla,
+    ) -> Button {
+        let picker = &self.gestures.sources;
+        let accent = self.accent;
+        let (mouse, keys) = (picker.clone(), picker.clone());
+        let (key_id, key_items) = (id.clone(), items.clone());
+        button
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_color(accent))
+            .when_else(
+                self.m.soft,
+                |b| self.pressable(b, expanded),
+                |b| b.when(!self.liquid(), |b| b.hover(move |s| s.bg(hover))),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, w, _| {
+                mouse.open(&id, items.clone(), true, bounds, w);
+            })
+            .on_key_down(move |e, w, cx| {
+                if matches!(
+                    e.keystroke.key.as_str(),
+                    "enter" | "space" | " " | "up" | "down"
+                ) {
+                    if e.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    if !e.is_held {
+                        keys.open(&key_id, key_items.clone(), false, bounds, w);
+                    }
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+    }
+
+    pub(super) fn inspector_picker_trigger(
+        &self,
+        id: String,
+        label: String,
+        items: Rc<[V27Route]>,
+        width_bounds: (f32, f32),
+        pending: bool,
+        disabled: bool,
+    ) -> Button {
+        let picker = &self.gestures.sources;
+        let interactive = !pending && !disabled;
+        let expanded = interactive && picker.reconcile(&id, &items);
+        let accent = self.accent;
+        let hover = self.surface(Finish::Pressed);
+        let material = if expanded && self.m.soft {
+            self.surface(Finish::Highlight)
+        } else if expanded {
+            hover
+        } else {
+            self.surface(Finish::Control)
+        };
+        let display_label = if pending {
+            "切换中…".to_owned()
+        } else {
+            label
+        };
+        let button = row()
+            .id(SharedString::from(id.clone()))
+            .relative()
+            .flex_none()
+            .min_w_0()
+            .max_w(ui(196.))
+            .h(ui(28.))
+            .rounded(ui(14.))
+            .px(ui(10.))
+            .gap(ui(5.))
+            .border_1()
+            .border_color(if expanded {
+                self.jade
+            } else if self.liquid() {
+                self.line.opacity(0.38)
+            } else {
+                self.line
+            })
+            .when_else(
+                self.liquid() && interactive,
+                |b| self.plate(&id, b, material),
+                |b| b.bg(material),
+            )
+            .child(
+                txt(display_label, 12.5)
+                    .font_weight(FontWeight::MEDIUM)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if pending {
+                        accent
+                    } else if disabled {
+                        self.sub
+                    } else {
+                        self.ink
+                    }),
+            )
+            .child(
+                icon(if pending { "reset" } else { "chevron-down" }, 11.)
+                    .flex_none()
+                    .text_color(if pending { accent } else { self.sub }),
+            )
+            .child(picker.measure(id.clone()));
+        if !interactive {
+            return button;
+        }
+        self.bind_picker(button, id, items, width_bounds, expanded, hover)
+    }
+
     pub(super) fn source_trigger(&self, r: &ScreenRow, items: Rc<[V27Route]>) -> Button {
         let id = format!("desk-trigger-{}", r.card.id);
         let pending = r.pending;
@@ -384,36 +508,7 @@ impl Kit {
         if pending {
             return button;
         }
-        let (mouse, keys) = (picker.clone(), picker.clone());
-        let (key_id, key_items) = (id.clone(), items.clone());
-        button
-            .focusable()
-            .tab_stop(true)
-            .cursor_pointer()
-            .focus_visible(move |s| s.border_color(accent))
-            .when_else(
-                self.m.soft,
-                |b| self.pressable(b, expanded),
-                |b| b.when(!self.liquid(), |b| b.hover(move |s| s.bg(hover))),
-            )
-            .on_mouse_down(MouseButton::Left, move |_, w, _| {
-                mouse.open(&id, items.clone(), true, w);
-            })
-            .on_key_down(move |e, w, cx| {
-                if matches!(
-                    e.keystroke.key.as_str(),
-                    "enter" | "space" | " " | "up" | "down"
-                ) {
-                    if e.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    if !e.is_held {
-                        keys.open(&key_id, key_items.clone(), false, w);
-                    }
-                    w.prevent_default();
-                    cx.stop_propagation();
-                }
-            })
+        self.bind_picker(button, id, items, (312., 440.), expanded, hover)
     }
 
     pub(crate) fn source_overlay(&self, w: &Window) -> Option<Stateful<Div>> {
@@ -480,11 +575,13 @@ impl Kit {
                             .whitespace_normal()
                             .line_height(ui(16.)),
                     )
-                    .child(
-                        txt(item.label.clone(), 12.)
-                            .flex_none()
-                            .text_color(if item.active { self.accent } else { self.sub }),
-                    )
+                    .when(!item.label.is_empty(), |d| {
+                        d.child(
+                            txt(item.label.clone(), 12.)
+                                .flex_none()
+                                .text_color(if item.active { self.accent } else { self.sub }),
+                        )
+                    })
                     .child(picker.measure(id)),
             );
         }
@@ -564,6 +661,25 @@ mod tests {
                 if rows == 8 {
                     assert!(p.height < 8. * ITEM);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_inspector_popover_fits_within_320pt_inspector_at_right_edge() {
+        for scale in [0.75, 1., 1.25] {
+            let logical = |x: f32| px(x * scale);
+            for (vw, preferred_width) in [(1110., 168.), (1110., 216.), (320., 168.), (320., 216.)] {
+                let viewport = size(logical(vw), logical(720.));
+                let anchor = Bounds {
+                    origin: point(logical(vw - 120.), logical(240.)),
+                    size: size(logical(92.), logical(28.)),
+                };
+                let p = place(anchor, viewport, scale, 4, preferred_width);
+                assert!(p.width <= 300.01 && p.width >= preferred_width - 0.01);
+                assert!(p.x >= 9.99 && p.x + p.width <= vw - 9.99);
+                assert!(p.top >= 47.99 && p.top + p.height <= 710.01);
+                assert!(p.top + p.height <= 240. - GAP + 0.01 || p.top >= 268. + GAP - 0.01);
             }
         }
     }
