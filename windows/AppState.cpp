@@ -12096,7 +12096,7 @@ void AppState::HandlePeerControlMessage(
             if (PeerLayout::IsRemoteUnifiedLayoutNewer(localOpt, *remote))
             {
                 bool shouldApplyToSystem = remote->applyToSystem;
-                bool const isAuthoritativeRemote = shouldApplyToSystem;
+                bool const isAuthoritativeRemote = shouldApplyToSystem || m_calibrationActive;
                 // 严禁原样全盘覆写：以远端坐标为基础，结合真实本机拓扑与对端拓扑裁掉幽灵屏
                 // （含本机 activeDisplayCount == 0 时已切往异机的本机屏、对端已下线的屏），同时保留远端对仍活跃屏的排布。
                 auto localTopo = BuildLocalPeerTopology();
@@ -15639,6 +15639,9 @@ void AppState::FinishScreenCalibration()
         return;
     }
 
+    bool const peerIntraChanged = m_calibrationEntryLayout.has_value()
+        && DidPeerIntraHostOriginsChange(*m_calibrationEntryLayout, m_peerConfig.unifiedLayout);
+
     m_calibrationDragBaseLayout.reset();
     ClearCalibrationDragTopologyCache();
     ClearCalibrationBaseline();
@@ -15666,7 +15669,7 @@ void AppState::FinishScreenCalibration()
         m_peerConfig.unifiedLayout,
         &m_peerConfig.rememberedDisplayOrigins,
         &m_physicalTopology);
-    SendPeerLayoutIfConnected(/*applyToSystem=*/false);
+    SendPeerLayoutIfConnected(peerIntraChanged);
     SendCalibrationStateSyncIfConnected(false, "user_commit");
     SyncRustCalibrationConfirm();
 
@@ -15843,15 +15846,18 @@ void AppState::HandleCalibrationStateSyncMessage(std::string_view json)
             return;
         }
         bool const isPeerCommit = (pkt.reason == "user_commit" || pkt.reason == "peer_user_commit");
-        if (isPeerCommit && m_calibrationHasIntraHostOriginChanges)
+        if (isPeerCommit)
         {
-            bool const saveDb = !IsLocalDesktopSandwiched();
-            ApplyUnifiedLayoutToLocalSystem(
-                m_peerConfig.unifiedLayout,
-                /*useCcd=*/true,
-                /*saveToDatabase=*/saveDb,
-                kCalibrationCcdSuppressMs,
-                /*forcePersist=*/saveDb);
+            if (m_calibrationHasIntraHostOriginChanges)
+            {
+                bool const saveDb = !IsLocalDesktopSandwiched();
+                ApplyUnifiedLayoutToLocalSystem(
+                    m_peerConfig.unifiedLayout,
+                    /*useCcd=*/true,
+                    /*saveToDatabase=*/saveDb,
+                    kCalibrationCcdSuppressMs,
+                    /*forcePersist=*/saveDb);
+            }
             PeerProtocol::RecordAuthoritativeDisplayConstants(
                 m_peerConfig.rememberedDisplayOrigins,
                 m_peerConfig.unifiedLayout,
@@ -16011,23 +16017,74 @@ void AppState::HandleCalibrationSeamDragUpdate(std::string const& seamId, double
 
     // 计算对端屏幕相对基线布局发生的毫米位移 ΔpeerMm，供 0x15 发送端补偿，防止松手前漂移与松手跳变
     PeerLayout::Point2D peerDeltaMm{ 0.0, 0.0 };
-    for (auto const& prevD : m_calibrationDragBaseLayout->displays)
-    {
-        if (prevD.hostId == m_peerConfig.localHostId) continue;
-        for (auto const& nextD : previewLayout.displays)
+    auto computeDisplayDelta = [&](std::string_view hostId, std::string_view displayKey) -> std::optional<PeerLayout::Point2D> {
+        PeerProtocol::UnifiedDisplayPlacement const* prevDisp = nullptr;
+        PeerProtocol::UnifiedDisplayPlacement const* nextDisp = nullptr;
+        for (auto const& d : m_calibrationDragBaseLayout->displays)
         {
-            if (nextD.hostId == prevD.hostId && nextD.displayKey == prevD.displayKey)
+            if (d.hostId == hostId && d.displayKey == displayKey)
             {
-                double const dx = nextD.xMm - prevD.xMm;
-                double const dy = nextD.yMm - prevD.yMm;
-                if (std::fabs(dx) > 1e-6 || std::fabs(dy) > 1e-6)
-                {
-                    peerDeltaMm = { dx, dy };
-                }
+                prevDisp = &d;
                 break;
             }
         }
-        if (std::fabs(peerDeltaMm.x) > 1e-6 || std::fabs(peerDeltaMm.y) > 1e-6) break;
+        for (auto const& d : previewLayout.displays)
+        {
+            if (d.hostId == hostId && d.displayKey == displayKey)
+            {
+                nextDisp = &d;
+                break;
+            }
+        }
+        if (!prevDisp || !nextDisp)
+        {
+            return std::nullopt;
+        }
+        double const dx = nextDisp->xMm - prevDisp->xMm;
+        double const dy = nextDisp->yMm - prevDisp->yMm;
+        if (std::fabs(dx) > 1e-6 || std::fabs(dy) > 1e-6)
+        {
+            return PeerLayout::Point2D{ dx, dy };
+        }
+        return std::nullopt;
+    };
+
+    bool matchedSeamPeer = false;
+    auto const baseSeams = PeerLayout::ResolveAllWorkspaceSeams(
+        *m_calibrationDragBaseLayout, std::nullopt, std::nullopt).seams;
+    for (auto const& seam : baseSeams)
+    {
+        if (seam.seamId != seamId) continue;
+        if (seam.anchorHostId != m_peerConfig.localHostId)
+        {
+            if (auto d = computeDisplayDelta(seam.anchorHostId, seam.anchorDisplayKey))
+            {
+                peerDeltaMm = *d;
+                matchedSeamPeer = true;
+            }
+        }
+        if (!matchedSeamPeer && seam.targetHostId != m_peerConfig.localHostId)
+        {
+            if (auto d = computeDisplayDelta(seam.targetHostId, seam.targetDisplayKey))
+            {
+                peerDeltaMm = *d;
+                matchedSeamPeer = true;
+            }
+        }
+        break;
+    }
+
+    if (!matchedSeamPeer)
+    {
+        for (auto const& prevD : m_calibrationDragBaseLayout->displays)
+        {
+            if (prevD.hostId == m_peerConfig.localHostId) continue;
+            if (auto d = computeDisplayDelta(prevD.hostId, prevD.displayKey))
+            {
+                peerDeltaMm = *d;
+                break;
+            }
+        }
     }
 
     RefreshCalibrationOverlayAndKvm(&previewLayout, &peerDeltaMm);
