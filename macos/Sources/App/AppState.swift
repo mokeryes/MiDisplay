@@ -337,6 +337,8 @@ final class AppState: ObservableObject {
     private var topologyRebuildTask: Task<Void, Never>?
     private var topologyResetTask: Task<Void, Never>?
     private var topologyRebuildGeneration: Int = 0
+    private var localSwitchWakeTasks: [UUID: Task<Void, Never>] = [:]
+    private var localSwitchWakeGenerations: [UUID: UInt64] = [:]
     private final class DdcRelayTargetSnapshotBox: @unchecked Sendable {
         private let lock = NSLock()
         private var eligibleDisplayKeys: Set<String> = []
@@ -1211,6 +1213,19 @@ final class AppState: ObservableObject {
         peerLink.onApplyLocalDisplayOrigins = { [weak self] origins, configureOption in
             guard let self else { return false }
             return self.displayManager.applyDisplayOrigins(origins, configureOption: configureOption)
+        }
+        peerLink.onApplyLocalDisplayRotation = { [weak self] displayId, degrees in
+            guard let self else { return false }
+            return self.displayManager.setDisplayRotation(displayId, degrees: degrees)
+        }
+        peerLink.onRestoreLocalDisplayMode = { [weak self] displayId, w, h, option in
+            guard let self else { return false }
+            return self.displayManager.restoreDisplayMode(displayId, targetLogicalWidth: w, targetLogicalHeight: h, configureOption: option)
+        }
+        peerLink.onRefreshSystemDisplaysSnapshot = { [weak self] in
+            guard let self else { return [] }
+            self.reloadSystemDisplaysSnapshot()
+            return self.systemDisplays
         }
         peerLink.onPeerTopologyOrLinkChanged = { [weak self] in
             guard let self else { return }
@@ -2306,7 +2321,16 @@ final class AppState: ObservableObject {
 
         if let smartSource = Self.mappedSmartInputSource(for: spec) {
             for smart in controllers where smart.online {
-                smart.switchSource(smartSource.sourceId)
+                cancelLocalSwitchWakeTask(for: smart.id)
+                if isTargetPortOwnedByLocal(smartSource.sourceId, on: smart) {
+                    ensureMonitorUnsoftDisconnectedForLocalSwitch(smart)
+                    smart.switchSource(smartSource.sourceId) { [weak self] ok in
+                        guard let self, ok else { return }
+                        self.scheduleLocalSwitchWakeMonitor(for: smart, sourceId: smartSource.sourceId)
+                    }
+                } else {
+                    smart.switchSource(smartSource.sourceId)
+                }
                 switchedNames.append(resolvedMonitorName(for: smart))
             }
         }
@@ -3026,7 +3050,16 @@ final class AppState: ObservableObject {
                 peerPortSourceIds: peerPortIds,
                 targetIsLocal: targetIsLocal
             ) {
-                smart.switchSource(targetSource.sourceId)
+                cancelLocalSwitchWakeTask(for: smart.id)
+                if targetIsLocal {
+                    ensureMonitorUnsoftDisconnectedForLocalSwitch(smart)
+                    smart.switchSource(targetSource.sourceId) { [weak self] ok in
+                        guard let self, ok else { return }
+                        self.scheduleLocalSwitchWakeMonitor(for: smart, sourceId: targetSource.sourceId)
+                    }
+                } else {
+                    smart.switchSource(targetSource.sourceId)
+                }
                 AppLogger.shared.info(
                     "PhysicalTopology Tier 1 智能屏硬件切源: [\(smart.profile.displayName)] -> \(targetSource.displayName) (port=\(targetPort.label), localInitiated=\(isLocalInitiated))",
                     category: .peer
@@ -3176,7 +3209,12 @@ final class AppState: ObservableObject {
                 targetSource = nil
             }
             if let targetSource {
-                smart.switchSource(targetSource.sourceId)
+                cancelLocalSwitchWakeTask(for: smart.id)
+                ensureMonitorUnsoftDisconnectedForLocalSwitch(smart)
+                smart.switchSource(targetSource.sourceId) { [weak self] ok in
+                    guard let self, ok else { return }
+                    self.scheduleLocalSwitchWakeMonitor(for: smart, sourceId: targetSource.sourceId)
+                }
                 return .switchedLocally
             }
         }
@@ -3455,15 +3493,26 @@ final class AppState: ObservableObject {
 
     /// 返回刚被重新启用的屏幕；**不**清除 `autoSoftDisconnectPin`（需等 WindowServer 重新挂载上线后再清，
     /// 否则 `lockedLocalPort` 会瞬间掉为 `-` 并误发 `PORT_HOST clear`）。
-    private func reconnectAutoDisconnectedDisplaysForTopologyRebuild() -> [(monitorId: UUID, displayId: CGDirectDisplayID)] {
+    private func reconnectAutoDisconnectedDisplaysForTopologyRebuild(
+        excludingMonitorIds: Set<UUID> = []
+    ) -> [(monitorId: UUID, displayId: CGDirectDisplayID)] {
         offHostDisconnectWakeupWorkItem?.cancel()
         offHostDisconnectWakeupWorkItem = nil
+        let excludedDisplayIds: Set<CGDirectDisplayID> = Set(
+            excludingMonitorIds.compactMap { monitorId in
+                offHostDisconnectState.autoDisconnectedRecord(for: monitorId)?.displayId
+                    ?? displayIdentityMapping.displayIdByMonitorId[monitorId]
+            }
+        )
         var nextState = offHostDisconnectState
         var actions = OffHostDisconnectPolicy.reconnectAllForTopologyRebuild(
             currentDisplays: systemDisplays,
             state: &nextState,
             performSetDisplayEnabled: { [displayManager] displayId, enabled, currentDisplays in
-                displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: currentDisplays)
+                if enabled && excludedDisplayIds.contains(displayId) {
+                    return false
+                }
+                return displayManager.setDisplayEnabled(displayId, enabled: enabled, currentDisplays: currentDisplays)
             }
         )
         offHostDisconnectState = nextState
@@ -3489,6 +3538,16 @@ final class AppState: ObservableObject {
                 for rustAction in rustEval.actions {
                     if case .reconnect(let rawMonId, let displayId, _) = rustAction {
                         guard let monitorId = UUID(uuidString: rawMonId) else {
+                            _ = bridge.offHostActionOutcome(
+                                monitorId: rawMonId,
+                                wasReconnect: true,
+                                succeeded: false,
+                                displayId: displayId,
+                                nowMs: nowMs
+                            )
+                            continue
+                        }
+                        if excludingMonitorIds.contains(monitorId) {
                             _ = bridge.offHostActionOutcome(
                                 monitorId: rawMonId,
                                 wasReconnect: true,
@@ -3529,6 +3588,7 @@ final class AppState: ObservableObject {
     /// 退出前恢复所有由本应用关闭的屏幕、Tier 4 软件遮罩与纯黑传输曲线（同步执行）
     func restoreSystemDisplaysBeforeExit() {
         AppLogger.shared.info("退出前恢复软关闭屏幕、软件遮罩与纯黑传输曲线", category: .displayPower)
+        cancelAllLocalSwitchWakeTasks()
         offHostDisconnectWakeupWorkItem?.cancel()
         offHostDisconnectWakeupWorkItem = nil
         stopLocalSeamWarpMonitor()
@@ -3666,6 +3726,78 @@ final class AppState: ObservableObject {
         return expectedOnlineCount > onlineExternalDisplayCount
     }
 
+    private func collectLocalDisplayKeys(for controller: MonitorController) -> [String] {
+        var keys: [String] = []
+        func appendIfValid(_ raw: String?) {
+            guard let raw, !PeerLayoutEngine.isInvalidDisplayKey(raw) else { return }
+            if !keys.contains(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+                keys.append(raw)
+            }
+        }
+        appendIfValid(resolvedSystemDisplay(for: controller)?.stableSettingsKey)
+        appendIfValid(controller.profile.linkedDisplayUUID)
+        if let did = displayIdentityMapping.displayIdByMonitorId[controller.id],
+           let disp = systemDisplays.first(where: { $0.id == did }) {
+            appendIfValid(disp.stableSettingsKey)
+        }
+        return keys
+    }
+
+    private func isControllerSoftDisconnected(_ controller: MonitorController) -> Bool {
+        if offHostDisconnectState.isAutoDisconnected(controller.id)
+            || rustAutoDisconnectedMonitorIds.contains(controller.id)
+            || controller.autoSoftDisconnectPin != nil {
+            return true
+        }
+        let did = displayIdentityMapping.displayIdByMonitorId[controller.id]
+            ?? offHostDisconnectState.autoDisconnectedRecord(for: controller.id)?.displayId
+        if let did, displayManager.isTrackedDisabled(did) {
+            return true
+        }
+        return false
+    }
+
+    private func resolveExpectedOwnershipForRebuild(for controller: MonitorController) -> TopologyExpectedOwnership {
+        let localKeys = collectLocalDisplayKeys(for: controller)
+        let localHostId = peerLink.localHostId
+        if !localKeys.isEmpty {
+            let expectedEndpoints = localKeys.map { "\(localHostId)|\($0)" }
+            if let group = peerLink.physicalTopology.mergedGroups.first(where: { group in
+                group.endpointKeys.contains { raw in
+                    expectedEndpoints.contains { $0.caseInsensitiveCompare(raw) == .orderedSame }
+                }
+            }),
+               let activePortId = group.activePortId,
+               let activePort = group.ports.first(where: { $0.portId == activePortId }) {
+                if activePort.hostId == localHostId {
+                    return .local
+                }
+                if let hostId = activePort.hostId, !hostId.isEmpty {
+                    let peerPortIds = controller.portHosts.filter { $0.value == .win }.map(\.key)
+                    let returnSourceId = PhysicalTopologyHardwareSwitchMapper.resolveSmartInputSource(
+                        portKind: activePort.kind,
+                        label: activePort.label,
+                        supportedSourceIds: controller.supportedInputs.map(Set.init),
+                        localPortSourceId: controller.effectiveLocalPort ?? controller.lockedLocalPort,
+                        peerPortSourceIds: peerPortIds,
+                        targetIsLocal: false
+                    )?.sourceId ?? controller.portHosts.first(where: { $0.value == .win })?.key
+                    return .peer(returnSourceId: returnSourceId)
+                }
+            }
+        }
+
+        if controller.autoSoftDisconnectPin != nil
+            || offHostDisconnectState.isAutoDisconnected(controller.id)
+            || rustAutoDisconnectedMonitorIds.contains(controller.id) {
+            if let cur = controller.currentSource, controller.portHosts[cur] == .win {
+                return .peer(returnSourceId: cur)
+            }
+        }
+
+        return .unspecified
+    }
+
     func rebuildDisplayTopology() {
         guard peerLink.handoff.transaction == nil, !topologyRebuildPhase.isRunning,
               !isPreparingTopologyRebuild,
@@ -3673,13 +3805,21 @@ final class AppState: ObservableObject {
             return
         }
 
+        cancelAllLocalSwitchWakeTasks()
         topologyResetTask?.cancel()
         topologyResetTask = nil
         topologyRebuildGeneration &+= 1
         let generation = topologyRebuildGeneration
-        let restoredDisplays = reconnectAutoDisconnectedDisplaysForTopologyRebuild()
+        let ownershipByMonitorId: [UUID: TopologyExpectedOwnership] = Dictionary(
+            uniqueKeysWithValues: controllers.map { ($0.id, resolveExpectedOwnershipForRebuild(for: $0)) }
+        )
+        let peerOwnedIds = Set(ownershipByMonitorId.compactMap { id, ownership -> UUID? in
+            if case .peer = ownership { return id }
+            return nil
+        })
+        let restoredDisplays = reconnectAutoDisconnectedDisplaysForTopologyRebuild(excludingMonitorIds: peerOwnedIds)
         isPreparingTopologyRebuild = true
-        AppLogger.shared.info("手动触发显示拓扑重建（已配置显示器: \(controllers.count)）", category: .topology)
+        AppLogger.shared.info("手动触发显示拓扑重建（已配置显示器: \(controllers.count), 保留异机软断开: \(peerOwnedIds.count)）", category: .topology)
 
         topologyRebuildTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -3738,14 +3878,24 @@ final class AppState: ObservableObject {
             let topologySnapshot = DisplayTransportInspector.captureSnapshot()
             let identityMap = self.displayIdentityMapping.displayIdByMonitorId
             let candidates: [TopologyMonitorCandidate] = self.controllers.map { controller in
-                TopologyMonitorCandidate(
+                let ownership = self.resolveExpectedOwnershipForRebuild(for: controller)
+                let linkedDid = identityMap[controller.id]
+                let isOnlineActive: Bool = linkedDid.map { did in
+                    DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(did))
+                        && DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(did))
+                } ?? false
+                let isSoftDisc = self.isControllerSoftDisconnected(controller)
+                return TopologyMonitorCandidate(
                     id: controller.id,
                     name: self.resolvedMonitorName(for: controller),
                     currentSource: controller.currentSource,
-                    linkedDisplayId: identityMap[controller.id],
+                    linkedDisplayId: linkedDid,
                     isReachable: controller.online || controller.bluetoothStatus == .ready || controller.adbHealth.online,
                     lockedLocalPort: controller.effectiveLocalPort ?? lockedPortBeforePinClear[controller.id],
-                    pluggedPorts: controller.currentPluggedPorts
+                    pluggedPorts: controller.currentPluggedPorts,
+                    expectedOwnership: ownership,
+                    isDisplayOnlineAndActive: isOnlineActive,
+                    isSoftDisconnected: isSoftDisc
                 )
             }
             var currentSourceByMonitorId: [UUID: Int] = [:]
@@ -3767,6 +3917,28 @@ final class AppState: ObservableObject {
                 self.topologyRebuildPhase = .failed(reason)
                 return
             }
+
+            if case .alreadyConverged = plan {
+                AppLogger.shared.info(
+                    "显示拓扑重建短路：期望属本机的外接屏均已在线活跃，跳过 HPD 断链并直接执行旋转/模式自愈与排列收敛",
+                    category: .topology
+                )
+                self.peerLink.performPostRebuildConvergenceSelfHeal()
+                self.isPreparingTopologyRebuild = false
+                self.topologyRebuildPhase = .succeeded
+                self.refreshSystemDisplays()
+                self.topologyResetTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    if self.topologyRebuildGeneration == generation,
+                       self.topologyRebuildPhase == .succeeded {
+                        self.topologyRebuildPhase = .idle
+                    }
+                }
+                return
+            }
+
+            let borrowedPeer = TopologyRolePlanner.borrowedPeerRestoreTarget(for: plan, candidates: candidates)
 
             // 4. 构造双通道驱动并执行事件驱动闭环重建
             self.isPreparingTopologyRebuild = false
@@ -3810,6 +3982,18 @@ final class AppState: ObservableObject {
 
             guard self.topologyRebuildGeneration == generation else { return }
 
+            if let borrowedPeer,
+               let borrowedController = self.controllers.first(where: { $0.id == borrowedPeer.monitorId }) {
+                AppLogger.shared.info(
+                    "拓扑重建借道异机屏 [\(self.resolvedMonitorName(for: borrowedController))] 完成，恢复切回异机源(\(borrowedPeer.returnPeerSourceId))并收敛软断开",
+                    category: .topology
+                )
+                borrowedController.switchSource(borrowedPeer.returnPeerSourceId)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    self?.evaluateOffHostDisconnect()
+                }
+            }
+
             // 收敛失败时：刷新等待唤醒屏的实时插拔状态，若其目标端口明确未检测到视频线，给出精准提示（不提前阻断握手）
             var finalPhase = coordinatorPhase
             if case .failed(let reason) = finalPhase, reason == TopologyRebuildCoordinator.convergenceFailedMessage {
@@ -3826,7 +4010,10 @@ final class AppState: ObservableObject {
                         linkedDisplayId: c.linkedDisplayId,
                         isReachable: c.isReachable,
                         lockedLocalPort: c.lockedLocalPort,
-                        pluggedPorts: controller.currentPluggedPorts ?? c.pluggedPorts
+                        pluggedPorts: controller.currentPluggedPorts ?? c.pluggedPorts,
+                        expectedOwnership: c.expectedOwnership,
+                        isDisplayOnlineAndActive: c.isDisplayOnlineAndActive,
+                        isSoftDisconnected: c.isSoftDisconnected
                     )
                 }
                 let refined = TopologyRebuildDiagnostics.failureReason(
@@ -3850,11 +4037,12 @@ final class AppState: ObservableObject {
                 AppLogger.shared.info("显示拓扑重建结束: phase=\(finalPhase)", category: .topology)
             }
 
-            // 5. 立即刷新系统屏幕与显示器状态；成功态 5 秒后平滑归位为空闲态
+            // 5. 立即刷新系统屏幕与显示器状态；成功态执行旋转/模式自愈与排列收敛，并在 5 秒后平滑归位为空闲态
             self.refreshSystemDisplays()
             self.refreshAll()
 
             if finalPhase == .succeeded {
+                self.peerLink.performPostRebuildConvergenceSelfHeal()
                 self.topologyResetTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     guard let self, !Task.isCancelled else { return }
@@ -3891,6 +4079,11 @@ final class AppState: ObservableObject {
         switch plan {
         case .insufficientMonitors(let reason):
             return "insufficientMonitors(\(reason))"
+        case .alreadyConverged(let onlineIds):
+            let ids = onlineIds.map { String($0.uuidString.prefix(8)) }.joined(separator: ",")
+            return "alreadyConverged(local=[\(ids)])"
+        case .directWakeSingle(let monitorId, let targetSource):
+            return "directWakeSingle(monitor=\(monitorId.uuidString.prefix(8)) src=\(targetSource))"
         case .hdmiAndDp(let hdmiId, let hdmiSrc, let dpId, let dpSrc):
             return "hdmiAndDp(hdmi=\(hdmiId.uuidString.prefix(8)) src=\(hdmiSrc), dp=\(dpId.uuidString.prefix(8)) src=\(dpSrc))"
         case .dpAndHdmi(let dpId, let dpSrc, let hdmiId, let hdmiSrc):
@@ -6030,6 +6223,199 @@ final class AppState: ObservableObject {
         return controller.portHosts[sourceId] == .win
     }
 
+    private func cancelLocalSwitchWakeTask(for monitorId: UUID) {
+        localSwitchWakeGenerations[monitorId, default: 0] &+= 1
+        localSwitchWakeTasks.removeValue(forKey: monitorId)?.cancel()
+    }
+
+    private func cancelAllLocalSwitchWakeTasks() {
+        for (monitorId, task) in localSwitchWakeTasks {
+            localSwitchWakeGenerations[monitorId, default: 0] &+= 1
+            task.cancel()
+        }
+        localSwitchWakeTasks.removeAll()
+    }
+
+    private func isTargetPortOwnedByLocal(_ sourceId: Int, on controller: MonitorController) -> Bool {
+        if isTargetPortOwnedByPeer(sourceId, on: controller) {
+            return false
+        }
+        if sourceId == controller.effectiveLocalPort
+            || sourceId == controller.lockedLocalPort
+            || controller.portHosts[sourceId] == .mac {
+            return true
+        }
+        let localKeys = collectLocalDisplayKeys(for: controller)
+        if !localKeys.isEmpty {
+            let localHostId = peerLink.localHostId
+            let expectedEndpoints = localKeys.map { "\(localHostId)|\($0)" }
+            for group in peerLink.physicalTopology.mergedGroups {
+                let matchesGroup = group.endpointKeys.contains { raw in
+                    expectedEndpoints.contains { $0.caseInsensitiveCompare(raw) == .orderedSame }
+                }
+                guard matchesGroup,
+                      let activePortId = group.activePortId,
+                      let activePort = group.ports.first(where: { $0.portId == activePortId }),
+                      activePort.hostId == localHostId else {
+                    continue
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func ensureMonitorUnsoftDisconnectedForLocalSwitch(_ controller: MonitorController) {
+        let did = displayIdentityMapping.displayIdByMonitorId[controller.id]
+            ?? offHostDisconnectState.autoDisconnectedRecord(for: controller.id)?.displayId
+            ?? controller.profile.linkedDisplayId
+        let isAutoDisconnected = offHostDisconnectState.isAutoDisconnected(controller.id)
+            || rustAutoDisconnectedMonitorIds.contains(controller.id)
+            || controller.autoSoftDisconnectPin != nil
+            || (did.map { displayManager.isTrackedDisabled($0) } == true)
+        guard isAutoDisconnected else { return }
+
+        let reenabled: Bool
+        if let did {
+            reenabled = displayManager.setDisplayEnabled(did, enabled: true, currentDisplays: systemDisplays)
+        } else {
+            reenabled = false
+        }
+        controller.autoSoftDisconnectPin = nil
+        let effPort = controller.effectiveLocalPort
+        offHostDisconnectState.noteUserManualEnable(
+            monitorId: controller.id,
+            effectiveSource: effPort,
+            effectiveLocalPort: effPort
+        )
+        if let did {
+            offHostDisconnectState.noteUserManualEnableByDisplayId(did)
+        }
+        let wasRustAutoDisconnected = rustAutoDisconnectedMonitorIds.remove(controller.id) != nil
+        if softKvm.kvmEngineBackend == .rustCoreV3, let bridge = softKvm.rustSynergyBridge {
+            if wasRustAutoDisconnected, let did {
+                let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+                _ = bridge.offHostActionOutcome(
+                    monitorId: controller.id.uuidString,
+                    wasReconnect: true,
+                    succeeded: reenabled,
+                    displayId: did,
+                    nowMs: nowMs
+                )
+            } else {
+                bridge.offHostNoteManualOverride(
+                    monitorId: controller.id.uuidString,
+                    displayId: did,
+                    enabled: true,
+                    effectiveSource: effPort.map { UInt16(clamping: $0) },
+                    effectiveLocalPort: effPort.map { UInt16(clamping: $0) }
+                )
+            }
+        }
+        AppLogger.shared.info(
+            "[\(resolvedMonitorName(for: controller))] 切回本机源前解除自动软断开 (displayId=\(did.map(String.init) ?? "nil"), reenabled=\(reenabled))",
+            category: .topology
+        )
+        reloadSystemDisplaysSnapshot()
+    }
+
+    private static func captureLiveOnlineExternalDisplayIds() -> Set<CGDirectDisplayID> {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+            return []
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else {
+            return []
+        }
+        var result = Set<CGDirectDisplayID>()
+        for id in ids.prefix(Int(count)) where !DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsBuiltin(id)) {
+            result.insert(id)
+        }
+        return result
+    }
+
+    private func scheduleLocalSwitchWakeMonitor(for controller: MonitorController, sourceId: Int) {
+        let monitorId = controller.id
+        cancelLocalSwitchWakeTask(for: monitorId)
+        let generation = localSwitchWakeGenerations[monitorId, default: 0]
+        let monitorName = resolvedMonitorName(for: controller)
+        let baselineExternalIds = Self.captureLiveOnlineExternalDisplayIds()
+
+        localSwitchWakeTasks[monitorId] = Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller else { return }
+            defer {
+                if self.localSwitchWakeGenerations[monitorId] == generation {
+                    self.localSwitchWakeTasks.removeValue(forKey: monitorId)
+                }
+            }
+            let outcome = await LocalSwitchWakeMonitor.monitorAndPulseIfDormant(
+                timeoutMs: 2_200,
+                pollIntervalMs: 150,
+                pulseHoldMs: 800,
+                isDisplayOnlineAndActive: { @MainActor [weak self] in
+                    guard let self else { return false }
+                    if let did = self.displayIdentityMapping.displayIdByMonitorId[monitorId],
+                       DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(did)),
+                       DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(did)) {
+                        return true
+                    }
+                    let liveExternalIds = Self.captureLiveOnlineExternalDisplayIds()
+                    let snapshotExternalIds = Set(
+                        self.systemDisplays.filter { !$0.isBuiltin && $0.isOnline }.map(\.id)
+                    )
+                    if liveExternalIds != snapshotExternalIds || (liveExternalIds != baselineExternalIds && self.displayIdentityMapping.displayIdByMonitorId[monitorId] == nil) {
+                        self.reloadSystemDisplaysSnapshot()
+                        if let did = self.displayIdentityMapping.displayIdByMonitorId[monitorId],
+                           DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsOnline(did)),
+                           DisplayPowerPolicy.isCGBooleanTrue(CGDisplayIsActive(did)) {
+                            return true
+                        }
+                    }
+                    return false
+                },
+                isSoftDisconnected: { @MainActor [weak self, weak controller] in
+                    guard let self, let controller else { return false }
+                    return self.isControllerSoftDisconnected(controller)
+                },
+                isTopologyRebuildActive: { @MainActor [weak self] in
+                    guard let self else { return true }
+                    return self.isTopologyRebuildBusy || self.localSwitchWakeGenerations[monitorId] != generation
+                },
+                sendHpdPulse: { @MainActor [weak controller] holdMs in
+                    AppLogger.shared.info(
+                        "[\(monitorName)] 切回本机源(\(sourceId)) 2.2s 后仍未枚举上线，自动补发 HPD pulse(\(holdMs)ms) 催醒休眠 Sink",
+                        category: .topology
+                    )
+                    guard let controller else { return false }
+                    return await controller.performHpdPulse(source: sourceId, holdMs: holdMs)
+                }
+            )
+            switch outcome {
+            case .cameOnline(let waitedMs):
+                AppLogger.shared.info(
+                    "[\(monitorName)] 切回本机源(\(sourceId)) 监护确认已枚举上线 (waited=\(waitedMs)ms)",
+                    category: .topology
+                )
+            case .pulsedHpd(let succeeded, let waitedMs):
+                AppLogger.shared.info(
+                    "[\(monitorName)] 切回本机源(\(sourceId)) 休眠催醒 HPD pulse 完成 (ok=\(succeeded), waited=\(waitedMs)ms)",
+                    category: .topology
+                )
+            case .skippedSoftDisconnected:
+                AppLogger.shared.info(
+                    "[\(monitorName)] 切回本机源(\(sourceId)) 监护跳过：显示器已处于软断开态",
+                    category: .topology
+                )
+            case .cancelled:
+                AppLogger.shared.debug(
+                    "[\(monitorName)] 切回本机源(\(sourceId)) 监护已取消",
+                    category: .topology
+                )
+            }
+        }
+    }
+
     func setInputFromPanel(_ source: InputSource, for controller: MonitorController) {
         peerLink.suppressOsLayoutPush(for: 6.0)
         let targetIds = InputHotkeyResolver.resolvePanelTargets(
@@ -6041,7 +6427,16 @@ final class AppState: ObservableObject {
             controllers.first(where: { $0.id == id })
         }
         guard !targets.isEmpty else {
-            controller.switchSource(source.sourceId)
+            cancelLocalSwitchWakeTask(for: controller.id)
+            if isTargetPortOwnedByLocal(source.sourceId, on: controller) {
+                ensureMonitorUnsoftDisconnectedForLocalSwitch(controller)
+                controller.switchSource(source.sourceId) { [weak self] ok in
+                    guard let self, ok else { return }
+                    self.scheduleLocalSwitchWakeMonitor(for: controller, sourceId: source.sourceId)
+                }
+            } else {
+                controller.switchSource(source.sourceId)
+            }
             syncPhysicalTopologyAfterLocalSmartSwitch(controller: controller, sourceId: source.sourceId)
             if isTargetPortOwnedByPeer(source.sourceId, on: controller) {
                 let switchedIds = Set([displayIdentityMapping.displayIdByMonitorId[controller.id]].compactMap { $0 })
@@ -6054,7 +6449,16 @@ final class AppState: ObservableObject {
         var switchedAnyToPeer = false
         var switchedToPeerDisplayIds = Set<CGDirectDisplayID>()
         for target in targets {
-            target.switchSource(source.sourceId)
+            cancelLocalSwitchWakeTask(for: target.id)
+            if isTargetPortOwnedByLocal(source.sourceId, on: target) {
+                ensureMonitorUnsoftDisconnectedForLocalSwitch(target)
+                target.switchSource(source.sourceId) { [weak self] ok in
+                    guard let self, ok else { return }
+                    self.scheduleLocalSwitchWakeMonitor(for: target, sourceId: source.sourceId)
+                }
+            } else {
+                target.switchSource(source.sourceId)
+            }
             syncPhysicalTopologyAfterLocalSmartSwitch(controller: target, sourceId: source.sourceId)
             if isTargetPortOwnedByPeer(source.sourceId, on: target) {
                 switchedAnyToPeer = true
