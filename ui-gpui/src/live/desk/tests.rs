@@ -795,3 +795,114 @@ fn direct_control_requests_bypass_confirm_enforce_single_flight_and_guard_target
     assert_eq!((hz_req.op, hz_req.value), ("refreshRate", 120));
     assert!(l.confirm.is_none());
 }
+
+#[test]
+fn snap_and_format_mouse_speed_follow_source_priority_and_bounds() {
+    use super::{format_mouse_speed, snap_mouse_speed};
+
+    // Snap to source_mouse_speed within +/-3.
+    assert_eq!(snap_mouse_speed(66, Some(69)), 69);
+    assert_eq!(snap_mouse_speed(69, Some(69)), 69);
+    assert_eq!(snap_mouse_speed(72, Some(69)), 69);
+    assert_eq!(snap_mouse_speed(65, Some(69)), 65);
+    assert_eq!(snap_mouse_speed(73, Some(69)), 73);
+
+    // Snap to 100 when source is absent or outside +/-3.
+    assert_eq!(snap_mouse_speed(97, None), 100);
+    assert_eq!(snap_mouse_speed(103, None), 100);
+    assert_eq!(snap_mouse_speed(96, None), 96);
+    assert_eq!(snap_mouse_speed(104, None), 104);
+    assert_eq!(snap_mouse_speed(97, Some(69)), 100);
+
+    // Source wins when both source and 100 are within +/-3.
+    assert_eq!(snap_mouse_speed(100, Some(98)), 98);
+    assert_eq!(snap_mouse_speed(99, Some(102)), 102);
+    assert_eq!(snap_mouse_speed(100, Some(103)), 103);
+
+    // Out-of-range raw and source values are clamped to 25..=200.
+    assert_eq!(snap_mouse_speed(10, None), 25);
+    assert_eq!(snap_mouse_speed(250, None), 200);
+    assert_eq!(snap_mouse_speed(27, Some(10)), 25);
+    assert_eq!(snap_mouse_speed(198, Some(260)), 200);
+
+    assert_eq!(format_mouse_speed(25), "0.25\u{00d7}");
+    assert_eq!(format_mouse_speed(69), "0.69\u{00d7}");
+    assert_eq!(format_mouse_speed(100), "1.00\u{00d7}");
+    assert_eq!(format_mouse_speed(200), "2.00\u{00d7}");
+    assert_eq!(format_mouse_speed(10), "0.25\u{00d7}");
+    assert_eq!(format_mouse_speed(300), "2.00\u{00d7}");
+}
+
+#[test]
+fn effective_mouse_speed_prefers_pending_and_debounces_peer_command() {
+    let mut l = state(json!([]));
+    assert_eq!(l.effective_mouse_speed(), 100);
+    assert_eq!(l.source_mouse_speed(), None);
+
+    l.snapshot.collaboration = Some(
+        serde_json::from_value(json!({
+            "active": [], "nearby": [], "trusted": [], "relay": [], "keyboard": [],
+            "sharing": [], "pending": [], "clipboard": [], "transfers": [], "directory": [],
+            "scanning": false, "status": "",
+            "mouse_speed": 115, "source_mouse_speed": 69
+        }))
+        .unwrap(),
+    );
+    assert_eq!(l.effective_mouse_speed(), 115);
+    assert_eq!(l.source_mouse_speed(), Some(69));
+
+    // Optimistic pending request overrides snapshot and uses debounce queue.
+    let req = l
+        .resolve_device_request(
+            0,
+            "peer.mouse_speed",
+            142,
+            Op::Setting(0, "peer.mouse_speed", 142),
+            false,
+        )
+        .expect("peer.mouse_speed should not be blocked");
+    assert!(req.debounced());
+    assert_eq!((req.key, req.op, req.value), (0, "peer.mouse_speed", 142));
+    assert!(l.confirm.is_none());
+    assert_eq!(l.effective_mouse_speed(), 142);
+
+    // Clearing pending reverts to snapshot reading.
+    l.pending.clear();
+    assert_eq!(l.effective_mouse_speed(), 115);
+
+    // Snapshot extremes clamp safely to 25..=200.
+    let peers = l.snapshot.collaboration.as_mut().unwrap();
+    peers.mouse_speed = Some(5);
+    peers.source_mouse_speed = Some(999);
+    assert_eq!(l.effective_mouse_speed(), 25);
+    assert_eq!(l.source_mouse_speed(), Some(200));
+}
+
+#[test]
+fn kvm_speed_slider_disabled_when_disconnected_or_cross_off() {
+    use super::kvm_speed_enabled;
+    let peers_with = |link: &str, actions: Value, enabled: bool| -> center::collaboration::Peers {
+        serde_json::from_value(json!({
+            "active": [{"id": 1, "title": "Win", "detail": "", "host": 0, "link": link, "actions": []}],
+            "keyboard": [{"id": 42, "title": "跨屏", "detail": "", "host": 0, "link": "", "actions": actions, "enabled": enabled}],
+            "nearby": [], "trusted": [], "relay": [], "sharing": [], "pending": [],
+            "clipboard": [], "transfers": [], "directory": [], "scanning": false, "status": ""
+        }))
+        .unwrap()
+    };
+
+    let mut l = state(json!([]));
+    assert!(!kvm_speed_enabled(&l));
+
+    l.snapshot.collaboration = Some(peers_with("", json!(["cross"]), true));
+    assert!(!kvm_speed_enabled(&l));
+
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), false));
+    assert!(!kvm_speed_enabled(&l));
+
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["follow"]), true));
+    assert!(!kvm_speed_enabled(&l));
+
+    l.snapshot.collaboration = Some(peers_with("ethernet", json!(["cross"]), true));
+    assert!(kvm_speed_enabled(&l));
+}

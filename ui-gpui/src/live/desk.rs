@@ -1082,6 +1082,31 @@ impl Kit {
     }
 }
 
+pub(crate) fn snap_mouse_speed(raw: u32, source_speed: Option<u32>) -> u32 {
+    let raw = raw.clamp(25, 200);
+    if let Some(src) = source_speed.map(|s| s.clamp(25, 200))
+        && raw.abs_diff(src) <= 3
+    {
+        return src;
+    }
+    if raw.abs_diff(100) <= 3 {
+        return 100;
+    }
+    raw
+}
+
+pub(crate) fn format_mouse_speed(speed: u32) -> String {
+    format!("{:.2}×", speed.clamp(25, 200) as f32 / 100.0)
+}
+
+pub(crate) fn kvm_speed_enabled(l: &State) -> bool {
+    l.snapshot
+        .collaboration
+        .as_ref()
+        .and_then(|p| p.quick_kvm())
+        .is_some_and(|(_, on, _)| on)
+}
+
 impl Kit {
     fn desk_keyboard(&self, l: &State, width: f32, height: f32) -> Div {
         let control = l
@@ -1089,6 +1114,18 @@ impl Kit {
             .collaboration
             .as_ref()
             .and_then(|p| p.quick_kvm());
+        let slider_enabled = kvm_speed_enabled(l);
+        let speed = l.effective_mouse_speed();
+        let source_speed = l.source_mouse_speed();
+        let shown_speed = if slider_enabled {
+            self.gestures
+                .active("desk-kvm-speed")
+                .and_then(|(_, v)| v)
+                .unwrap_or(speed)
+        } else {
+            speed
+        }
+        .clamp(25, 200);
         let sub = control.map_or_else(
             || "连接设备后可用".to_owned(),
             |(peer, _, _)| format!("{} 与 {peer}", model::HOSTS[LOCAL]),
@@ -1098,26 +1135,46 @@ impl Kit {
             .size_full()
             .gap(ui(10.))
             .px(ui(16.))
-            .child(icon("mouse", 19.).text_color(self.sub))
+            .child(icon("mouse", 19.).text_color(self.sub).flex_none())
             .child(
                 self.desk_secondary("desk-keyboard-page", Page(destination))
+                    .w(ui((width * 0.33).clamp(96., 154.)))
+                    .flex_none()
                     .min_w_0()
                     .justify_start()
-                    .flex_1()
                     .rounded(ui(12.))
                     .p(ui(5.))
                     .child(
                         col()
                             .gap(ui(3.))
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 row()
                                     .gap(ui(3.))
                                     .child(bold("键鼠共享", 13.5))
-                                    .child(icon("right", 13.).text_color(self.sub)),
+                                    .child(icon("right", 13.).text_color(self.sub).flex_none()),
                             )
                             .child(txt(sub, 11.5).text_color(self.sub).truncate()),
                     ),
+            )
+            .child(self.speed_slider(
+                "desk-kvm-speed",
+                speed,
+                25,
+                200,
+                source_speed,
+                slider_enabled,
+                move |raw| snap_mouse_speed(raw, source_speed),
+                center::collaboration::mouse_speed,
+            ))
+            .child(
+                txt(format_mouse_speed(shown_speed), 12.)
+                    .text_color(self.sub)
+                    .when(!slider_enabled, |d| d.opacity(0.45))
+                    .w(ui(42.))
+                    .text_right()
+                    .flex_none(),
             );
         body = if let Some((_, on, action)) = control {
             body.child(self.live_switch("desk-cross", on, action))
@@ -1341,7 +1398,7 @@ impl Kit {
         let kvm_w = if stacked {
             width
         } else {
-            (width - gap) * 0.406
+            (width - gap) * 0.5
         };
         let audio_w = if stacked { width } else { width - gap - kvm_w };
         let status = l.status_label();
