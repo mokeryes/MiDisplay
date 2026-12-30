@@ -55,6 +55,15 @@ impl State {
         all_rows(self, power, light)
             .into_iter()
             .map(|mut r| {
+                // Match the workbench menu. Provisional reports on a merged
+                // screen are not confirmed inputs. Keep all host actions intact.
+                if r.needs_choice
+                    && let V27Routes::Switch(routes) = &mut r.card.routes
+                {
+                    for route in routes {
+                        route.active = false;
+                    }
+                }
                 let size = r
                     .millimetres
                     .map(|(w, h)| (w as f32, h as f32))

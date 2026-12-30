@@ -2,6 +2,8 @@ use super::*;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use std::sync::Arc;
 
+mod tray;
+
 // Only the native host can access a file or the clipboard. The view receives
 // small, re-encoded stills, never a URL to resolve or a clipboard payload.
 pub(super) fn thumbnail<'de, D: serde::Deserializer<'de>>(
@@ -112,7 +114,7 @@ impl Peers {
 impl Kit {
     fn history_art(&self, e: &Entry, compact: bool) -> Div {
         let kind = Kind::of(e);
-        let size = if compact { 40. } else { 48. };
+        let size = if compact { 46. } else { 48. };
         let mut tile = self
             .bubble(size)
             .relative()
@@ -142,15 +144,14 @@ impl Kit {
             tile.child(self.icon(kind.icon(&e.title), if compact { 20. } else { 23. }))
         }
     }
-    fn history_row(&self, e: &Entry, compact: bool, border: bool) -> Div {
+    fn history_row(&self, e: &Entry, border: bool) -> Div {
         let title = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let copy = e.actions.iter().any(|op| op == "copy");
         let mut body = row()
-            .gap(ui(if compact { 9. } else { 13. }))
-            .py(ui(if compact { 11. } else { 13. }))
+            .gap(ui(13.))
+            .py(ui(13.))
             .flex_none()
             .when(border, |d| d.border_t_1().border_color(self.line))
-            .child(self.history_art(e, compact))
+            .child(self.history_art(e, false))
             .child(
                 col()
                     .flex_1()
@@ -163,7 +164,7 @@ impl Kit {
                             } else {
                                 title
                             },
-                            if compact { 13.5 } else { 15. },
+                            15.,
                         )
                         .truncate(),
                     )
@@ -176,11 +177,7 @@ impl Kit {
                                     self.icon(if e.host == 0 { "monitor" } else { "laptop" }, 15.),
                                 )
                             })
-                            .child(
-                                txt(e.detail.clone(), if compact { 12. } else { 13. })
-                                    .truncate()
-                                    .flex_1(),
-                            ),
+                            .child(txt(e.detail.clone(), 13.).truncate().flex_1()),
                     )
                     .when_some(e.progress, |d, v| {
                         d.child(
@@ -194,17 +191,6 @@ impl Kit {
                         )
                     }),
             );
-        if compact && !copy {
-            // Leave room for the full name and host above the action bar.
-            return col().child(body).when(!e.actions.is_empty(), |d| {
-                d.child(
-                    row()
-                        .justify_end()
-                        .pb(ui(10.))
-                        .children(e.actions.iter().filter_map(|op| self.peer_control(e, op))),
-                )
-            });
-        }
         for op in &e.actions {
             if op == "copy" {
                 body = body.child(
@@ -212,12 +198,11 @@ impl Kit {
                         &format!("peer-{}-copy", e.id),
                         command("peer.copy", e.id),
                         "copy",
-                        if compact { "" } else { "复制" },
+                        "复制",
                         false,
                     )
                     .flex_none()
-                    .h(ui(34.))
-                    .when(compact, |b| b.w(ui(34.)).p_0()),
+                    .h(ui(34.)),
                 );
             } else if let Some(button) = self.peer_control(e, op) {
                 body = body.child(button);
@@ -226,26 +211,28 @@ impl Kit {
         body
     }
     pub(crate) fn history_feed(&self, compact: bool) -> Div {
-        live::peers(|c| self.history_view(c, compact)).unwrap_or_else(|| {
+        if compact {
+            return col()
+                .size_full()
+                .min_h_0()
+                .child(tray::TrayHistory(self.m, self.gestures.clone()));
+        }
+        live::peers(|c| self.history_view(c)).unwrap_or_else(|| {
             self.card()
                 .p(ui(16.))
                 .child(txt("正在读取共享记录", 14.).text_color(self.sub))
         })
     }
 
-    fn history_view(&self, c: &Peers, compact: bool) -> Div {
-        let filter = if compact {
-            HistoryFilter::All
-        } else {
-            self.m.history_filter
-        };
-        let items = c.history(compact, filter);
+    fn history_view(&self, c: &Peers) -> Div {
+        let filter = self.m.history_filter;
+        let items = c.history(false, filter);
         let mut content = col().gap(ui(14.));
         let sync = c
             .sharing
             .iter()
             .find(|e| e.actions.iter().any(|a| a == "sync"));
-        if !compact && (sync.is_some() || !c.directory.is_empty()) {
+        if sync.is_some() || !c.directory.is_empty() {
             let settings = self
                 .sheet()
                 .py(ui(8.))
@@ -265,42 +252,34 @@ impl Kit {
                 );
             content = content.child(settings);
         }
-        let mut header = row()
+        let header = row()
             .h(ui(36.))
-            .child(bold(
-                if compact { "剪贴板" } else { "传输记录" },
-                if compact { 15. } else { 17. },
-            ))
+            .child(bold("传输记录", 17.))
             .child(self.count(items.len()))
-            .child(div().flex_1());
-        if compact {
-            header = header.child(self.go(5, "全部"));
-        } else {
-            header = header
-                .child(
-                    self.track().h(ui(34.)).w(ui(288.)).children(
-                        [
-                            ("全部", HistoryFilter::All),
-                            ("文字", HistoryFilter::Text),
-                            ("图片与视频", HistoryFilter::Media),
-                            ("文件", HistoryFilter::Files),
-                        ]
-                        .into_iter()
-                        .map(|(name, kind)| {
-                            self.segment("history-kind", name, Filter(kind), filter == kind)
-                                .when(kind == HistoryFilter::Media, |d| d.flex_none().w(ui(92.)))
-                                .child(txt(name, 12.5))
-                        }),
-                    ),
-                )
-                .when(!c.clipboard.is_empty(), |d| {
-                    d.child(self.pill("清空剪贴板记录", command("peer.clear", 0), ""))
-                });
-        }
+            .child(div().flex_1())
+            .child(
+                self.track().h(ui(34.)).w(ui(288.)).children(
+                    [
+                        ("全部", HistoryFilter::All),
+                        ("文字", HistoryFilter::Text),
+                        ("图片与视频", HistoryFilter::Media),
+                        ("文件", HistoryFilter::Files),
+                    ]
+                    .into_iter()
+                    .map(|(name, kind)| {
+                        self.segment("history-kind", name, Filter(kind), filter == kind)
+                            .when(kind == HistoryFilter::Media, |d| d.flex_none().w(ui(92.)))
+                            .child(txt(name, 12.5))
+                    }),
+                ),
+            )
+            .when(!c.clipboard.is_empty(), |d| {
+                d.child(self.pill("清空剪贴板记录", command("peer.clear", 0), ""))
+            });
         let list = self
             .card()
-            .px(ui(if compact { 14. } else { 22. }))
-            .pt(ui(if compact { 10. } else { 16. }))
+            .px(ui(22.))
+            .pt(ui(16.))
             .pb(ui(8.))
             .child(header)
             .when(items.is_empty(), |d| {
@@ -327,7 +306,7 @@ impl Kit {
                 items
                     .into_iter()
                     .enumerate()
-                    .map(|(i, e)| self.history_row(e, compact, i > 0)),
+                    .map(|(i, e)| self.history_row(e, i > 0)),
             );
         content.child(list)
     }

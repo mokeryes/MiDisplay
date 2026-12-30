@@ -1,4 +1,5 @@
 //! Control-center mixer. Host slots are protocol bits, not visible column indices.
+mod tray;
 use super::*;
 use crate::gesture::Kind;
 use crate::live::audio::{Mixer, Track};
@@ -435,7 +436,15 @@ impl Kit {
             .when(!mic, |d| d.child(self.mixer_more(i, t)))
     }
 
-    fn mixer_route(&self, i: usize, t: &Track, h: usize, host: &Track, w: f32) -> Button {
+    fn mixer_route(
+        &self,
+        i: usize,
+        t: &Track,
+        h: usize,
+        host: &Track,
+        w: f32,
+        tray: bool,
+    ) -> Button {
         let id = format!("audio-route-{}-{}", t.id, host.id);
         let mic = self.m.mic == 1;
         let on = self.m.routes[self.m.mic][i] & (1 << h) != 0;
@@ -446,7 +455,7 @@ impl Kit {
             (&host.name, &t.name)
         };
         let hint = format!("{}  {from} → {to}", if on { "断开" } else { "连接" });
-        let t = self.selection(&id, on && !silent);
+        let t = self.selection(&id, on && (tray || !silent));
         let fg = motion::mix(self.sub, self.accent, t);
         let rest = if self.m.soft {
             self.surface(Finish::Control).into()
@@ -459,9 +468,13 @@ impl Kit {
             .mixer_button(&id, Route(i, h))
             .w(ui(w))
             .flex_none()
-            .h(ui(49.))
+            .h(ui(if tray {
+                if cfg!(windows) { 48. } else { 44. }
+            } else {
+                49.
+            }))
             .gap(ui(7.))
-            .rounded(ui(15.))
+            .rounded(ui(if tray { 13. } else { 15. }))
             .border_1()
             .border_color(edge)
             .text_color(fg);
@@ -483,7 +496,7 @@ impl Kit {
             b.child(
                 icon(
                     if !silent {
-                        "wave"
+                        if tray { "check" } else { "wave" }
                     } else if mic {
                         "mic-off"
                     } else {
@@ -582,7 +595,9 @@ impl Kit {
                             })
                             .child(self.mixer_device(i, t, device_w, compact))
                             .children(
-                                hosts().map(|(h, host)| self.mixer_route(i, t, h, host, host_w)),
+                                hosts().map(|(h, host)| {
+                                    self.mixer_route(i, t, h, host, host_w, false)
+                                }),
                             )
                     }),
             )

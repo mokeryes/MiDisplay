@@ -520,6 +520,10 @@ final class GPUIHost: NSObject {
               return nil
             }
             if e.keyCode == 53 && self.modal == 30 { send(18, 0); return nil }
+            // Let the tray close its own popover before dismissing the window.
+            if e.keyCode == 53, let window = e.window, window == self.panel, self.modal == 0 {
+              return e
+            }
             // GPUI dismisses the topmost display/audio menu or inspector
             // first. With no overlay it handles the ordinary Escape path.
             if e.keyCode == 53, let window = e.window, window == self.center,
@@ -937,8 +941,9 @@ final class GPUIHost: NSObject {
           check(panel?.isKeyWindow == true, "panel accepts keyboard")
           testKey("\t", 48)
           later(0.08) { [self] in testKey("\t", 48) }
-          later(0.16) { [self] in testKey("\r", 36) }
-          later(0.32) { [self] in
+          later(0.16) { [self] in testKey("\t", 48) }
+          later(0.24) { [self] in testKey("\r", 36) }
+          later(0.40) { [self] in
             check(activeTab == 1, "keyboard selects clipboard")
             let saved = center
             route(contextMenu().items[2])

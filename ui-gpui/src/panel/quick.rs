@@ -7,7 +7,7 @@ fn miniature_size(size: Option<(f32, f32)>, book: bool) -> Option<(f32, f32)> {
     if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
         return None;
     }
-    let (max_w, max_h) = if book { (44., 30.) } else { (50., 35.) };
+    let (max_w, max_h) = if book { (42., 29.) } else { (44., 34.) };
     let scale = (max_w / w).min(max_h / h);
     Some((w * scale, h * scale))
 }
@@ -71,35 +71,52 @@ impl Kit {
     }
 
     fn quick_header(&self) -> Div {
-        let home = act("quick-center", Page(0))
-            .tab_index(-1)
-            .h(ui(39.))
-            .rounded(ui(14.))
-            .gap(ui(6.))
-            .px(ui(4.))
-            .child(art(5).size(ui(27.)).flex_none())
-            .child(bold("MiDisplay", 14.5))
-            .child(icon("right", 12.).text_color(self.sub))
-            .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
-        let tabs = self
-            .track()
-            .h(ui(39.))
-            .flex_1()
-            .children(TABS.iter().enumerate().map(|(i, (symbol, label))| {
-                // The compact mixer is a drill-down from Screens, not a third tab.
-                let selected = self.m.tab == i || (self.m.tab == MIXER_PANEL && i == 0);
-                self.btn(label, Tab(i), symbol, label, selected)
-                    .tab_index(if i == 0 { -3 } else { -2 })
-                    .px(ui(6.))
-                    .flex_1()
-                    .h_full()
-            }));
-        row()
-            .h(ui(43.))
+        self.track()
+            .h(ui(if cfg!(windows) { 45. } else { 42. }))
+            .mb(ui(if cfg!(windows) { 12. } else { 10. }))
             .flex_none()
-            .gap(ui(10.))
-            .child(self.panel_tip(home, "打开控制中心"))
-            .child(tabs)
+            .children(
+                TABS.into_iter()
+                    .enumerate()
+                    .filter(|(_, (tab, ..))| *tab != MIXER_PANEL || self.m.enabled(1))
+                    .map(|(order, (tab, symbol, label))| {
+                        self.segment("tray-tabs", label, Tab(tab), self.m.tab == tab)
+                            .tab_index([-3, -2, -1][order])
+                            .gap(ui(5.))
+                            .min_w_0()
+                            .child(icon(symbol, 17.).text_color(if self.m.tab == tab {
+                                self.accent
+                            } else {
+                                self.ink
+                            }))
+                            .child(bold(label, 14.))
+                    }),
+            )
+    }
+
+    fn quick_footer(&self, message: String) -> Button {
+        let page = match self.m.tab {
+            MIXER_PANEL => 7,
+            1 => 5,
+            _ => 0,
+        };
+        let label = if message.is_empty() {
+            "MiDisplay".to_owned()
+        } else {
+            message
+        };
+        let button = act("quick-center", Page(page))
+            .h(ui(if cfg!(windows) { 53. } else { 48. }))
+            .flex_none()
+            .rounded(ui(14.))
+            .px(ui(7.))
+            .gap(ui(6.))
+            .child(art(5).size(ui(21.)).flex_none())
+            .child(bold(label.clone(), 14.).flex_1().min_w_0().truncate())
+            .child(txt("控制中心", 13.).flex_none().text_color(self.sub))
+            .child(icon("open-center", 16.).text_color(self.sub))
+            .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
+        self.panel_tip(button, format!("{label} · 打开控制中心"))
     }
 
     fn quick_monitor(&self, panel: &QuickPanel) -> Div {
@@ -108,7 +125,7 @@ impl Kit {
             .items_center()
             .justify_center()
             .flex_none()
-            .w(ui(if self.liquid() { 50. } else { 52. }))
+            .w(ui(44.))
             .h(ui(44.));
         let Some((w, h)) = miniature_size(panel.size, book) else {
             return holder.child(self.icon(if book { "laptop" } else { "monitor" }, 30.));
@@ -219,67 +236,81 @@ impl Kit {
         )
     }
 
-    fn quick_routes(&self, screen: &QuickPanel, routes: &[V27Route]) -> Div {
-        // The scroll direction is also the route order. Keep each row in its
-        // own gesture group so dragging between rows never switches an input.
-        self.track()
-            .flex_col()
-            .rounded(ui(17.))
-            .gap(ui(2.))
-            .children(routes.iter().map(|r| {
-                let action = r.action.filter(|_| !screen.pending);
-                let source = if r.host.is_empty() { &r.label } else { &r.host };
-                let button = self
-                    .choice(&format!("quick-route-{}", r.id), &r.id, action, r.active)
-                    .flex_none()
-                    .w_full()
-                    .h(ui(30.))
-                    .gap(ui(7.))
-                    .px(ui(11.))
-                    .when(self.liquid(), |b| b.text_color(self.ink))
-                    .child(row().w(ui(15.)).flex_none().when(r.active, |b| {
-                        b.child(icon("check", 15.).text_color(self.accent))
-                    }))
-                    .child(
-                        bold(source.clone(), 13.)
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .when(!r.active, |d| d.font_weight(FontWeight::MEDIUM)),
-                    )
-                    .when(!r.host.is_empty() && !r.label.is_empty(), |b| {
-                        b.child(
-                            txt(r.label.clone(), 13.)
-                                .text_color(if r.active { self.accent } else { self.sub })
-                                .flex_none()
-                                .max_w(ui(100.))
-                                .truncate(),
-                        )
-                    });
-                let what = if screen.pending {
-                    "正在切换"
-                } else if r.active {
-                    "当前输入"
-                } else if action.is_none() {
-                    "暂不可切换"
+    fn quick_routes(&self, screen: &QuickPanel, routes: &[V27Route]) -> Button {
+        let id = format!("quick-trigger-{}", screen.card.id);
+        let can_open = routes.len() > 1 && !screen.pending;
+        let button = row()
+            .id(SharedString::from(id.clone()))
+            .h(ui(32.))
+            .rounded_full()
+            .gap(ui(3.))
+            .px(ui(6.))
+            .max_w(ui(if cfg!(windows) { 135. } else { 119. }))
+            .flex_none();
+        // A single reported cable is a label. For multiple inputs reuse the
+        // workbench's vertical picker, anchored in the tray window itself.
+        let button = if can_open {
+            self.tray_source_trigger(id, button, routes)
+        } else {
+            button
+        };
+        let current = match routes {
+            [only] => Some(only),
+            _ => routes.iter().find(|r| r.active),
+        };
+        let (host, port) = match (status(screen), current) {
+            (Some(note), _) => (note, ""),
+            (_, Some(r)) => (r.host.as_str(), r.label.as_str()),
+            _ => ("输入未知", ""),
+        };
+        // Only abbreviate the summary. The picker and tooltip retain the
+        // full host and input names, including numbered HDMI/DP sockets.
+        let short = match host {
+            "Windows" => "Win",
+            s if s.contains("MacBook") || s.contains("Mac mini") => "Mac",
+            _ => host,
+        };
+        let color = if can_open { self.accent } else { self.sub };
+        let button = button
+            .when(!host.is_empty(), |b| {
+                b.child(
+                    bold(short.to_owned(), 12.5)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(color),
+                )
+            })
+            .when(!port.is_empty(), |b| {
+                let label = if host.is_empty() {
+                    port.to_owned()
                 } else {
-                    "切换至"
+                    format!("· {}", port.replace("HDMI ", "HDMI"))
                 };
-                self.panel_tip(button, format!("{what} · {} {}", r.host, r.label))
-            }))
+                b.child(
+                    bold(label, 12.5)
+                        .max_w(ui(61.))
+                        .flex_none()
+                        .truncate()
+                        .text_color(color),
+                )
+            })
+            .when(can_open, |b| {
+                b.child(icon("chevron-down", 13.).flex_none().text_color(color))
+            });
+        let label = format!("{host} {port}");
+        self.panel_tip(button, label.trim().to_owned())
     }
 
     fn quick_level(&self, symbol: impl IntoElement, slider: Button, value: u32) -> Div {
         row()
-            .pl(ui(if self.liquid() { 4. } else { 2. }))
-            .gap(ui(7.))
-            .h(ui(if self.liquid() { 27. } else { 29. }))
+            .gap(ui(9.))
+            .h(ui(28.))
             .child(symbol)
             .child(slider)
             .child(
-                txt(format!("{value}%"), 12.5)
+                txt(format!("{value}%"), 13.5)
                     .font_weight(FontWeight::MEDIUM)
-                    .w(ui(36.))
+                    .w(ui(42.))
                     .text_right()
                     .flex_none(),
             )
@@ -303,65 +334,61 @@ impl Kit {
             .min_w_0()
             .h(ui(44.))
             .rounded(ui(14.))
-            .px(ui(if self.liquid() { 7. } else { 5. }))
-            .gap(ui(if self.liquid() { 6. } else { 7. }))
+            .gap(ui(6.))
             .justify_start()
-            .when(!self.liquid(), |b| {
-                b.border_1()
-                    .border_color(if self.quick_panel { rgba(0) } else { self.line })
-            })
             .child(self.quick_monitor(panel))
-            .child(bold(card.name.clone(), 14.).min_w_0().truncate())
-            .child(icon("right", 12.).text_color(self.sub))
-            .when_some(status(panel), |d, note| {
-                d.child(div().flex_1())
-                    .child(txt(note, 13.).text_color(self.sub).flex_none())
-            });
+            .child(
+                bold(card.name.clone(), if cfg!(windows) { 14. } else { 13.5 })
+                    .min_w_0()
+                    .truncate(),
+            );
         let hint = if card.asleep {
             None
         } else {
             v27_body_hint(&card.routes, &card.brightness)
         };
+        let mut title = row().gap(ui(4.)).child(self.panel_tip(
+            details,
+            format!(
+                "管理 {} · {}{}",
+                card.name,
+                card.subtitle,
+                hint.map_or_else(String::new, |msg| format!(" · {msg}"))
+            ),
+        ));
+        if !card.asleep {
+            if let V27Routes::Switch(routes) = &card.routes
+                && !routes.is_empty()
+            {
+                title = title.child(self.quick_routes(panel, routes));
+            } else if let Some(host) = &card.builtin_host {
+                title = title.child(
+                    txt(host.clone(), 13.)
+                        .max_w(ui(90.))
+                        .mr(ui(7.))
+                        .truncate()
+                        .text_color(self.sub),
+                );
+            }
+        }
+        let with_slider =
+            !card.asleep && matches!(card.brightness, V27Brightness::Available { .. });
+        let height = if !with_slider {
+            62.
+        } else if cfg!(windows) {
+            117.
+        } else {
+            102.
+        };
         let mut d = col()
             .flex_none()
-            .py(ui(7.))
-            .gap(ui(5.))
+            .justify_center()
+            .h(ui(height))
+            .gap(ui(3.))
             .when(divider, |d| d.border_t_1().border_color(self.line))
-            .child(
-                row()
-                    .gap(ui(if self.liquid() { 8. } else { 7. }))
-                    .child(self.panel_tip(
-                        details,
-                        format!(
-                            "管理 {} · {}{}",
-                            card.name,
-                            card.subtitle,
-                            hint.map_or_else(String::new, |msg| format!(" · {msg}"))
-                        ),
-                    ))
-                    .children(card.power.map(|p| self.quick_power(panel, p))),
-            );
-        if card.asleep {
+            .child(title.children(card.power.map(|p| self.quick_power(panel, p))));
+        if !with_slider {
             return d;
-        }
-        if let V27Routes::Switch(routes) = &card.routes {
-            d = match routes.as_slice() {
-                [] => d,
-                // The host observed one cable. Report it without inventing a
-                // second endpoint or implying that changing input is possible.
-                [r] => d.child(
-                    row()
-                        .h(ui(23.))
-                        .pl(ui(5.))
-                        .gap(ui(6.))
-                        .child(icon("link", 14.).text_color(self.sub))
-                        .when(!r.host.is_empty(), |b| {
-                            b.child(bold(r.host.clone(), 13.).min_w_0().truncate())
-                        })
-                        .child(txt(r.label.clone(), 13.).text_color(self.sub).truncate()),
-                ),
-                _ => d.child(self.quick_routes(panel, routes)),
-            }
         }
         if let V27Brightness::Available {
             slider_id,
@@ -397,10 +424,9 @@ impl Kit {
         } else {
             self.btn("quick-sharing", Page(4), "mouse", "键鼠共享", false)
         }
-        .gap(ui(4.))
+        .gap(ui(8.))
         .h(ui(31.))
-        .px(ui(9.))
-        .child(icon("right", 12.).text_color(self.sub))
+        .flex_none()
         .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
         let peer = self
             .quick_plate("quick-peer", Page(3))
@@ -415,20 +441,20 @@ impl Kit {
             .min_w_0()
             .max_w(ui(156.));
         let d = row()
-            .h(ui(if self.liquid() { 46. } else { 49. }))
+            .h(ui(if cfg!(windows) { 56. } else { 50. }))
+            .when(self.m.enabled(1), |d| {
+                d.border_t_1().border_color(self.line)
+            })
             .gap(ui(7.))
             .child(sharing)
             .child(div().flex_1());
         if let Some((name, on, command)) = kvm {
-            let peer = peer
-                .child(div().size(ui(6.)).rounded_full().flex_none().bg(self.jade))
-                .child(
-                    txt(name.clone(), 12.5)
-                        .min_w_0()
-                        .truncate()
-                        .text_color(self.sub),
-                )
-                .child(icon("right", 12.).text_color(self.sub));
+            let peer = peer.child(
+                txt(name.clone(), 13.)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(self.sub),
+            );
             d.child(self.panel_tip(peer, format!("设备协同 · {name}")))
                 .child(self.panel_tip(
                     self.live_switch("quick-kvm", on, command),
@@ -455,6 +481,7 @@ impl Kit {
                 .map(|t| Output {
                     id: t.id,
                     name: t.name.clone(),
+                    hint: t.hint.clone(),
                     active: t.active,
                     pick: Device(live::Op::Setting(t.id, "audio.focus", 0)),
                 })
@@ -471,87 +498,70 @@ impl Kit {
                 .map(|(i, name)| Output {
                     id: i as u32,
                     name: (*name).to_owned(),
+                    hint: String::new(),
                     active: self.m.endpoint == i,
                     pick: Endpoint(i),
                 })
                 .collect();
             (list, Some((None, self.m.muted, self.m.volume)))
         });
-        let mixer = self
-            .quick_plate("quick-mixer", Tab(MIXER_PANEL))
-            .rounded_full()
-            .when(!self.liquid() && !self.quick_panel, |b| {
-                b.bg(self.surface(Finish::Control))
-            })
-            .h(ui(30.))
-            .px(ui(9.))
-            .gap(ui(4.))
-            .flex_none()
-            .child(icon("wave", 16.).text_color(self.sub))
-            .child(bold("混音器", 12.).text_color(self.sub))
-            .child(icon("right", 12.).text_color(self.sub));
         let top = row()
-            .h(ui(if self.liquid() { 30. } else { 33. }))
-            .gap(ui(if self.liquid() { 7. } else { 5. }))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(ui(5.))
-                    .when_else(
-                        outputs.is_empty(),
-                        |d| d.child(txt("暂无音频输出设备", 12.).text_color(self.sub)),
-                        |d| {
-                            let name = outputs
-                                .iter()
-                                .find(|t| t.active)
-                                .map_or("选择输出设备", |t| t.name.as_str());
-                            let id = "quick-output-picker";
-                            let trigger = row().id(id);
-                            let trigger = if self.liquid() {
-                                self.quiet_plate(id, trigger, 0.)
-                            } else if self.quick_panel {
-                                trigger
-                                    .hover(|s| s.bg(self.pad))
-                                    .active(|s| s.bg(self.surface(Finish::Pressed)))
-                            } else {
-                                trigger.bg(self.surface(Finish::Control)).when_else(
-                                    self.m.soft,
-                                    |b| self.pressable(b, false),
-                                    |b| b.hover(|s| s.opacity(0.82)),
-                                )
-                            }
-                            .child(bold(name.to_owned(), 12.5).min_w_0().truncate())
-                            .child(icon("chevron-down", 13.).text_color(self.sub));
-                            d.child(OutputPicker {
-                                trigger: self
-                                    .panel_tip(trigger, format!("选择要调节的输出设备 · {name}")),
-                                outputs,
-                                accent: self.accent,
-                                sheet: self.surface(Finish::Popover),
-                                selected: self.surface(Finish::Highlight),
-                                floating: self.floating(),
-                                inset: self.m.soft.then(|| self.shadow(true)),
-                            })
-                        },
-                    )
-                    .when(focused.is_some_and(|(_, muted, _)| muted), |d| {
-                        d.child(txt("已静音", 12.5).text_color(self.sub).flex_none())
-                    }),
+            .h(ui(30.))
+            .min_w_0()
+            .gap(ui(5.))
+            .when_else(
+                outputs.is_empty(),
+                |d| {
+                    self.gestures.tray_output.set(false);
+                    d.child(txt("暂无音频输出设备", 13.).text_color(self.sub))
+                },
+                |d| {
+                    let name = outputs
+                        .iter()
+                        .find(|t| t.active)
+                        .map_or("选择输出设备", |t| t.name.as_str());
+                    let id = "quick-output-picker";
+                    let trigger = row().id(id);
+                    let trigger = if self.liquid() {
+                        self.quiet_plate(id, trigger, 0.)
+                    } else if self.quick_panel {
+                        trigger
+                            .hover(|s| s.bg(self.pad))
+                            .active(|s| s.bg(self.surface(Finish::Pressed)))
+                    } else {
+                        trigger.bg(self.surface(Finish::Control)).when_else(
+                            self.m.soft,
+                            |b| self.pressable(b, false),
+                            |b| b.hover(|s| s.opacity(0.82)),
+                        )
+                    }
+                    .child(bold(name.to_owned(), 13.5).min_w_0().truncate())
+                    .child(icon("chevron-down", 13.).text_color(self.sub));
+                    d.child(OutputPicker {
+                        open: self.gestures.tray_output.clone(),
+                        trigger: self.panel_tip(trigger, format!("选择要调节的输出设备 · {name}")),
+                        outputs,
+                        accent: self.accent,
+                        sheet: self.surface(Finish::Popover),
+                        selected: self.surface(Finish::Highlight),
+                        floating: self.floating(),
+                        inset: self.m.soft.then(|| self.shadow(true)),
+                    })
+                },
             )
-            .child(mixer);
+            .when(focused.is_some_and(|(_, muted, _)| muted), |d| {
+                d.child(txt("已静音", 12.5).text_color(self.sub).flex_none())
+            });
         col()
-            .border_t_1()
-            .border_color(self.line)
-            .py(ui(6.))
-            .gap(ui(4.))
+            .py(ui(5.))
+            .gap(ui(2.))
             .child(top)
             .when_some(focused, |d, (id, muted, volume)| {
                 let mute = id.map_or(Mute, |id| Device(live::Op::Setting(id, "audio.mute", 0)));
                 let symbol = self
                     .quick_plate("quick-mute", mute)
                     .when(self.quick_panel, |b| b.bg(self.pad))
-                    .size(ui(25.))
+                    .size(ui(22.))
                     .rounded_full()
                     .child(self.icon(if muted { "silent" } else { "sound" }, 18.));
                 let slider = self.audio_slider(
@@ -573,7 +583,7 @@ impl Kit {
     }
 
     fn quick_overview(&self, screens: &[QuickPanel]) -> Div {
-        let mut displays = self.card().px(ui(12.));
+        let mut displays = self.card().px(ui(11.));
         if screens.is_empty() {
             displays = displays
                 .py(ui(14.))
@@ -589,22 +599,39 @@ impl Kit {
                     .map(|(i, s)| self.quick_screen(s, i > 0)),
             );
         }
-        col()
-            .gap(ui(if self.liquid() { 9. } else { 10. }))
-            .child(displays)
-            .child(
-                self.card()
-                    .px(ui(12.))
-                    .child(self.quick_sharing())
-                    .when(self.m.enabled(1), |d| d.child(self.quick_audio())),
-            )
+        // The usual three screens and both shortcuts fit at native size.
+        // Extra displays scroll inside the page, keeping both bars fixed.
+        col().size_full().min_h_0().child(
+            col()
+                .id("quick-overview-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .gap(ui(10.))
+                .child(displays)
+                .child(
+                    self.card()
+                        .px(ui(14.))
+                        .when(self.m.enabled(1), |d| d.child(self.quick_audio()))
+                        .child(self.quick_sharing()),
+                ),
+        )
     }
 
     pub fn panel(&self) -> Div {
         let m = &self.m;
+        if m.tab != 1 {
+            self.gestures.tray_filter.set(false);
+        }
+        if m.tab != 0 || !m.enabled(1) {
+            self.gestures.tray_output.set(false);
+        }
+        if m.tab != MIXER_PANEL || !m.enabled(1) {
+            self.gestures.tray_master.set(None);
+        }
         let page = match m.tab {
             1 => self.history_feed(true),
-            MIXER_PANEL if m.enabled(1) => self.audio_sized(false),
+            MIXER_PANEL if m.enabled(1) => self.tray_mixer(),
             _ => {
                 let screens = live::with(|s| s.quick_panels(m.enabled(2), m.enabled(0)))
                     .unwrap_or_else(|| preview_screens(m));
@@ -622,9 +649,8 @@ impl Kit {
             .overflow_hidden()
             .relative()
             .text_color(self.ink)
-            .p(ui(12.))
-            .gap(ui(9.))
-            .when(self.liquid(), |d| d.px(ui(14.)).pt(ui(14.)).gap(ui(10.)))
+            .px(ui(if cfg!(windows) { 15. } else { 13. }))
+            .pt(ui(if cfg!(windows) { 15. } else { 13. }))
             .child(self.backdrop(true))
             .child(
                 div()
@@ -638,35 +664,22 @@ impl Kit {
                     .bg(self.surface(Finish::Toolbar)),
             )
             .child(self.quick_header())
-            .child(
-                col()
-                    .id(("panel-scroll", m.tab))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(page.flex_none()),
-            )
-            .when(!message.is_empty(), |d| {
-                d.child(
-                    txt(message, 13.)
-                        .text_center()
-                        .text_color(self.sub)
-                        .whitespace_normal()
-                        .flex_none(),
-                )
-            })
+            .child(col().flex_1().min_h_0().child(page))
+            .child(self.quick_footer(message))
     }
 }
 
 struct Output {
     id: u32,
     name: String,
+    hint: String,
     active: bool,
     pick: Action,
 }
 
 #[derive(IntoElement)]
 struct OutputPicker {
+    open: std::rc::Rc<std::cell::Cell<bool>>,
     outputs: Vec<Output>,
     accent: Rgba,
     trigger: Button,
@@ -677,20 +690,9 @@ struct OutputPicker {
 }
 
 impl RenderOnce for OutputPicker {
-    fn render(self, w: &mut gpui::Window, cx: &mut App) -> impl IntoElement {
-        // The flyout belongs to this window only. Do not share its open state
-        // with the mixer or the center while both windows are visible.
-        let open = w.use_keyed_state("quick-picker-open", cx, |_, _| false);
-        let show = *open.read(cx);
-        let update = move |cx: &mut App, value: bool| {
-            open.update(cx, |v, cx| {
-                if *v != value {
-                    *v = value;
-                    cx.notify();
-                }
-            })
-        };
-        let toggle = update.clone();
+    fn render(self, _: &mut gpui::Window, _: &mut App) -> impl IntoElement {
+        let show = self.open.get();
+        let toggle = self.open.clone();
         let button = self
             .trigger
             .when_some(self.inset.filter(|_| show), |b, shadows| {
@@ -701,27 +703,43 @@ impl RenderOnce for OutputPicker {
             .focus_visible(|b| b.border_1().border_color(self.accent))
             .cursor_pointer()
             .rounded_full()
-            .px(ui(9.))
+            .px(ui(2.))
             .gap(ui(6.))
             .h(ui(30.))
             .max_w_full()
-            .on_click(move |_, _, cx| toggle(cx, !show));
+            .on_click(move |_, w, _| {
+                toggle.set(!show);
+                w.refresh();
+            });
         let mut body = col().relative().min_w_0().max_w_full().child(button);
         if show {
-            let close = update.clone();
+            let outside = self.open.clone();
             let list = col()
                 .id("quick-output-list")
                 .occlude()
                 .w(ui(260.))
-                .max_h(ui(207.))
+                .max_h(ui(245.))
                 .overflow_y_scroll()
                 .bg(self.sheet)
                 .p(ui(5.))
                 .rounded(ui(18.))
                 .shadow(self.floating)
-                .on_mouse_down_out(move |_, _, cx| close(cx, false))
+                .on_mouse_down_out(move |_, w, cx| {
+                    outside.set(false);
+                    w.refresh();
+                    // Never pass the dismissal click through to a power or route control.
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(
+                    row()
+                        .h(ui(30.))
+                        .flex_none()
+                        .px(ui(10.))
+                        .child(txt("快捷音量", 13.)),
+                )
                 .children(self.outputs.into_iter().map(|t| {
-                    let close = update.clone();
+                    let close = self.open.clone();
                     let id = SharedString::from(format!("quick-output-{}", t.id));
                     row()
                         .id(id)
@@ -729,18 +747,24 @@ impl RenderOnce for OutputPicker {
                         .tab_stop(true)
                         .focus_visible(|s| s.border_1().border_color(self.accent))
                         .cursor_pointer()
-                        .h(ui(34.))
+                        .h(ui(40.))
                         .flex_none()
                         .px(ui(10.))
+                        .gap(ui(8.))
                         .rounded(ui(12.))
                         .when(t.active, |d| d.bg(self.selected))
                         .hover(|d| d.bg(rgba(0x0db27920)))
-                        .child(txt(t.name, 12.5).min_w_0().flex_1().truncate())
+                        .child(icon("sound", 16.).text_color(self.accent))
+                        .child(bold(t.name, 13.).min_w_0().flex_1().truncate())
+                        .when(!t.hint.is_empty(), |b| {
+                            b.child(txt(t.hint, 13.).max_w(ui(64.)).truncate())
+                        })
                         .when(t.active, |b| {
                             b.child(icon("check", 14.).text_color(self.accent))
                         })
-                        .on_click(move |_, _, cx| {
-                            close(cx, false);
+                        .on_click(move |_, w, _| {
+                            close.set(false);
+                            w.refresh();
                             if !t.active {
                                 if matches!(t.pick, Endpoint(_)) {
                                     dispatch(Mic(0));
@@ -769,14 +793,24 @@ mod tests {
     use crate::panel::{V27Brightness, V27Power, V27Routes};
 
     #[test]
-    fn screens_and_clipboard_are_the_only_top_level_tabs() {
+    fn visual_tab_order_preserves_the_native_panel_ids() {
         use crate::model::{MIXER_PANEL, TABS};
         let mut model = Model::default();
-        assert_eq!(TABS.map(|(_, title)| title), ["屏幕", "剪贴板"]);
+        assert_eq!(
+            TABS.map(|(id, _, title)| (id, title)),
+            [(0, "屏幕"), (2, "音频路由"), (1, "剪贴板")]
+        );
         for tab in [1, 0, MIXER_PANEL, 1, 0] {
             model.apply(Action::Tab(tab));
             assert_eq!(model.tab, tab);
         }
+        model.apply(Action::Module(1));
+        model.apply(Action::Tab(1));
+        model.apply(Action::Tab(MIXER_PANEL));
+        assert_eq!(
+            model.tab, 1,
+            "a hidden audio module cannot displace clipboard"
+        );
     }
 
     #[test]
@@ -790,7 +824,7 @@ mod tests {
         ] {
             for book in [false, true] {
                 let (frame_w, frame_h) = miniature_size(Some((w, h)), book).unwrap();
-                let (max_w, max_h) = if book { (44., 30.) } else { (50., 35.) };
+                let (max_w, max_h) = if book { (42., 29.) } else { (44., 34.) };
                 assert!(frame_w <= max_w + 0.001 && frame_h <= max_h + 0.001);
                 assert!((frame_w / frame_h - w / h).abs() < 0.001);
             }
