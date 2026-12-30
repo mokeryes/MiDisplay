@@ -177,7 +177,7 @@ func runDisplayConstantsConvergenceTests() {
 
         let baselineOrigins = store.rememberedDisplayOrigins
         try convExpectEqual(baselineOrigins.count, 5, "所有 5 个端点的权威常量必须完整保留")
-        try convExpectEqual(baselineOrigins["\(winId)#win-portrait"]?.rotationDegrees, 90)
+        try convExpectEqual(baselineOrigins["\(winId)#win-portrait"]?.rotationDegrees, 270, "Strict Display Custody: 同组兄弟强制同步共享物理旋转角 270°")
         try convExpectEqual(baselineOrigins["\(macId)#mac-portrait"]?.rotationDegrees, 270)
         try convExpectClose(baselineOrigins["\(winId)#win-landscape"]?.xMm ?? 0, 44.1, tolerance: 0.1)
 
@@ -441,12 +441,12 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectClose(updatedMacLand.heightMm ?? 0, 600.0)
         try convExpect(yBefore.isFinite)
 
-        // Inactive sibling win#win-land MUST NOT be erased and MUST preserve its own size/rotation while synced to shared slot!
+        // Inactive sibling win#win-land MUST NOT be erased and MUST force-sync rotation 90° & transpose physical size 597x336 -> 336x597!
         let syncedWinLand = rotRes.updatedCanonicalOrigins["\(winId)#win-land"]
         try convExpect(syncedWinLand != nil, "非活跃同组兄弟绝不可被抹除")
-        try convExpectEqual(syncedWinLand?.widthMm, 597.0)
-        try convExpectEqual(syncedWinLand?.heightMm, 336.0)
-        try convExpectEqual(syncedWinLand?.rotationDegrees, 0)
+        try convExpectEqual(syncedWinLand?.widthMm, 336.0)
+        try convExpectEqual(syncedWinLand?.heightMm, 597.0)
+        try convExpectEqual(syncedWinLand?.rotationDegrees, 90)
         try convExpectEqual(syncedWinLand?.updatedAtMs, 300)
     }
 
@@ -1156,7 +1156,7 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectClose(winOrigin?.yMm ?? 0, 54.0, tolerance: 0.1)
         try convExpectEqual(winOrigin?.updatedAtMs, 2500)
 
-        // mergedGroup 非活跃兄弟端点按中心对齐同步共享槽位，同时保留自身尺寸与旋转角
+        // mergedGroup 非活跃兄弟端点按中心对齐同步共享槽位，并强制同步旋转角 0°（599x338 保持横屏方向）
         // win-mid center = (3.0 + 298.5, 54.0 + 168.0) = (301.5, 222.0)
         // mac-mid (599x338) -> (301.5 - 299.5, 222.0 - 169.0) = (2.0, 53.0)
         let sibOrigin = origins["\(macId)#mac-mid"]
@@ -1164,7 +1164,7 @@ func runDisplayConstantsConvergenceTests() {
         try convExpectClose(sibOrigin?.yMm ?? 0, 53.0, tolerance: 0.1, "非活跃兄弟 Y 应中心对齐同步")
         try convExpectClose(sibOrigin?.widthMm ?? 0, 599.0, tolerance: 0.1)
         try convExpectClose(sibOrigin?.heightMm ?? 0, 338.0, tolerance: 0.1)
-        try convExpectEqual(sibOrigin?.rotationDegrees, 270)
+        try convExpectEqual(sibOrigin?.rotationDegrees, 0)
         try convExpectEqual(sibOrigin?.updatedAtMs, 2500)
 
         // 模拟后续信号源切回 Mac（mac-mid 激活、win-mid 失活）：100% 保留校准后的毫米坐标
@@ -1174,7 +1174,7 @@ func runDisplayConstantsConvergenceTests() {
         let switchedMacTopo = PeerHostTopology(
             hostId: macId, hostName: "Mac", os: "macos", activeDisplayCount: 2,
             displays: [
-                makeConvDisplay(key: "mac-mid", name: "Mid Mac", boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440, rotation: 270, widthMm: 599.0, heightMm: 338.0, isPrimary: false),
+                makeConvDisplay(key: "mac-mid", name: "Mid Mac", boundsX: -2560, boundsY: 0, boundsW: 2560, boundsH: 1440, rotation: 0, widthMm: 599.0, heightMm: 338.0, isPrimary: false),
                 makeConvDisplay(key: "mac-main", name: "MacBook", pnpId: "APPA04E", boundsX: 0, boundsY: 0, boundsW: 1512, boundsH: 982, rotation: 0, widthMm: 345.0, heightMm: 223.0, isBuiltin: true, isPrimary: true),
             ]
         )
@@ -1292,28 +1292,34 @@ func runDisplayConstantsConvergenceTests() {
             actions[0],
             DisplayRotationModeRecoveryAction(
                 displayId: 2, displayKey: "REDMI-PORTRAIT",
-                targetRotationDegrees: 90, targetLogicalWidth: 1440, targetLogicalHeight: 2560
+                targetRotationDegrees: 90, effectiveRotationDegrees: 90,
+                targetLogicalWidth: 1440, targetLogicalHeight: 2560
             )
         )
         try convExpectEqual(
             actions[1],
             DisplayRotationModeRecoveryAction(
                 displayId: 3, displayKey: "REDMI-LAND",
-                targetRotationDegrees: nil, targetLogicalWidth: 2560, targetLogicalHeight: 1440
+                targetRotationDegrees: nil, effectiveRotationDegrees: 0,
+                targetLogicalWidth: 2560, targetLogicalHeight: 1440
             )
         )
         try convExpectEqual(
             actions[2],
             DisplayRotationModeRecoveryAction(
                 displayId: 4, displayKey: "LEGACY-2K-PORTRAIT",
-                targetRotationDegrees: 90, targetLogicalWidth: 1440, targetLogicalHeight: 2560
+                targetRotationDegrees: 90, effectiveRotationDegrees: 90,
+                targetLogicalWidth: 1440, targetLogicalHeight: 2560,
+                preferHiDPI: true
             )
         )
         try convExpectEqual(
             actions[3],
             DisplayRotationModeRecoveryAction(
                 displayId: 5, displayKey: "UNRECORDED-2K-LAND",
-                targetRotationDegrees: nil, targetLogicalWidth: 2560, targetLogicalHeight: 1440
+                targetRotationDegrees: nil, effectiveRotationDegrees: 0,
+                targetLogicalWidth: 2560, targetLogicalHeight: 1440,
+                preferHiDPI: true
             )
         )
     }

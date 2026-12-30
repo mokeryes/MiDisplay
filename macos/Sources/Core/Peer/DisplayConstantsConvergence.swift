@@ -10,29 +10,61 @@ enum OsDisplayChangeGateDecision: Equatable, Sendable {
     case allowStationaryOsEdit(rotationChangedKeys: Set<String>)
 }
 
+/// 稳态 OS 设置修改检测所需的显示模式签名（覆盖分辨率、HiDPI 与刷新率变化）。
+struct DisplayModeSignature: Equatable, Sendable {
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let isHiDPI: Bool
+    let refreshRateHz: Int?
+
+    init(
+        logicalWidth: Int,
+        logicalHeight: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        isHiDPI: Bool,
+        refreshRateHz: Int? = nil
+    ) {
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.isHiDPI = isHiDPI
+        self.refreshRateHz = refreshRateHz.flatMap { $0 > 0 ? $0 : nil }
+    }
+}
+
 struct DisplayWriteGateState: Equatable, Sendable {
     private(set) var hasInitialized: Bool
     private(set) var lastStableActiveDisplayKeys: Set<String>
     private(set) var lastStableRotations: [String: Int]
+    private(set) var lastStableModeSignatures: [String: DisplayModeSignature]
+    private(set) var lastModeChangedKeys: Set<String>
 
     init(
         hasInitialized: Bool = false,
         lastStableActiveDisplayKeys: Set<String> = [],
-        lastStableRotations: [String: Int] = [:]
+        lastStableRotations: [String: Int] = [:],
+        lastStableModeSignatures: [String: DisplayModeSignature] = [:]
     ) {
         self.hasInitialized = hasInitialized
         self.lastStableActiveDisplayKeys = lastStableActiveDisplayKeys
         self.lastStableRotations = lastStableRotations.mapValues(PeerRememberedOrigin.normalizeRotationDegrees)
+        self.lastStableModeSignatures = lastStableModeSignatures
+        self.lastModeChangedKeys = []
     }
 
     /// 结构性写门控：
     /// - 首次基线初始化 -> `.initialBaseline`（绝不覆写权威常量）；
     /// - 只要活跃屏集合发生变化（无论 6s 抑制定时器是否已过期，或用户按了显示器物理 OSD 按钮）-> `.activeSetChanged`（100% 阻断常量写入）；
-    /// - 处于抑制/校准/休眠唤醒窗口 -> `.suppressedWindow`（阻断常量写入）；
-    /// - 仅当活跃屏集合严格稳定且未受抑制时 -> `.allowStationaryOsEdit`。
+    /// - 处于抑制/校准/休眠唤醒窗口 -> `.suppressedWindow`（阻断常量写入，且绝不覆写基线）；
+    /// - 仅当活跃屏集合严格稳定且未受抑制时 -> `.allowStationaryOsEdit`（同时记录 `lastModeChangedKeys` 覆盖分辨率/HiDPI/Hz 变化）。
     mutating func evaluateOsDisplayChange(
         currentActiveDisplayKeys: Set<String>,
         currentRotations: [String: Int],
+        currentModeSignatures: [String: DisplayModeSignature] = [:],
         isSuppressed: Bool
     ) -> OsDisplayChangeGateDecision {
         let normalizedRotations = currentRotations.mapValues(PeerRememberedOrigin.normalizeRotationDegrees)
@@ -41,6 +73,8 @@ struct DisplayWriteGateState: Equatable, Sendable {
             hasInitialized = true
             lastStableActiveDisplayKeys = currentActiveDisplayKeys
             lastStableRotations = normalizedRotations
+            lastStableModeSignatures = currentModeSignatures
+            lastModeChangedKeys = []
             return .initialBaseline
         }
 
@@ -49,23 +83,36 @@ struct DisplayWriteGateState: Equatable, Sendable {
             let removed = lastStableActiveDisplayKeys.subtracting(currentActiveDisplayKeys)
             lastStableActiveDisplayKeys = currentActiveDisplayKeys
             lastStableRotations = normalizedRotations
+            lastStableModeSignatures = currentModeSignatures
+            lastModeChangedKeys = []
             return .activeSetChanged(added: added, removed: removed)
         }
 
         if isSuppressed {
             // 抑制窗口内的变化属于程序自身操作的余波，基线保持不动（与 C++ EvaluateOsDisplayChange 保持一致）。
+            lastModeChangedKeys = []
             return .suppressedWindow
         }
 
         var rotationChangedKeys = Set<String>()
+        var modeChangedKeys = Set<String>()
         for key in currentActiveDisplayKeys {
             if let nextRot = normalizedRotations[key],
                let prevRot = lastStableRotations[key],
                nextRot != prevRot {
                 rotationChangedKeys.insert(key)
             }
+            if let nextMode = currentModeSignatures[key],
+               let prevMode = lastStableModeSignatures[key],
+               nextMode != prevMode {
+                modeChangedKeys.insert(key)
+            }
         }
         lastStableRotations = normalizedRotations
+        if !currentModeSignatures.isEmpty {
+            lastStableModeSignatures = currentModeSignatures
+        }
+        lastModeChangedKeys = modeChangedKeys
         return .allowStationaryOsEdit(rotationChangedKeys: rotationChangedKeys)
     }
 }
@@ -92,13 +139,44 @@ enum OsProjectionReadiness: Equatable, Sendable {
     case readyToProject(isSandwiched: Bool)
 }
 
-/// 热插拔/唤醒后外接屏旋转角与逻辑分辨率自愈恢复动作（纯值类型，可单元测试）。
+/// 热插拔/唤醒后外接屏旋转角与显示模式（逻辑分辨率/像素/HiDPI/刷新率）自愈恢复动作（纯值类型，可单元测试）。
 struct DisplayRotationModeRecoveryAction: Equatable, Sendable {
     let displayId: CGDirectDisplayID
     let displayKey: String
     let targetRotationDegrees: Int?
+    let effectiveRotationDegrees: Int
     let targetLogicalWidth: Int?
     let targetLogicalHeight: Int?
+    let targetPixelWidth: Int?
+    let targetPixelHeight: Int?
+    let preferHiDPI: Bool?
+    let targetRefreshRateHz: Int?
+
+    init(
+        displayId: CGDirectDisplayID,
+        displayKey: String,
+        targetRotationDegrees: Int?,
+        effectiveRotationDegrees: Int? = nil,
+        targetLogicalWidth: Int?,
+        targetLogicalHeight: Int?,
+        targetPixelWidth: Int? = nil,
+        targetPixelHeight: Int? = nil,
+        preferHiDPI: Bool? = nil,
+        targetRefreshRateHz: Int? = nil
+    ) {
+        self.displayId = displayId
+        self.displayKey = displayKey
+        self.targetRotationDegrees = targetRotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees)
+        self.effectiveRotationDegrees = PeerRememberedOrigin.normalizeRotationDegrees(
+            effectiveRotationDegrees ?? targetRotationDegrees ?? 0
+        )
+        self.targetLogicalWidth = targetLogicalWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.targetLogicalHeight = targetLogicalHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.targetPixelWidth = targetPixelWidth.flatMap { $0 > 0 ? $0 : nil }
+        self.targetPixelHeight = targetPixelHeight.flatMap { $0 > 0 ? $0 : nil }
+        self.preferHiDPI = preferHiDPI
+        self.targetRefreshRateHz = targetRefreshRateHz.flatMap { $0 > 0 ? $0 : nil }
+    }
 }
 
 enum DisplayConvergenceEvaluator {
@@ -377,7 +455,8 @@ enum DisplayConvergenceEvaluator {
         peerTopology: PeerHostTopology?,
         canonicalOrigins: [String: PeerRememberedOrigin],
         physicalTopology: PhysicalTopologyConfig?,
-        updatedAtMs: Int64
+        updatedAtMs: Int64,
+        modeHints: [String: DisplayModeCustody] = [:]
     ) -> StationaryOsEditResult {
         let effectiveTopology = (physicalTopology?.isDefaultEmpty == false ? physicalTopology : nil)
             ?? (existingLayout?.physicalTopology?.isDefaultEmpty == false ? existingLayout?.physicalTopology : nil)
@@ -474,6 +553,7 @@ enum DisplayConvergenceEvaluator {
             from: localOnlyAuthoritative,
             canonicalStampMs: updatedAtMs,
             physicalTopology: effectiveTopology,
+            modeHints: modeHints,
             into: &updatedOrigins
         )
 
@@ -581,13 +661,15 @@ enum DisplayConvergenceEvaluator {
         return .readyToProject(isSandwiched: sandwich.isSandwiched)
     }
 
-    /// 评估当前活跃外接物理屏是否发生旋转角丢失或 2K→1080p 分辨率塌缩，并输出确定性恢复计划（纯函数，可单元测试）：
+    /// 评估当前活跃外接物理屏（支持单屏及多屏 `activeDisplays.count >= 1`）是否发生旋转角丢失、分辨率塌缩、HiDPI 丢失或刷新率跌落，
+    /// 并输出确定性 3-Stage 恢复计划（纯函数，可单元测试）：
     /// - 严格忽略内置屏、非活跃屏、非物理屏与非法幽灵键；
     /// - 旋转检查：对比 `canonicalOrigins["\(localHostId)#\(displayKey)"]?.rotationDegrees` 与当前 `normalizedRotation`；
-    /// - 分辨率塌缩检查：
-    ///   1) 权威记录含有效 `logicalWidth`/`logicalHeight` 时，若即将恢复旋转或当前逻辑宽高偏差 `> 8pt`，计划恢复至权威逻辑宽高；
-    ///   2) 尚无 `logicalWidth` 权威记录，但原生面板为 2K（`2560×1440` 或 `1440×2560`）且当前逻辑分辨率塌缩至 `<= 1920×1080` 时，
-    ///      按目标/当前有效方向恢复至 `1440×2560`（竖屏）或 `2560×1440`（横屏）。
+    /// - 模式检查：
+    ///   1) 权威记录含有效 `logicalWidth`/`logicalHeight` 时，自动按 `effectiveRotationDegrees` 转置宽高奇偶性；
+    ///      若旋转变更、逻辑宽高偏差 `> 8pt`、HiDPI 状态不符或刷新率偏差 `> 1Hz`（含 `144Hz -> 60Hz`），均触发 Stage 2 恢复；
+    ///   2) 尚无 `logicalWidth` 权威记录，但面板为 `>= 2K/4K`（`panelMaxPixel` 或 `nativePixel >= 2560`）且当前处于非 HiDPI `<= 1920×1080` 塌缩态时，
+    ///      按 `effectiveRotationDegrees` 恢复至最优默认 `2560×1440`（横屏）/ `1440×2560`（竖屏）+ `preferHiDPI = true`。
     static func planRotationAndModeRecovery(
         localHostId: String,
         activeDisplays: [SystemDisplayInfo],
@@ -605,35 +687,85 @@ enum DisplayConvergenceEvaluator {
             }
 
             let canon = canonicalOrigins["\(localHostId)#\(displayKey)"]
+            let currentRot = disp.normalizedRotation
             var targetRotationDegrees: Int?
             if let targetRot = canon?.rotationDegrees.map(PeerRememberedOrigin.normalizeRotationDegrees),
-               disp.normalizedRotation != targetRot {
+               currentRot != targetRot {
                 targetRotationDegrees = targetRot
             }
+            let effectiveRot = targetRotationDegrees ?? currentRot
 
             let roundedBoundsW = disp.bounds.width.isFinite ? Int(disp.bounds.width.rounded()) : 0
             let roundedBoundsH = disp.bounds.height.isFinite ? Int(disp.bounds.height.rounded()) : 0
             let curW = roundedBoundsW > 0 ? roundedBoundsW : disp.width
             let curH = roundedBoundsH > 0 ? roundedBoundsH : disp.height
+            let curIsHiDPI = (curW > 0 && curH > 0 && disp.nativePixelWidth >= curW * 2 && disp.nativePixelHeight >= curH * 2)
+            let curHz = disp.refreshRateHz
 
             var targetLogicalWidth: Int?
             var targetLogicalHeight: Int?
+            var targetPixelWidth: Int?
+            var targetPixelHeight: Int?
+            var targetPreferHiDPI: Bool?
+            var targetRefreshRateHz: Int?
 
             if let rw = canon?.logicalWidth, let rh = canon?.logicalHeight, rw > 0, rh > 0 {
-                if targetRotationDegrees != nil || abs(curW - rw) > 8 || abs(curH - rh) > 8 {
-                    targetLogicalWidth = rw
-                    targetLogicalHeight = rh
+                let (alignedW, alignedH) = PeerRememberedOrigin.alignedDimensions(rw, rh, forRotation: effectiveRot)
+                let alignedPx: (Int, Int)? = {
+                    guard let pw = canon?.pixelWidth, let ph = canon?.pixelHeight, pw > 0, ph > 0 else { return nil }
+                    return PeerRememberedOrigin.alignedDimensions(pw, ph, forRotation: effectiveRot)
+                }()
+                let logicalMismatch = abs(curW - alignedW) > 8 || abs(curH - alignedH) > 8
+                let hidpiMismatch: Bool = {
+                    guard let wantHiDPI = canon?.preferHiDPI else { return false }
+                    return curIsHiDPI != wantHiDPI
+                }()
+                let hzMismatch: Bool = {
+                    guard let wantHz = canon?.refreshRateHz, wantHz > 0 else { return false }
+                    guard let curHz, curHz > 0 else { return true }
+                    return abs(curHz - wantHz) > 1
+                }()
+
+                if targetRotationDegrees != nil || logicalMismatch || hidpiMismatch || hzMismatch {
+                    targetLogicalWidth = alignedW
+                    targetLogicalHeight = alignedH
+                    targetPixelWidth = alignedPx?.0
+                    targetPixelHeight = alignedPx?.1
+                    targetPreferHiDPI = canon?.preferHiDPI
+                    targetRefreshRateHz = canon?.refreshRateHz
                 }
-            } else if canon?.logicalWidth == nil
-                && ((disp.nativePixelWidth == 2560 && disp.nativePixelHeight == 1440)
-                    || (disp.nativePixelWidth == 1440 && disp.nativePixelHeight == 2560)) {
-                let effectiveRot = targetRotationDegrees ?? disp.normalizedRotation
-                let portrait = (effectiveRot == 90 || effectiveRot == 270)
-                let expW = portrait ? 1440 : 2560
-                let expH = portrait ? 2560 : 1440
-                if curW > 0 && curH > 0 && max(curW, curH) <= 1920 && min(curW, curH) <= 1080 {
+            } else {
+                let maxPanelPx = max(
+                    max(disp.panelMaxPixelWidth ?? 0, disp.panelMaxPixelHeight ?? 0),
+                    max(disp.nativePixelWidth, disp.nativePixelHeight)
+                )
+                let isCollapsedNonHiDPI1080p = curW > 0 && curH > 0
+                    && max(curW, curH) <= 1920 && min(curW, curH) <= 1080
+                    && !curIsHiDPI
+
+                if maxPanelPx >= 2560 && isCollapsedNonHiDPI1080p {
+                    let (expW, expH) = PeerRememberedOrigin.alignedDimensions(2560, 1440, forRotation: effectiveRot)
                     targetLogicalWidth = expW
                     targetLogicalHeight = expH
+                    targetPreferHiDPI = canon?.preferHiDPI ?? true
+                    targetRefreshRateHz = canon?.refreshRateHz
+                } else if curW > 0 && curH > 0 {
+                    let hidpiMismatch: Bool = {
+                        guard let wantHiDPI = canon?.preferHiDPI else { return false }
+                        return curIsHiDPI != wantHiDPI
+                    }()
+                    let hzMismatch: Bool = {
+                        guard let wantHz = canon?.refreshRateHz, wantHz > 0 else { return false }
+                        guard let curHz, curHz > 0 else { return true }
+                        return abs(curHz - wantHz) > 1
+                    }()
+                    if targetRotationDegrees != nil || hidpiMismatch || hzMismatch {
+                        let (expW, expH) = PeerRememberedOrigin.alignedDimensions(curW, curH, forRotation: effectiveRot)
+                        targetLogicalWidth = expW
+                        targetLogicalHeight = expH
+                        targetPreferHiDPI = canon?.preferHiDPI
+                        targetRefreshRateHz = canon?.refreshRateHz
+                    }
                 }
             }
 
@@ -642,8 +774,13 @@ enum DisplayConvergenceEvaluator {
                     displayId: disp.id,
                     displayKey: displayKey,
                     targetRotationDegrees: targetRotationDegrees,
+                    effectiveRotationDegrees: effectiveRot,
                     targetLogicalWidth: targetLogicalWidth,
-                    targetLogicalHeight: targetLogicalHeight
+                    targetLogicalHeight: targetLogicalHeight,
+                    targetPixelWidth: targetPixelWidth,
+                    targetPixelHeight: targetPixelHeight,
+                    preferHiDPI: targetPreferHiDPI,
+                    targetRefreshRateHz: targetRefreshRateHz
                 ))
             }
         }
