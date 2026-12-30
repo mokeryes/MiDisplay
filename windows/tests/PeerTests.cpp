@@ -1574,16 +1574,18 @@ namespace
             PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-above", "", 0, "Win Above", false, false, 0, 400.0, 300.0, 2560, 1440, 800.0, -300.0, "" },
         };
 
-        // CrossHost 拖动 +40mm：win-1 名下三块屏同步刚体平移 +40mm，相对间距 100% 保持，mac-1 不动
+        // CrossHost 拖动 +40mm：
+        // - win-left 与仅挂在 win-left 下游的 win-right 同步刚体平移 +40mm，相对间距 80mm 100% 保持；
+        // - mac-main / mac-ext 不动；
+        // - win-above 因与 mac-ext 直接共享 50mm 蓝缝 (y in [-50, 0])，在单根蓝缝连通图割点隔离下归属 anchoredSet，保持 y=-300 不被撕裂。
         auto crossShifted = PeerLayout::ApplySeamTangentDelta(
             layout, "mac-1#mac-ext:right->win-1#win-left:left", 40.0, "mac-1");
         EXPECT_NEAR(crossShifted.displays[0].yMm, 0.0, 0.05);
         EXPECT_NEAR(crossShifted.displays[1].yMm, -50.0, 0.05);
         EXPECT_NEAR(crossShifted.displays[2].yMm, 40.0, 0.05);
         EXPECT_NEAR(crossShifted.displays[3].yMm, 120.0, 0.05);
-        EXPECT_NEAR(crossShifted.displays[4].yMm, -260.0, 0.05);
+        EXPECT_NEAR(crossShifted.displays[4].yMm, -300.0, 0.05);
         EXPECT_NEAR(crossShifted.displays[3].yMm - crossShifted.displays[2].yMm, 80.0, 0.05);
-        EXPECT_NEAR(crossShifted.displays[4].yMm - crossShifted.displays[2].yMm, -300.0, 0.05);
 
         // IntraHost 拖动 -25mm：仅副屏 win-right 单独移动，主屏 win-left 与另一副屏 win-above 不变
         auto intraShifted = PeerLayout::ApplySeamTangentDelta(
@@ -1591,6 +1593,163 @@ namespace
         EXPECT_NEAR(intraShifted.displays[2].yMm, 0.0, 0.05);
         EXPECT_NEAR(intraShifted.displays[3].yMm, 55.0, 0.05);
         EXPECT_NEAR(intraShifted.displays[4].yMm, -300.0, 0.05);
+    }
+
+    // 19b. 单根锚点屏 + 蓝缝连通图下游子树平移：三明治拓扑、4 屏链与 2x2 环路割点隔离
+    void TestSingleRootSeamSubtreeSandwichChainAndCycle()
+    {
+        auto findSeam = [](PeerLayout::WorkspaceSeamResolution const& res,
+                             std::string const& hostA, std::string const& keyA,
+                             std::string const& hostB, std::string const& keyB)
+            -> PeerLayout::WorkspaceSeamDescriptor const* {
+            for (auto const& s : res.seams)
+            {
+                bool const fwd = (s.anchorHostId == hostA && s.anchorDisplayKey == keyA
+                                  && s.targetHostId == hostB && s.targetDisplayKey == keyB);
+                bool const rev = (s.anchorHostId == hostB && s.anchorDisplayKey == keyB
+                                  && s.targetHostId == hostA && s.targetDisplayKey == keyA);
+                if (fwd || rev) return &s;
+            }
+            return nullptr;
+        };
+
+        // 1. 三明治拓扑：Mac竖屏(L) —[e1]— Win横屏(M, Win主屏) —[e2]— Mac内置屏(R, Mac主屏)
+        {
+            PeerProtocol::UnifiedWorkspaceLayout sandwich{};
+            sandwich.updatedAtMs = 11000;
+            sandwich.updatedByHostId = "win-1";
+            sandwich.displays = {
+                PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-port", "", 0, "Mac Port", false, false, 90, 336.0, 597.0, 1440.0, 2560.0, 0.0, -130.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-land", "", 0, "Win Land", false, true, 0, 597.0, 336.0, 3840.0, 2160.0, 336.0, 0.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-builtin", "", 0, "Mac Builtin", true, true, 0, 301.2, 195.6, 1512.0, 982.0, 933.0, 100.0, "" },
+            };
+
+            auto const res = PeerLayout::ResolveAllWorkspaceSeams(sandwich, std::nullopt, std::nullopt);
+            auto const* e1 = findSeam(res, "mac-1", "mac-port", "win-1", "win-land");
+            auto const* e2 = findSeam(res, "win-1", "win-land", "mac-1", "mac-builtin");
+            EXPECT_TRUE(e1 != nullptr && e2 != nullptr);
+
+            // Win 发起 (root = M)：拖 e1 仅动 L；拖 e2 仅动 R；切向方向符号与固定/移动侧严格一致
+            auto const winE1 = PeerLayout::ApplySeamTangentDelta(sandwich, e1->seamId, 40.0, "win-1");
+            EXPECT_NEAR(winE1.displays[0].yMm, -90.0, 0.05);
+            EXPECT_NEAR(winE1.displays[1].yMm, 0.0, 0.05);
+            EXPECT_NEAR(winE1.displays[2].yMm, 100.0, 0.05);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(sandwich, *e1, "win-1", "win-land", "win-1"), 1.0, 1e-6);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(sandwich, *e1, "mac-1", "mac-port", "win-1"), -1.0, 1e-6);
+
+            auto const winE2 = PeerLayout::ApplySeamTangentDelta(sandwich, e2->seamId, -25.0, "win-1");
+            EXPECT_NEAR(winE2.displays[0].yMm, -130.0, 0.05);
+            EXPECT_NEAR(winE2.displays[1].yMm, 0.0, 0.05);
+            EXPECT_NEAR(winE2.displays[2].yMm, 75.0, 0.05);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(sandwich, *e2, "win-1", "win-land", "win-1"), 1.0, 1e-6);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(sandwich, *e2, "mac-1", "mac-builtin", "win-1"), -1.0, 1e-6);
+
+            // Mac 发起 (root = R)：拖 e2 动 {M, L}（R 不动，e1 相对偏移保持）
+            auto const macE2 = PeerLayout::ApplySeamTangentDelta(sandwich, e2->seamId, 35.0, "mac-1");
+            EXPECT_NEAR(macE2.displays[2].yMm, 100.0, 0.05);
+            EXPECT_NEAR(macE2.displays[1].yMm, 35.0, 0.05);
+            EXPECT_NEAR(macE2.displays[0].yMm, -95.0, 0.05);
+            EXPECT_NEAR(macE2.displays[1].yMm - macE2.displays[0].yMm, 130.0, 0.05);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(sandwich, *e2, "mac-1", "mac-builtin", "mac-1"), 1.0, 1e-6);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(sandwich, *e2, "win-1", "win-land", "mac-1"), -1.0, 1e-6);
+
+            // Mac 发起下再拖 e1：仅动 L（R 与 M 不动，e2 相对对齐 100% 保持）
+            auto const macE2ThenE1 = PeerLayout::ApplySeamTangentDelta(macE2, e1->seamId, 60.0, "mac-1");
+            EXPECT_NEAR(macE2ThenE1.displays[2].yMm, 100.0, 0.05);
+            EXPECT_NEAR(macE2ThenE1.displays[1].yMm, 35.0, 0.05);
+            EXPECT_NEAR(macE2ThenE1.displays[0].yMm, -35.0, 0.05);
+            EXPECT_NEAR(macE2ThenE1.displays[2].yMm - macE2ThenE1.displays[1].yMm,
+                        macE2.displays[2].yMm - macE2.displays[1].yMm, 0.05);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(macE2, *e1, "win-1", "win-land", "mac-1"), 1.0, 1e-6);
+            EXPECT_NEAR(Calibration::ComputeSeamDragTangentSign(macE2, *e1, "mac-1", "mac-port", "mac-1"), -1.0, 1e-6);
+
+            // 验证 L 独立平移后，Mac 侧 ProjectHostDisplaysToOsOrigins 生成更新后的闭隙 OS 原点
+            std::vector<PeerLayout::OsDisplayTarget> const macTargets = {
+                { "mac-builtin", "APPA04E", 1, 1512, 982, true },
+                { "mac-port", "RTK2A33", 4354, 1440, 2560, false },
+            };
+            auto const projBefore = PeerLayout::ProjectHostDisplaysToOsOrigins(macE2, "mac-1", macTargets);
+            auto const projAfter = PeerLayout::ProjectHostDisplaysToOsOrigins(macE2ThenE1, "mac-1", macTargets);
+            EXPECT_EQ(projBefore.size(), 2u);
+            EXPECT_EQ(projAfter.size(), 2u);
+            EXPECT_EQ(projBefore[0].osX, 0);
+            EXPECT_EQ(projBefore[0].osY, 0);
+            EXPECT_EQ(projAfter[0].osX, 0);
+            EXPECT_EQ(projAfter[0].osY, 0);
+            EXPECT_EQ(projBefore[1].osX, -1440);
+            EXPECT_EQ(projAfter[1].osX, -1440);
+            EXPECT_TRUE(projAfter[1].osY > projBefore[1].osY);
+            // mac-port 垂直范围完全覆盖 mac-builtin ([100, 295.6])，公共参考线 yRefMm 恒定，
+            // 故 mac-port 下移 +60mm 在 OS 投影上对应按 mac-port 自身比例 (60 / 597) * 2560 ≈ +257 px。
+            EXPECT_NEAR(static_cast<double>(projAfter[1].osY - projBefore[1].osY),
+                        (60.0 / 597.0) * 2560.0, 2.0);
+        }
+
+        // 2. 4 屏链：Win1 —[e1]— Win2(Win主屏) —[e2]— Mac1(Mac主屏) —[e3]— Mac2（Mac 发起 root = Mac1）
+        {
+            PeerProtocol::UnifiedWorkspaceLayout chain{};
+            chain.updatedAtMs = 12000;
+            chain.updatedByHostId = "mac-1";
+            chain.displays = {
+                PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-1", "", 0, "Win 1", false, false, 0, 400.0, 300.0, 1920.0, 1080.0, 0.0, 0.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "win-2", "", 0, "Win 2", false, true, 0, 400.0, 300.0, 1920.0, 1080.0, 400.0, 0.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-1", "", 0, "Mac 1", false, true, 0, 400.0, 300.0, 1920.0, 1080.0, 800.0, 0.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "mac-2", "", 0, "Mac 2", false, false, 0, 400.0, 300.0, 1920.0, 1080.0, 1200.0, 0.0, "" },
+            };
+            auto const res = PeerLayout::ResolveAllWorkspaceSeams(chain, std::nullopt, std::nullopt);
+            auto const* e1 = findSeam(res, "win-1", "win-1", "win-1", "win-2");
+            auto const* e2 = findSeam(res, "win-1", "win-2", "mac-1", "mac-1");
+            auto const* e3 = findSeam(res, "mac-1", "mac-1", "mac-1", "mac-2");
+            EXPECT_TRUE(e1 != nullptr && e2 != nullptr && e3 != nullptr);
+
+            auto const afterE2 = PeerLayout::ApplySeamTangentDelta(chain, e2->seamId, 50.0, "mac-1");
+            EXPECT_NEAR(afterE2.displays[0].yMm, 50.0, 0.05);
+            EXPECT_NEAR(afterE2.displays[1].yMm, 50.0, 0.05);
+            EXPECT_NEAR(afterE2.displays[2].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterE2.displays[3].yMm, 0.0, 0.05);
+
+            auto const afterE1 = PeerLayout::ApplySeamTangentDelta(chain, e1->seamId, -30.0, "mac-1");
+            EXPECT_NEAR(afterE1.displays[0].yMm, -30.0, 0.05);
+            EXPECT_NEAR(afterE1.displays[1].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterE1.displays[2].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterE1.displays[3].yMm, 0.0, 0.05);
+
+            auto const afterE3 = PeerLayout::ApplySeamTangentDelta(chain, e3->seamId, 40.0, "mac-1");
+            EXPECT_NEAR(afterE3.displays[0].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterE3.displays[1].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterE3.displays[2].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterE3.displays[3].yMm, 40.0, 0.05);
+        }
+
+        // 3. 2x2 环路：A(root) — B / C — D，拖 (A, B) 仅动 B，D 留在 anchoredSet
+        {
+            PeerProtocol::UnifiedWorkspaceLayout cycle{};
+            cycle.updatedAtMs = 13000;
+            cycle.updatedByHostId = "win-1";
+            cycle.displays = {
+                PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "A", "", 0, "A", false, true, 0, 400.0, 300.0, 1920.0, 1080.0, 0.0, 0.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "win-1", "windows", "Win", "B", "", 0, "B", false, false, 0, 400.0, 300.0, 1920.0, 1080.0, 400.0, 0.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "C", "", 0, "C", false, true, 0, 400.0, 300.0, 1920.0, 1080.0, 0.0, 300.0, "" },
+                PeerProtocol::UnifiedDisplayPlacement{ "mac-1", "macos", "Mac", "D", "", 0, "D", false, false, 0, 400.0, 300.0, 1920.0, 1080.0, 400.0, 300.0, "" },
+            };
+            auto const res = PeerLayout::ResolveAllWorkspaceSeams(cycle, std::nullopt, std::nullopt);
+            auto const* ab = findSeam(res, "win-1", "A", "win-1", "B");
+            EXPECT_TRUE(ab != nullptr);
+
+            auto const fm = PeerLayout::ResolveSeamFixedAndMovingSubtree(cycle, *ab, "win-1", &res.seams);
+            EXPECT_TRUE(fm.valid);
+            EXPECT_EQ(fm.rootIdx, 0u);
+            EXPECT_EQ(fm.fixedIdx, 0u);
+            EXPECT_EQ(fm.movingIdx, 1u);
+            EXPECT_EQ(fm.movingSubtree.size(), 1u);
+            EXPECT_EQ(fm.movingSubtree[0], 1u);
+
+            auto const afterAB = PeerLayout::ApplySeamTangentDelta(cycle, ab->seamId, -30.0, "win-1");
+            EXPECT_NEAR(afterAB.displays[0].yMm, 0.0, 0.05);
+            EXPECT_NEAR(afterAB.displays[1].yMm, -30.0, 0.05);
+            EXPECT_NEAR(afterAB.displays[2].yMm, 300.0, 0.05);
+            EXPECT_NEAR(afterAB.displays[3].yMm, 300.0, 0.05);
+        }
     }
 
     // 20. 复合蓝边抓取热区：核心轨 32 DIP ∪ 中点手柄 64×104 DIP，32..76 DIP 非手柄外围淡晕区绝不误拦截
@@ -3434,6 +3593,7 @@ int main()
     RunTest("Calibration Hotzone, Done-Pill Passthrough, Tangent Sign, Origin-Only DDC Fast Path & TrayProtocol POD", TestCalibrationHotzoneSignOriginFastPathAndTrayPod);
     RunTest("ProjectHostDisplaysToOsOrigins_CrossPpiMatchesMacEngine", TestProjectHostDisplaysToOsOriginsCrossPpiMatchesMacEngine);
     RunTest("ApplySeamTangentDelta_CrossHostRigidBodyPreservesIntraHostSpacing", TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing);
+    RunTest("SingleRootSeamSubtree_SandwichChainAndCycle", TestSingleRootSeamSubtreeSandwichChainAndCycle);
     RunTest("ScreenCalibrationHotzone_CompositeCoreRailAndHandle", TestScreenCalibrationHotzoneCompositeCoreRailAndHandle);
     RunTest("SmartMonitorId JSON Codec & RememberedDisplayOrigins Persistence", TestSmartMonitorIdAndRememberedOriginsCodec);
     RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);

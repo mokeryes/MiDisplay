@@ -1066,11 +1066,13 @@ namespace SoftKvm
             uint32_t sessionId{ 0 };
             uint64_t calGen{ 0 };
             std::string seamId;
+            std::string displayKey;
             Calibration::ScreenRectPx boundsPx{};
             PeerLayout::AdjacencyEdge edge{ PeerLayout::AdjacencyEdge::Right };
             PeerLayout::WorkspaceSeamAxis axis{ PeerLayout::WorkspaceSeamAxis::Vertical };
             double mmPerPixel{ 0.25 };
             double tangentSign{ 1.0 };
+            double dpiScale{ 1.0 };
             POINT anchorPt{ 0, 0 };
             POINT currentRailPt{ 0, 0 };
             double accumTangentPx{ 0.0 };
@@ -2249,6 +2251,55 @@ namespace SoftKvm
                 cursorX,
                 cursorY,
                 donePillRect);
+        }
+
+        double LookupCalibrationDisplayDpiScale(
+            std::string_view displayKey,
+            Calibration::ScreenRectPx const& boundsPx)
+        {
+            std::lock_guard<std::mutex> lk(calibrationMutex);
+            auto resolveScale = [](Calibration::LocalDisplayCalibrationSurfaceSpec const& d) noexcept -> double {
+                double scale = 1.0;
+                if (d.descriptor.boundsW > 0.0)
+                {
+                    scale = EffectiveCalibrationDpiScale(d.descriptor);
+                }
+                if (std::isfinite(d.dpiScale) && d.dpiScale > 0.1)
+                {
+                    scale = (std::max)(scale, std::clamp(d.dpiScale, 1.0, 4.0));
+                }
+                return std::clamp(scale, 1.0, 4.0);
+            };
+            if (!displayKey.empty())
+            {
+                for (auto const& d : calibrationScene.displays)
+                {
+                    if (d.displayKey == displayKey)
+                    {
+                        return resolveScale(d);
+                    }
+                }
+            }
+            if (!boundsPx.IsEmpty())
+            {
+                for (auto const& d : calibrationScene.displays)
+                {
+                    if (d.boundsPx == boundsPx)
+                    {
+                        return resolveScale(d);
+                    }
+                }
+            }
+            return 1.0;
+        }
+
+        static int32_t ComputeCalibrationSeamReleaseInsetPx(double dpiScale) noexcept
+        {
+            double const safeScale = (std::isfinite(dpiScale) && dpiScale > 0.1)
+                ? std::clamp(dpiScale, 1.0, 4.0)
+                : 1.0;
+            int32_t const minInsetPx = static_cast<int32_t>(std::lround(kCalibrationSeamReleaseInsetDip));
+            return (std::max)(minInsetPx, static_cast<int32_t>(std::lround(kCalibrationSeamReleaseInsetDip * safeScale)));
         }
 
         void PostCalibrationFlushLocked() noexcept
@@ -5201,11 +5252,13 @@ namespace SoftKvm
                                     remoteSeamDrag.sessionId = activeControlledSid;
                                     remoteSeamDrag.calGen = calGen;
                                     remoteSeamDrag.seamId = hit->seamId;
+                                    remoteSeamDrag.displayKey = hit->displayKey;
                                     remoteSeamDrag.boundsPx = hit->boundsPx;
                                     remoteSeamDrag.edge = hit->edge;
                                     remoteSeamDrag.axis = hit->axis;
                                     remoteSeamDrag.mmPerPixel = hit->mmPerPixel;
                                     remoteSeamDrag.tangentSign = hit->tangentSign;
+                                    remoteSeamDrag.dpiScale = LookupCalibrationDisplayDpiScale(hit->displayKey, hit->boundsPx);
                                     POINT const startRail = ComputeCalibrationSeamRailPoint(hit->boundsPx, hit->edge, cur.x, cur.y);
                                     remoteSeamDrag.anchorPt = startRail;
                                     remoteSeamDrag.currentRailPt = startRail;
@@ -5221,12 +5274,13 @@ namespace SoftKvm
                         {
                             double const finalDeltaMm = remoteSeamDrag.accumTangentPx * remoteSeamDrag.mmPerPixel * remoteSeamDrag.tangentSign;
                             std::string finishedSeamId = remoteSeamDrag.seamId;
+                            int32_t const releaseInsetPx = ComputeCalibrationSeamReleaseInsetPx(remoteSeamDrag.dpiScale);
                             POINT const releasePt = ComputeCalibrationSeamRailPoint(
                                 remoteSeamDrag.boundsPx,
                                 remoteSeamDrag.edge,
                                 remoteSeamDrag.currentRailPt.x,
                                 remoteSeamDrag.currentRailPt.y,
-                                /*insetPx=*/6);
+                                releaseInsetPx);
                             remoteSeamDrag = {};
                             InjectMouseWarpAbsolute(static_cast<double>(releasePt.x), static_cast<double>(releasePt.y), stats);
                             {
@@ -6900,12 +6954,13 @@ namespace SoftKvm
                                     * self->localSeamDrag.mmPerPixel
                                     * self->localSeamDrag.tangentSign;
                                 std::string finishedSeamId = self->localSeamDrag.seamId;
+                                int32_t const releaseInsetPx = ComputeCalibrationSeamReleaseInsetPx(self->localSeamDrag.dpiScale);
                                 POINT const releasePt = ComputeCalibrationSeamRailPoint(
                                     self->localSeamDrag.boundsPx,
                                     self->localSeamDrag.edge,
                                     self->localSeamDrag.currentRailPt.x,
                                     self->localSeamDrag.currentRailPt.y,
-                                    /*insetPx=*/6);
+                                    releaseInsetPx);
                                 self->localSeamDrag = {};
                                 PendingInjectOp relWarp{};
                                 relWarp.kind = PendingInjectKind::WarpAbsolute;
@@ -6951,11 +7006,13 @@ namespace SoftKvm
                                     self->localSeamDrag = {};
                                     self->localSeamDrag.active = true;
                                     self->localSeamDrag.seamId = hit->seamId;
+                                    self->localSeamDrag.displayKey = hit->displayKey;
                                     self->localSeamDrag.boundsPx = hit->boundsPx;
                                     self->localSeamDrag.edge = hit->edge;
                                     self->localSeamDrag.axis = hit->axis;
                                     self->localSeamDrag.mmPerPixel = hit->mmPerPixel;
                                     self->localSeamDrag.tangentSign = hit->tangentSign;
+                                    self->localSeamDrag.dpiScale = self->LookupCalibrationDisplayDpiScale(hit->displayKey, hit->boundsPx);
                                     POINT const startRail = ComputeCalibrationSeamRailPoint(hit->boundsPx, hit->edge, ms.pt.x, ms.pt.y);
                                     self->localSeamDrag.anchorPt = startRail;
                                     self->localSeamDrag.currentRailPt = startRail;
@@ -8354,12 +8411,13 @@ namespace SoftKvm
                                         * localSeamDrag.mmPerPixel
                                         * localSeamDrag.tangentSign;
                                     std::string finishedSeamId = localSeamDrag.seamId;
+                                    int32_t const releaseInsetPx = ComputeCalibrationSeamReleaseInsetPx(localSeamDrag.dpiScale);
                                     POINT const releasePt = ComputeCalibrationSeamRailPoint(
                                         localSeamDrag.boundsPx,
                                         localSeamDrag.edge,
                                         localSeamDrag.currentRailPt.x,
                                         localSeamDrag.currentRailPt.y,
-                                        /*insetPx=*/6);
+                                        releaseInsetPx);
                                     localSeamDrag = {};
                                     PendingInjectOp relWarp{};
                                     relWarp.kind = PendingInjectKind::WarpAbsolute;
@@ -8382,11 +8440,13 @@ namespace SoftKvm
                                     localSeamDrag = {};
                                     localSeamDrag.active = true;
                                     localSeamDrag.seamId = hit->seamId;
+                                    localSeamDrag.displayKey = hit->displayKey;
                                     localSeamDrag.boundsPx = hit->boundsPx;
                                     localSeamDrag.edge = hit->edge;
                                     localSeamDrag.axis = hit->axis;
                                     localSeamDrag.mmPerPixel = hit->mmPerPixel;
                                     localSeamDrag.tangentSign = hit->tangentSign;
+                                    localSeamDrag.dpiScale = LookupCalibrationDisplayDpiScale(hit->displayKey, hit->boundsPx);
                                     POINT const startRail = ComputeCalibrationSeamRailPoint(hit->boundsPx, hit->edge, pt.x, pt.y);
                                     localSeamDrag.anchorPt = startRail;
                                     localSeamDrag.currentRailPt = startRail;

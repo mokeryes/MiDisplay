@@ -7502,6 +7502,7 @@ final class SoftKvmController: ObservableObject {
             portHostAllSharedDisplaysOnLocal: portHostEval.allSharedOnLocal,
             peerIndependentActiveDisplayCount: portHostEval.peerIndependentActiveCount,
             isCalibrationFreeCrossActive: stateMachine.isCalibrationFreeCrossActive || (isCalibrationSessionActive && calibrationIsDriver),
+            isCalibrationSessionActive: isCalibrationSessionActive || stateMachine.isCalibrationFreeCrossActive,
             isScreenLockedOrSessionInactive: isScreenLockedOrSessionInactive,
             isSecureEventInputEnabled: lastSecureEventInputEnabled,
             localOs: "macos",

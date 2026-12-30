@@ -352,9 +352,12 @@ final class ScreenCalibrationController: ObservableObject {
         softKvm.finishCalibrationSeamDragVisualIfNeeded(warpTo: nil, isRemoteInjected: wasRemoteDrag)
 
         if var layout = finalLayout {
+            let peerIntraChanged = initialLayout.map {
+                peerProjectedOriginsDiffer(old: $0, newDisplays: layout.displays)
+            } ?? false
             layout.updatedAtMs = peerLink.canonicalNowMs()
             layout.updatedByHostId = peerLink.localHostId
-            layout.applyToSystem = false
+            layout.applyToSystem = peerIntraChanged
             finalLayout = layout
 
             // 若校准期间发生过同机多屏原点改动，补提一次 `.permanently` 正式落盘并立即刷新本地拓扑
@@ -724,18 +727,21 @@ final class ScreenCalibrationController: ObservableObject {
             let matchesSession = (payload.calibrationId == 0 || payload.calibrationId == calibrationId || payload.tsMs >= sessionTsMs)
             guard matchesSession else { return }
 
-            // 若对端发起方正式点击「完成」，且本机期间存在同机多屏改动，则补提一次 `.permanently` 落盘并立即刷新本地拓扑
+            // 若对端发起方正式点击「完成」，始终对当前布局执行一次权威物理常量落盘保底；若本机期间存在同机多屏改动则补提 `.permanently`
             let isNormalCommit = (payload.reason == "user_commit")
             if !isNormalCommit { restoreDraftOrigin(broadcast: false) }
-            if isNormalCommit, hasIntraHostOriginChanges, let layout = effectiveCurrentLayout() {
-                let changes = peerLink.applyUnifiedLayoutToLocalSystem(
-                    layout,
-                    configureOption: .permanently,
-                    suppressWindowMs: Self.calibrationSuppressWindowMs,
-                    forceApplyEvenIfUnchanged: true
-                )
-                if let changes, !changes.isEmpty {
-                    onRefreshLocalDisplays?()
+            if isNormalCommit, let layout = effectiveCurrentLayout() {
+                peerLink.persistAuthoritativeCalibrationLayout(layout)
+                if hasIntraHostOriginChanges {
+                    let changes = peerLink.applyUnifiedLayoutToLocalSystem(
+                        layout,
+                        configureOption: .permanently,
+                        suppressWindowMs: Self.calibrationSuppressWindowMs,
+                        forceApplyEvenIfUnchanged: true
+                    )
+                    if let changes, !changes.isEmpty {
+                        onRefreshLocalDisplays?()
+                    }
                 }
             }
             teardownCalibrationSession(logReason: "peer_\(payload.reason)", preserveKvmSession: isNormalCommit)
@@ -1251,20 +1257,38 @@ final class ScreenCalibrationController: ObservableObject {
             lastCursorSyncSentMs = nowMs
             // 蓝边拖拽中扣除对端当前屏幕在草稿中相对已提交布局发生的平移差 ΔpeerMm，避免对端辅助线未收 0x11 前漂移与松手跳变
             var remoteMmPoint = mmPoint
-            if dragging,
-               let drag = activeSeamDrag,
-               let peerHostId = peerLink.peerTopology?.hostId ?? peerLink.pairedPeer?.peerHostId {
-                let peerKey: String? = {
-                    if drag.seam.anchorHostId == peerHostId { return drag.seam.anchorDisplayKey }
-                    if drag.seam.targetHostId == peerHostId { return drag.seam.targetDisplayKey }
-                    return drag.draftLayout.displays.first(where: { $0.hostId == peerHostId })?.displayKey
+            if dragging, let drag = activeSeamDrag {
+                let localHostId = peerLink.localHostId
+                let seamPeerRef: (hostId: String, displayKey: String)? = {
+                    if drag.seam.anchorHostId != localHostId {
+                        return (drag.seam.anchorHostId, drag.seam.anchorDisplayKey)
+                    }
+                    if drag.seam.targetHostId != localHostId {
+                        return (drag.seam.targetHostId, drag.seam.targetDisplayKey)
+                    }
+                    return nil
                 }()
-                if let peerKey,
-                   let oldPeer = drag.startLayout.displays.first(where: { $0.hostId == peerHostId && $0.displayKey == peerKey }),
-                   let newPeer = drag.draftLayout.displays.first(where: { $0.hostId == peerHostId && $0.displayKey == peerKey }) {
-                    let dxPeerMm = newPeer.xMm - oldPeer.xMm
-                    let dyPeerMm = newPeer.yMm - oldPeer.yMm
-                    remoteMmPoint = CGPoint(x: mmPoint.x - dxPeerMm, y: mmPoint.y - dyPeerMm)
+                let deltaForDisplay: (String, String) -> (dx: Double, dy: Double)? = { hostId, displayKey in
+                    guard let oldPeer = drag.startLayout.displays.first(where: { $0.hostId == hostId && $0.displayKey == displayKey }),
+                          let newPeer = drag.draftLayout.displays.first(where: { $0.hostId == hostId && $0.displayKey == displayKey }) else {
+                        return nil
+                    }
+                    return (newPeer.xMm - oldPeer.xMm, newPeer.yMm - oldPeer.yMm)
+                }
+                let chosenDelta: (dx: Double, dy: Double)? = {
+                    if let ref = seamPeerRef, let delta = deltaForDisplay(ref.hostId, ref.displayKey) {
+                        return delta
+                    }
+                    for newPeer in drag.draftLayout.displays where newPeer.hostId != localHostId {
+                        if let delta = deltaForDisplay(newPeer.hostId, newPeer.displayKey),
+                           abs(delta.dx) > 1e-6 || abs(delta.dy) > 1e-6 {
+                            return delta
+                        }
+                    }
+                    return nil
+                }()
+                if let delta = chosenDelta {
+                    remoteMmPoint = CGPoint(x: mmPoint.x - delta.dx, y: mmPoint.y - delta.dy)
                 }
             }
             let payload = CalibrationCursorSyncPayload(
@@ -1607,7 +1631,7 @@ final class ScreenCalibrationController: ObservableObject {
               let dispB = layout.displays.first(where: { $0.hostId == seam.targetHostId && $0.displayKey == seam.targetDisplayKey }) else {
             return true
         }
-        let fixedIsA = resolveFixedIsA(layout: layout, dispA: dispA, dispB: dispB, anchorHostId: anchorHostId)
+        let fixedIsA = resolveFixedIsA(layout: layout, seam: seam, anchorHostId: anchorHostId)
         let fixed = fixedIsA ? dispA : dispB
         return fixed.hostId == draggedHostId && fixed.displayKey == draggedDisplayKey
     }
@@ -1622,7 +1646,7 @@ final class ScreenCalibrationController: ObservableObject {
               let dispB = oldLayout.displays.first(where: { $0.hostId == seam.targetHostId && $0.displayKey == seam.targetDisplayKey }) else {
             return 0.0
         }
-        let fixedIsA = resolveFixedIsA(layout: oldLayout, dispA: dispA, dispB: dispB, anchorHostId: anchorHostId)
+        let fixedIsA = resolveFixedIsA(layout: oldLayout, seam: seam, anchorHostId: anchorHostId)
         let movingOld = fixedIsA ? dispB : dispA
         guard let movingNew = newLayout.displays.first(where: { $0.hostId == movingOld.hostId && $0.displayKey == movingOld.displayKey }) else {
             return 0.0
@@ -1637,29 +1661,14 @@ final class ScreenCalibrationController: ObservableObject {
 
     private static func resolveFixedIsA(
         layout: UnifiedWorkspaceLayout,
-        dispA: UnifiedDisplayPlacement,
-        dispB: UnifiedDisplayPlacement,
+        seam: WorkspaceSeamDescriptor,
         anchorHostId: String
     ) -> Bool {
-        if dispA.hostId != dispB.hostId {
-            if !anchorHostId.isEmpty {
-                if dispA.hostId == anchorHostId { return true }
-                if dispB.hostId == anchorHostId { return false }
-            }
-            if dispA.isPrimary != dispB.isPrimary { return dispA.isPrimary }
-            return true
-        }
-        if dispA.isPrimary != dispB.isPrimary {
-            return dispA.isPrimary
-        }
-        if let hostPrimary = layout.displays.first(where: { $0.hostId == dispA.hostId && $0.isPrimary }) {
-            let distA = hypot(dispA.midXMm - hostPrimary.midXMm, dispA.midYMm - hostPrimary.midYMm)
-            let distB = hypot(dispB.midXMm - hostPrimary.midXMm, dispB.midYMm - hostPrimary.midYMm)
-            if abs(distA - distB) > 1e-6 {
-                return distA < distB
-            }
-        }
-        return true
+        PeerLayoutEngine.resolveFixedIsA(
+            layout: layout,
+            seam: seam,
+            anchorHostId: anchorHostId
+        )
     }
 
     private static func projectedOriginsDiffer(

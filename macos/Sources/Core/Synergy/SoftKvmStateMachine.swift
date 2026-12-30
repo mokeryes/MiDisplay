@@ -55,6 +55,22 @@ enum SoftKvmWireConstants {
     static let cornerDeadzoneInsetPt: Double = 12.0
     /// 自动入池防抢占活跃本地焦点的保护窗时长（ms，与 Windows 端对称一致）
     static let autoPoolLocalFocusGuardMs: Int64 = 5_000
+    /// 校准期外物理边缝紧贴容差（pt），严格取消 3.0pt 提前容差，杜绝蓝轨/滑块抓取误跨
+    static let calibrationEdgeHitTolerancePt: Double = 0.5
+    /// 校准期贴边外推阻尼滑动窗口（ms）
+    static let calibrationPushWindowMs: Int64 = 250
+    /// 校准期外物理边缝与夹心内接缝穿越所需推力/越界阈值（DIP）
+    static let calibrationPushThresholdDip: Double = 36.0
+    /// 校准期离开边界向屏内退回超过该距离立即清零推力累积（DIP）
+    static let calibrationPushRetreatResetDip: Double = 4.0
+    /// 校准期目标屏安全跨入内缩基础深度（DIP；实际按目标屏有效 DPI 缩放，上限对应轴跨度 25%）
+    static let calibrationEntryInsetDip: Double = 40.0
+    /// 校准期目标屏安全跨入内缩占对应轴跨度的最大比例
+    static let calibrationEntryInsetMaxSpanRatio: Double = 0.25
+    /// 校准期刚跨入同屏同边的防反弹硬驻留冷却窗（ms）
+    static let calibrationReCrossMinDwellMs: Int64 = 180
+    /// 校准期蓝缝拖拽松手时的安全内缩距离（pt），落于蓝带热区内便于微调且受阻尼墙保护不误跨
+    static let calibrationSeamReleaseInsetPt: Double = 12.0
 }
 
 // MARK: - 0x30 KvmCrossEnter (Control JSON, v2 对称扩展可选字段)
@@ -2656,12 +2672,12 @@ enum SoftKvmCalibrationPolicy {
         }
     }
 
-    /// 蓝缝拖拽松手时的安全落点：距物理屏边内缩 `6.0pt`（避开 `edgeHitTolerancePt = 3.0pt` 防止松手瞬间误跨屏）
+    /// 蓝缝拖拽松手时的安全落点：默认距物理屏边内缩 `12.0pt`（落于蓝带热区内便于二次微调，且受校准阻尼墙保护绝不误跨屏）
     static func safeReleasePoint(
         dragCursorCGPoint: CGPoint,
         display: PeerDisplayDescriptor,
         edge: PeerScreenEdge,
-        insetPt: Double = SoftKvmWireConstants.edgeEntryInsetPt
+        insetPt: Double = SoftKvmWireConstants.calibrationSeamReleaseInsetPt
     ) -> CGPoint {
         let minX = display.boundsX + 1.0
         let maxX = display.boundsX + max(display.boundsW - 1.0, 1.0)
@@ -3112,8 +3128,44 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
     let offsetMm: Double
     let overlapLengthMm: Double
 
-    /// 将本机边界点映射为对端屏幕入口坐标（自动向对端内侧缩进 `edgeEntryInsetPt = 6.0` 逻辑单位防反弹）
-    func mapLocalToPeerEntry(cursorPoint: CGPoint) -> CGPoint {
+    /// 计算 `boundsW/boundsH` 坐标系下的有效 DPI 缩放因子（钳位至 [1.0, 4.0]）：
+    /// - macOS Retina 屏：`boundsW` 为逻辑 pt，`pixelWidth / boundsW ≈ 2.0 > 1.1`，不重复放大，返回 `1.0`；
+    /// - Windows 4K 150%/200% 屏：`boundsW == pixelWidth`，返回 `1.5` / `2.0`。
+    static func effectiveBoundsDpiScale(_ display: PeerDisplayDescriptor) -> Double {
+        guard display.scaleFactor.isFinite && display.scaleFactor > 1.0 else { return 1.0 }
+        var effective = display.scaleFactor
+        if display.boundsW > 0.0 && display.pixelWidth > 0 {
+            let ratio = Double(display.pixelWidth) / display.boundsW
+            if ratio > 1.1 {
+                effective = max(1.0, display.scaleFactor / ratio)
+            }
+        }
+        return min(max(effective, 1.0), 4.0)
+    }
+
+    /// 校准期目标屏安全跨入内缩深度（DIP * effectiveScale，上限目标屏对应轴跨度的 25%）。
+    static func calibrationEntryInset(
+        for targetDisplay: PeerDisplayDescriptor,
+        enteringEdge: PeerScreenEdge
+    ) -> Double {
+        let span: Double
+        switch enteringEdge {
+        case .left, .right:
+            span = max(targetDisplay.boundsW, 1.0)
+        case .top, .bottom:
+            span = max(targetDisplay.boundsH, 1.0)
+        }
+        let scale = effectiveBoundsDpiScale(targetDisplay)
+        let rawInset = SoftKvmWireConstants.calibrationEntryInsetDip * scale
+        let maxByRatio = span * SoftKvmWireConstants.calibrationEntryInsetMaxSpanRatio
+        let maxByHalf = max((span - 1.0) * 0.5, 0.0)
+        return min(rawInset, min(maxByRatio, maxByHalf))
+    }
+
+    /// 将本机边界点映射为对端屏幕入口坐标：
+    /// - 非校准常态：向对端内侧缩进 `edgeEntryInsetPt = 6.0` 逻辑单位；
+    /// - 校准模式：按目标屏有效 DPI 缩进 `40 DIP * effectiveScale`（上限对应轴跨度 `25%`）防反弹乒乓。
+    func mapLocalToPeerEntry(cursorPoint: CGPoint, isCalibrationMode: Bool = false) -> CGPoint {
         let mapped: CGPoint
         if localIsAnchor {
             mapped = PeerLayoutEngine.mapAnchorToPeer(
@@ -3132,18 +3184,21 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
                 offsetMm: offsetMm
             )
         }
+        let inset = isCalibrationMode
+            ? Self.calibrationEntryInset(for: peerDisplay, enteringEdge: localEdge.opposite)
+            : SoftKvmWireConstants.edgeEntryInsetPt
         return Self.clampEntryPointInside(
             mapped,
             target: peerDisplay,
             enteringFromSourceEdge: localEdge,
-            inset: SoftKvmWireConstants.edgeEntryInsetPt
+            inset: inset
         )
     }
 
     /// 当本机处于受控态（Controlled）并向 `localEdge` 边缘滑回主控端时，
-    /// 计算返回主控端屏幕的精确物理毫米落点（内缩 `edgeEntryInsetPt = 6.0` 逻辑单位防反弹）。
-    func mapControlledLocalToMasterReturn(cursorPoint: CGPoint) -> CGPoint {
-        mapLocalToPeerEntry(cursorPoint: cursorPoint)
+    /// 计算返回主控端屏幕的精确物理毫米落点（非校准常态内缩 `6.0`，校准期按 DPI 感知深落点内缩）。
+    func mapControlledLocalToMasterReturn(cursorPoint: CGPoint, isCalibrationMode: Bool = false) -> CGPoint {
+        mapLocalToPeerEntry(cursorPoint: cursorPoint, isCalibrationMode: isCalibrationMode)
     }
 
     /// 计算本机重叠共享边的有效穿越平行范围：
@@ -3429,13 +3484,14 @@ struct SoftKvmEntryBounceGuard: Equatable, Sendable {
     /// 每次光标移动更新状态并返回是否应拦截该接缝穿越：
     /// - 若 `seam` 不是同一 `(displayKey, enteredEdge)`，直接返回 `false`；
     /// - 计算向内法向距离 `dPerp`，若 `>= rearmClearancePt (14.0)` 置 `spatialCleared = true`；
-    /// - 若 `nowMs - landedAtMs < reCrossMinDwellMs (28)` 返回 `true`；
+    /// - 若 `nowMs - landedAtMs < minDwellMs`（常态 `28ms`，校准期 `180ms`）返回 `true`（即便已 `spatialCleared` 也严格防回弹）；
     /// - 若 `!spatialCleared`：累积外推步长 `dStep`（向内立即清零），`< shallowPullbackPushPt (10.0)` 返回 `true`，否则放行。
     mutating func updateAndShouldBlock(
         seam: SoftKvmResolvedSeam,
         cursor: CGPoint,
         delta: CGVector,
-        nowMs: Int64
+        nowMs: Int64,
+        minDwellMs: Int64 = SoftKvmWireConstants.reCrossMinDwellMs
     ) -> Bool {
         guard seam.localDisplay.displayKey == displayKey && seam.localEdge == enteredEdge else {
             return false
@@ -3444,7 +3500,7 @@ struct SoftKvmEntryBounceGuard: Equatable, Sendable {
         if dPerp >= SoftKvmWireConstants.rearmClearancePt {
             spatialCleared = true
         }
-        if nowMs - landedAtMs < SoftKvmWireConstants.reCrossMinDwellMs {
+        if nowMs - landedAtMs < minDwellMs {
             return true
         }
         if !spatialCleared {
@@ -3519,7 +3575,7 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
 
             // 1. 夹心内接缝：光标实际越过边界（overshoot > 0），要求越界 >= 6.0pt
             if overshoot > 0.0 {
-                if let segHit = segmentCrossingPoint(seam: seam, from: prev, to: cur, seamMin: seamMin, seamMax: seamMax) {
+                if let segHit = Self.segmentCrossingPoint(seam: seam, from: prev, to: cur, seamMin: seamMin, seamMax: seamMax) {
                     if overshoot >= innerThreshold {
                         reset()
                         return (seam, segHit)
@@ -3600,7 +3656,7 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
         return nil
     }
 
-    private func segmentCrossingPoint(
+    static func segmentCrossingPoint(
         seam: SoftKvmResolvedSeam,
         from prev: CGPoint?,
         to cur: CGPoint,
@@ -3654,6 +3710,189 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
             let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
             return (crossX >= seamMin && crossX <= seamMax) ? CGPoint(x: crossX, y: edgeY) : nil
         }
+    }
+}
+
+/// 校准期贴边防误跨阻尼墙（Calibration Edge Push-Through Hysteresis）：
+/// - 仅在校准期（`isCalibrationDampingActive == true`）生效，非校准态 100% 零阻力；
+/// - 取消 `±3.0pt` 提前容差，仅紧贴物理边 `|dPerp| <= 0.5pt` 才开始累积推力，彻底消除 `[1..32pt]` 蓝轨与 `[0..64pt]` 中点滑块抓取误跨；
+/// - `250ms` 滑动窗口内连续外推 `>= 36.0 * effectiveScale` 才放行跨屏；向内退回 `> 4.0 * effectiveScale` 或超窗自动清零；
+/// - 夹心内接缝越界 `overshoot > 0` 时，在 `250ms` 窗口内要求 `overshoot >= 36.0 * effectiveScale || accum >= 36.0 * effectiveScale` 才跨屏，轻微越界吸收挂起绝不误跨。
+struct SoftKvmCalibrationEdgeDamping: Equatable, Sendable {
+    struct PushSample: Equatable, Sendable {
+        let timestampMs: Int64
+        let outwardDelta: Double
+    }
+
+    private(set) var activeSeamKey: String?
+    private(set) var pushSamples: [PushSample] = []
+    private(set) var pendingInnerSeamKey: String?
+    private(set) var pendingInnerCrossPoint: CGPoint?
+    private(set) var pendingInnerStartedAtMs: Int64 = 0
+
+    mutating func reset() {
+        activeSeamKey = nil
+        pushSamples.removeAll()
+        pendingInnerSeamKey = nil
+        pendingInnerCrossPoint = nil
+        pendingInnerStartedAtMs = 0
+    }
+
+    mutating func evaluate(
+        seams: [SoftKvmResolvedSeam],
+        blockedSeamFilter: (SoftKvmResolvedSeam) -> Bool,
+        from prev: CGPoint?,
+        to cur: CGPoint,
+        delta: CGVector,
+        nowMs: Int64
+    ) -> (seam: SoftKvmResolvedSeam, crossPt: CGPoint)? {
+        let edgeTol = SoftKvmWireConstants.calibrationEdgeHitTolerancePt
+        let windowMs = SoftKvmWireConstants.calibrationPushWindowMs
+        let cutoff = nowMs - windowMs
+
+        // 1. 退回清零与窗口过期清理：检查当前追踪缝是否向内退回 > 4.0 * scale 或已被防反弹门控拦截
+        if let trackedKey = pendingInnerSeamKey ?? activeSeamKey {
+            if let trackedSeam = seams.first(where: { SoftKvmDragSeamHysteresis.seamIdentifier($0) == trackedKey }),
+               !blockedSeamFilter(trackedSeam) {
+                let trackedScale = SoftKvmResolvedSeam.effectiveBoundsDpiScale(trackedSeam.localDisplay)
+                let trackedRetreatReset = SoftKvmWireConstants.calibrationPushRetreatResetDip * trackedScale
+                let trackedDPerp = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                    cursor: cur,
+                    display: trackedSeam.localDisplay,
+                    edge: trackedSeam.localEdge
+                )
+                if trackedDPerp > trackedRetreatReset {
+                    reset()
+                } else if pendingInnerSeamKey == trackedKey {
+                    if nowMs - pendingInnerStartedAtMs > windowMs || trackedDPerp >= 0.0 {
+                        pendingInnerSeamKey = nil
+                        pendingInnerCrossPoint = nil
+                        pendingInnerStartedAtMs = 0
+                    }
+                }
+            } else {
+                reset()
+            }
+        }
+
+        pushSamples.removeAll { $0.timestampMs < cutoff }
+        if pushSamples.isEmpty && pendingInnerSeamKey == nil {
+            activeSeamKey = nil
+        }
+
+        // 2. 逐缝评估（校准期关闭边角死区 applyCornerDeadzone: false）
+        for seam in seams {
+            if blockedSeamFilter(seam) {
+                continue
+            }
+            let key = SoftKvmDragSeamHysteresis.seamIdentifier(seam)
+            let scale = SoftKvmResolvedSeam.effectiveBoundsDpiScale(seam.localDisplay)
+            let threshold = SoftKvmWireConstants.calibrationPushThresholdDip * scale
+            let range = seam.effectiveCrossingRangePt(applyCornerDeadzone: false)
+            let seamMin = range.min
+            let seamMax = range.max
+            let dPerp = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                cursor: cur,
+                display: seam.localDisplay,
+                edge: seam.localEdge
+            )
+            let overshoot = -dPerp
+            let outwardDelta = SoftKvmEntryBounceGuard.outwardDeltaComponent(delta: delta, edge: seam.localEdge)
+
+            // A. 夹心内接缝（overshoot = -dPerp > 0.0）
+            if overshoot > 0.0 {
+                let segHit = SoftKvmDragSeamHysteresis.segmentCrossingPoint(
+                    seam: seam,
+                    from: prev,
+                    to: cur,
+                    seamMin: seamMin,
+                    seamMax: seamMax
+                )
+                let isExistingPending = (
+                    pendingInnerSeamKey == key
+                        && pendingInnerCrossPoint != nil
+                        && (nowMs - pendingInnerStartedAtMs) <= windowMs
+                )
+
+                if let crossPt = segHit ?? (isExistingPending ? pendingInnerCrossPoint : nil) {
+                    if activeSeamKey != key {
+                        activeSeamKey = key
+                        pushSamples.removeAll()
+                    }
+                    if segHit != nil {
+                        pendingInnerSeamKey = key
+                        pendingInnerCrossPoint = crossPt
+                        pendingInnerStartedAtMs = nowMs
+                    }
+                    pushSamples.removeAll { $0.timestampMs < cutoff }
+                    if outwardDelta > 0.0 {
+                        pushSamples.append(PushSample(timestampMs: nowMs, outwardDelta: outwardDelta))
+                    }
+                    let accum = pushSamples.reduce(0.0) { $0 + $1.outwardDelta }
+                    if overshoot >= threshold || accum >= threshold {
+                        reset()
+                        return (seam, crossPt)
+                    }
+                    continue
+                }
+            }
+
+            // B. 外物理边缝（dPerp <= edgeTol && dPerp >= -edgeTol，严格取消 3.0pt 提前容差）
+            guard dPerp <= edgeTol && dPerp >= -edgeTol else {
+                continue
+            }
+
+            let parallelCoord: Double
+            let prevOk: Bool
+            let edgeHitPoint: CGPoint
+            switch seam.localEdge {
+            case .right:
+                let edgeX = seam.localDisplay.boundsX + seam.localDisplay.boundsW
+                parallelCoord = Double(cur.y)
+                prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
+            case .left:
+                let edgeX = seam.localDisplay.boundsX
+                parallelCoord = Double(cur.y)
+                prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
+            case .bottom:
+                let edgeY = seam.localDisplay.boundsY + seam.localDisplay.boundsH
+                parallelCoord = Double(cur.x)
+                prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
+            case .top:
+                let edgeY = seam.localDisplay.boundsY
+                parallelCoord = Double(cur.x)
+                prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+                edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
+            }
+
+            let inSeam = parallelCoord >= seamMin && parallelCoord <= seamMax
+            if prevOk && inSeam {
+                if outwardDelta > 0.0 {
+                    if activeSeamKey != key {
+                        activeSeamKey = key
+                        pushSamples.removeAll()
+                        pendingInnerSeamKey = nil
+                        pendingInnerCrossPoint = nil
+                        pendingInnerStartedAtMs = 0
+                    }
+                    pushSamples.removeAll { $0.timestampMs < cutoff }
+                    pushSamples.append(PushSample(timestampMs: nowMs, outwardDelta: outwardDelta))
+                    let accum = pushSamples.reduce(0.0) { $0 + $1.outwardDelta }
+                    if accum >= threshold {
+                        reset()
+                        return (seam, edgeHitPoint)
+                    }
+                }
+            }
+        }
+
+        if pushSamples.isEmpty && pendingInnerSeamKey == nil {
+            activeSeamKey = nil
+        }
+        return nil
     }
 }
 
@@ -3891,6 +4130,8 @@ struct SoftKvmContext: Equatable, Sendable {
     let peerIndependentActiveDisplayCount: Int?
     /// 校准/免快捷键自由跨屏模式是否激活（默认 false 确保向后兼容）
     var isCalibrationFreeCrossActive: Bool = false
+    /// 实屏标尺校准会话是否处于激活态（含 PooledOpen 非发起端/受控端；默认 false 确保向后兼容）
+    var isCalibrationSessionActive: Bool = false
     /// 本机是否处于锁屏/休眠/会话非活跃态（默认 false 确保向后兼容）
     var isScreenLockedOrSessionInactive: Bool = false
     /// 本机是否处于 macOS `IsSecureEventInputEnabled()` 安全输入态（默认 false 确保向后兼容）
@@ -3930,6 +4171,7 @@ struct SoftKvmContext: Equatable, Sendable {
         portHostAllSharedDisplaysOnLocal: Bool = false,
         peerIndependentActiveDisplayCount: Int? = nil,
         isCalibrationFreeCrossActive: Bool = false,
+        isCalibrationSessionActive: Bool = false,
         isScreenLockedOrSessionInactive: Bool = false,
         isSecureEventInputEnabled: Bool = false,
         localOs: String? = nil,
@@ -3949,6 +4191,7 @@ struct SoftKvmContext: Equatable, Sendable {
         self.portHostAllSharedDisplaysOnLocal = portHostAllSharedDisplaysOnLocal
         self.peerIndependentActiveDisplayCount = peerIndependentActiveDisplayCount
         self.isCalibrationFreeCrossActive = isCalibrationFreeCrossActive
+        self.isCalibrationSessionActive = isCalibrationSessionActive
         self.isScreenLockedOrSessionInactive = isScreenLockedOrSessionInactive
         self.isSecureEventInputEnabled = isSecureEventInputEnabled
         self.localOs = PeerWireConstants.normalizeOsTag(localOs ?? localTopology?.os) ?? "macos"
@@ -4153,6 +4396,8 @@ struct SoftKvmStateMachine: Sendable {
     private(set) var entryBounceGuard: SoftKvmEntryBounceGuard?
     /// 拖拽态贴边防误跨阻尼状态
     private(set) var dragSeamHysteresis = SoftKvmDragSeamHysteresis()
+    /// 校准期贴边防误跨阻尼墙状态
+    private(set) var calibrationEdgeDamping = SoftKvmCalibrationEdgeDamping()
     private var wasLocalDragging: Bool = false
     /// 上一帧光标坐标（进入 `.pooledLocalFocus` 时重置，用于单帧跨内接缝线段穿越检测）
     private(set) var prevCursorPoint: CGPoint?
@@ -4771,6 +5016,11 @@ struct SoftKvmStateMachine: Sendable {
         return fx
     }
 
+    /// 统一判定当前是否处于校准期阻尼/深落点/180ms防反弹保护上下文（含 PooledOpen 非发起端）。
+    func isCalibrationDampingActive(context: SoftKvmContext) -> Bool {
+        isCalibrationFreeCrossActive || context.isCalibrationFreeCrossActive || context.isCalibrationSessionActive
+    }
+
     /// 开启或关闭实屏标尺校准期间的临时免快捷键自由跨屏模式（v2 对等无主从，退出校准后恢复安全状态）。
     mutating func setCalibrationFreeCrossActive(
         _ active: Bool,
@@ -4780,6 +5030,7 @@ struct SoftKvmStateMachine: Sendable {
     ) -> [SoftKvmEffect] {
         let prevOpen = isLocalCrossingChannelOpen
         isCalibrationFreeCrossActive = active
+        calibrationEdgeDamping.reset()
         let nowOpen = isLocalCrossingChannelOpen
         let openChanged = (prevOpen != nowOpen)
 
@@ -4915,6 +5166,7 @@ struct SoftKvmStateMachine: Sendable {
             // Cursor Lock 态严格冻结接缝穿越，但保持在 `.pooledLocalFocus`
             if ledger.poolMode == .pooledCursorLocked && !context.isCalibrationFreeCrossActive && !isCalibrationFreeCrossActive {
                 dragSeamHysteresis.reset()
+                calibrationEdgeDamping.reset()
                 prevCursorPoint = cursor
                 return []
             }
@@ -4929,6 +5181,7 @@ struct SoftKvmStateMachine: Sendable {
                 prevCursorPoint = nil
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
+                calibrationEdgeDamping.reset()
                 return [.updateOverlay(.hidden)]
             }
             return evaluateLocalCrossingMove(
@@ -5010,6 +5263,7 @@ struct SoftKvmStateMachine: Sendable {
             prevCursorPoint = nil
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
+            calibrationEdgeDamping.reset()
             var fx: [SoftKvmEffect] = []
             if wasNotLocked {
                 fx.append(.updateOverlay(.hidden))
@@ -5052,6 +5306,7 @@ struct SoftKvmStateMachine: Sendable {
             prevCursorPoint = nil
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
+            calibrationEdgeDamping.reset()
             var fx: [SoftKvmEffect] = []
             if wasNotLocked {
                 fx.append(.updateOverlay(.hidden))
@@ -5075,6 +5330,11 @@ struct SoftKvmStateMachine: Sendable {
             return fx
         }
 
+        let calibrationMode = isCalibrationDampingActive(context: context)
+        let minDwellMs = calibrationMode
+            ? SoftKvmWireConstants.calibrationReCrossMinDwellMs
+            : SoftKvmWireConstants.reCrossMinDwellMs
+
         // 每次光标移动更新一次同屏同边防反弹门控（避免多缝或未撞缝时漏掉 spatialCleared / outwardAccumPt 更新）
         var blockGuardedSeam = false
         if let guardState = entryBounceGuard,
@@ -5085,7 +5345,8 @@ struct SoftKvmStateMachine: Sendable {
                 seam: guardSeam,
                 cursor: cursor,
                 delta: delta,
-                nowMs: nowMs
+                nowMs: nowMs,
+                minDwellMs: minDwellMs
             ) ?? false
         }
 
@@ -5097,36 +5358,49 @@ struct SoftKvmStateMachine: Sendable {
             return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
         }
 
-        let applyCornerDeadzone = !(isCalibrationFreeCrossActive || context.isCalibrationFreeCrossActive)
+        let applyCornerDeadzone = !calibrationMode
         let prev = explicitPrev ?? prevCursorPoint
         let matched: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
-        if isLocalDragging {
-            matched = dragSeamHysteresis.evaluate(
+        if calibrationMode {
+            dragSeamHysteresis.reset()
+            matched = calibrationEdgeDamping.evaluate(
                 seams: seams,
                 blockedSeamFilter: isBlockedByBounceGuard,
                 from: prev,
                 to: cursor,
                 delta: delta,
-                nowMs: nowMs,
-                applyCornerDeadzone: applyCornerDeadzone
+                nowMs: nowMs
             )
         } else {
-            var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
-            for seam in seams {
-                if isBlockedByBounceGuard(seam) {
-                    continue
-                }
-                if let hit = seam.crossingHitPoint(
+            calibrationEdgeDamping.reset()
+            if isLocalDragging {
+                matched = dragSeamHysteresis.evaluate(
+                    seams: seams,
+                    blockedSeamFilter: isBlockedByBounceGuard,
                     from: prev,
                     to: cursor,
                     delta: delta,
+                    nowMs: nowMs,
                     applyCornerDeadzone: applyCornerDeadzone
-                ) {
-                    hitPair = (seam, hit)
-                    break
+                )
+            } else {
+                var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+                for seam in seams {
+                    if isBlockedByBounceGuard(seam) {
+                        continue
+                    }
+                    if let hit = seam.crossingHitPoint(
+                        from: prev,
+                        to: cursor,
+                        delta: delta,
+                        applyCornerDeadzone: applyCornerDeadzone
+                    ) {
+                        hitPair = (seam, hit)
+                        break
+                    }
                 }
+                matched = hitPair
             }
-            matched = hitPair
         }
 
         guard let (seam, crossPt) = matched else {
@@ -5134,7 +5408,7 @@ struct SoftKvmStateMachine: Sendable {
             return []
         }
 
-        let entryPoint = seam.mapLocalToPeerEntry(cursorPoint: crossPt)
+        let entryPoint = seam.mapLocalToPeerEntry(cursorPoint: crossPt, isCalibrationMode: calibrationMode)
         let exitAnchor = seam.localExitAnchorPoint(from: crossPt, inset: 1.0)
         return enterCrossedToPeer(
             targetDisplayKey: seam.peerDisplay.displayKey,
@@ -5153,6 +5427,7 @@ struct SoftKvmStateMachine: Sendable {
 
     mutating func syncLocalCursorPosition(_ point: CGPoint) {
         prevCursorPoint = point
+        calibrationEdgeDamping.reset()
     }
 
     mutating func handleLocalEscapePress(
@@ -5236,6 +5511,7 @@ struct SoftKvmStateMachine: Sendable {
         }
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
+        calibrationEdgeDamping.reset()
         prevCursorPoint = nil
         if let nowMs {
             lastOutboundSessionEndMs = nowMs
@@ -5391,6 +5667,7 @@ struct SoftKvmStateMachine: Sendable {
             recentLocalFocusGuardUntilMs = 0
             entryBounceGuard = nil
             resetLocalDragSeamHysteresis()
+            calibrationEdgeDamping.reset()
             prevCursorPoint = nil
             lastControlledRealInputMs = 0
             lastOutboundSessionEndMs = nowMs
@@ -5443,7 +5720,8 @@ struct SoftKvmStateMachine: Sendable {
                 let (clampedEntryPoint, _) = Self.clampInboundPointAndMatchSeam(
                     rawEntryPoint,
                     targetDisplayKey: payload.targetDisplayKey,
-                    context: context
+                    context: context,
+                    isCalibrationMode: isCalibrationDampingActive(context: context)
                 )
                 var blockEffects: [SoftKvmEffect] = [.releaseLocalInput(warpTo: clampedEntryPoint)]
                 let stale = controlledSweepTracker.drainSweep()
@@ -5469,6 +5747,7 @@ struct SoftKvmStateMachine: Sendable {
                 recentLocalFocusGuardUntilMs = 0
                 entryBounceGuard = nil
                 resetLocalDragSeamHysteresis()
+                calibrationEdgeDamping.reset()
                 prevCursorPoint = nil
                 lastControlledRealInputMs = 0
                 lastOutboundSessionEndMs = nowMs
@@ -5497,7 +5776,8 @@ struct SoftKvmStateMachine: Sendable {
         let (clampedEntryPoint, matchedSeam) = Self.clampInboundPointAndMatchSeam(
             rawEntryPoint,
             targetDisplayKey: payload.targetDisplayKey,
-            context: context
+            context: context,
+            isCalibrationMode: isCalibrationDampingActive(context: context)
         )
 
         // 若此前本机处于 PooledRemoteFocus（光标隐藏停泊），先释放本地捕获并显形至落点
@@ -5543,6 +5823,7 @@ struct SoftKvmStateMachine: Sendable {
         watchdogGraceUntilMs = 0
         recentLocalFocusGuardUntilMs = 0
         resetLocalDragSeamHysteresis()
+        calibrationEdgeDamping.reset()
         prevCursorPoint = clampedEntryPoint
         controlledSweepTracker.touch(atMs: nowMs)
         lastControlledReturnReadyAtMs = nowMs
@@ -5596,11 +5877,13 @@ struct SoftKvmStateMachine: Sendable {
         let (clampedReturnPoint, matchedSeam) = Self.clampInboundPointAndMatchSeam(
             rawReturnPoint,
             targetDisplayKey: payload.returnDisplayKey,
-            context: context
+            context: context,
+            isCalibrationMode: isCalibrationDampingActive(context: context)
         )
 
         isCrossingArmedOnRemote = false
         resetLocalDragSeamHysteresis()
+        calibrationEdgeDamping.reset()
         tripleEscape.reset()
 
         let channelOpen = isLocalCrossingChannelOpen || context.isCalibrationFreeCrossActive
@@ -5788,6 +6071,10 @@ struct SoftKvmStateMachine: Sendable {
         }
         let prev = explicitPrev ?? prevCursorPoint
         let seams = Self.resolveActiveSeams(context: context)
+        let calibrationMode = isCalibrationDampingActive(context: context)
+        let minDwellMs = calibrationMode
+            ? SoftKvmWireConstants.calibrationReCrossMinDwellMs
+            : SoftKvmWireConstants.reCrossMinDwellMs
 
         // 每帧均更新同屏同边防反弹门控
         var blockGuardedSeam = false
@@ -5799,12 +6086,14 @@ struct SoftKvmStateMachine: Sendable {
                 seam: guardSeam,
                 cursor: cursor,
                 delta: delta,
-                nowMs: nowMs
+                nowMs: nowMs,
+                minDwellMs: minDwellMs
             ) ?? false
         }
 
         guard canControlledReturn || context.isCalibrationFreeCrossActive else {
             dragSeamHysteresis.reset()
+            calibrationEdgeDamping.reset()
             prevCursorPoint = cursor
             return []
         }
@@ -5817,42 +6106,55 @@ struct SoftKvmStateMachine: Sendable {
             return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
         }
 
-        let applyCornerDeadzone = !(isCalibrationFreeCrossActive || context.isCalibrationFreeCrossActive)
+        let applyCornerDeadzone = !calibrationMode
         let matched: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
-        if isLocalDragging {
-            matched = dragSeamHysteresis.evaluate(
+        if calibrationMode {
+            dragSeamHysteresis.reset()
+            matched = calibrationEdgeDamping.evaluate(
                 seams: seams,
                 blockedSeamFilter: isBlockedByBounceGuard,
                 from: prev,
                 to: cursor,
                 delta: delta,
-                nowMs: nowMs,
-                applyCornerDeadzone: applyCornerDeadzone
+                nowMs: nowMs
             )
         } else {
-            var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
-            for seam in seams {
-                if isBlockedByBounceGuard(seam) {
-                    continue
-                }
-                if let hit = seam.crossingHitPoint(
+            calibrationEdgeDamping.reset()
+            if isLocalDragging {
+                matched = dragSeamHysteresis.evaluate(
+                    seams: seams,
+                    blockedSeamFilter: isBlockedByBounceGuard,
                     from: prev,
                     to: cursor,
                     delta: delta,
+                    nowMs: nowMs,
                     applyCornerDeadzone: applyCornerDeadzone
-                ) {
-                    hitPair = (seam, hit)
-                    break
+                )
+            } else {
+                var hitPair: (seam: SoftKvmResolvedSeam, crossPt: CGPoint)?
+                for seam in seams {
+                    if isBlockedByBounceGuard(seam) {
+                        continue
+                    }
+                    if let hit = seam.crossingHitPoint(
+                        from: prev,
+                        to: cursor,
+                        delta: delta,
+                        applyCornerDeadzone: applyCornerDeadzone
+                    ) {
+                        hitPair = (seam, hit)
+                        break
+                    }
                 }
+                matched = hitPair
             }
-            matched = hitPair
         }
         guard let (seam, crossPt) = matched else {
             prevCursorPoint = cursor
             return []
         }
 
-        let returnPoint = seam.mapControlledLocalToMasterReturn(cursorPoint: crossPt)
+        let returnPoint = seam.mapControlledLocalToMasterReturn(cursorPoint: crossPt, isCalibrationMode: calibrationMode)
         let swept = controlledSweepTracker.drainSweep()
         let sweepButtons = preserveLeftButtonInSweep
             ? swept.buttons.filter { $0 != KvmMouseButton.left.rawValue }
@@ -5870,6 +6172,7 @@ struct SoftKvmStateMachine: Sendable {
         recentLocalFocusGuardUntilMs = 0
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
+        calibrationEdgeDamping.reset()
         prevCursorPoint = nil
         lastOutboundSessionEndMs = nowMs
 
@@ -6908,6 +7211,7 @@ struct SoftKvmStateMachine: Sendable {
                         nowMs + SoftKvmWireConstants.autoPoolLocalFocusGuardMs
                     )
                     entryBounceGuard = nil
+                    calibrationEdgeDamping.reset()
                     prevCursorPoint = nil
                     lastOutboundSessionEndMs = nowMs
                     var effects: [SoftKvmEffect] = [.updateOverlay(.hidden)]
@@ -6960,6 +7264,7 @@ struct SoftKvmStateMachine: Sendable {
         lastKnownPeerIsHomogeneousOs = false
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
+        calibrationEdgeDamping.reset()
         prevCursorPoint = nil
         tripleEscape.reset()
 
@@ -7172,6 +7477,7 @@ struct SoftKvmStateMachine: Sendable {
         recentLocalFocusGuardUntilMs = 0
         entryBounceGuard = nil
         resetLocalDragSeamHysteresis()
+        calibrationEdgeDamping.reset()
         prevCursorPoint = nil
         lastKeepaliveSentMs = nowMs
         tripleEscape.reset()
@@ -7209,11 +7515,14 @@ struct SoftKvmStateMachine: Sendable {
         return fx
     }
 
-    /// 对入站落点按匹配边缝执行 `max(inset, edgeEntryInsetPt = 6.0)` 安全钳位（兼容旧版 2.0pt 对端，保留合法深区落点）。
+    /// 对入站落点按匹配边缝执行安全内缩钳位：
+    /// - 非校准常态：`edgeEntryInsetPt = 6.0`（兼容旧版 2.0pt 对端，保留合法深区落点）；
+    /// - 校准期：`calibrationEntryInset`（`40 DIP * effectiveScale`，上限对应轴跨度 `25%`）防 4K 屏边缘回弹乒乓。
     private static func clampInboundPointAndMatchSeam(
         _ rawPoint: CGPoint,
         targetDisplayKey: String,
-        context: SoftKvmContext
+        context: SoftKvmContext,
+        isCalibrationMode: Bool = false
     ) -> (point: CGPoint, matchedSeam: SoftKvmResolvedSeam?) {
         let seams = Self.resolveActiveSeams(context: context)
         guard !seams.isEmpty else {
@@ -7246,7 +7555,9 @@ struct SoftKvmStateMachine: Sendable {
         let maxX = disp.boundsX + max(disp.boundsW - 1.0, 0.0)
         let minY = disp.boundsY
         let maxY = disp.boundsY + max(disp.boundsH - 1.0, 0.0)
-        let inset = SoftKvmWireConstants.edgeEntryInsetPt
+        let inset = isCalibrationMode
+            ? SoftKvmResolvedSeam.calibrationEntryInset(for: disp, enteringEdge: matched.localEdge)
+            : SoftKvmWireConstants.edgeEntryInsetPt
 
         let clampedX = PeerLayoutEngine.clamp(Double(rawPoint.x), min: minX, max: maxX)
         let clampedY = PeerLayoutEngine.clamp(Double(rawPoint.y), min: minY, max: maxY)

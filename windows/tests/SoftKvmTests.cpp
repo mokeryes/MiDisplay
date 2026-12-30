@@ -1865,20 +1865,28 @@ namespace
         EXPECT_TRUE(calOnFx.updatePortalVisual.has_value());
         EXPECT_EQ(calOnFx.updatePortalVisual->mode, SoftKvm::PortalVisualMode::ArmedJade);
 
-        // 免快捷键直接跨出 -> CrossingArmedOnRemote == true
-        auto crossFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 1010, 1010);
+        // 免快捷键直接跨出：校准期贴边阻尼墙吸收轻推 8px，推满 >= 36px (1.0x) 后跨出 -> CrossingArmedOnRemote == true
+        auto dampedFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 8, 0, 1010, 1010);
+        EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(!dampedFx.sendCrossEnter.has_value());
+
+        auto crossFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 32, 0, 1030, 1030);
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::CrossedToPeer);
         EXPECT_TRUE(f.winSm.CrossingArmedOnRemote());
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_NEAR(crossFx.sendCrossEnter->entryX, 40.0, 0.01);
 
-        // 跨回后因校准仍开启 -> 直入 ArmedLocal
+        // 跨回后因校准仍开启 -> 直入 ArmedLocal，且浅落点被钳位至校准期深落点 (40px)
         SoftKvm::KvmCrossLeaveMessage calLeave{};
         calLeave.sessionId = crossFx.sendCrossEnter->sessionId;
         calLeave.returnDisplayKey = "win-1";
         calLeave.returnX = 1913.0;
         calLeave.returnY = 540.0;
         calLeave.reason = "edge_return";
-        f.winSm.OnRemoteCrossLeave(calLeave, 1100);
+        auto retFx = f.winSm.OnRemoteCrossLeave(calLeave, 1100);
         EXPECT_EQ(f.winSm.State(), SoftKvm::KvmState::ArmedLocal);
+        EXPECT_TRUE(retFx.warpLocalCursor.has_value());
+        EXPECT_NEAR(retFx.warpLocalCursor->first, 1919.0 - 40.0, 0.01);
 
         // SyncCursorAnchor 同步到屏幕中央后，轻微移动绝不产生伪线段误跨
         f.winSm.SyncCursorAnchor(960.0, 540.0);
@@ -9274,6 +9282,357 @@ namespace
         EXPECT_TRUE(reclaimFx.hideAndParkLocalCursor.has_value() && !(*reclaimFx.hideAndParkLocalCursor));
         EXPECT_TRUE(winSm.EmergencyReclaimPausedAutoPool());
     }
+
+    // 108. 校准期贴边防误跨阻尼墙（蓝轨/滑块悬停 0 误跨 + 1.0x/1.5x/2.0x 推力阈值 + 4 DIP 退回清零 + 250ms 滑窗过期）
+    void TestCalibrationEdgeDampingWallBlueZoneAndDpiThresholds()
+    {
+        auto makeScaledPair = [](double winW, double winH, uint32_t winPxW, uint32_t winPxH, double winScale,
+                                 double macW, double macH, uint32_t macPxW, uint32_t macPxH, double macScale) {
+            struct PairFix
+            {
+                PeerProtocol::PeerDisplayDescriptor winDisp{};
+                PeerProtocol::PeerDisplayDescriptor macDisp{};
+                PeerProtocol::PeerHostTopology winTopo{};
+                PeerProtocol::PeerHostTopology macTopo{};
+                PeerProtocol::SharedPeerLayout layout{};
+                SoftKvm::SoftKvmStateMachine winSm;
+            };
+            PairFix fix{};
+            fix.winDisp.displayKey = "win-4k";
+            fix.winDisp.isActive = true;
+            fix.winDisp.isPrimary = true;
+            fix.winDisp.boundsX = 0.0; fix.winDisp.boundsY = 0.0;
+            fix.winDisp.boundsW = winW; fix.winDisp.boundsH = winH;
+            fix.winDisp.pixelWidth = winPxW; fix.winDisp.pixelHeight = winPxH;
+            fix.winDisp.scaleFactor = winScale;
+            fix.winDisp.orientedWidthMm = 597.0; fix.winDisp.orientedHeightMm = 336.0;
+
+            fix.macDisp.displayKey = "mac-retina";
+            fix.macDisp.isActive = true;
+            fix.macDisp.isPrimary = true;
+            fix.macDisp.boundsX = 0.0; fix.macDisp.boundsY = 0.0;
+            fix.macDisp.boundsW = macW; fix.macDisp.boundsH = macH;
+            fix.macDisp.pixelWidth = macPxW; fix.macDisp.pixelHeight = macPxH;
+            fix.macDisp.scaleFactor = macScale;
+            fix.macDisp.orientedWidthMm = 345.0; fix.macDisp.orientedHeightMm = 223.0;
+
+            fix.winTopo.hostId = "win-host";
+            fix.winTopo.os = "windows";
+            fix.winTopo.activeDisplayCount = 1;
+            fix.winTopo.displays = { fix.winDisp };
+
+            fix.macTopo.hostId = "mac-host";
+            fix.macTopo.os = "macos";
+            fix.macTopo.activeDisplayCount = 1;
+            fix.macTopo.displays = { fix.macDisp };
+
+            fix.layout = PeerLayout::MakeDefaultLayout("win-host", fix.winDisp, "mac-host", fix.macDisp, 1000);
+            SoftKvm::SoftKvmConfig cfg{};
+            cfg.enabled = true;
+            cfg.role = SoftKvm::KvmRole::Controller;
+            fix.winSm.Configure(cfg, "win-host", "windows");
+            fix.winSm.UpdateContext(true, fix.winTopo, fix.macTopo, fix.layout);
+            (void)fix.winSm.SetCalibrationFreeCross(true, 1000);
+            return fix;
+        };
+
+        // (1) 4K 1.5x (3840x2160, scale=1.5 -> threshold=54px, retreatReset=6px)：蓝轨 [2..48px] 与滑块 [2..96px] 悬停 100% 不误跨
+        {
+            auto fix = makeScaledPair(3840.0, 2160.0, 3840u, 2160u, 1.5, 1512.0, 982.0, 3024u, 1964u, 2.0);
+            EXPECT_NEAR(SoftKvm::EffectiveCalibrationDpiScale(fix.winDisp), 1.5, 1e-6);
+            EXPECT_EQ(fix.winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            uint64_t t = 1100ULL;
+            double const hoverOffsets[] = { 96.0, 64.0, 48.0, 32.0, 16.0, 6.0, 3.0, 2.0 };
+            for (double dist : hoverOffsets)
+            {
+                double const x = 3839.0 - dist;
+                auto fx = fix.winSm.OnLocalCursorAt(x, 1080.0, 20, 0, static_cast<int64_t>(t), t);
+                EXPECT_TRUE(!fx.sendCrossEnter.has_value());
+                EXPECT_EQ(fix.winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+                t += 10ULL;
+            }
+
+            // 顶死物理右缘 (3839.0, dPerp=0)：推 40px (< 54px) 仍拦截
+            auto p1 = fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 20, 0, 2000, 2000);
+            EXPECT_TRUE(!p1.sendCrossEnter.has_value());
+            auto p2 = fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 20, 0, 2040, 2040);
+            EXPECT_TRUE(!p2.sendCrossEnter.has_value());
+            EXPECT_EQ(fix.winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            // 再推 14px (累计 54px >= 54px，250ms 内) -> 顺利跨出，且落点为 macOS Retina 40pt！
+            auto p3 = fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 14, 0, 2080, 2080);
+            EXPECT_TRUE(p3.sendCrossEnter.has_value());
+            EXPECT_EQ(fix.winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+            EXPECT_NEAR(p3.sendCrossEnter->entryX, 40.0, 0.01);
+        }
+
+        // (2) 4K 2.0x (3840x2160, scale=2.0 -> threshold=72px, retreatReset=8px)：蓝轨/滑块 [2..64px] 0 误跨；60px < 72px 不跨；72px 顺利跨
+        {
+            auto fix = makeScaledPair(3840.0, 2160.0, 3840u, 2160u, 2.0, 1512.0, 982.0, 3024u, 1964u, 2.0);
+            EXPECT_NEAR(SoftKvm::EffectiveCalibrationDpiScale(fix.winDisp), 2.0, 1e-6);
+
+            uint64_t t = 1100ULL;
+            for (double dist : { 64.0, 48.0, 32.0, 12.0, 4.0, 2.0 })
+            {
+                auto fx = fix.winSm.OnLocalCursorAt(3839.0 - dist, 1080.0, 30, 0, static_cast<int64_t>(t), t);
+                EXPECT_TRUE(!fx.sendCrossEnter.has_value());
+                t += 10ULL;
+            }
+
+            // 推 30 + 30 = 60px < 72px -> 拦截
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 30, 0, 2000, 2000).sendCrossEnter.has_value());
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 30, 0, 2050, 2050).sendCrossEnter.has_value());
+
+            // 向内退回 9px (> 4.0 * 2.0 = 8.0px) -> 累积清零
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(3830.0, 1080.0, -9, 0, 2070, 2070).sendCrossEnter.has_value());
+            EXPECT_TRUE(!fix.winSm.CalibrationEdgeDamping().active);
+
+            // 回到边上再推 30px（若未清零会 60+30=90>=72 误跨；已清零则 30<72 拦截）
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 30, 0, 2090, 2090).sendCrossEnter.has_value());
+            // 再补推 42px -> 30+42=72 >= 72 -> 顺利跨出
+            auto crossed = fix.winSm.OnLocalCursorAt(3839.0, 1080.0, 42, 0, 2120, 2120);
+            EXPECT_TRUE(crossed.sendCrossEnter.has_value());
+            EXPECT_EQ(fix.winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        }
+
+        // (3) 1.0x 屏 (1920x1080, scale=1.0 -> threshold=36px, retreatReset=4px)：<36 不跨、>250ms 滑窗过期清零、>=36 顺利跨
+        {
+            auto fix = makeScaledPair(1920.0, 1080.0, 1920u, 1080u, 1.0, 2560.0, 1440.0, 2560u, 1440u, 1.0);
+            // t=1000 推 20px (<36)
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(1919.0, 540.0, 20, 0, 1000, 1000).sendCrossEnter.has_value());
+            // t=1150 推 15px (合计 35 < 36)
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(1919.0, 540.0, 15, 0, 1150, 1150).sendCrossEnter.has_value());
+            // t=1260 (1260 - 1000 = 260 > 250ms，t=1000 的 20px 过期，仅剩 t=1150 的 15px) 再推 15px -> 合计 30 < 36 -> 仍拦截
+            EXPECT_TRUE(!fix.winSm.OnLocalCursorAt(1919.0, 540.0, 15, 0, 1260, 1260).sendCrossEnter.has_value());
+            // t=1300 再推 6px -> 15 + 15 + 6 = 36 >= 36 -> 顺利跨出！
+            auto crossed = fix.winSm.OnLocalCursorAt(1919.0, 540.0, 6, 0, 1300, 1300);
+            EXPECT_TRUE(crossed.sendCrossEnter.has_value());
+            EXPECT_EQ(fix.winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        }
+    }
+
+    // 109. 校准期夹心内接缝阻尼（轻微越界 < 36*scale 吸收，退回 > 4*scale 清零，推满 >= 36*scale 顺利跨屏）
+    void TestCalibrationInternalSandwichSeamDamping()
+    {
+        PeerProtocol::PeerDisplayDescriptor wMain{};
+        wMain.displayKey = "win-main"; wMain.isActive = true; wMain.isPrimary = true;
+        wMain.boundsX = 0.0; wMain.boundsY = 0.0; wMain.boundsW = 3840.0; wMain.boundsH = 2160.0;
+        wMain.pixelWidth = 3840u; wMain.pixelHeight = 2160u; wMain.scaleFactor = 1.5;
+        wMain.orientedWidthMm = 597.0; wMain.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor wRight{};
+        wRight.displayKey = "win-right"; wRight.isActive = true;
+        wRight.boundsX = 3840.0; wRight.boundsY = 0.0; wRight.boundsW = 1920.0; wRight.boundsH = 1080.0;
+        wRight.pixelWidth = 1920u; wRight.pixelHeight = 1080u; wRight.scaleFactor = 1.0;
+        wRight.orientedWidthMm = 597.0; wRight.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerDisplayDescriptor macMid{};
+        macMid.displayKey = "mac-mid"; macMid.isActive = true; macMid.isPrimary = true;
+        macMid.boundsX = 0.0; macMid.boundsY = 0.0; macMid.boundsW = 1512.0; macMid.boundsH = 982.0;
+        macMid.pixelWidth = 3024u; macMid.pixelHeight = 1964u; macMid.scaleFactor = 2.0;
+        macMid.orientedWidthMm = 345.0; macMid.orientedHeightMm = 223.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.os = "windows"; winTopo.activeDisplayCount = 2;
+        winTopo.displays = { wMain, wRight };
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1;
+        macTopo.displays = { macMid };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2; unified.updatedAtMs = 1000; unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-main",  "", 0, "Win Main",  false, true,  0, 597.0, 336.0, 3840.0, 2160.0,   0.0, 0.0, "" },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,  0, 345.0, 223.0, 1512.0,  982.0, 597.0, 0.0, "" },
+            { "win-host", "windows", "Win", "win-right", "", 0, "Win Right", false, false, 0, 597.0, 336.0, 1920.0, 1080.0, 942.0, 0.0, "" },
+        };
+
+        SoftKvm::SoftKvmStateMachine sm;
+        SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+        sm.Configure(cfg, "win-host", "windows");
+        sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+        EXPECT_TRUE(sm.Geometries()[0].isInternalLocalSeam);
+        (void)sm.SetCalibrationFreeCross(true, 1000);
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+        // 4K 1.5x -> threshold = 54px, retreatReset = 6px
+        // 锚定在主屏内 (3800, 1000)，轻微越界 10px 到 3850 (< 54px) -> 即使单帧总位移 50px，越界仅 10px 必须吸收！
+        EXPECT_TRUE(!sm.OnLocalCursorAt(3800.0, 1000.0, 10, 0, 1010, 1010).sendCrossEnter.has_value());
+        EXPECT_TRUE(!sm.OnLocalCursorAt(3850.0, 1000.0, 50, 0, 1020, 1020).sendCrossEnter.has_value());
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        EXPECT_TRUE(sm.CalibrationEdgeDamping().active);
+        EXPECT_TRUE(sm.CalibrationEdgeDamping().isInnerSeam);
+
+        // 再推 30px 到 3880 (overshoot = 40px < 54px) -> 仍吸收
+        EXPECT_TRUE(!sm.OnLocalCursorAt(3880.0, 1000.0, 30, 0, 1060, 1060).sendCrossEnter.has_value());
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+        // 向内退回至 3830 (dPerp = 9px > 6px) -> 清零阻尼状态
+        EXPECT_TRUE(!sm.OnLocalCursorAt(3830.0, 1000.0, -50, 0, 1090, 1090).sendCrossEnter.has_value());
+        EXPECT_TRUE(!sm.CalibrationEdgeDamping().active);
+
+        // 重新越界：20px (3860) 吸收 -> 再推 34px 到 3894 (overshoot = 54px >= 54px) -> 顺利跨屏至 mac-mid 深落点 40pt
+        EXPECT_TRUE(!sm.OnLocalCursorAt(3860.0, 1000.0, 30, 0, 1120, 1120).sendCrossEnter.has_value());
+        auto crossFx = sm.OnLocalCursorAt(3894.0, 1000.0, 34, 0, 1160, 1160);
+        EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+        EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+        EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, std::string("mac-mid"));
+        EXPECT_NEAR(crossFx.sendCrossEnter->entryX, 40.0, 0.01);
+    }
+
+    // 110. 校准期 DPI 感知深落点、180ms 防反弹驻留与退出校准零回归
+    void TestCalibrationDeepLanding180MsDwellAndNonCalibrationZeroRegression()
+    {
+        // (1) CalibrationEntryInsetForEdge 精确验证：4K 1.5x=60, 4K 2.0x=80, macOS Retina=40, 极小屏<=25%
+        PeerProtocol::PeerDisplayDescriptor win4k150{};
+        win4k150.displayKey = "w4k150"; win4k150.isActive = true;
+        win4k150.boundsX = 0.0; win4k150.boundsY = 0.0; win4k150.boundsW = 3840.0; win4k150.boundsH = 2160.0;
+        win4k150.pixelWidth = 3840u; win4k150.pixelHeight = 2160u; win4k150.scaleFactor = 1.5;
+        win4k150.orientedWidthMm = 597.0; win4k150.orientedHeightMm = 336.0;
+        EXPECT_NEAR(SoftKvm::CalibrationEntryInsetForEdge(win4k150, PeerLayout::AdjacencyEdge::Left), 60.0, 1e-6);
+
+        PeerProtocol::PeerDisplayDescriptor win4k200 = win4k150;
+        win4k200.displayKey = "w4k200";
+        win4k200.scaleFactor = 2.0;
+        EXPECT_NEAR(SoftKvm::CalibrationEntryInsetForEdge(win4k200, PeerLayout::AdjacencyEdge::Right), 80.0, 1e-6);
+
+        PeerProtocol::PeerDisplayDescriptor macRetina{};
+        macRetina.displayKey = "mac-ret"; macRetina.isActive = true;
+        macRetina.boundsX = 0.0; macRetina.boundsY = 0.0; macRetina.boundsW = 1512.0; macRetina.boundsH = 982.0;
+        macRetina.pixelWidth = 3024u; macRetina.pixelHeight = 1964u; macRetina.scaleFactor = 2.0;
+        macRetina.orientedWidthMm = 345.0; macRetina.orientedHeightMm = 223.0;
+        EXPECT_NEAR(SoftKvm::EffectiveCalibrationDpiScale(macRetina), 1.0, 1e-6);
+        EXPECT_NEAR(SoftKvm::CalibrationEntryInsetForEdge(macRetina, PeerLayout::AdjacencyEdge::Left), 40.0, 1e-6);
+
+        PeerProtocol::PeerDisplayDescriptor tinyDisp{};
+        tinyDisp.displayKey = "tiny"; tinyDisp.isActive = true;
+        tinyDisp.boundsX = 0.0; tinyDisp.boundsY = 0.0; tinyDisp.boundsW = 100.0; tinyDisp.boundsH = 100.0;
+        tinyDisp.pixelWidth = 100u; tinyDisp.pixelHeight = 100u; tinyDisp.scaleFactor = 1.0;
+        EXPECT_NEAR(SoftKvm::CalibrationEntryInsetForEdge(tinyDisp, PeerLayout::AdjacencyEdge::Left), 25.0, 1e-6);
+
+        // (2) MapLocalCrossingToPeerEntry 在校准期与常态输出对比（目标 4K 1.5x -> 60px，目标 4K 2.0x -> 80px，常态 -> 6px）
+        {
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-host"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1;
+            macTopo.displays = { macRetina };
+            PeerProtocol::PeerHostTopology win150Topo{};
+            win150Topo.hostId = "win-host"; win150Topo.os = "windows"; win150Topo.activeDisplayCount = 1;
+            win150Topo.displays = { win4k150 };
+            auto layout150 = PeerLayout::MakeDefaultLayout("mac-host", macRetina, "win-host", win4k150, 1000);
+            auto geom150 = SoftKvm::ResolveCrossingGeometry("mac-host", macTopo, &win150Topo, layout150);
+            auto const [calX150, calY150] = SoftKvm::MapLocalCrossingToPeerEntry(geom150, 1511.0, 491.0, true);
+            auto const [normX150, normY150] = SoftKvm::MapLocalCrossingToPeerEntry(geom150, 1511.0, 491.0, false);
+            EXPECT_NEAR(calX150, 60.0, 0.01);
+            EXPECT_NEAR(normX150, 6.0, 0.01);
+            (void)calY150; (void)normY150;
+
+            PeerProtocol::PeerHostTopology win200Topo{};
+            win200Topo.hostId = "win-host"; win200Topo.os = "windows"; win200Topo.activeDisplayCount = 1;
+            win200Topo.displays = { win4k200 };
+            auto layout200 = PeerLayout::MakeDefaultLayout("mac-host", macRetina, "win-host", win4k200, 1000);
+            auto geom200 = SoftKvm::ResolveCrossingGeometry("mac-host", macTopo, &win200Topo, layout200);
+            auto const [calX200, calY200] = SoftKvm::MapLocalCrossingToPeerEntry(geom200, 1511.0, 491.0, true);
+            EXPECT_NEAR(calX200, 80.0, 0.01);
+            (void)calY200;
+        }
+
+        // (3) 入站 OnRemoteCrossEnter / OnRemoteCrossLeave 同步钳位至校准深落点 + 180ms 防反弹驻留（4K 1.5x 左缝进入）
+        {
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = "mac-host"; macTopo.os = "macos"; macTopo.activeDisplayCount = 1;
+            macTopo.displays = { macRetina };
+            PeerProtocol::PeerHostTopology win150Topo{};
+            win150Topo.hostId = "win-host"; win150Topo.os = "windows"; win150Topo.activeDisplayCount = 1;
+            win150Topo.displays = { win4k150 };
+            auto layout = PeerLayout::MakeDefaultLayout("mac-host", macRetina, "win-host", win4k150, 1000);
+
+            SoftKvm::SoftKvmStateMachine winSm;
+            SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+            winSm.Configure(cfg, "win-host", "windows");
+            winSm.UpdateContext(true, win150Topo, macTopo, layout);
+            (void)winSm.SetCalibrationFreeCross(true, 1000);
+
+            // 对端发来 6px 浅落点 -> 入站必须钳位至 60px 且强制武装 BounceGuard！
+            SoftKvm::KvmCrossEnterMessage enter{};
+            enter.sessionId = 10u;
+            enter.fromHostId = "mac-host";
+            enter.targetDisplayKey = "w4k150";
+            enter.entryX = 6.0;
+            enter.entryY = 1080.0;
+            enter.tsMs = 5000;
+            auto enterFx = winSm.OnRemoteCrossEnter(enter, 5000ULL);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(enterFx.warpLocalCursor.has_value());
+            EXPECT_NEAR(enterFx.warpLocalCursor->first, 60.0, 0.01);
+            EXPECT_TRUE(winSm.BounceGuard().active);
+
+            // 即使在深落点 60px (>= 14px) 触发 spatialCleared=true 后，+108ms / +170ms 顶左缘推满 80px (>= 54px) 仍必须被 180ms 硬驻留拦截！
+            EXPECT_TRUE(!winSm.OnLocalCursorAt(60.0, 1080.0, 0, 0, 5020, 5020ULL).sendCrossEnter.has_value());
+            EXPECT_TRUE(winSm.BounceGuard().spatialCleared);
+            auto bounce108 = winSm.OnLocalCursorAt(0.0, 1080.0, -80, 0, 5108, 5108ULL);
+            EXPECT_TRUE(!bounce108.sendCrossEnter.has_value());
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            // +170ms 顶左缘再推满 80px -> 仍被 180ms 驻留拦截
+            auto bounce170 = winSm.OnLocalCursorAt(0.0, 1080.0, -80, 0, 5170, 5170ULL);
+            EXPECT_TRUE(!bounce170.sendCrossEnter.has_value());
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            // +180ms 顶左缘推满 54px (>= 54px) -> 顺利跨回 Mac（落点为 Mac 右缘内缩 40pt = 1511 - 40 = 1471）
+            auto crossBack = winSm.OnLocalCursorAt(0.0, 1080.0, -54, 0, 5180, 5180ULL);
+            EXPECT_TRUE(crossBack.sendCrossEnter.has_value());
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+            EXPECT_NEAR(crossBack.sendCrossEnter->entryX, 1511.0 - 40.0, 0.01);
+
+            // OnRemoteCrossLeave 返回 4K 1.5x 时同样钳位至 60px 并武装 180ms BounceGuard
+            SoftKvm::KvmCrossLeaveMessage leave{};
+            leave.sessionId = crossBack.sendCrossEnter->sessionId;
+            leave.returnDisplayKey = "w4k150";
+            leave.returnX = 6.0;
+            leave.returnY = 1080.0;
+            leave.reason = "edge_return";
+            auto leaveFx = winSm.OnRemoteCrossLeave(leave, 6000ULL);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(leaveFx.warpLocalCursor.has_value());
+            EXPECT_NEAR(leaveFx.warpLocalCursor->first, 60.0, 0.01);
+            EXPECT_TRUE(winSm.BounceGuard().active);
+            EXPECT_TRUE(!winSm.OnLocalCursorAt(0.0, 1080.0, -80, 0, 6170, 6170ULL).sendCrossEnter.has_value());
+            EXPECT_TRUE(winSm.OnLocalCursorAt(0.0, 1080.0, -54, 0, 6180, 6180ULL).sendCrossEnter.has_value());
+
+            // (4) 退出校准后立即恢复常态：3.0px 轻触即跨、6.0px 落点、28ms 驻留零阻力手感
+            SoftKvm::KvmCrossLeaveMessage backToWin{};
+            backToWin.sessionId = winSm.ActiveSessionId();
+            backToWin.returnDisplayKey = "w4k150";
+            backToWin.returnX = 6.0;
+            backToWin.returnY = 1080.0;
+            (void)winSm.OnRemoteCrossLeave(backToWin, 7000ULL);
+            (void)winSm.SetCalibrationFreeCross(false, 7100ULL);
+            EXPECT_TRUE(!winSm.CalibrationFreeCross());
+
+            // 常态下收到 2px 浅落点 -> 仅钳位至 6.0px（非 60px），且 28ms 驻留后 3.0px 轻触 1px 推力即跨回
+            SoftKvm::KvmCrossEnterMessage normEnter{};
+            normEnter.sessionId = 30u;
+            normEnter.fromHostId = "mac-host";
+            normEnter.targetDisplayKey = "w4k150";
+            normEnter.entryX = 2.0;
+            normEnter.entryY = 1080.0;
+            normEnter.tsMs = 8000;
+            auto normEnterFx = winSm.OnRemoteCrossEnter(normEnter, 8000ULL);
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(normEnterFx.warpLocalCursor.has_value());
+            EXPECT_NEAR(normEnterFx.warpLocalCursor->first, 6.0, 0.01);
+
+            // +20ms (< 28ms) 拦截
+            EXPECT_TRUE(!winSm.OnLocalCursorAt(3.0, 1080.0, -2, 0, 8020, 8020ULL).sendCrossEnter.has_value());
+            // 先内移 20px 清空间门控，然后在 +30ms (>= 28ms) 距左缘 3.0px 轻推 -2px -> 立即跨出且落点为 6.0pt！
+            EXPECT_TRUE(!winSm.OnLocalCursorAt(25.0, 1080.0, 20, 0, 8025, 8025ULL).sendCrossEnter.has_value());
+            auto normCross = winSm.OnLocalCursorAt(3.0, 1080.0, -2, 0, 8035, 8035ULL);
+            EXPECT_TRUE(normCross.sendCrossEnter.has_value());
+            EXPECT_EQ(winSm.State(), SoftKvm::KvmState::PooledRemoteFocus);
+            EXPECT_NEAR(normCross.sendCrossEnter->entryX, 1511.0 - 6.0, 0.01);
+        }
+    }
 } // namespace
 
 int main()
@@ -9390,6 +9749,9 @@ int main()
     RunTest("anti-hijack: ShouldSuppressCrossingHud never suppresses HUD in PooledRemoteFocus", TestAntiHijackShouldSuppressCrossingHudPolicy);
     RunTest("anti-hijack: topology & seam gates before PooledRemoteFocus (with headless exemption)", TestAntiHijackTopologyAndSeamGatesBeforeRemoteFocus);
     RunTest("anti-hijack: PooledRemoteFocus + PooledCursorLocked 3xEsc 100% escape", TestAntiHijackPooledRemoteFocusCursorLockedTripleEscEscape);
+    RunTest("Calibration edge damping wall: blue-zone hover 0 false cross, 1x/1.5x/2x push thresholds, 4 DIP retreat & 250ms window", TestCalibrationEdgeDampingWallBlueZoneAndDpiThresholds);
+    RunTest("Calibration internal sandwich seam damping (4K 1.5x absorb, retreat reset & full push cross)", TestCalibrationInternalSandwichSeamDamping);
+    RunTest("Calibration DPI deep landing (60/80/40/25%), 180ms bounce dwell & non-calibration zero regression", TestCalibrationDeepLanding180MsDwellAndNonCalibrationZeroRegression);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

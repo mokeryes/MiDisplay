@@ -2113,7 +2113,7 @@ func runPeerTests() {
         try peerExpectClose(macBuiltinAfterCross.xMm - macExtAfterCross.xMm, origRelX, tolerance: 0.01, "intra-host X spacing must remain 0 drift")
         try peerExpectClose(macBuiltinAfterCross.yMm - macExtAfterCross.yMm, origRelY, tolerance: 0.01, "intra-host Y spacing must remain 0 drift")
 
-        // 2) IntraHost 蓝缝拖动（mac-builtin 为主屏固定、mac-ext 副屏移动 +25mm）：仅 mac-ext 移动，mac-builtin 与 win-vert 保持不动
+        // 2) IntraHost 蓝缝拖动（mac-builtin 为根锚点固定、mac-ext 移动 +25mm）：下游连通的 win-vert 同步刚体跟随，已校准跨机缝零漂移
         let intraSeam = res.seams.first { $0.kind == .intraHost }!
         let afterIntra = PeerLayoutEngine.applySeamTangentDelta(
             layout: layout,
@@ -2126,7 +2126,8 @@ func runPeerTests() {
         let winAfterIntra = afterIntra.displays.first { $0.displayKey == "win-vert" }!
         try peerExpectClose(macBuiltinAfterIntra.yMm, macBuiltin.yMm, tolerance: 0.01, "intraHost primary stays fixed")
         try peerExpectClose(macExtAfterIntra.yMm, macExt.yMm + 25.0, tolerance: 0.05, "intraHost secondary shifts by +25mm")
-        try peerExpectClose(winAfterIntra.yMm, winPrimary.yMm, tolerance: 0.01, "peer display unaffected by intraHost shift")
+        try peerExpectClose(winAfterIntra.yMm, winPrimary.yMm + 25.0, tolerance: 0.05, "downstream connected peer display must translate rigidly with moving subtree")
+        try peerExpectClose(winAfterIntra.yMm - macExtAfterIntra.yMm, winPrimary.yMm - macExt.yMm, tolerance: 0.01, "cross-host seam alignment must remain 0 drift")
     }
 
     // 28. smartMonitorId JSON 编解码兼容与归一化
@@ -3805,6 +3806,186 @@ func runPeerTests() {
         }
         try peerExpectClose(osRestored.xMm, -599.2, tolerance: 0.2, "updateLocalClusterFromOsChange 应借助 existingDisplays 与 physicalTopology 恢复同组坐标")
         try peerExpectClose(osRestored.yMm, 492.8, tolerance: 0.2)
+    }
+
+    test("单根锚点屏 + 蓝缝连通图下游子树平移：三明治拓扑解耦与 OS 闭隙投影联动") {
+        let macL = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-l",
+            name: "Mac 竖屏", isPrimary: false, rotationDegrees: 270,
+            widthMm: 336.0, heightMm: 597.0, logicalW: 1440, logicalH: 2560,
+            xMm: -336.0, yMm: 0.0
+        )
+        let winM = UnifiedDisplayPlacement(
+            hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-m",
+            name: "Win 横屏", isPrimary: true, rotationDegrees: 0,
+            widthMm: 597.0, heightMm: 336.0, logicalW: 2560, logicalH: 1440,
+            xMm: 0.0, yMm: 130.0
+        )
+        let macR = UnifiedDisplayPlacement(
+            hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-r",
+            name: "Mac 内置屏", isBuiltin: true, isPrimary: true, rotationDegrees: 0,
+            widthMm: 345.0, heightMm: 223.0, logicalW: 1512, logicalH: 982,
+            xMm: 597.0, yMm: 243.0
+        )
+        let layout = UnifiedWorkspaceLayout(
+            updatedAtMs: 12000,
+            updatedByHostId: "win-1",
+            displays: [macL, winM, macR]
+        )
+        let res = PeerLayoutEngine.resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
+        try peerExpectEqual(res.seams.count, 2, "sandwich topology should have exactly 2 seams")
+        let e1 = res.seams.first {
+            ($0.anchorDisplayKey == "mac-l" && $0.targetDisplayKey == "win-m")
+                || ($0.anchorDisplayKey == "win-m" && $0.targetDisplayKey == "mac-l")
+        }!
+        let e2 = res.seams.first {
+            ($0.anchorDisplayKey == "win-m" && $0.targetDisplayKey == "mac-r")
+                || ($0.anchorDisplayKey == "mac-r" && $0.targetDisplayKey == "win-m")
+        }!
+
+        // 1) Win 发起（root = M）：拖 e1 仅动 L；拖 e2 仅动 R；resolveFixedIsA 与实际移动方向 100% 一致
+        let winE1Resolved = PeerLayoutEngine.resolveSeamFixedAndMovingSubtree(layout: layout, seam: e1, anchorHostId: "win-1")!
+        try peerExpectEqual(layout.displays[winE1Resolved.rootIdx].displayKey, "win-m")
+        try peerExpectEqual(layout.displays[winE1Resolved.fixedIdx].displayKey, "win-m")
+        try peerExpectEqual(layout.displays[winE1Resolved.movingIdx].displayKey, "mac-l")
+        try peerExpectEqual(winE1Resolved.fixedIsA, PeerLayoutEngine.resolveFixedIsA(layout: layout, seam: e1, anchorHostId: "win-1"))
+
+        let afterWinE1 = PeerLayoutEngine.applySeamTangentDelta(layout: layout, seamId: e1.seamId, deltaMm: 40.0, anchorHostId: "win-1")
+        try peerExpectClose(afterWinE1.displays.first { $0.displayKey == "mac-l" }!.yMm, 40.0, tolerance: 0.05)
+        try peerExpectClose(afterWinE1.displays.first { $0.displayKey == "win-m" }!.yMm, 130.0, tolerance: 0.05)
+        try peerExpectClose(afterWinE1.displays.first { $0.displayKey == "mac-r" }!.yMm, 243.0, tolerance: 0.05)
+
+        let winE2Resolved = PeerLayoutEngine.resolveSeamFixedAndMovingSubtree(layout: layout, seam: e2, anchorHostId: "win-1")!
+        try peerExpectEqual(layout.displays[winE2Resolved.fixedIdx].displayKey, "win-m")
+        try peerExpectEqual(layout.displays[winE2Resolved.movingIdx].displayKey, "mac-r")
+        try peerExpectEqual(winE2Resolved.fixedIsA, PeerLayoutEngine.resolveFixedIsA(layout: layout, seam: e2, anchorHostId: "win-1"))
+
+        let afterWinE2 = PeerLayoutEngine.applySeamTangentDelta(layout: layout, seamId: e2.seamId, deltaMm: -35.0, anchorHostId: "win-1")
+        try peerExpectClose(afterWinE2.displays.first { $0.displayKey == "mac-l" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterWinE2.displays.first { $0.displayKey == "win-m" }!.yMm, 130.0, tolerance: 0.05)
+        try peerExpectClose(afterWinE2.displays.first { $0.displayKey == "mac-r" }!.yMm, 208.0, tolerance: 0.05)
+
+        // 2) Mac 发起（root = R）：拖 e2 动 {M, L} 且保持 e1 相对偏移；随后在结果上拖 e1 仅动 L 且保持 e2 对齐不变
+        let origE1Offset = winM.yMm - macL.yMm
+        let macE2Resolved = PeerLayoutEngine.resolveSeamFixedAndMovingSubtree(layout: layout, seam: e2, anchorHostId: "mac-1")!
+        try peerExpectEqual(layout.displays[macE2Resolved.rootIdx].displayKey, "mac-r")
+        try peerExpectEqual(layout.displays[macE2Resolved.fixedIdx].displayKey, "mac-r")
+        try peerExpectEqual(layout.displays[macE2Resolved.movingIdx].displayKey, "win-m")
+        try peerExpectEqual(macE2Resolved.fixedIsA, PeerLayoutEngine.resolveFixedIsA(layout: layout, seam: e2, anchorHostId: "mac-1"))
+
+        let afterMacE2 = PeerLayoutEngine.applySeamTangentDelta(layout: layout, seamId: e2.seamId, deltaMm: 30.0, anchorHostId: "mac-1")
+        let macLAfterE2 = afterMacE2.displays.first { $0.displayKey == "mac-l" }!
+        let winMAfterE2 = afterMacE2.displays.first { $0.displayKey == "win-m" }!
+        let macRAfterE2 = afterMacE2.displays.first { $0.displayKey == "mac-r" }!
+        try peerExpectClose(macRAfterE2.yMm, 243.0, tolerance: 0.05)
+        try peerExpectClose(winMAfterE2.yMm, 160.0, tolerance: 0.05)
+        try peerExpectClose(macLAfterE2.yMm, 30.0, tolerance: 0.05)
+        try peerExpectClose(winMAfterE2.yMm - macLAfterE2.yMm, origE1Offset, tolerance: 0.01)
+
+        let alignedE2Offset = macRAfterE2.yMm - winMAfterE2.yMm
+        let macE1Resolved = PeerLayoutEngine.resolveSeamFixedAndMovingSubtree(layout: afterMacE2, seam: e1, anchorHostId: "mac-1")!
+        try peerExpectEqual(afterMacE2.displays[macE1Resolved.fixedIdx].displayKey, "win-m")
+        try peerExpectEqual(afterMacE2.displays[macE1Resolved.movingIdx].displayKey, "mac-l")
+        try peerExpectEqual(macE1Resolved.fixedIsA, PeerLayoutEngine.resolveFixedIsA(layout: afterMacE2, seam: e1, anchorHostId: "mac-1"))
+
+        let afterMacE1 = PeerLayoutEngine.applySeamTangentDelta(layout: afterMacE2, seamId: e1.seamId, deltaMm: -50.0, anchorHostId: "mac-1")
+        let macLAfterE1 = afterMacE1.displays.first { $0.displayKey == "mac-l" }!
+        let winMAfterE1 = afterMacE1.displays.first { $0.displayKey == "win-m" }!
+        let macRAfterE1 = afterMacE1.displays.first { $0.displayKey == "mac-r" }!
+        try peerExpectClose(macLAfterE1.yMm, -20.0, tolerance: 0.05)
+        try peerExpectClose(winMAfterE1.yMm, 160.0, tolerance: 0.05)
+        try peerExpectClose(macRAfterE1.yMm, 243.0, tolerance: 0.05)
+        try peerExpectClose(macRAfterE1.yMm - winMAfterE1.yMm, alignedE2Offset, tolerance: 0.01, "e2 alignment must stay intact when dragging e1")
+
+        // 3) 独立平移 L 后，Mac 同机两屏闭隙 OS 投影随 L 平移发生预期更新
+        let macSizes: [String: CGSize] = [
+            "mac-l": CGSize(width: 1440, height: 2560),
+            "mac-r": CGSize(width: 1512, height: 982),
+        ]
+        let projBefore = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: afterMacE2,
+            hostId: "mac-1",
+            localDisplaySizes: macSizes,
+            primaryDisplayKey: "mac-r"
+        )
+        let projAfter = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+            layout: afterMacE1,
+            hostId: "mac-1",
+            localDisplaySizes: macSizes,
+            primaryDisplayKey: "mac-r"
+        )
+        let lBefore = projBefore.first { $0.displayKey == "mac-l" }!
+        let lAfter = projAfter.first { $0.displayKey == "mac-l" }!
+        let rAfter = projAfter.first { $0.displayKey == "mac-r" }!
+        try peerExpectEqual(rAfter.osX, 0)
+        try peerExpectEqual(rAfter.osY, 0)
+        try peerExpectEqual(lAfter.osX, -1440)
+        try peerExpect(lAfter.osY < lBefore.osY, "shifting L upward by -50mm must move projected OS Y upward (\(lAfter.osY) vs \(lBefore.osY))")
+    }
+
+    test("单根锚点屏 + 蓝缝连通图：同侧多屏链与 2x2 田字格环路隔离") {
+        // 1) 同侧多屏链：Win1 —[e1]— Win2(Win主屏) —[e2]— Mac1(Mac主屏) —[e3]— Mac2
+        let chainLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 13000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-1", name: "Win1", isPrimary: false, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: -500, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "win-2", name: "Win2", isPrimary: true, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 0, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-1", name: "Mac1", isPrimary: true, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 500, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "mac-2", name: "Mac2", isPrimary: false, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 1000, yMm: 0),
+            ]
+        )
+        let chainRes = PeerLayoutEngine.resolveAllWorkspaceSeams(layout: chainLayout, localTopology: nil, peerTopology: nil)
+        func findSeam(_ seams: [WorkspaceSeamDescriptor], _ k1: String, _ k2: String) -> WorkspaceSeamDescriptor {
+            seams.first {
+                ($0.anchorDisplayKey == k1 && $0.targetDisplayKey == k2)
+                    || ($0.anchorDisplayKey == k2 && $0.targetDisplayKey == k1)
+            }!
+        }
+        let ce1 = findSeam(chainRes.seams, "win-1", "win-2")
+        let ce2 = findSeam(chainRes.seams, "win-2", "mac-1")
+        let ce3 = findSeam(chainRes.seams, "mac-1", "mac-2")
+
+        let afterChainE2 = PeerLayoutEngine.applySeamTangentDelta(layout: chainLayout, seamId: ce2.seamId, deltaMm: 40.0, anchorHostId: "mac-1")
+        try peerExpectClose(afterChainE2.displays.first { $0.displayKey == "win-1" }!.yMm, 40.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE2.displays.first { $0.displayKey == "win-2" }!.yMm, 40.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE2.displays.first { $0.displayKey == "mac-1" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE2.displays.first { $0.displayKey == "mac-2" }!.yMm, 0.0, tolerance: 0.05)
+
+        let afterChainE1 = PeerLayoutEngine.applySeamTangentDelta(layout: chainLayout, seamId: ce1.seamId, deltaMm: -25.0, anchorHostId: "mac-1")
+        try peerExpectClose(afterChainE1.displays.first { $0.displayKey == "win-1" }!.yMm, -25.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE1.displays.first { $0.displayKey == "win-2" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE1.displays.first { $0.displayKey == "mac-1" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE1.displays.first { $0.displayKey == "mac-2" }!.yMm, 0.0, tolerance: 0.05)
+
+        let afterChainE3 = PeerLayoutEngine.applySeamTangentDelta(layout: chainLayout, seamId: ce3.seamId, deltaMm: 30.0, anchorHostId: "mac-1")
+        try peerExpectClose(afterChainE3.displays.first { $0.displayKey == "win-1" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE3.displays.first { $0.displayKey == "win-2" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE3.displays.first { $0.displayKey == "mac-1" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterChainE3.displays.first { $0.displayKey == "mac-2" }!.yMm, 30.0, tolerance: 0.05)
+
+        // 2) 2x2 田字格环路：A(root) — B / C — D，拖 (A, B) 时 D 经 A — C — D 留在 anchoredSet，仅 B 移动
+        let gridLayout = UnifiedWorkspaceLayout(
+            updatedAtMs: 14000,
+            updatedByHostId: "mac-1",
+            displays: [
+                UnifiedDisplayPlacement(hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "A", name: "A", isPrimary: true, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 0, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "B", name: "B", isPrimary: true, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 500, yMm: 0),
+                UnifiedDisplayPlacement(hostId: "mac-1", hostOs: "macos", hostName: "Mac", displayKey: "C", name: "C", isPrimary: false, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 0, yMm: 300),
+                UnifiedDisplayPlacement(hostId: "win-1", hostOs: "windows", hostName: "Win", displayKey: "D", name: "D", isPrimary: false, widthMm: 500, heightMm: 300, logicalW: 2000, logicalH: 1200, xMm: 500, yMm: 300),
+            ]
+        )
+        let gridRes = PeerLayoutEngine.resolveAllWorkspaceSeams(layout: gridLayout, localTopology: nil, peerTopology: nil)
+        let abSeam = findSeam(gridRes.seams, "A", "B")
+        let abResolved = PeerLayoutEngine.resolveSeamFixedAndMovingSubtree(layout: gridLayout, seam: abSeam, anchorHostId: "mac-1")!
+        try peerExpectEqual(abResolved.movingSubtree.count, 1, "cycle loop must keep D anchored via A-C-D")
+        try peerExpectEqual(gridLayout.displays[abResolved.movingIdx].displayKey, "B")
+
+        let afterAB = PeerLayoutEngine.applySeamTangentDelta(layout: gridLayout, seamId: abSeam.seamId, deltaMm: -40.0, anchorHostId: "mac-1")
+        try peerExpectClose(afterAB.displays.first { $0.displayKey == "A" }!.yMm, 0.0, tolerance: 0.05)
+        try peerExpectClose(afterAB.displays.first { $0.displayKey == "B" }!.yMm, -40.0, tolerance: 0.05)
+        try peerExpectClose(afterAB.displays.first { $0.displayKey == "C" }!.yMm, 300.0, tolerance: 0.05)
+        try peerExpectClose(afterAB.displays.first { $0.displayKey == "D" }!.yMm, 300.0, tolerance: 0.05, "D must remain fixed via A-C-D path")
     }
 
     if failed > 0 {

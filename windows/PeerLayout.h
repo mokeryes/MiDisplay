@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -2664,7 +2666,260 @@ namespace PeerLayout
         return result;
     }
 
-    // 沿接缝切向（竖缝改 yMm、横缝改 xMm）平移目标屏，固定靠近主屏/发起端 (anchorHostId) 一侧的屏，并推离重叠屏
+    struct SeamFixedMovingResolution
+    {
+        bool valid{ false };
+        size_t rootIdx{ 0 };
+        size_t fixedIdx{ 0 };
+        size_t movingIdx{ 0 };
+        bool fixedIsA{ true };
+        std::vector<size_t> movingSubtree;
+    };
+
+    // 单根锚点屏 + 蓝缝连通图割点隔离：决定被拖接缝的固定侧/移动侧及下游刚体平移子树
+    inline SeamFixedMovingResolution ResolveSeamFixedAndMovingSubtree(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        WorkspaceSeamDescriptor const& seam,
+        std::string_view anchorHostId,
+        std::vector<WorkspaceSeamDescriptor> const* preResolvedSeams = nullptr)
+    {
+        SeamFixedMovingResolution out{};
+        size_t const n = layout.displays.size();
+        auto findDisplayIndex = [&](std::string_view hostId, std::string_view displayKey) -> std::optional<size_t> {
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (layout.displays[i].hostId == hostId && layout.displays[i].displayKey == displayKey)
+                {
+                    return i;
+                }
+            }
+            return std::nullopt;
+        };
+
+        auto const anchorIdx = findDisplayIndex(seam.anchorHostId, seam.anchorDisplayKey);
+        auto const targetIdx = findDisplayIndex(seam.targetHostId, seam.targetDisplayKey);
+        if (!anchorIdx || !targetIdx || *anchorIdx == *targetIdx)
+        {
+            return out;
+        }
+
+        // 1. 构建全量活跃蓝缝无向邻接表（去重，且保证被拖缝一定存在）
+        std::vector<std::vector<size_t>> adj(n);
+        auto addEdge = [&](size_t u, size_t v) {
+            if (u == v || u >= n || v >= n) return;
+            if (std::find(adj[u].begin(), adj[u].end(), v) == adj[u].end())
+            {
+                adj[u].push_back(v);
+            }
+            if (std::find(adj[v].begin(), adj[v].end(), u) == adj[v].end())
+            {
+                adj[v].push_back(u);
+            }
+        };
+
+        WorkspaceSeamResolution localResolution;
+        std::vector<WorkspaceSeamDescriptor> const* seamsPtr = preResolvedSeams;
+        if (!seamsPtr)
+        {
+            localResolution = ResolveAllWorkspaceSeams(layout, std::nullopt, std::nullopt);
+            seamsPtr = &localResolution.seams;
+        }
+        for (auto const& s : *seamsPtr)
+        {
+            auto const u = findDisplayIndex(s.anchorHostId, s.anchorDisplayKey);
+            auto const v = findDisplayIndex(s.targetHostId, s.targetDisplayKey);
+            if (u && v)
+            {
+                addEdge(*u, *v);
+            }
+        }
+        addEdge(*anchorIdx, *targetIdx);
+
+        // 2. 选定唯一全局根锚点屏 rootIdx
+        auto selectGlobalPrimary = [&]() -> size_t {
+            std::optional<size_t> best;
+            for (size_t i = 0; i < n; ++i)
+            {
+                auto const& d = layout.displays[i];
+                if (!d.isPrimary) continue;
+                if (!best)
+                {
+                    best = i;
+                    continue;
+                }
+                auto const& b = layout.displays[*best];
+                if (d.hostId < b.hostId || (d.hostId == b.hostId && d.displayKey < b.displayKey))
+                {
+                    best = i;
+                }
+            }
+            return best.value_or(0);
+        };
+
+        size_t rootIdx = 0;
+        if (!anchorHostId.empty())
+        {
+            std::optional<size_t> anchorPrimary;
+            std::optional<size_t> anchorAny;
+            for (size_t i = 0; i < n; ++i)
+            {
+                auto const& d = layout.displays[i];
+                if (d.hostId != anchorHostId) continue;
+                if (!anchorAny || d.displayKey < layout.displays[*anchorAny].displayKey)
+                {
+                    anchorAny = i;
+                }
+                if (d.isPrimary && (!anchorPrimary || d.displayKey < layout.displays[*anchorPrimary].displayKey))
+                {
+                    anchorPrimary = i;
+                }
+            }
+            if (anchorPrimary)
+            {
+                rootIdx = *anchorPrimary;
+            }
+            else if (anchorAny)
+            {
+                rootIdx = *anchorAny;
+            }
+            else
+            {
+                rootIdx = selectGlobalPrimary();
+            }
+        }
+        else
+        {
+            rootIdx = selectGlobalPrimary();
+        }
+
+        // 3. 从 rootIdx 做无权 BFS 求最短跳数，确定 (fixedIdx, movingIdx)
+        constexpr size_t kUnreachable = (std::numeric_limits<size_t>::max)();
+        std::vector<size_t> hopDist(n, kUnreachable);
+        {
+            std::queue<size_t> q;
+            hopDist[rootIdx] = 0;
+            q.push(rootIdx);
+            while (!q.empty())
+            {
+                size_t const u = q.front();
+                q.pop();
+                for (size_t const v : adj[u])
+                {
+                    if (hopDist[v] == kUnreachable)
+                    {
+                        hopDist[v] = hopDist[u] + 1;
+                        q.push(v);
+                    }
+                }
+            }
+        }
+
+        auto const& dispA = layout.displays[*anchorIdx];
+        auto const& dispB = layout.displays[*targetIdx];
+        bool fixedIsA = true;
+        if (hopDist[*anchorIdx] != hopDist[*targetIdx])
+        {
+            fixedIsA = (hopDist[*anchorIdx] < hopDist[*targetIdx]);
+        }
+        else
+        {
+            auto const& rootDisp = layout.displays[rootIdx];
+            double const rootCx = rootDisp.xMm + rootDisp.widthMm * 0.5;
+            double const rootCy = rootDisp.yMm + rootDisp.heightMm * 0.5;
+            double const distA = std::hypot((dispA.xMm + dispA.widthMm * 0.5) - rootCx,
+                                            (dispA.yMm + dispA.heightMm * 0.5) - rootCy);
+            double const distB = std::hypot((dispB.xMm + dispB.widthMm * 0.5) - rootCx,
+                                            (dispB.yMm + dispB.heightMm * 0.5) - rootCy);
+            if (std::fabs(distA - distB) > 1e-6)
+            {
+                fixedIsA = (distA < distB);
+            }
+            else if (!anchorHostId.empty() && ((dispA.hostId == anchorHostId) != (dispB.hostId == anchorHostId)))
+            {
+                fixedIsA = (dispA.hostId == anchorHostId);
+            }
+            else if (dispA.isPrimary != dispB.isPrimary)
+            {
+                fixedIsA = dispA.isPrimary;
+            }
+            else
+            {
+                fixedIsA = true;
+            }
+        }
+
+        size_t const fixedIdx = fixedIsA ? *anchorIdx : *targetIdx;
+        size_t const movingIdx = fixedIsA ? *targetIdx : *anchorIdx;
+
+        // 4. 割点隔离计算下游刚体平移子树 movingSubtree
+        std::vector<bool> anchored(n, false);
+        {
+            std::queue<size_t> q;
+            if (rootIdx != movingIdx)
+            {
+                anchored[rootIdx] = true;
+                q.push(rootIdx);
+            }
+            if (!anchored[fixedIdx])
+            {
+                anchored[fixedIdx] = true;
+                q.push(fixedIdx);
+            }
+            while (!q.empty())
+            {
+                size_t const u = q.front();
+                q.pop();
+                for (size_t const v : adj[u])
+                {
+                    if (v == movingIdx) continue;
+                    if (!anchored[v])
+                    {
+                        anchored[v] = true;
+                        q.push(v);
+                    }
+                }
+            }
+        }
+
+        std::vector<bool> inSubtree(n, false);
+        std::vector<size_t> movingSubtree;
+        {
+            std::queue<size_t> q;
+            inSubtree[movingIdx] = true;
+            q.push(movingIdx);
+            while (!q.empty())
+            {
+                size_t const u = q.front();
+                q.pop();
+                movingSubtree.push_back(u);
+                for (size_t const v : adj[u])
+                {
+                    if (anchored[v] || inSubtree[v]) continue;
+                    inSubtree[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+
+        out.valid = true;
+        out.rootIdx = rootIdx;
+        out.fixedIdx = fixedIdx;
+        out.movingIdx = movingIdx;
+        out.fixedIsA = fixedIsA;
+        out.movingSubtree = std::move(movingSubtree);
+        return out;
+    }
+
+    inline bool ResolveSeamFixedIsA(
+        PeerProtocol::UnifiedWorkspaceLayout const& layout,
+        WorkspaceSeamDescriptor const& seam,
+        std::string_view anchorHostId)
+    {
+        auto const res = ResolveSeamFixedAndMovingSubtree(layout, seam, anchorHostId);
+        return res.valid ? res.fixedIsA : true;
+    }
+
+    // 沿接缝切向（竖缝改 yMm、横缝改 xMm）平移目标屏及其下游连通子树，固定靠近唯一根锚点屏 (rootIdx) 一侧，并推离重叠屏
     inline PeerProtocol::UnifiedWorkspaceLayout ApplySeamTangentDelta(
         PeerProtocol::UnifiedWorkspaceLayout const& layout,
         std::string_view seamId,
@@ -2684,65 +2939,11 @@ namespace PeerLayout
         }
         if (!matchedSeam) return layout;
 
-        std::optional<size_t> anchorIdx;
-        std::optional<size_t> targetIdx;
-        for (size_t i = 0; i < layout.displays.size(); ++i)
-        {
-            auto const& d = layout.displays[i];
-            if (!anchorIdx && d.hostId == matchedSeam->anchorHostId && d.displayKey == matchedSeam->anchorDisplayKey)
-            {
-                anchorIdx = i;
-            }
-            if (!targetIdx && d.hostId == matchedSeam->targetHostId && d.displayKey == matchedSeam->targetDisplayKey)
-            {
-                targetIdx = i;
-            }
-        }
-        if (!anchorIdx || !targetIdx) return layout;
+        auto const fm = ResolveSeamFixedAndMovingSubtree(layout, *matchedSeam, anchorHostId, &resolution.seams);
+        if (!fm.valid) return layout;
 
-        auto const& dispA = layout.displays[*anchorIdx];
-        auto const& dispB = layout.displays[*targetIdx];
-
-        bool fixedIsA = true;
-        if (dispA.hostId != dispB.hostId)
-        {
-            if (!anchorHostId.empty())
-            {
-                if (dispA.hostId == anchorHostId) fixedIsA = true;
-                else if (dispB.hostId == anchorHostId) fixedIsA = false;
-                else if (dispA.isPrimary != dispB.isPrimary) fixedIsA = dispA.isPrimary;
-            }
-            else if (dispA.isPrimary != dispB.isPrimary)
-            {
-                fixedIsA = dispA.isPrimary;
-            }
-        }
-        else
-        {
-            if (dispA.isPrimary != dispB.isPrimary)
-            {
-                fixedIsA = dispA.isPrimary;
-            }
-            else
-            {
-                for (auto const& d : layout.displays)
-                {
-                    if (d.hostId == dispA.hostId && d.isPrimary)
-                    {
-                        double distA = std::hypot(dispA.MidXMm() - d.MidXMm(), dispA.MidYMm() - d.MidYMm());
-                        double distB = std::hypot(dispB.MidXMm() - d.MidXMm(), dispB.MidYMm() - d.MidYMm());
-                        if (std::fabs(distA - distB) > 1e-6)
-                        {
-                            fixedIsA = (distA < distB);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        size_t const fixedIdx = fixedIsA ? *anchorIdx : *targetIdx;
-        size_t const movingIdx = fixedIsA ? *targetIdx : *anchorIdx;
+        size_t const fixedIdx = fm.fixedIdx;
+        size_t const movingIdx = fm.movingIdx;
 
         auto fixedDisp = layout.displays[fixedIdx];
         auto movedDisp = layout.displays[movingIdx];
@@ -2766,14 +2967,19 @@ namespace PeerLayout
 
         double const dxMm = movedDisp.xMm - layout.displays[movingIdx].xMm;
         double const dyMm = movedDisp.yMm - layout.displays[movingIdx].yMm;
-        bool const isCrossHost = (matchedSeam->kind == WorkspaceSeamKind::CrossHost)
-            || (dispA.hostId != dispB.hostId);
 
         auto nextLayout = layout;
         nextLayout.displays[fixedIdx] = fixedDisp;
         nextLayout.displays[movingIdx] = movedDisp;
 
+        std::vector<bool> inSubtree(layout.displays.size(), false);
+        for (size_t const idx : fm.movingSubtree)
+        {
+            if (idx < inSubtree.size()) inSubtree[idx] = true;
+        }
+
         std::vector<PeerProtocol::UnifiedDisplayPlacement> fixedObstacles;
+        fixedObstacles.reserve(fm.movingSubtree.size() + 1);
         fixedObstacles.push_back(fixedDisp);
         fixedObstacles.push_back(movedDisp);
 
@@ -2782,9 +2988,9 @@ namespace PeerLayout
         for (size_t i = 0; i < layout.displays.size(); ++i)
         {
             if (i == fixedIdx || i == movingIdx) continue;
-            if (isCrossHost && layout.displays[i].hostId == movedDisp.hostId)
+            if (inSubtree[i])
             {
-                // 跨机蓝缝拖动：对移动主机名下全部屏幕做刚体平移，保持同机多屏既有相对排列不被撕裂
+                // 蓝缝连通图下游子树刚体平移，保持下游既有相对排列不被撕裂
                 auto rigidDisp = layout.displays[i];
                 rigidDisp.xMm = UnifiedDetail::Round1(rigidDisp.xMm + dxMm);
                 rigidDisp.yMm = UnifiedDetail::Round1(rigidDisp.yMm + dyMm);

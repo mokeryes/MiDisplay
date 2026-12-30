@@ -1063,6 +1063,141 @@ namespace
         CHECK(!mgr.SoftReconnect(keyA, &diag, 90, { keyB }));
         CHECK(!mgr.EnsureTargetActive(keyA, &diag, std::optional<int>(270), { keyB }));
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // 8. 校准期入站 applyToSystem=false 与 user_commit 权威落盘闭环
+    // ---------------------------------------------------------------------------------------------
+    void TestCalibrationAuthoritativeSyncUpdatesInactiveSibling()
+    {
+        std::puts("[8] calibration inbound (applyToSystem=false) & user_commit preserve mergedGroup sibling center");
+        std::string const winPortKey = MakeRememberedDisplayOriginKey(kWin, "UID4354");
+        std::string const macPortKey = MakeRememberedDisplayOriginKey(kMac, "MAC4354");
+        std::string const winLandKey = MakeRememberedDisplayOriginKey(kWin, "UID4352");
+        std::string const macLandKey = MakeRememberedDisplayOriginKey(kMac, "MAC4352");
+
+        // 8a. 校准期收到 applyToSystem=false 的远端 0x11：仍须触发 RecordAuthoritativeDisplayConstants，
+        //     同步更新 mergedGroup 中非活跃兄弟槽位中心，切源后 100% 保留。
+        {
+            auto topoWinOwnsAll = MakeTopology(/*portOwner=*/kWin, /*landOwner=*/kWin, 5);
+            OriginMap origins = MakeCanonicalOrigins();
+
+            PeerProtocol::UnifiedWorkspaceLayout remote{};
+            remote.updatedAtMs = 5000;
+            remote.updatedByHostId = kMac;
+            remote.applyToSystem = false; // 校准期远端 0x11 典型标记
+            remote.displays = {
+                Placement(kWin, "UID4354", -293.0, -80.0, 336.0, 597.0, 90), // 下移 +50mm
+                Placement(kWin, "UID4352", 43.0, 0.0, 597.0, 336.0, 0),
+                Placement(kMac, "mac-builtin", 642.0, 100.0, 301.2, 195.6, 0),
+            };
+
+            PeerProtocol::RecordAuthoritativeDisplayConstants(origins, remote, &topoWinOwnsAll, remote.updatedAtMs);
+            CHECK(Near(origins.at(winPortKey).yMm, -80.0));
+            CHECK(origins.at(winPortKey).updatedAtMs == 5000);
+            CHECK(origins.count(macPortKey) == 1u);
+            // 兄弟 MAC4354 (337.0 x 599.3) 共享槽位中心对齐到 win#UID4354，且保留自身尺寸/旋转
+            double const expectedWinCenterY = -80.0 + 597.0 * 0.5;
+            double const macCenterY = origins.at(macPortKey).yMm + origins.at(macPortKey).heightMm * 0.5;
+            CHECK(Near(macCenterY, expectedWinCenterY, 0.1));
+            CHECK(Near(origins.at(macPortKey).widthMm, 337.0));
+            CHECK(Near(origins.at(macPortKey).heightMm, 599.3));
+            CHECK(origins.at(macPortKey).rotationDegrees == 90);
+            CHECK(origins.at(macPortKey).updatedAtMs == 5000);
+
+            // 随后将竖屏切源至 Mac，运行 SynthesizeOrMergeUnifiedLayout + 只读播种：新中心 100% 保留
+            auto topoPortOnMac = MakeTopology(/*portOwner=*/kMac, /*landOwner=*/kWin, 6);
+            PeerProtocol::PeerHostTopology winTopo{};
+            winTopo.hostId = kWin;
+            winTopo.os = "windows";
+            winTopo.displays = { MakeDesc("UID4352", 0, 0, 3840, 2160, 597.0, 336.0, 0, true) };
+            winTopo.activeDisplayCount = 1;
+            PeerProtocol::PeerHostTopology macTopo{};
+            macTopo.hostId = kMac;
+            macTopo.os = "macos";
+            macTopo.displays = {
+                MakeDesc("mac-builtin", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true),
+                MakeDesc("MAC4354", -1440, -500, 1440, 2560, 337.0, 599.3, 90, false),
+            };
+            macTopo.activeDisplayCount = 2;
+
+            auto afterSwitch = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                remote, winTopo, macTopo, 6000, false, &origins, &topoPortOnMac);
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(origins, afterSwitch, &topoPortOnMac);
+            auto const* macPort = FindDisp(afterSwitch, kMac, "MAC4354");
+            CHECK(macPort != nullptr);
+            if (macPort)
+            {
+                CHECK(Near(macPort->yMm + macPort->heightMm * 0.5, expectedWinCenterY, 0.1));
+            }
+            CHECK(Near(origins.at(macPortKey).yMm + origins.at(macPortKey).heightMm * 0.5, expectedWinCenterY, 0.1));
+        }
+
+        // 8b. user_commit 无条件权威落盘（即使本机无同机多屏原点变化 m_calibrationHasIntraHostOriginChanges=false）
+        {
+            auto topoWinOwnsAll = MakeTopology(/*portOwner=*/kWin, /*landOwner=*/kWin, 5);
+            OriginMap origins = MakeCanonicalOrigins();
+
+            PeerProtocol::UnifiedWorkspaceLayout committed{};
+            committed.updatedAtMs = 7000;
+            committed.updatedByHostId = kWin;
+            committed.applyToSystem = false;
+            committed.displays = {
+                Placement(kWin, "UID4354", -293.0, -130.0, 336.0, 597.0, 90),
+                Placement(kWin, "UID4352", 43.0, 45.0, 597.0, 336.0, 0), // 下移 +45mm
+                Placement(kMac, "mac-builtin", 642.0, 100.0, 301.2, 195.6, 0),
+            };
+
+            PeerProtocol::RecordAuthoritativeDisplayConstants(origins, committed, &topoWinOwnsAll, committed.updatedAtMs);
+            double const expectedLandCenterY = 45.0 + 336.0 * 0.5;
+            CHECK(Near(origins.at(winLandKey).yMm, 45.0));
+            CHECK(Near(origins.at(macLandKey).yMm + origins.at(macLandKey).heightMm * 0.5, expectedLandCenterY, 0.1));
+            CHECK(Near(origins.at(macLandKey).widthMm, 599.3));
+            CHECK(Near(origins.at(macLandKey).heightMm, 337.0));
+            CHECK(origins.at(macLandKey).rotationDegrees == 0);
+
+            // 切源至 Mac 再切回 Windows，验证新槽位中心 100% 保留
+            auto topoLandOnMac = MakeTopology(/*portOwner=*/kWin, /*landOwner=*/kMac, 6);
+            PeerProtocol::PeerHostTopology winOne{};
+            winOne.hostId = kWin;
+            winOne.os = "windows";
+            winOne.displays = { MakeDesc("UID4354", 0, 0, 2160, 3840, 336.0, 597.0, 90, true) };
+            winOne.activeDisplayCount = 1;
+            PeerProtocol::PeerHostTopology macTwo{};
+            macTwo.hostId = kMac;
+            macTwo.os = "macos";
+            macTwo.displays = {
+                MakeDesc("mac-builtin", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true),
+                MakeDesc("MAC4352", 1512, -200, 1920, 1080, 599.3, 337.0, 0, false),
+            };
+            macTwo.activeDisplayCount = 2;
+
+            auto onMac = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                committed, winOne, macTwo, 8000, false, &origins, &topoLandOnMac);
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(origins, onMac, &topoLandOnMac);
+            auto const* macLand = FindDisp(onMac, kMac, "MAC4352");
+            CHECK(macLand != nullptr && Near(macLand->yMm + macLand->heightMm * 0.5, expectedLandCenterY, 0.1));
+
+            PeerProtocol::PeerHostTopology winTwo{};
+            winTwo.hostId = kWin;
+            winTwo.os = "windows";
+            winTwo.displays = {
+                MakeDesc("UID4354", 0, 0, 2160, 3840, 336.0, 597.0, 90, true),
+                MakeDesc("UID4352", 2160, 0, 3840, 2160, 597.0, 336.0, 0, false),
+            };
+            winTwo.activeDisplayCount = 2;
+            PeerProtocol::PeerHostTopology macOne{};
+            macOne.hostId = kMac;
+            macOne.os = "macos";
+            macOne.displays = { MakeDesc("mac-builtin", 0, 0, 1512, 982, 301.2, 195.6, 0, true, true) };
+            macOne.activeDisplayCount = 1;
+
+            auto backOnWin = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+                onMac, winTwo, macOne, 9000, false, &origins, &topoWinOwnsAll);
+            PeerProtocol::RecordInitialDisplayConstantsIfMissing(origins, backOnWin, &topoWinOwnsAll);
+            auto const* winLand = FindDisp(backOnWin, kWin, "UID4352");
+            CHECK(winLand != nullptr && Near(winLand->yMm, 45.0, 0.1));
+        }
+    }
 } // namespace
 
 int main()
@@ -1076,6 +1211,7 @@ int main()
     TestStationaryEditAndSandwich();
     TestPlaceholderSwitchBackAndHpdGhost();
     TestKnownRotationCacheAndApiCompat();
+    TestCalibrationAuthoritativeSyncUpdatesInactiveSibling();
     std::printf("DisplayConstantsConvergenceTests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
