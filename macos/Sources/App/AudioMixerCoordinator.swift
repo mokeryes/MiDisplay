@@ -76,6 +76,8 @@ final class AudioMixerCoordinator: ObservableObject {
     @Published private(set) var micVolume: Int = AudioMixerStateReducer.micDefaultVolume
     /// 实时收音电平（0.0...1.0）；由 25Hz 节流定时器按 `abs >= 8‰` 或归零边沿更新并手动触发 `objectWillChange.send()`，避免高频无效重绘。
     private(set) var micLevel: Float = 0.0
+    /// 由宿主注入：当前麦克风电平表 UI 是否处于前台可见状态（`nil` 时默认为 `true` 以保持向后兼容）
+    var isMicLevelUiVisibleProvider: (() -> Bool)?
     @Published private(set) var micHint: String = ""
     @Published private(set) var syncHint: String = ""
 
@@ -3758,9 +3760,12 @@ final class AudioMixerCoordinator: ObservableObject {
             micLevelBox.resetRemoteRx()
             remotePeerDiagMicLevelPermille = 0
             let shouldNotifyUi = micLevelUiThrottle.reset()
+            let uiVisible = isMicLevelUiVisibleProvider?() ?? true
             if micLevel != 0.0 || shouldNotifyUi {
                 micLevel = 0.0
-                objectWillChange.send()
+                if uiVisible {
+                    objectWillChange.send()
+                }
             }
             let now = ProcessInfo.processInfo.systemUptime
             if let finalZero = micLevelTxGate.evaluate(
@@ -3815,8 +3820,10 @@ final class AudioMixerCoordinator: ObservableObject {
             }
         }
 
-        if micLevelUiThrottle.shouldNotify(currentPermille: curPermille) {
-            micLevel = Float(curPermille) / 1000.0
+        let clampedPermille = min(1000, curPermille)
+        micLevel = Float(clampedPermille) / 1000.0
+        let uiVisible = isMicLevelUiVisibleProvider?() ?? true
+        if micLevelUiThrottle.shouldNotifyUi(currentPermille: clampedPermille, isUiVisible: uiVisible) {
             objectWillChange.send()
         }
     }

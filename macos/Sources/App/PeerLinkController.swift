@@ -39,7 +39,7 @@ final class PeerLinkController: ObservableObject {
             reconcileAutoReconnectTimer(resetBackoff: true)
         }
     }
-    @Published private(set) var discoveredHosts: [PeerDiscoveredHost] = []
+    private(set) var discoveredHosts: [PeerDiscoveredHost] = []
     @Published private(set) var isScanning = false {
         didSet {
             guard isScanning != oldValue else { return }
@@ -57,7 +57,7 @@ final class PeerLinkController: ObservableObject {
     @Published private(set) var unifiedLayout: UnifiedWorkspaceLayout?
     @Published private(set) var physicalTopology: PhysicalTopologyConfig = .empty
     @Published private(set) var matchedDdcMonitors: [PeerMatchedDdcMonitor] = []
-    @Published private(set) var linkDiagnostics: PeerLinkDiagnosticReport = .empty
+    private(set) var linkDiagnostics: PeerLinkDiagnosticReport = .empty
 
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
@@ -94,6 +94,8 @@ final class PeerLinkController: ObservableObject {
     private var lastClipboardClockRequest: UInt64?
     /// 由宿主注入：当前协同设置页是否处于前台可见状态（替代已退役的旧设置窗口标题检测）
     var isSynergyPageVisibleProvider: (() -> Bool)?
+    /// 由宿主注入：当前链路诊断 UI 是否处于前台可见状态（`nil` 视为不可见）
+    var isLinkDiagnosticsUiVisibleProvider: (() -> Bool)?
     /// 将投影后的本机显示器原点提交至 macOS CoreGraphics（由 `AppState` 注入 `displayManager.applyDisplayOrigins`）
     var onApplyLocalDisplayOrigins: (([(displayId: CGDirectDisplayID, x: Int32, y: Int32)], CGConfigureOption) -> Bool)?
     /// 将权威旋转角写回 macOS 显示器（由 `AppState` 注入 `displayManager.setDisplayRotation`）
@@ -173,6 +175,7 @@ final class PeerLinkController: ObservableObject {
     private var peerReportedTransport: PeerTransportKind = .unknown
     private var peerReportedLinkLocal: Bool = false
     private var lastSentTransportKey: String?
+    private var linkDiagnosticsUiChangeGate = PeerLinkDiagnosticsUiChangeGate()
     private var isStarted = false
     private var isLanDiscoveryActivated = false
     private var lastLocalMonitorsSnapshot: [LocalDdcMonitorIdentity] = []
@@ -1705,7 +1708,13 @@ final class PeerLinkController: ObservableObject {
             activeLocalRotations[desc.displayKey] = desc.rotationDegrees
         }
         let activeLocalModeSignatures = Self.activeModeSignatures(for: descriptors)
-        let localModeHints = buildLocalModeHints(for: systemDisplays)
+        var cachedLocalModeHints: [String: DisplayModeCustody]?
+        func resolveLocalModeHints() -> [String: DisplayModeCustody] {
+            if let existing = cachedLocalModeHints { return existing }
+            let built = buildLocalModeHints(for: systemDisplays)
+            cachedLocalModeHints = built
+            return built
+        }
 
         let localPrefix = "\(identityStore.hostId)#"
         var rememberedLocalDisplayKeys = Set(
@@ -1763,6 +1772,7 @@ final class PeerLinkController: ObservableObject {
         if case .allowStationaryOsEdit(let rotationChangedKeys) = gateDecision,
            (boundsActuallyChanged || !rotationChangedKeys.isEmpty || !writeGateState.lastModeChangedKeys.isEmpty) {
             hasDeferredPartialTopologyBroadcast = false
+            let localModeHints = resolveLocalModeHints()
             // 仅当活跃屏集合严格稳态且未受抑制时，允许写入权威常量（跨机夹心时自动冻结被夹心轴；同步更新分辨率/HiDPI/Hz 托管）
             let editResult = DisplayConvergenceEvaluator.applyStationaryOsChange(
                 existingLayout: unifiedLayout,
@@ -1824,8 +1834,15 @@ final class PeerLinkController: ObservableObject {
             )
             let reconciledChanged = (reconciled != unifiedLayout)
             if reconciledChanged {
+                let hasMissingLocalModeCustody = activeLocalDisplayKeys.contains { displayKey in
+                    guard let record = rememberedOriginRecords["\(identityStore.hostId)#\(displayKey)"] else {
+                        return true
+                    }
+                    return record.logicalWidth == nil || record.pixelWidth == nil || record.refreshRateHz == nil
+                }
+                let modeHints = hasMissingLocalModeCustody ? resolveLocalModeHints() : [:]
                 unifiedLayout = reconciled
-                identityStore.saveRuntimeProjectedLayout(reconciled, modeHints: localModeHints)
+                identityStore.saveRuntimeProjectedLayout(reconciled, modeHints: modeHints)
                 syncTopologyToRustBridge()
             }
             if pendingOsProjectionAfterConvergence {
@@ -3328,11 +3345,20 @@ final class PeerLinkController: ObservableObject {
             clockSyncMinRttUs: clockSnap.isSynchronized ? clockSnap.minRttUs : nil,
             clockSyncEpsilonUs: clockSnap.epsilonUs
         )
-        let previousTransport = linkDiagnostics.transport
-        if report != linkDiagnostics {
+        let previous = linkDiagnostics
+        let previousTransport = previous.transport
+        if report != previous {
             linkDiagnostics = report
             syncPeerAndTelemetryToRustBridge()
             onLinkDiagnosticsUpdated?(report)
+            if linkDiagnosticsUiChangeGate.shouldNotifyUi(
+                previous: previous,
+                current: report,
+                isDiagnosticsUiVisible: isLinkDiagnosticsUiVisibleProvider?() ?? false,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            ) {
+                objectWillChange.send()
+            }
             if isConnected && report.transport != previousTransport
                 && (previousTransport == .wired || report.transport == .wired) {
                 onAudioPeerEndpointChanged?()
@@ -3467,7 +3493,11 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleDiscoveredHostsChanged(_ hosts: [PeerDiscoveredHost]) {
+        let previous = discoveredHosts
         discoveredHosts = hosts
+        if PeerDiscoveredHost.hasSubstantiveChange(from: previous, to: hosts) {
+            objectWillChange.send()
+        }
         maybeAutoConnectPairedPeer()
         maybeUpgradeActiveEndpoint()
     }
