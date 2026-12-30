@@ -78,8 +78,9 @@ enum DisplayTransportInspector {
                   CGDisplayIsAsleep(display) == 0, CGDisplayIsInMirrorSet(display) == 0,
                   let mode = CGDisplayCopyDisplayMode(display), mode.pixelWidth > 1, mode.pixelHeight > 1,
                   let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
-                  let key = CFUUIDCreateString(nil, uuid) as String? else { return nil }
-            return HandoffFrame.Output(key: key.uppercased(),
+                  let rawKey = CFUUIDCreateString(nil, uuid) as String?,
+                  let key = DisplayIdentityMapper.normalizeUUID(rawKey) else { return nil }
+            return HandoffFrame.Output(key: key,
                 transport: resolveTransportFamily(for: display, framebuffers: io.framebuffers))
         }
         var ids = [CGDirectDisplayID](repeating: 0, count: 32)
@@ -291,6 +292,13 @@ enum DisplayTransportInspector {
 
 // MARK: - (B) 显示器角色规划器（纯函数，100% 可单元测试）
 
+/// 显示器在本次拓扑重建中的期望归属方（默认 `.unspecified` 保持既有双屏规划完全兼容）
+enum TopologyExpectedOwnership: Equatable, Sendable {
+    case unspecified
+    case local
+    case peer(returnSourceId: Int?)
+}
+
 /// 参与拓扑重建规划的显示器候选信息
 struct TopologyMonitorCandidate: Equatable, Sendable {
     let id: UUID
@@ -306,6 +314,12 @@ struct TopologyMonitorCandidate: Equatable, Sendable {
     let lockedLocalPort: Int?
     /// 显示器上报的已插视频线端口集合（`nil` 表示未知；仅 `PortHostSync.detectablePorts` 内端口可被检测）
     let pluggedPorts: Set<Int>?
+    /// 期望归属方：用于区分本机屏与异机屏，避免误抢 Windows 屏或对已收敛拓扑做无意义重建
+    let expectedOwnership: TopologyExpectedOwnership
+    /// 显式在线且处于活动输出状态；`nil` 时规划器回退至 `linkedDisplayId` 是否在 `snapshot.externalDisplayIds` 中
+    let isDisplayOnlineAndActive: Bool?
+    /// 是否在本机侧处于软断开状态
+    let isSoftDisconnected: Bool
 
     init(
         id: UUID,
@@ -314,7 +328,10 @@ struct TopologyMonitorCandidate: Equatable, Sendable {
         linkedDisplayId: CGDirectDisplayID?,
         isReachable: Bool,
         lockedLocalPort: Int? = nil,
-        pluggedPorts: Set<Int>? = nil
+        pluggedPorts: Set<Int>? = nil,
+        expectedOwnership: TopologyExpectedOwnership = .unspecified,
+        isDisplayOnlineAndActive: Bool? = nil,
+        isSoftDisconnected: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -323,12 +340,19 @@ struct TopologyMonitorCandidate: Equatable, Sendable {
         self.isReachable = isReachable
         self.lockedLocalPort = lockedLocalPort
         self.pluggedPorts = pluggedPorts
+        self.expectedOwnership = expectedOwnership
+        self.isDisplayOnlineAndActive = isDisplayOnlineAndActive
+        self.isSoftDisconnected = isSoftDisconnected
     }
 }
 
 /// 拓扑重建角色规划结果
 enum TopologyRebuildPlan: Equatable, Sendable {
     case insufficientMonitors(reason: String)
+    /// 所有期望属本机的可达显示器已在线且活动，直接短路成功，避免多余 HPD 抖动
+    case alreadyConverged(onlineLocalMonitorIds: [UUID])
+    /// 本机无在线持锁外接屏且仅 1 台期望属本机的显示器离线，直接唤醒单屏而不触碰异机屏
+    case directWakeSingle(monitorId: UUID, targetSource: Int)
     /// HDMI 当前在线占住双管线，释放 HDMI 锁以唤醒挂起的 DP/USB-C 屏
     case hdmiAndDp(hdmiMonitorId: UUID, hdmiSource: Int, dpMonitorId: UUID, dpTargetSource: Int)
     /// DP/USB-C 当前在线占住双管线，释放 DP 锁以唤醒挂起的 HDMI 屏
@@ -339,6 +363,11 @@ enum TopologyRebuildPlan: Equatable, Sendable {
 
 /// 根据显示器在线状态、输入源和 macOS 当前显示拓扑生成执行计划（纯函数）
 enum TopologyRolePlanner {
+    struct BorrowedPeerRestoreTarget: Equatable, Sendable {
+        let monitorId: UUID
+        let returnPeerSourceId: Int
+    }
+
     static let hdmiSources: Set<Int> = [23, 24]
     static let dpSources: Set<Int> = [29, 30]
 
@@ -352,20 +381,95 @@ enum TopologyRolePlanner {
         return dpSources.contains(source)
     }
 
+    /// 若计划为完成重握手临时借用了异机屏作为持锁方，返回待恢复至异机输入源的目标信息
+    static func borrowedPeerRestoreTarget(
+        for plan: TopologyRebuildPlan,
+        candidates: [TopologyMonitorCandidate]
+    ) -> BorrowedPeerRestoreTarget? {
+        let heldMonitorId: UUID
+        switch plan {
+        case .hdmiAndDp(let hdmiMonitorId, _, _, _):
+            heldMonitorId = hdmiMonitorId
+        case .dpAndHdmi(let dpMonitorId, _, _, _):
+            heldMonitorId = dpMonitorId
+        case .dualDpStagger(_, _, let secondMonitorId, _):
+            heldMonitorId = secondMonitorId
+        case .insufficientMonitors, .alreadyConverged, .directWakeSingle:
+            return nil
+        }
+        guard let candidate = candidates.first(where: { $0.id == heldMonitorId }),
+              case .peer(let returnSourceId) = candidate.expectedOwnership,
+              let src = returnSourceId else {
+            return nil
+        }
+        return BorrowedPeerRestoreTarget(monitorId: candidate.id, returnPeerSourceId: src)
+    }
+
     static func plan(
         candidates: [TopologyMonitorCandidate],
         snapshot: MacTopologySnapshot
     ) -> TopologyRebuildPlan {
         let reachable = candidates.filter(\.isReachable)
+
+        let isOnlineOnMac: (TopologyMonitorCandidate) -> Bool = { candidate in
+            if let explicit = candidate.isDisplayOnlineAndActive {
+                return explicit
+            }
+            guard let displayId = candidate.linkedDisplayId else { return false }
+            return snapshot.externalDisplayIds.contains(displayId)
+        }
+
+        let localOwned = reachable.filter {
+            if case .local = $0.expectedOwnership { return true }
+            return false
+        }
+        let nonPeerReachable = reachable.filter {
+            if case .peer = $0.expectedOwnership { return false }
+            return !$0.isSoftDisconnected
+        }
+        let targetLocalMonitors = !localOwned.isEmpty ? localOwned : nonPeerReachable
+        let hasExplicitLocal = !localOwned.isEmpty
+
+        if hasExplicitLocal || (candidates.count >= 2 && reachable.count >= 2) {
+            if !targetLocalMonitors.isEmpty {
+                let allOnline = targetLocalMonitors.allSatisfy(isOnlineOnMac)
+                let onlinePeerCount = reachable.filter {
+                    if case .peer = $0.expectedOwnership { return true }
+                    return false
+                }.filter(isOnlineOnMac).count
+                let availableOnlineForLocal = max(0, snapshot.externalCount - onlinePeerCount)
+                let allExplicitlyNotOffline = targetLocalMonitors.allSatisfy { $0.isDisplayOnlineAndActive != false }
+                let knownLinkedIdsPresent = targetLocalMonitors.allSatisfy { candidate in
+                    if candidate.isDisplayOnlineAndActive == true { return true }
+                    guard let did = candidate.linkedDisplayId else { return true }
+                    return snapshot.externalDisplayIds.contains(did)
+                }
+                let countCoversAll = availableOnlineForLocal >= targetLocalMonitors.count
+                    && allExplicitlyNotOffline
+                    && (
+                        snapshot.externalCount >= 2
+                        || (targetLocalMonitors.count == 1 && knownLinkedIdsPresent && targetLocalMonitors[0].linkedDisplayId != nil)
+                    )
+                if allOnline || countCoversAll {
+                    return .alreadyConverged(onlineLocalMonitorIds: targetLocalMonitors.map(\.id))
+                }
+            }
+
+            if snapshot.externalCount == 0,
+               targetLocalMonitors.count == 1,
+               let singleLocal = targetLocalMonitors.first,
+               !isOnlineOnMac(singleLocal) {
+                return .directWakeSingle(
+                    monitorId: singleLocal.id,
+                    targetSource: resolvedLocalSource(for: singleLocal)
+                )
+            }
+        }
+
         guard candidates.count >= 2, reachable.count >= 2 else {
             return .insufficientMonitors(
                 reason: "至少需要 2 台显示器已通过蓝牙或无线 ADB 连接（若某台显示器已休眠，请先按遥控器电源键点亮）"
             )
-        }
-
-        let isOnlineOnMac: (TopologyMonitorCandidate) -> Bool = { candidate in
-            guard let displayId = candidate.linkedDisplayId else { return false }
-            return snapshot.externalDisplayIds.contains(displayId)
         }
 
         let hdmiCandidates = reachable.filter { isHdmiSource($0.currentSource) }
@@ -513,6 +617,17 @@ enum TopologyRolePlanner {
             secondMonitorId: second.id,
             secondSource: secondSource
         )
+    }
+
+    /// 解析单屏直接唤醒的本机目标端口：优先本机锁定端口，其次当前已知输入源，最后回退 `29`
+    private static func resolvedLocalSource(for candidate: TopologyMonitorCandidate) -> Int {
+        if isDpSource(candidate.lockedLocalPort) || isHdmiSource(candidate.lockedLocalPort) {
+            return candidate.lockedLocalPort!
+        }
+        if isDpSource(candidate.currentSource) || isHdmiSource(candidate.currentSource) {
+            return candidate.currentSource!
+        }
+        return normalizedPlanSource(candidate.currentSource, fallback: 29)
     }
 
     /// 解析 DP 族端口：当前源已在 DP 族则沿用；否则（如停留在异机 HDMI 输入）优先本机锁定端口，最后回退 `29`
@@ -966,6 +1081,19 @@ struct TopologyRebuildCoordinator: Sendable {
         case .insufficientMonitors(let reason):
             return emit(.failed(reason))
 
+        case .alreadyConverged:
+            return emit(.succeeded)
+
+        case .directWakeSingle(let monitorId, let targetSource):
+            return await runDirectWakeSingle(
+                monitorId: monitorId,
+                targetSource: targetSource,
+                driver: driver,
+                timing: timing,
+                currentSourceByMonitorId: currentSourceByMonitorId,
+                onPhase: onPhase
+            )
+
         case .hdmiAndDp(let hdmiMonitorId, let hdmiSource, let dpMonitorId, let dpTargetSource):
             return await runStaggeredSequence(
                 heldMonitorId: hdmiMonitorId,
@@ -1188,6 +1316,136 @@ struct TopologyRebuildCoordinator: Sendable {
 
         return finish(.failed(convergenceFailedMessage))
     }
+
+    private static func runDirectWakeSingle(
+        monitorId: UUID,
+        targetSource: Int,
+        driver: TopologyRebuildDriver,
+        timing: TopologyRebuildTiming,
+        currentSourceByMonitorId: [UUID: Int],
+        onPhase: @escaping @Sendable (TopologyRebuildPhase) -> Void
+    ) async -> TopologyRebuildPhase {
+        func finish(_ phase: TopologyRebuildPhase) -> TopologyRebuildPhase {
+            onPhase(phase)
+            return phase
+        }
+
+        let isHdmi = TopologyRolePlanner.isHdmiSource(targetSource)
+        onPhase(isHdmi ? .wakingHdmiDisplay : .wakingDpDisplay)
+        _ = await driver.switchSource(monitorId, targetSource)
+        if Task.isCancelled {
+            return finish(.failed("已取消双屏拓扑重建"))
+        }
+
+        onPhase(isHdmi ? .waitingHdmiEnumeration : .waitingDpEnumeration)
+        let pollInterval = max(1, timing.pollIntervalMs)
+        let requiredStableTicks = max(1, timing.dpStableRequiredTicks)
+        let alreadyOnTargetSource = currentSourceByMonitorId[monitorId] == targetSource
+        var waitedMs = 0
+        var stableTicks = 0
+        var didPulse = false
+
+        while waitedMs < timing.dpWaitTimeoutMs {
+            let stepMs = min(pollInterval, timing.dpWaitTimeoutMs - waitedMs)
+            await driver.sleepMs(stepMs)
+            waitedMs += stepMs
+
+            if Task.isCancelled {
+                return finish(.failed("已取消双屏拓扑重建"))
+            }
+
+            if driver.captureTopology().externalCount >= 1 {
+                stableTicks += 1
+                if stableTicks >= requiredStableTicks {
+                    return finish(.succeeded)
+                }
+            } else {
+                stableTicks = 0
+                let shouldPulse = !didPulse && (
+                    alreadyOnTargetSource
+                    || (timing.dpRepulseAfterMs > 0 && waitedMs >= timing.dpRepulseAfterMs)
+                )
+                if shouldPulse {
+                    didPulse = true
+                    _ = await driver.pulseHpd(monitorId, targetSource, defaultPulseHoldMs)
+                    if Task.isCancelled {
+                        return finish(.failed("已取消双屏拓扑重建"))
+                    }
+                }
+            }
+        }
+
+        return finish(.failed(convergenceFailedMessage))
+    }
+}
+
+// MARK: - (D2) 本机主动切入后的休眠唤醒监护（零固定盲打脉冲，仅超时仍离线时补发 1 次 HPD pulse）
+
+enum LocalSwitchWakeOutcome: Equatable, Sendable {
+    case cameOnline(waitedMs: Int)
+    case pulsedHpd(succeeded: Bool, waitedMs: Int)
+    case skippedSoftDisconnected
+    case cancelled
+}
+
+enum LocalSwitchWakeMonitor {
+    static let defaultTimeoutMs: Int = 2_200
+    static let defaultPollIntervalMs: Int = 150
+    static let defaultPulseHoldMs: Int = 800
+
+    static func monitorAndPulseIfDormant(
+        timeoutMs: Int = defaultTimeoutMs,
+        pollIntervalMs: Int = defaultPollIntervalMs,
+        pulseHoldMs: Int = defaultPulseHoldMs,
+        isDisplayOnlineAndActive: @escaping @Sendable () async -> Bool,
+        isSoftDisconnected: @escaping @Sendable () async -> Bool,
+        isTopologyRebuildActive: @escaping @Sendable () async -> Bool,
+        sendHpdPulse: @escaping @Sendable (Int) async -> Bool,
+        sleepMs: @escaping @Sendable (Int) async -> Void = { ms in
+            guard ms > 0 else { return }
+            try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+        }
+    ) async -> LocalSwitchWakeOutcome {
+        let step = max(1, pollIntervalMs)
+        let deadlineMs = max(0, timeoutMs)
+        var waitedMs = 0
+
+        while true {
+            if Task.isCancelled {
+                return .cancelled
+            }
+            if await isTopologyRebuildActive() {
+                return .cancelled
+            }
+            if await isSoftDisconnected() {
+                return .skippedSoftDisconnected
+            }
+            if await isDisplayOnlineAndActive() {
+                return .cameOnline(waitedMs: waitedMs)
+            }
+            if waitedMs >= deadlineMs {
+                break
+            }
+            let delta = min(step, deadlineMs - waitedMs)
+            await sleepMs(delta)
+            waitedMs += delta
+        }
+
+        if Task.isCancelled {
+            return .cancelled
+        }
+        if await isTopologyRebuildActive() {
+            return .cancelled
+        }
+        if await isSoftDisconnected() {
+            return .skippedSoftDisconnected
+        }
+        if await isDisplayOnlineAndActive() {
+            return .cameOnline(waitedMs: waitedMs)
+        }
+        let ok = await sendHpdPulse(pulseHoldMs)
+        return .pulsedHpd(succeeded: ok, waitedMs: waitedMs)
+    }
 }
 
 
@@ -1230,8 +1488,10 @@ enum TopologyRebuildDiagnostics {
     /// 取计划中「待唤醒屏」及其目标端口
     static func wakingTarget(of plan: TopologyRebuildPlan) -> (monitorId: UUID, source: Int)? {
         switch plan {
-        case .insufficientMonitors:
+        case .insufficientMonitors, .alreadyConverged:
             return nil
+        case .directWakeSingle(let monitorId, let targetSource):
+            return (monitorId, targetSource)
         case .hdmiAndDp(_, _, let dpMonitorId, let dpTargetSource):
             return (dpMonitorId, dpTargetSource)
         case .dpAndHdmi(_, _, let hdmiMonitorId, let hdmiTargetSource):
