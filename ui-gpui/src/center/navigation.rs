@@ -57,7 +57,7 @@ impl Render for CaptionHint {
             .px(ui(10.))
             .py(ui(6.))
             .rounded(ui(9.))
-            .bg(rgb(0x20292a))
+            .bg(rgb(0x23272c))
             .text_color(rgb(0xffffff))
     }
 }
@@ -65,21 +65,11 @@ impl Kit {
     fn nav_item(&self, index: usize) -> Button {
         let (symbol, title, pages) = GROUPS[index];
         let t = self.selection(title, pages.contains(&self.m.page));
-        let icon_color = motion::mix(
-            if self.m.soft { self.sub } else { self.ink },
-            self.accent,
-            t,
-        );
-        // With shadows suppressed the two light papers are nearly identical.
-        // Preserve the active destination with a wash and a tinted label.
+        // The moving plate identifies the active page. With relief disabled,
+        // vary the label contrast as well so selection survives the loss of depth.
         let flat = self.m.soft && (self.m.depth == 0 || self.comfort.contrast);
-        let fg = if flat {
-            motion::mix(self.ink, self.accent, t)
-        } else if self.m.soft {
-            self.ink
-        } else {
-            icon_color
-        };
+        let icon_color = motion::mix(self.sub, self.ink, t);
+        let fg = if flat { icon_color } else { self.ink };
         let id = format!("nav-{index}");
         let b = if self.m.soft {
             act_plain(&id, Page(pages[0]))
@@ -109,7 +99,7 @@ impl Kit {
                 self.surface(Finish::Highlight)
             } else if self.m.soft && self.m.dark {
                 // Precompose the wash: the raised shadow is drawn under this face.
-                rgb(0x2d3333).into()
+                rgb(0x30343a).into()
             } else {
                 self.surface(Finish::Selection)
             },
@@ -118,7 +108,7 @@ impl Kit {
             } else if self.liquid() {
                 vec![]
             } else {
-                vec![shade(1., 4., 0x09271d1c)]
+                vec![shade(1., 4., 0x1423311c)]
             },
         )
         .text_color(fg)
@@ -197,11 +187,10 @@ impl Kit {
             .rounded(ui(21.))
             .bg(self.surface(Finish::Sidebar))
             .when(self.m.soft && self.m.dark && !self.comfort.contrast, |d| {
-                // Swift's opaque graphite pane retains a faint jade reflection.
                 d.bg(linear_gradient(
                     90.,
-                    linear_color_stop(rgb(0x1f2626), 0.),
-                    linear_color_stop(rgb(0x1a2021), 1.),
+                    linear_color_stop(rgb(0x23262b), 0.),
+                    linear_color_stop(rgb(0x1d2024), 1.),
                 ))
             })
             .border_1()
@@ -213,7 +202,7 @@ impl Kit {
                 self.ink.opacity(0.08)
             })
             .when(!self.m.soft && !self.liquid(), |d| {
-                d.shadow(vec![shade(3., 18., 0x1435321a)])
+                d.shadow(vec![shade(3., 18., 0x1423311a)])
             })
             .px(ui(4.))
             .pb(ui(10.))
@@ -375,7 +364,7 @@ impl Kit {
                         .when(inspector, |button| {
                             button
                                 .bg(self.surface(Finish::Highlight))
-                                .text_color(self.accent)
+                                .text_color(self.ink)
                         })
                         .tooltip(move |_, cx| cx.new(|_| CaptionHint(label)).into()),
                 )
@@ -476,7 +465,7 @@ impl Kit {
                                     .inset_0()
                                     .occlude()
                                     .rounded(ui(16.))
-                                    .bg(rgba(0x13343112))
+                                    .bg(rgba(0x18233012))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         dispatch(AudioSettings);
                                         cx.stop_propagation();

@@ -265,7 +265,7 @@ impl Kit {
                         })
                         .child(
                             bold(label(port), 13.).text_color(if active && panel.online {
-                                self.accent
+                                self.ink
                             } else {
                                 self.sub
                             }),

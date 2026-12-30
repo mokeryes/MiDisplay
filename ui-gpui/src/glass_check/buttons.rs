@@ -10,6 +10,8 @@ thread_local! {
 pub(crate) fn observe(id: &str, b: Button) -> Button {
     if !(id.starts_with("hw-")
         || id.starts_with("peer-")
+        || id.starts_with("tray-host-")
+        || id == "tray-source-filter"
         || id.starts_with("layout_draft_")
         || matches!(
             id,

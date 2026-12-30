@@ -123,7 +123,7 @@ struct Gallery {
                 if (!view) { controls.erase(item.key); return nullptr; }
                 root->addSubview(view);
             }
-            const double inset = item.kind == 7 ? item.height / 28. : 0.;
+            const double inset = item.kind == md::Toggle ? 0. : item.height / 28.;
             md::updateControl(view, item.kind, {item.x, item.y + inset, item.width, item.height - 2*inset},
                               item.value, item.pressed, true, animate, dark);
         }

@@ -50,14 +50,8 @@ impl Scene {
         size(px(w), px(h))
     }
 
-    pub(super) fn configure(
-        self,
-        index: usize,
-        model: &mut Model,
-        rx: &async_channel::Receiver<Message>,
-    ) {
+    pub(super) fn configure(self, model: &mut Model, rx: &async_channel::Receiver<Message>) {
         let mut sample: Value = serde_json::from_slice(&fixture()).unwrap();
-        sample["generation"] = json!(index * 2 + 2 + usize::from(model.soft));
         let output = |id, name: &str, icon: &str, volume: u32, windows: bool, bits| {
             let mut t = track(
                 id,
@@ -298,6 +292,8 @@ impl Scene {
             }
             Self::Dial => {
                 let b = target("gain-dial-0-1-Some(22)");
+                drag(w, cx, b.center(), b.center());
+                assert_eq!(actions(), [ToggleGain(3)], "dial center toggles mute");
                 drag(w, cx, point(b.center().x, b.top() + px(7.)), b.center());
                 assert_eq!(actions(), [Gain(50)], "ring drag should not toggle mute");
                 click(w, cx, "audio-grid", Dial);

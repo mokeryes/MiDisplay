@@ -56,8 +56,8 @@ impl Kit {
             .px(ui(13.))
             .py(ui(7.))
             .bg(self.surface(Finish::Highlight))
-            .text_color(self.accent)
-            .child(icon("info", 16.).text_color(self.accent))
+            .text_color(self.ink)
+            .child(icon("info", 16.).text_color(self.ink))
             .child(
                 txt(message.to_owned(), 12.)
                     .min_w_0()
@@ -97,9 +97,7 @@ impl Kit {
         div()
             .h(ui(height))
             .rounded_full()
-            .bg(self
-                .ink
-                .opacity(if self.comfort.contrast { 0.34 } else { 0.12 }))
+            .bg(self.level_track())
             .when(value > 0., |d| {
                 d.child(
                     div()
@@ -178,11 +176,7 @@ impl Kit {
                             .w(ui(41.))
                             .flex_none()
                             .text_right()
-                            .text_color(if level.is_some() {
-                                self.accent
-                            } else {
-                                self.sub
-                            }),
+                            .text_color(if level.is_some() { self.ink } else { self.sub }),
                     );
                 flows = flows.child(self.panel_tip(
                     flow,
@@ -217,10 +211,10 @@ impl Kit {
                 .child(
                     row()
                         .gap(ui(6.))
-                        .text_color(if active { self.accent } else { self.sub })
+                        .text_color(if active { self.ink } else { self.sub })
                         .child(
                             icon(if active { "wave" } else { "mic-off" }, 15.)
-                                .text_color(if active { self.accent } else { self.sub }),
+                                .text_color(if active { self.jade } else { self.sub }),
                         )
                         .child(txt(status, 12.)),
                 );
@@ -233,9 +227,9 @@ impl Kit {
                 .child(txt(t.name.clone(), 13.).min_w_0().truncate())
                 .child(self.icon("arrow", 16.).text_color(self.sub))
                 .children(routed_hosts(&a.hosts, t.bits).map(|(slot, h)| {
-                    self.monitor_host(slot, h, self.accent)
+                    self.monitor_host(slot, h, self.ink)
                         .max_w(ui(width * 0.28))
-                        .text_color(self.accent)
+                        .text_color(self.ink)
                         .font_weight(FontWeight::MEDIUM)
                 }));
             let names = routed_hosts(&a.hosts, t.bits)

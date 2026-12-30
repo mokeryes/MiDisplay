@@ -40,7 +40,7 @@ impl Scene {
 
     pub(super) fn size(self) -> Size<Pixels> {
         match self {
-            Self::Quick => size(px(392.), px(616.)),
+            Self::Quick => size(px(layout::PANEL_WIDTH), px(layout::PANEL_HEIGHT)),
             Self::Confirm | Self::Recover | Self::RebuildEntry | Self::RebuildConfirm => {
                 size(px(962.), px(570.))
             }
@@ -50,7 +50,6 @@ impl Scene {
 
     pub(super) fn configure(
         self,
-        index: usize,
         model: &mut Model,
         rx: &async_channel::Receiver<Message>,
         cx: &mut AsyncApp,
@@ -71,10 +70,8 @@ impl Scene {
         } else {
             ""
         };
-        let generation = 2 + index * 4 + usize::from(model.dark) * 2 + usize::from(model.soft);
         let input = if busy || self == Self::Retry { 29 } else { 23 };
         let mut sample: serde_json::Value = serde_json::from_slice(&fixture()).unwrap();
-        sample["generation"] = json!(generation);
         if rebuild {
             model.page = 2;
             model.layout_tab = 1;

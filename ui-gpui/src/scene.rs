@@ -129,12 +129,13 @@ impl Render for Surface {
         let view = match self.role {
             PANEL => k
                 .panel()
+                .children(k.source_overlay(w, true))
                 .children(live::confirm(&k).or_else(|| k.preview_confirm()))
                 .font_family(UI_FONT)
                 .into_any_element(),
             CENTER => k
                 .center(w)
-                .children(k.source_overlay(w))
+                .children(k.source_overlay(w, false))
                 .children(live::options(&k))
                 .children(live::confirm(&k))
                 .children(live::topology::menu_overlay(&k, w))
@@ -165,7 +166,7 @@ impl Render for Surface {
         }
         let sources = self.gestures.sources.clone();
         div()
-            .when(self.role == CENTER, |d| {
+            .when(matches!(self.role, CENTER | PANEL), |d| {
                 d.capture_key_down(move |e, w, cx| {
                     if sources.key(e) {
                         w.prevent_default();

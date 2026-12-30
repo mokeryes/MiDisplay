@@ -95,7 +95,7 @@ float3 md_rim(float3 rgb, float2 n, float depth, float scale, float m,
 // moving track. The wider segmented-control lens disperses light at its rim.
 float3 md_lens(float2 pos, float2 texel, float2 n, float depth, float scale,
                float m, float ringDepth, float lift, bool control, bool dark, float3 matte MD_BACKDROP) {
-    float3 rest = dark ? float3(0.265, 0.37, 0.35) : float3(1.0, 1.0, 1.0);
+    float3 rest = dark ? float3(0.259, 0.271, 0.294) : float3(1.0, 1.0, 1.0);
     if (lift <= 0.0) {
         return rest;
     }
@@ -187,7 +187,7 @@ float4 md_glass(float2 pos, float2 origin, float2 size_px, float4 hsla,
     float depth = max(0.0, -sdf);
     float m = 2.0 * min(extent.x, extent.y);
     float2 texel = 1.0 / max(viewport, float2(1.0, 1.0));
-    float3 matte = dark ? float3(0.083, 0.106, 0.112) : float3(0.928, 0.957, 0.956);
+    float3 matte = dark ? float3(0.086, 0.094, 0.106) : float3(0.945, 0.953, 0.961);
     float alpha = coverage * saturate(hsla.w);
     // Distance to a separately translated rounded rectangle. Projecting an
     // offset onto the original normal would introduce a seam on the midline.
@@ -203,15 +203,14 @@ float4 md_glass(float2 pos, float2 origin, float2 size_px, float4 hsla,
 
     float3 color = md_plate(pos, texel, normal2, depth, scale, m, kind == 7, dark, matte MD_PASS);
     if (kind == 4 || kind == 5) {
-        // Match the Gallery pane above the cool and jade ends of the field.
-        // A heavier neutral overlay washes out both ends, especially in SDR.
-        color = MD_MIX(color, dark ? float3(0.20, 0.35, 0.25) : float3(0.86, 1.0, 0.98),
+        // A cool, neutral tint leaves the underlying radial lights visible.
+        color = MD_MIX(color, dark ? float3(0.23, 0.25, 0.29) : float3(0.93, 0.95, 0.97),
                        dark ? 0.09 : 0.11);
     }
     if (kind == 10) {
         // Tint the notification face before adding the rim so the legibility
         // layer does not wash out the glass edge on a transparent window.
-        float3 paper = dark ? float3(0.10, 0.12, 0.13) : float3(0.98, 1.0, 1.0);
+        float3 paper = dark ? float3(0.14, 0.153, 0.169) : float3(0.96, 0.969, 0.976);
         color = MD_MIX(color, paper, 0.83);
     }
     color = md_rim(color, normal2, depth, scale, m, ringDepth, false, dark,
@@ -219,20 +218,20 @@ float4 md_glass(float2 pos, float2 origin, float2 size_px, float4 hsla,
     // VisualEffectView tints from the Swift gallery. The sidebar and tray
     // intentionally acquire their color from the real window, not a gradient.
     if (kind == 1) {
-        color = dark ? 0.77 * color : MD_MIX(color, float3(0.08, 0.20, 0.24), 0.095);
+        color = dark ? 0.77 * color : MD_MIX(color, float3(0.125, 0.15, 0.18), 0.095);
     } else if (kind == 6) {
         // Additional separation for text drawn over other window content.
-        float3 floating = dark ? float3(0.10, 0.12, 0.13) : float3(0.98, 1.0, 1.0);
+        float3 floating = dark ? float3(0.14, 0.153, 0.169) : float3(0.96, 0.969, 0.976);
         color = MD_MIX(color, floating, dark ? 0.53 : 0.52);
     } else if (kind == 7) {
-        color = MD_MIX(color, float3(0.015, 0.095, 0.087), 0.55);
+        color = MD_MIX(color, float3(0.071, 0.094, 0.125), 0.55);
         // Keep white captions readable even across the brightest image band.
         color *= min(1.0, 0.41 / max(0.001, md_luma(color)));
     } else if (kind == 8) {
         color = dark ? MD_MIX(color, float3(0.17, 0.84, 0.61), 0.92)
                      : MD_MIX(color, float3(0.0, 0.38, 0.26), 0.93);
     } else if (kind == 9) {
-        color = MD_MIX(color, float3(0.025, 0.78, 0.52), dark ? 0.27 : 0.16);
+        color = MD_MIX(color, dark ? float3(0.32, 0.34, 0.37) : float3(0.61, 0.65, 0.69), dark ? 0.27 : 0.16);
     }
     return float4(saturate(color), alpha);
 }

@@ -1,4 +1,4 @@
-//! Window-local pop-up for the workbench. The tray keeps its direct switches.
+//! Window-local pop-up for the workbench, display inspector and quick panel.
 //! Only a completed choice emits an existing host action. The check always
 //! follows the host snapshot, including while a switch is awaiting an ack.
 use super::*;
@@ -8,6 +8,8 @@ use std::rc::Rc;
 const PAD: f32 = 7.;
 const ITEM: f32 = 35.;
 const GAP: f32 = 6.;
+const TRAY_HEADING: f32 = 30.;
+const TRAY_ITEM: f32 = 40.;
 
 #[derive(Clone, Default)]
 pub(crate) struct SourcePicker(Rc<RefCell<Picker>>);
@@ -278,6 +280,7 @@ fn place(
     scale: f32,
     rows: usize,
     preferred_width: f32,
+    tray: bool,
 ) -> Placement {
     let vw = f32::from(viewport.width) / scale;
     let vh = f32::from(viewport.height) / scale;
@@ -286,12 +289,14 @@ fn place(
         .min((vw - 20.).max(1.));
     let x =
         (f32::from(anchor.center().x) / scale - width / 2.).clamp(10., (vw - width - 10.).max(10.));
-    let need = rows as f32 * ITEM + 2. * PAD;
+    let row_height = if tray { TRAY_ITEM } else { ITEM };
+    let chrome = 2. * PAD + if tray { TRAY_HEADING } else { 0. };
+    let need = rows as f32 * row_height + chrome;
     let below = f32::from(anchor.bottom()) / scale + GAP;
     let above = f32::from(anchor.top()) / scale - GAP;
     let room = vh - 10. - below;
     let up = need > room && above - 48. > room;
-    let height = need.min(if up { above - 48. } else { room }.max(ITEM + 2. * PAD));
+    let height = need.min(if up { above - 48. } else { room }.max(row_height + chrome));
     Placement {
         x,
         top: if up { above - height } else { below },
@@ -302,7 +307,7 @@ fn place(
 
 impl ScreenRow {
     // Normalize only the pop-up projection, shared by the workbench and display
-    // manager. The tray has its own controls and keeps the original route DTOs.
+    // manager. The tray projects the same check state in quick_panels.
     pub(super) fn picker_routes(&self) -> Option<Rc<[V27Route]>> {
         let V27Routes::Switch(routes) = &self.card.routes else {
             return None;
@@ -326,6 +331,29 @@ impl ScreenRow {
 }
 
 impl Kit {
+    pub(crate) fn tray_source_trigger(
+        &self,
+        id: String,
+        button: Button,
+        routes: &[V27Route],
+    ) -> Button {
+        let picker = &self.gestures.sources;
+        let expanded = picker.reconcile(&id, routes);
+        let hover = self.surface(Finish::Pressed);
+        let base = if expanded {
+            self.surface(Finish::Highlight)
+        } else {
+            self.surface(Finish::Control)
+        };
+        let button = button
+            .relative()
+            .border_1()
+            .border_color(if expanded { self.jade } else { rgba(0) })
+            .when_else(self.liquid(), |b| self.plate(&id, b, base), |b| b.bg(base))
+            .child(picker.measure(id.clone()));
+        self.bind_picker(button, id, routes.into(), (243., 306.), expanded, hover)
+    }
+
     fn bind_picker(
         &self,
         button: Button,
@@ -456,7 +484,7 @@ impl Kit {
         } else {
             ("选择当前输入", "")
         };
-        let accent = self.accent;
+        let indicator = if pending { self.accent } else { self.ink };
         let hover = self.surface(Finish::Pressed);
         let material = if expanded && self.m.soft {
             self.surface(Finish::Highlight)
@@ -484,7 +512,7 @@ impl Kit {
                 self.line
             })
             .when(!self.m.soft && !self.liquid(), |d| {
-                d.shadow(vec![shade(2., 6., 0x102d241c)])
+                d.shadow(vec![shade(2., 6., 0x14202b1c)])
             })
             .when_else(
                 self.liquid() && !pending,
@@ -503,7 +531,7 @@ impl Kit {
             .when(!port.is_empty(), |d| {
                 d.child(txt(port.to_owned(), 12.).flex_none().text_color(self.sub))
             })
-            .child(icon(if pending { "reset" } else { "swap" }, 16.).text_color(accent))
+            .child(icon(if pending { "reset" } else { "swap" }, 16.).text_color(indicator))
             .child(picker.measure(id.clone()));
         if pending {
             return button;
@@ -511,7 +539,7 @@ impl Kit {
         self.bind_picker(button, id, items, (312., 440.), expanded, hover)
     }
 
-    pub(crate) fn source_overlay(&self, w: &Window) -> Option<Stateful<Div>> {
+    pub(crate) fn source_overlay(&self, w: &Window, tray: bool) -> Option<Stateful<Div>> {
         let picker = &self.gestures.sources;
         let mut state = picker.0.borrow_mut();
         let m = state.menu.as_ref()?;
@@ -525,6 +553,7 @@ impl Kit {
             layout::scale(w),
             m.items.len(),
             m.preferred_width,
+            tray,
         );
         let mut list = col()
             .id("desk-source-options")
@@ -535,19 +564,13 @@ impl Kit {
         for (i, item) in m.items.iter().enumerate() {
             let id = format!("desk-{}", item.id);
             let enabled = item.active || item.action.is_some();
-            let ink = if item.active {
-                self.accent
-            } else if enabled {
-                self.ink
-            } else {
-                self.sub
-            };
+            let ink = if enabled { self.ink } else { self.sub };
             list = list.child(
                 row()
                     .id(SharedString::from(id.clone()))
                     .relative()
                     .w_full()
-                    .min_h(ui(ITEM))
+                    .min_h(ui(if tray { TRAY_ITEM } else { ITEM }))
                     .py(ui(1.))
                     .flex_none()
                     .rounded(ui(14.))
@@ -560,9 +583,24 @@ impl Kit {
                         d.bg(self.surface(Finish::Highlight))
                             .shadow(self.shadow(true))
                     })
-                    .child(div().w(ui(16.)).flex_none().when(item.active, |d| {
-                        d.child(icon("check", 15.).text_color(self.accent))
-                    }))
+                    .child(div().w(ui(16.)).flex_none().when_else(
+                        tray,
+                        |d| {
+                            let symbol = if item.host.is_empty() {
+                                "link"
+                            } else if item.host.contains("MacBook") {
+                                "laptop"
+                            } else {
+                                "monitor"
+                            };
+                            d.child(icon(symbol, 16.).text_color(ink))
+                        },
+                        |d| {
+                            d.when(item.active, |d| {
+                                d.child(icon("check", 15.).text_color(self.accent))
+                            })
+                        },
+                    ))
                     .child(
                         txt(item.host.clone(), 13.)
                             .flex_1()
@@ -573,14 +611,25 @@ impl Kit {
                                 FontWeight::MEDIUM
                             })
                             .whitespace_normal()
+                            .when(tray, |d| d.line_clamp(2).text_ellipsis())
                             .line_height(ui(16.)),
                     )
                     .when(!item.label.is_empty(), |d| {
                         d.child(
-                            txt(item.label.clone(), 12.)
+                            txt(item.label.clone(), if tray { 13. } else { 12. })
                                 .flex_none()
-                                .text_color(if item.active { self.accent } else { self.sub }),
+                                .when(tray, |d| {
+                                    d.max_w(ui(86.))
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .text_color(if item.active { self.ink } else { self.sub }),
                         )
+                    })
+                    .when(tray, |d| {
+                        d.child(div().w(ui(16.)).flex_none().when(item.active, |d| {
+                            d.child(icon("check", 15.).text_color(self.accent))
+                        }))
                     })
                     .child(picker.measure(id)),
             );
@@ -595,6 +644,15 @@ impl Kit {
             .rounded(ui(21.))
             .bg(self.surface(Finish::Popover))
             .shadow(self.floating())
+            .when(tray, |d| {
+                d.child(
+                    row()
+                        .flex_none()
+                        .h(ui(TRAY_HEADING))
+                        .pl(ui(10.))
+                        .child(txt("信号源", 13.).text_color(self.sub)),
+                )
+            })
             .child(list);
         let outside = picker.clone();
         let (down, hover, up, cancel) = (
@@ -651,7 +709,7 @@ mod tests {
                     origin: point(logical(x), logical(y)),
                     size: size(logical(210.), logical(38.)),
                 };
-                let p = place(anchor, viewport, scale, rows, 440.);
+                let p = place(anchor, viewport, scale, rows, 440., false);
                 assert!(p.x >= 9.99 && p.x + p.width <= 950.01);
                 assert!(p.top >= 47.99 && p.top + p.height <= 560.01);
                 assert!(p.top + p.height <= y - GAP + 0.01 || p.top >= y + 38. + GAP - 0.01);
@@ -666,16 +724,41 @@ mod tests {
     }
 
     #[test]
+    fn tray_picker_stays_in_the_window_for_all_screen_rows() {
+        for scale in [0.85, 1., 1.25] {
+            let logical = |x: f32| px(x * scale);
+            for (width, height) in [(348., 556.), (388., 620.)] {
+                let viewport = size(logical(width), logical(height));
+                for top in [84., 194., 304., height - 98.] {
+                    let anchor = Bounds {
+                        origin: point(logical(width - 172.), logical(top)),
+                        size: size(logical(112.), logical(32.)),
+                    };
+                    for rows in [2, 8, 24] {
+                        let p = place(anchor, viewport, scale, rows, 306., true);
+                        assert!(p.x >= 9.99 && p.x + p.width <= width - 9.99);
+                        assert!(p.top >= 47.99 && p.top + p.height <= height - 9.99);
+                        assert!(
+                            p.top + p.height <= top - GAP + 0.01 || p.top >= top + 32. + GAP - 0.01
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compact_inspector_popover_fits_within_320pt_inspector_at_right_edge() {
         for scale in [0.75, 1., 1.25] {
             let logical = |x: f32| px(x * scale);
-            for (vw, preferred_width) in [(1110., 168.), (1110., 216.), (320., 168.), (320., 216.)] {
+            for (vw, preferred_width) in [(1110., 168.), (1110., 216.), (320., 168.), (320., 216.)]
+            {
                 let viewport = size(logical(vw), logical(720.));
                 let anchor = Bounds {
                     origin: point(logical(vw - 120.), logical(240.)),
                     size: size(logical(92.), logical(28.)),
                 };
-                let p = place(anchor, viewport, scale, 4, preferred_width);
+                let p = place(anchor, viewport, scale, 4, preferred_width, false);
                 assert!(p.width <= 300.01 && p.width >= preferred_width - 0.01);
                 assert!(p.x >= 9.99 && p.x + p.width <= vw - 9.99);
                 assert!(p.top >= 47.99 && p.top + p.height <= 710.01);
