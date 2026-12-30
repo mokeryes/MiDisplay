@@ -233,6 +233,14 @@ public:
     void SwitchDdcInput(uint16_t inputCode) { SwitchDdcInput(DdcProtocol::DdcInputPortSpec::Standard(inputCode)); }
     void SwitchAllDisplaysInput(int encodedParam);
     void ReprobeDdc(int monitorIndex = -1);
+
+    // —— 严格显示器托管：GPUI 检查器直控（旋转 / 分辨率模式 / 刷新率）——
+    // 每个调用：武装 OS 布局回调抑制窗口 → ApplyDisplayModeAndRotation(saveToDatabase = true，绝不改动每显示器 DPI 缩放)
+    // → 以 CanonicalNowMs() 权威写入 rememberedDisplayOrigins（mergedGroup 兄弟旋转 / 物理尺寸 / 中心 / 转置分辨率联动）
+    // → SavePeerAuthoritativeLayout + 广播 0x11 → 刷新本机显示器；多屏（>= 2）时重新投影 OS 原点。失败返回 false。
+    bool ApplyInspectorDisplayRotation(std::wstring const& stableKey, int degrees);
+    bool ApplyInspectorDisplayMode(std::wstring const& stableKey, uint32_t packedModeId);
+    bool ApplyInspectorDisplayRefreshRate(std::wstring const& stableKey, int hz);
     void ReloadExternalDisplayPrefs();
     void ReloadManualDisplaySizes();
 
@@ -782,6 +790,19 @@ private:
         char const* reasonTag,
         std::unordered_set<std::string> const& extraDeferredGroupIds = {});
     void ScheduleOrRunConvergedOsProjection(char const* reasonTag);
+    // 阶段 1 & 2（>= 1 块活跃屏即生效）：把每块活跃本机屏对齐到规范托管的 (旋转, 像素分辨率, 刷新率)。
+    // 返回是否至少修正了一块屏（调用方负责随后 RefreshPhysicalDisplays）。
+    bool EnforceModeAndRotationCustody(char const* reasonTag);
+    // 本机活跃屏的第 2 层模式托管提示，key = "hostId#displayKey"。
+    // seedNativeForNewKeys：从未记录过的新端点以原生 / 最大像素 + 最高刷新率播种（其余取当前真实模式）。
+    std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> BuildLocalModeHints(bool seedNativeForNewKeys);
+    bool ApplyInspectorDisplayChange(
+        std::wstring const& stableKey,
+        std::optional<int> rotationDegrees,
+        std::optional<uint32_t> packedModeId,
+        std::optional<int> refreshRateHz,
+        char const* reasonTag);
+    void CommitInspectorDisplayChangeAuthoritatively(std::wstring const& stableKey, char const* reasonTag);
     void SyncLocalOsLayoutChangeToUnified(
         bool refreshLocalPositionsFromOs = true,
         char const* reasonTag = "os_change");

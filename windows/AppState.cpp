@@ -5949,6 +5949,7 @@ void AppState::RefreshPhysicalDisplays()
                 || prev[i].bounds != next[i].bounds
                 || prev[i].pixelWidth != next[i].pixelWidth
                 || prev[i].pixelHeight != next[i].pixelHeight
+                || prev[i].refreshRateHz != next[i].refreshRateHz
                 || PeerProtocol::NormalizeRotationDegrees(prev[i].rotationDegrees)
                     != PeerProtocol::NormalizeRotationDegrees(next[i].rotationDegrees)
                 || prev[i].isPrimary != next[i].isPrimary)
@@ -6150,13 +6151,16 @@ void AppState::RefreshPhysicalDisplays()
                                 observedLocals.push_back(d);
                             }
                         }
+                        // 用户在 Windows 设置里改了分辨率 / 刷新率（60Hz -> 144Hz）：把当前真实模式作为托管提示一并落盘广播
+                        auto const stationaryModeHints = BuildLocalModeHints(/*seedNativeForNewKeys=*/false);
                         auto const stationaryRes = DisplayConvergence::ApplyStationaryOsChangeWithSandwichGuard(
                             m_peerConfig.rememberedDisplayOrigins,
                             localTopo.hostId,
                             observedLocals,
                             m_peerConfig.unifiedLayout,
                             &m_physicalTopology,
-                            stampMs);
+                            stampMs,
+                            &stationaryModeHints);
                         // 将夹心保轴冻结后的规范坐标回写到 observedLayout，确保内存/落盘/对端完全一致
                         for (auto& d : observedLayout.displays)
                         {
@@ -9296,6 +9300,11 @@ void AppState::ReloadOffHostAutoDisconnectSetting()
                     : "Off-host auto-disconnect disabled; restored all soft-disconnected displays",
                 MiDisplay::LogCategory::Topology);
             RefreshPhysicalDisplays();
+            // 软重连后立即把 旋转 / 分辨率 / 刷新率 收敛回规范托管
+            if (EnforceModeAndRotationCustody("offhost_disabled_restore"))
+            {
+                RefreshPhysicalDisplays();
+            }
         }
         if (anyPending)
         {
@@ -11127,36 +11136,8 @@ void AppState::ReconcileLevelTriggeredActiveDisplays(
             pendingGroupIds,
             confirmedSwitched);
 
-        // Step A: 对已活跃的本机屏强制对齐规范旋转角（永不写系统数据库）
-        bool anyRotationFixed = false;
-        for (auto const& mismatch : plan.rotationMismatches)
-        {
-            std::wstring const keyW = Util::Utf8ToWide(mismatch.displayKey);
-            for (auto const& disp : m_displays)
-            {
-                if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW)) continue;
-                if (disp.gdiDeviceName.empty()) break;
-                m_suppressOsLayoutCallbackUntilMs = std::max(
-                    m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
-                bool const ok = SystemDisplay::ApplyDisplayRotation(
-                    disp.gdiDeviceName,
-                    disp.stableKey,
-                    mismatch.expectedRotation,
-                    /*saveToDatabase=*/false);
-                MiDisplay::AppLogger::Shared().Info(
-                    "LevelTriggered rotation fix reason=" + reason
-                        + " display=" + ShortDisplayKeyUid(disp.stableKey)
-                        + " " + std::to_string(mismatch.observedRotation)
-                        + "->" + std::to_string(mismatch.expectedRotation)
-                        + " ok=" + (ok ? "1" : "0"),
-                    MiDisplay::LogCategory::Topology);
-                if (ok)
-                {
-                    anyRotationFixed = true;
-                }
-                break;
-            }
-        }
+        // Step A（严格托管阶段 1 & 2，>= 1 块活跃屏即生效）：对齐每块活跃本机屏的 旋转 / 像素分辨率 / 刷新率
+        bool const anyRotationFixed = EnforceModeAndRotationCustody(reason.c_str());
         if (anyRotationFixed)
         {
             RefreshPhysicalDisplays();
@@ -11351,42 +11332,14 @@ void AppState::ScheduleOrRunConvergedOsProjection(char const* reasonTag)
     m_pendingOsProjectionAfterConvergence = false;
     m_osProjectionPendingSinceMs = 0;
 
-    // Step 1: 无论 1 屏还是多屏，先对齐所有活跃屏的规范旋转角（绝不写系统数据库）
-    bool anyRotationFixed = false;
-    for (auto const& mismatch : levelPlan.rotationMismatches)
-    {
-        std::wstring const keyW = Util::Utf8ToWide(mismatch.displayKey);
-        for (auto const& disp : m_displays)
-        {
-            if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW)) continue;
-            if (disp.gdiDeviceName.empty()) break;
-            m_suppressOsLayoutCallbackUntilMs = std::max(
-                m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
-            bool const ok = SystemDisplay::ApplyDisplayRotation(
-                disp.gdiDeviceName,
-                disp.stableKey,
-                mismatch.expectedRotation,
-                /*saveToDatabase=*/false);
-            MiDisplay::AppLogger::Shared().Info(
-                "Converged projection rotation fix reason=" + reason
-                    + " display=" + ShortDisplayKeyUid(disp.stableKey)
-                    + " " + std::to_string(mismatch.observedRotation)
-                    + "->" + std::to_string(mismatch.expectedRotation)
-                    + " ok=" + (ok ? "1" : "0"),
-                MiDisplay::LogCategory::Topology);
-            if (ok)
-            {
-                anyRotationFixed = true;
-            }
-            break;
-        }
-    }
+    // Stage 1 & 2: 无论 1 屏还是多屏，先对齐所有活跃屏规范托管的 旋转 / 像素分辨率 / 刷新率（写系统数据库，不改每显示器 DPI）
+    bool const anyRotationFixed = EnforceModeAndRotationCustody(reason.c_str());
     if (anyRotationFixed)
     {
         RefreshPhysicalDisplays();
     }
 
-    // Step 2: 活跃屏 >= 2 时按只读规范常量确定性投影到 Windows OS 原点（CRITICAL: saveToDatabase = false!）
+    // Stage 3: 活跃屏 >= 2 时按只读规范常量确定性投影到 Windows OS 原点（夹心时仅会话生效，非夹心写入系统数据库）
     if (m_displays.size() >= 2u)
     {
         auto const freshLocalTopo = BuildLocalPeerTopology();
@@ -11404,7 +11357,7 @@ void AppState::ScheduleOrRunConvergedOsProjection(char const* reasonTag)
         bool const applied = ApplyUnifiedLayoutToLocalSystem(
             projectedLayout,
             /*useCcd=*/true,
-            /*saveToDatabase=*/false, // CRITICAL: NEVER pass SDC_SAVE_TO_DATABASE on switch/convergence!
+            /*saveToDatabase=*/!isSandwiched,
             /*suppressMs=*/2500ULL,
             /*forcePersist=*/false);
         MiDisplay::AppLogger::Shared().Info(
@@ -11414,6 +11367,287 @@ void AppState::ScheduleOrRunConvergedOsProjection(char const* reasonTag)
                 + " applied=" + (applied ? "1" : "0"),
             MiDisplay::LogCategory::Topology);
     }
+}
+
+std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> AppState::BuildLocalModeHints(
+    bool seedNativeForNewKeys)
+{
+    std::unordered_map<std::string, PeerProtocol::DisplayModeCustody> hints;
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty()) return hints;
+    for (auto const& disp : m_displays)
+    {
+        if (disp.stableKey.empty()) continue;
+        std::string const originKey = PeerProtocol::MakeRememberedDisplayOriginKey(
+            localHostId, Util::WideToUtf8(disp.stableKey));
+        PeerProtocol::DisplayModeCustody mode{};
+        mode.pixelWidth = disp.pixelWidth > 0 ? disp.pixelWidth : disp.bounds.Width();
+        mode.pixelHeight = disp.pixelHeight > 0 ? disp.pixelHeight : disp.bounds.Height();
+        mode.refreshRateHz = disp.refreshRateHz > 0 ? disp.refreshRateHz : 0;
+        mode.logicalWidth = disp.bounds.Width() > 0 ? disp.bounds.Width() : 0;
+        mode.logicalHeight = disp.bounds.Height() > 0 ? disp.bounds.Height() : 0;
+        if (seedNativeForNewKeys
+            && !disp.gdiDeviceName.empty()
+            && m_peerConfig.rememberedDisplayOrigins.find(originKey) == m_peerConfig.rememberedDisplayOrigins.end())
+        {
+            // 从未记录过的新端点：以原生 / 最大像素分辨率 + 最高刷新率播种，避免坍缩到低分辨率默认值
+            auto const modes = SystemDisplay::EnumerateDisplayModes(disp.gdiDeviceName);
+            if (!modes.empty() && !modes.front().rates.empty())
+            {
+                mode.pixelWidth = static_cast<int>(modes.front().pxW);
+                mode.pixelHeight = static_cast<int>(modes.front().pxH);
+                mode.refreshRateHz = static_cast<int>(modes.front().rates.front());
+                mode.logicalWidth = 0;
+                mode.logicalHeight = 0;
+            }
+        }
+        hints[originKey] = mode;
+    }
+    return hints;
+}
+
+bool AppState::EnforceModeAndRotationCustody(char const* reasonTag)
+{
+    if (m_displays.empty()) return false;
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty()) return false;
+    std::string const reason = (reasonTag && *reasonTag) ? std::string(reasonTag) : std::string("custody");
+
+    auto const localTopo = BuildLocalPeerTopology();
+    auto const mismatches = DisplayConvergence::ComputeCanonicalModeAndRotationMismatches(
+        localHostId, localTopo, m_peerConfig.rememberedDisplayOrigins);
+    bool anyFixed = false;
+    for (auto const& mismatch : mismatches)
+    {
+        std::wstring const keyW = Util::Utf8ToWide(mismatch.displayKey);
+        for (auto const& disp : m_displays)
+        {
+            if (!OffHostDisconnect::Detail::DisplayKeysEqual(disp.stableKey, keyW)) continue;
+            if (disp.gdiDeviceName.empty()) break;
+            m_suppressOsLayoutCallbackUntilMs = std::max(
+                m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
+            bool const ok = SystemDisplay::ApplyDisplayModeAndRotation(
+                disp.gdiDeviceName,
+                disp.stableKey,
+                mismatch.targetRotationDegrees,
+                mismatch.targetPixelWidth,
+                mismatch.targetPixelHeight,
+                mismatch.targetRefreshRateHz,
+                /*saveToDatabase=*/true);
+            MiDisplay::AppLogger::Shared().Info(
+                "Display custody fix reason=" + reason
+                    + " display=" + ShortDisplayKeyUid(disp.stableKey)
+                    + " rot=" + std::to_string(PeerProtocol::NormalizeRotationDegrees(disp.rotationDegrees))
+                    + "->" + std::to_string(mismatch.targetRotationDegrees)
+                    + " px=" + std::to_string(disp.pixelWidth) + "x" + std::to_string(disp.pixelHeight)
+                    + "->" + std::to_string(mismatch.targetPixelWidth) + "x" + std::to_string(mismatch.targetPixelHeight)
+                    + " hz=" + std::to_string(disp.refreshRateHz) + "->" + std::to_string(mismatch.targetRefreshRateHz)
+                    + " ok=" + (ok ? "1" : "0"),
+                MiDisplay::LogCategory::Topology);
+            if (ok) anyFixed = true;
+            break;
+        }
+    }
+    return anyFixed;
+}
+
+bool AppState::ApplyInspectorDisplayChange(
+    std::wstring const& stableKey,
+    std::optional<int> rotationDegrees,
+    std::optional<uint32_t> packedModeId,
+    std::optional<int> refreshRateHz,
+    char const* reasonTag)
+{
+    if (!m_initialized || stableKey.empty() || m_handoff || m_calibrationActive) return false;
+
+    std::optional<SystemDisplay::DisplayInfo> target;
+    for (auto const& d : m_displays)
+    {
+        if (OffHostDisconnect::Detail::DisplayKeysEqual(d.stableKey, stableKey))
+        {
+            target = d;
+            break;
+        }
+    }
+    if (!target.has_value() || target->gdiDeviceName.empty()) return false;
+
+    int const currentRotation = PeerProtocol::NormalizeRotationDegrees(target->rotationDegrees);
+    int const targetRotation = rotationDegrees.has_value()
+        ? PeerProtocol::NormalizeRotationDegrees(*rotationDegrees)
+        : currentRotation;
+    int targetPixelWidth = target->pixelWidth > 0 ? target->pixelWidth : target->bounds.Width();
+    int targetPixelHeight = target->pixelHeight > 0 ? target->pixelHeight : target->bounds.Height();
+    int targetRefreshRate = target->refreshRateHz;
+
+    if (packedModeId.has_value())
+    {
+        auto const modes = SystemDisplay::EnumerateDisplayModes(target->gdiDeviceName);
+        auto const it = std::find_if(modes.begin(), modes.end(), [&](SystemDisplay::DisplayModeOption const& m) {
+            return m.id == *packedModeId;
+        });
+        if (it == modes.end()) return false;
+        // 模式列表已按当前朝向奇偶定向；ApplyDisplayModeAndRotation 会按目标旋转自动转置
+        targetPixelWidth = static_cast<int>(it->pxW);
+        targetPixelHeight = static_cast<int>(it->pxH);
+    }
+    if (refreshRateHz.has_value())
+    {
+        if (*refreshRateHz <= 0) return false;
+        targetRefreshRate = *refreshRateHz;
+    }
+
+    m_suppressOsLayoutCallbackUntilMs = std::max(
+        m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
+    bool const ok = SystemDisplay::ApplyDisplayModeAndRotation(
+        target->gdiDeviceName,
+        target->stableKey,
+        targetRotation,
+        targetPixelWidth,
+        targetPixelHeight,
+        targetRefreshRate,
+        /*saveToDatabase=*/true);
+    std::string const reason = (reasonTag && *reasonTag) ? std::string(reasonTag) : std::string("inspector");
+    MiDisplay::AppLogger::Shared().Info(
+        "Inspector display change reason=" + reason
+            + " display=" + ShortDisplayKeyUid(target->stableKey)
+            + " rot=" + std::to_string(currentRotation) + "->" + std::to_string(targetRotation)
+            + " px=" + std::to_string(targetPixelWidth) + "x" + std::to_string(targetPixelHeight)
+            + " hz=" + std::to_string(targetRefreshRate)
+            + " ok=" + (ok ? "1" : "0"),
+        MiDisplay::LogCategory::Topology);
+    if (!ok) return false;
+
+    RefreshPhysicalDisplays();
+    CommitInspectorDisplayChangeAuthoritatively(target->stableKey, reasonTag);
+    return true;
+}
+
+void AppState::CommitInspectorDisplayChangeAuthoritatively(std::wstring const& stableKey, char const* reasonTag)
+{
+    std::string const localHostId = LocalPeerHostId();
+    if (localHostId.empty()) return;
+    std::string const reason = (reasonTag && *reasonTag) ? std::string(reasonTag) : std::string("inspector");
+    std::string const displayKey = Util::WideToUtf8(stableKey);
+    std::string const originKey = PeerProtocol::MakeRememberedDisplayOriginKey(localHostId, displayKey);
+
+    // 旋转前的规范中心：旋转 / 改分辨率后本屏物理中心保持不动
+    std::optional<PeerProtocol::UnifiedDisplayOriginMm> before;
+    if (auto it = m_peerConfig.rememberedDisplayOrigins.find(originKey);
+        it != m_peerConfig.rememberedDisplayOrigins.end())
+    {
+        before = it->second;
+    }
+
+    auto const localTopo = BuildLocalPeerTopology();
+    int64_t const stampMs = CanonicalNowMs();
+    std::optional<PeerProtocol::UnifiedWorkspaceLayout> existingOpt =
+        m_peerConfig.unifiedLayout.IsEmpty()
+            ? std::nullopt
+            : std::optional<PeerProtocol::UnifiedWorkspaceLayout>(m_peerConfig.unifiedLayout);
+    auto layout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+        existingOpt,
+        localTopo,
+        m_peerTopology,
+        stampMs,
+        /*refreshLocalPositionsFromOs=*/false,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
+    std::string const normDisplayKey = DisplayConvergence::NormalizeKey(displayKey);
+    for (auto& d : layout.displays)
+    {
+        if (d.hostId != localHostId) continue;
+        if (DisplayConvergence::NormalizeKey(d.displayKey) != normDisplayKey) continue;
+        // 以刚刷新的真实本机拓扑为准写入新旋转 / 朝向后的物理尺寸
+        for (auto const& desc : localTopo.displays)
+        {
+            if (DisplayConvergence::NormalizeKey(desc.displayKey) != normDisplayKey) continue;
+            d.rotationDegrees = PeerProtocol::NormalizeRotationDegrees(desc.rotationDegrees);
+            if (desc.orientedWidthMm > 0.0 && desc.orientedHeightMm > 0.0)
+            {
+                d.widthMm = desc.orientedWidthMm;
+                d.heightMm = desc.orientedHeightMm;
+            }
+            break;
+        }
+        if (before.has_value()
+            && std::isfinite(before->xMm) && std::isfinite(before->yMm)
+            && before->widthMm > 0.0 && before->heightMm > 0.0
+            && d.widthMm > 0.0 && d.heightMm > 0.0)
+        {
+            double const cx = before->xMm + before->widthMm * 0.5;
+            double const cy = before->yMm + before->heightMm * 0.5;
+            d.xMm = std::round((cx - d.widthMm * 0.5) * 10.0) / 10.0;
+            d.yMm = std::round((cy - d.heightMm * 0.5) * 10.0) / 10.0;
+        }
+    }
+    layout.v = PeerProtocol::kProtocolVersion;
+    layout.updatedAtMs = stampMs;
+    layout.updatedByHostId = localHostId;
+    layout.applyToSystem = false;
+    m_peerConfig.unifiedLayout = std::move(layout);
+
+    auto const modeHints = BuildLocalModeHints(/*seedNativeForNewKeys=*/false);
+    PeerProtocol::RecordAuthoritativeDisplayConstants(
+        m_peerConfig.rememberedDisplayOrigins,
+        m_peerConfig.unifiedLayout,
+        &m_physicalTopology,
+        stampMs,
+        &modeHints);
+    SeedKnownDisplayRotationsFromCanonicalOrigins();
+    Config::SavePeerAuthoritativeLayout(
+        m_peerConfig.unifiedLayout,
+        &m_peerConfig.rememberedDisplayOrigins,
+        &m_physicalTopology);
+    SendPeerTopologyIfConnected();
+    SendPeerLayoutIfConnected(false);
+
+    // 多屏：旋转 / 分辨率变化会让 Windows 重排桌面，按规范常量重新投影 OS 原点
+    if (m_displays.size() >= 2u)
+    {
+        m_suppressOsLayoutCallbackUntilMs = std::max(
+            m_suppressOsLayoutCallbackUntilMs, MonotonicNowMs() + 2500ULL);
+        auto const freshLocalTopo = BuildLocalPeerTopology();
+        auto projectedLayout = PeerLayout::SynthesizeOrMergeUnifiedLayout(
+            m_peerConfig.unifiedLayout,
+            freshLocalTopo,
+            m_peerTopology,
+            m_peerConfig.unifiedLayout.updatedAtMs,
+            /*refreshLocalPositionsFromOs=*/false,
+            &m_peerConfig.rememberedDisplayOrigins,
+            &m_physicalTopology);
+        projectedLayout.updatedByHostId = m_peerConfig.unifiedLayout.updatedByHostId;
+        projectedLayout.applyToSystem = false;
+        bool const applied = ApplyUnifiedLayoutToLocalSystem(
+            projectedLayout,
+            /*useCcd=*/true,
+            /*saveToDatabase=*/!IsLocalDesktopSandwiched(),
+            /*suppressMs=*/2500ULL,
+            /*forcePersist=*/false);
+        MiDisplay::AppLogger::Shared().Info(
+            "Inspector display change re-projected OS origins reason=" + reason
+                + " applied=" + (applied ? "1" : "0"),
+            MiDisplay::LogCategory::Topology);
+    }
+    RefreshPhysicalDisplays();
+    Notify();
+}
+
+bool AppState::ApplyInspectorDisplayRotation(std::wstring const& stableKey, int degrees)
+{
+    if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) return false;
+    return ApplyInspectorDisplayChange(stableKey, degrees, std::nullopt, std::nullopt, "inspector_rotation");
+}
+
+bool AppState::ApplyInspectorDisplayMode(std::wstring const& stableKey, uint32_t packedModeId)
+{
+    if (packedModeId == 0u) return false;
+    return ApplyInspectorDisplayChange(stableKey, std::nullopt, packedModeId, std::nullopt, "inspector_mode");
+}
+
+bool AppState::ApplyInspectorDisplayRefreshRate(std::wstring const& stableKey, int hz)
+{
+    if (hz <= 0) return false;
+    return ApplyInspectorDisplayChange(stableKey, std::nullopt, std::nullopt, hz, "inspector_refresh_rate");
 }
 
 void AppState::SendPeerLayoutIfConnected(bool applyToSystem)
@@ -11458,10 +11692,12 @@ bool AppState::SanitizeUnifiedLayoutAgainstLocalTopology()
     if (cleaned.displays == current.displays) return false;
 
     m_peerConfig.unifiedLayout = std::move(cleaned);
+    auto const sanitizeModeHints = BuildLocalModeHints(/*seedNativeForNewKeys=*/true);
     PeerProtocol::RecordInitialDisplayConstantsIfMissing(
         m_peerConfig.rememberedDisplayOrigins,
         m_peerConfig.unifiedLayout,
-        &m_physicalTopology);
+        &m_physicalTopology,
+        &sanitizeModeHints);
     Config::SavePeerRuntimeLayout(
         m_peerConfig.unifiedLayout,
         &m_peerConfig.rememberedDisplayOrigins,
@@ -11508,10 +11744,12 @@ void AppState::SyncLocalOsLayoutChangeToUnified(bool refreshLocalPositionsFromOs
                 + " after=" + FormatLayoutDisplaysBrief(m_peerConfig.unifiedLayout.displays),
             MiDisplay::LogCategory::Topology);
     }
+    auto const syncModeHints = BuildLocalModeHints(/*seedNativeForNewKeys=*/true);
     PeerProtocol::RecordInitialDisplayConstantsIfMissing(
         m_peerConfig.rememberedDisplayOrigins,
         m_peerConfig.unifiedLayout,
-        &m_physicalTopology);
+        &m_physicalTopology,
+        &syncModeHints);
     Config::SavePeerRuntimeLayout(
         m_peerConfig.unifiedLayout,
         &m_peerConfig.rememberedDisplayOrigins,
