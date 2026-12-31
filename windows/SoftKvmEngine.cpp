@@ -440,6 +440,16 @@ namespace SoftKvm
             size_t sendDurationCount{ 0 };
             std::array<uint64_t, 32> queueDelaysUs{};
             size_t queueDelayCount{ 0 };
+            GameMouse::Buffer* traceBuffer{};
+            std::array<PendingInjectOp const*, 8> localTrace{};
+            bool tracingBatch{};
+
+            void TraceLocal(UINT index, PendingInjectOp const& op) noexcept
+            {
+                if (!op.trace.run) return;
+                localTrace[index] = &op;
+                tracingBatch = true;
+            }
         };
 
         std::atomic<int64_t> g_lastSyntheticSendInputMonoMs{ 0 };
@@ -458,11 +468,27 @@ namespace SoftKvm
         UINT TimedSendInput(UINT count, INPUT* inputs, InjectStats& stats) noexcept
         {
             NoteSyntheticSendInputAtomic();
+            if (stats.tracingBatch)
+            {
+                auto const begin = MonotonicNowUs();
+                for (UINT i = 0; i < count; ++i)
+                    if (auto op = stats.localTrace[i]) op->Trace(*stats.traceBuffer, GameMouse::Submit, begin);
+            }
             uint64_t const t0 = MonotonicNowUs();
             UINT const sent = SendInput(count, inputs, sizeof(INPUT));
             NoteSyntheticSendInputAtomic();
             uint64_t const t1 = MonotonicNowUs();
             uint64_t const dt = (t1 >= t0) ? (t1 - t0) : 0;
+            if (stats.tracingBatch)
+            {
+                for (UINT i = 0; i < count; ++i)
+                {
+                    if (auto op = stats.localTrace[i])
+                        op->Trace(*stats.traceBuffer, GameMouse::Complete, t1, static_cast<int64_t>(dt), i >= sent);
+                    stats.localTrace[i] = nullptr;
+                }
+                stats.tracingBatch = false;
+            }
             if (dt > stats.maxSendUs)
             {
                 stats.maxSendUs = dt;
@@ -557,7 +583,7 @@ namespace SoftKvm
             NoteSendInputResult(TimedSendInput(1, &in, stats), "key");
         }
 
-        UINT InjectMouseButton(MouseButtonCode button, bool down, InjectStats& stats) noexcept
+        UINT InjectMouseButton(MouseButtonCode button, bool down, InjectStats& stats, PendingInjectOp const& op) noexcept
         {
             INPUT in{};
             in.type = INPUT_MOUSE;
@@ -584,6 +610,7 @@ namespace SoftKvm
             default:
                 return 0;
             }
+            stats.TraceLocal(0, op);
             UINT const sent = TimedSendInput(1, &in, stats);
             NoteSendInputResult(sent, "mouseButton");
             return sent;
@@ -988,6 +1015,7 @@ namespace SoftKvm
         std::vector<OutboundInputItem> outboundQueue;
         std::vector<std::pair<PeerProtocol::PeerMessageType, std::string>> pendingControlJsonQueue;
         std::vector<std::pair<MiDisplay::LogLevel, std::string>> pendingLogQueue;
+        GameMouse::Recorder mouseTrace;
         RemoteInjectQueue pendingRemoteInjectQueue; // 受 injectMutex 保护（叶子锁），由 injectThread 专职消费
         bool flushMessagePosted{ false };
         bool pendingForceKeepalive{ false };
@@ -3473,9 +3501,14 @@ namespace SoftKvm
         {
             if (ops.empty()) return;
             {
+                auto const requested = mouseTrace.buffer.ActiveRun() ? MonotonicNowUs() : 0;
                 std::lock_guard<std::mutex> lk(injectMutex);
+                auto const waited = requested ? MonotonicNowUs() - requested : 0;
                 for (auto const& op : ops)
                 {
+                    if (op.trace.run)
+                        op.Trace(mouseTrace.buffer, GameMouse::Queued, MonotonicNowUs(),
+                            static_cast<int64_t>(waited), false, static_cast<uint32_t>(pendingRemoteInjectQueue.Size()));
                     pendingRemoteInjectQueue.Enqueue(op);
                 }
             }
@@ -4416,6 +4449,7 @@ namespace SoftKvm
             }
 
             InjectStats stats{};
+            stats.traceBuffer = &mouseTrace.buffer;
             bool stateChanged = false;
             KvmState nextState = KvmState::Locked;
             bool sawCursorPosFail = false;
@@ -4459,6 +4493,7 @@ namespace SoftKvm
                             in.mi.dy = fb.y;
                             in.mi.dwFlags = MOUSEEVENTF_MOVE;
                             in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                            stats.TraceLocal(mouseBatchCount, fb);
                             mouseBatch[mouseBatchCount++] = in;
                             batchedMoveDx += fb.x;
                             batchedMoveDy += fb.y;
@@ -4466,7 +4501,7 @@ namespace SoftKvm
                         break;
                     case PendingInjectKind::MouseButton:
                         flushMouseBatch();
-                        (void)InjectMouseButton(static_cast<MouseButtonCode>(fb.code), fb.down, stats);
+                        (void)InjectMouseButton(static_cast<MouseButtonCode>(fb.code), fb.down, stats, fb);
                         break;
                     case PendingInjectKind::MouseWheel:
                         if (fb.y != 0)
@@ -4541,11 +4576,24 @@ namespace SoftKvm
                         }
                         MiDisplay::InputService::InjectAckPayload ack{};
                         NoteSyntheticSendInputAtomic();
+                        auto const run = mouseTrace.buffer.ActiveRun();
+                        bool const trace = run && std::any_of(svcFallbackOps.begin(), svcFallbackOps.end(),
+                            [run](auto const& op) { return op.trace.run == run; });
+                        uint64_t const begin = trace ? MonotonicNowUs() : 0;
                         if (pipelineMove && !requestCursorSample && !outSendFailDelta
                             && svcFallbackOps.size() == 1 && svcBatch.opCount == 1)
                         {
-                            auto complete = [this, sessionId = svcFallbackOps.front().sessionId](
+                            auto complete = [this, op = svcFallbackOps.front(), begin](
                                 MiDisplay::InputService::InjectAckPayload const& result, bool confirmed) {
+                                if (begin)
+                                {
+                                    uint64_t const end = MonotonicNowUs();
+                                    op.Trace(mouseTrace.buffer, GameMouse::Submit, begin);
+                                    op.Trace(mouseTrace.buffer, GameMouse::Complete, end,
+                                        confirmed ? result.maxSendUs : 0, !confirmed || result.sendFailCount != 0, result.seq, !confirmed);
+                                    if (confirmed)
+                                        GameMouse::RecordHelperBatch(mouseTrace.buffer, op.trace.run, op.sessionId, begin, end, result);
+                                }
                                 if (confirmed)
                                 {
                                     NoteSyntheticSendInputAtomic();
@@ -4554,20 +4602,33 @@ namespace SoftKvm
                                 }
                                 // Never wait for telemetry on the pipe reader.
                                 std::unique_lock lock(telemetryMutex, std::try_to_lock);
-                                if (lock && telemetry.active && telemetry.sessionId == sessionId)
+                                if (lock && telemetry.active && telemetry.sessionId == op.sessionId)
                                 {
                                     if (confirmed) telemetry.window.RecordSendInputUs(static_cast<double>(result.maxSendUs), true);
                                     telemetry.window.sendInputFailCount += confirmed ? result.sendFailCount : 1u;
                                 }
                             };
-                            if (inputServiceClient.TrySubmitRelativeAsync(svcBatch, std::move(complete)))
+                            if (inputServiceClient.TrySubmitRelativeAsync(svcBatch, std::move(complete), trace))
                             {
                                 svcBatch.opCount = 0u;
                                 svcFallbackOps.clear();
                                 return;
                             }
                         }
-                        bool const submitted = inputServiceClient.SubmitInjectBatch(svcBatch, ack, 100u);
+                        bool const submitted = inputServiceClient.SubmitInjectBatch(svcBatch, ack, 100u, trace);
+                        // A refused submission may subsequently run locally. In
+                        // that case only the local send should produce S7/S8.
+                        if (trace && ack.seq)
+                        {
+                            auto const end = MonotonicNowUs();
+                            for (auto const& op : svcFallbackOps)
+                            {
+                                op.Trace(mouseTrace.buffer, GameMouse::Submit, begin);
+                                op.Trace(mouseTrace.buffer, GameMouse::Complete, end, submitted ? ack.maxSendUs : 0,
+                                    !submitted || ack.sendFailCount != 0, ack.seq, !submitted);
+                            }
+                            if (submitted) GameMouse::RecordHelperBatch(mouseTrace.buffer, run, activeControlledSid, begin, end, ack);
+                        }
                         if (submitted)
                         {
                             NoteSyntheticSendInputAtomic();
@@ -4997,6 +5058,7 @@ namespace SoftKvm
                             in.mi.dy = op.y;
                             in.mi.dwFlags = MOUSEEVENTF_MOVE;
                             in.mi.dwExtraInfo = static_cast<ULONG_PTR>(kSelfInjectedExtraInfo);
+                            stats.TraceLocal(mouseBatchCount, op);
                             mouseBatch[mouseBatchCount++] = in;
                             batchedMoveDx += op.x;
                             batchedMoveDy += op.y;
@@ -5006,6 +5068,12 @@ namespace SoftKvm
                             injectEstCursorX += static_cast<double>(op.x);
                             injectEstCursorY += static_cast<double>(op.y);
                         }
+                    }
+                    else if (op.IsTracedCancellation())
+                    {
+                        // Only after session, stall recovery and calibration gates.
+                        // This branch submits neither an IPC nor a local input.
+                        op.Trace(mouseTrace.buffer, GameMouse::NetZero, MonotonicNowUs());
                     }
 
                     bool const haloHint = haloVisibleHint.load(std::memory_order_acquire);
@@ -5398,7 +5466,7 @@ namespace SoftKvm
                     else
                     {
                         flushMouseBatch();
-                        sentBtn = InjectMouseButton(btn, op.down, stats);
+                        sentBtn = InjectMouseButton(btn, op.down, stats, op);
                         if (op.sessionId != 0 && btn == MouseButtonCode::Left && (op.down || calActive))
                         {
                             btnCurOk = (GetCursorPos(&btnCur) != FALSE);
@@ -10472,6 +10540,20 @@ namespace SoftKvm
 
             // 启动系统输入服务客户端（未安装服务时零轮询休眠，已安装时自动握手并无缝升级双向热路径）
             MiDisplay::InputService::InputServiceClientCallbacks svcCb{};
+            svcCb.onLateInjectAck = [impl = m_impl.get()](auto const& ack) {
+                auto& buffer = impl->mouseTrace.buffer;
+                if (auto run = buffer.ActiveRun())
+                {
+                    GameMouse::Record late{};
+                    late.stage = GameMouse::LateAck;
+                    late.monoUs = MonotonicNowUs();
+                    late.reserved = ack.seq;
+                    late.dx = static_cast<int32_t>(ack.sendOkCount);
+                    late.dy = static_cast<int32_t>(ack.sendFailCount);
+                    late.auxUs = ack.maxSendUs;
+                    buffer.Push(run, late);
+                }
+            };
             svcCb.onHookEventsEx = [impl = m_impl.get()](
                 MiDisplay::InputService::HookEventBatchPayload const& batch,
                 uint16_t frameFlags) {
@@ -10517,6 +10599,11 @@ namespace SoftKvm
             m_impl->running.store(false);
             return false;
         }
+        try
+        {
+            m_impl->mouseTrace.Launch(MiDisplay::AppLogger::DefaultLogDirectory() / "GameMouse");
+        }
+        catch (...) { /* Optional diagnostics cannot prevent KVM startup. */ }
         return true;
     }
 
@@ -10597,6 +10684,7 @@ namespace SoftKvm
             m_impl->injectCv.notify_all();
             m_impl->injectThread.join();
         }
+        m_impl->mouseTrace.Shutdown();
         EmergencyUnlockCursorAtomic();
         {
             std::lock_guard lock(m_impl->stateMutex);
@@ -11215,6 +11303,39 @@ namespace SoftKvm
                     : DecodeKvmInputBatch(payload.data(), payload.size());
                 if (!batchOpt) break;
                 auto const& batch = *batchOpt;
+                // Take the wire timestamp before arbitration, including moves
+                // rejected by the dual-mouse lease or the current focus state.
+                auto& trace = m_impl->mouseTrace.buffer;
+                auto const run = trace.ActiveRun();
+                bool traceSynced = false;
+                int64_t traceOffset = 0;
+                uint32_t traceEpsilon = 0;
+                auto const traceTag = [&](size_t i) noexcept {
+                    return MouseTraceTag(batch, i, run, traceSynced, traceOffset, traceEpsilon);
+                };
+                if (run)
+                {
+                    auto const clock = m_impl->CurrentClockSync();
+                    traceSynced = clock.IsSynchronized() && batch.IsSenderClockSynced();
+                    if (traceSynced)
+                    {
+                        auto const reference = static_cast<int64_t>(MonotonicNowUs());
+                        traceOffset = m_impl->LocalMonoToUnifiedUsLocked(PeerProtocol::MonotonicNowUs(), clock) - reference;
+                        traceEpsilon = static_cast<uint32_t>(clock.EpsilonUs());
+                    }
+                    for (size_t i = 0; i < batch.events.size(); ++i)
+                    {
+                        auto const tag = traceTag(i);
+                        if (!tag.run) continue;
+                        auto const& rec = batch.events[i];
+                        bool const button = rec.eventKind == InputEventKind::MouseButton;
+                        auto const stamp = traceSynced ? batch.EventUnifiedTsUs(i).value_or(0) : 0;
+                        auto record = tag.At(GameMouse::Received, batch.sessionId,
+                            button ? rec.code : rec.valX, button ? 0 : rec.valY, recvNowUs, stamp);
+                        record.reserved = static_cast<uint32_t>((std::min<uint64_t>)(lockWaitUs, UINT32_MAX));
+                        trace.Push(run, record);
+                    }
+                }
                 bool const wasLocalFocus = IsLocalFocusReceivableState(m_impl->sm.State());
                 bool const prevArmed = wasLocalFocus && m_impl->sm.IsEffectiveCrossingOpen();
                 auto fx = m_impl->sm.OnRemoteInputBatch(batch, nowMs);
@@ -11326,6 +11447,7 @@ namespace SoftKvm
                                 op.x = rec.valX;
                                 op.y = rec.valY;
                                 op.enqueueUs = batchNowUs;
+                                if (run) op.trace = traceTag(i);
                                 batchInjectOps.push_back(op);
                             }
                             else if (leaseDec.shouldBroadcastLeaseSync)
@@ -11368,6 +11490,7 @@ namespace SoftKvm
                             op.code = static_cast<uint16_t>(btn);
                             op.sessionId = activeSid;
                             op.enqueueUs = batchNowUs;
+                            if (run) op.trace = traceTag(i);
                             batchInjectOps.push_back(op);
                         }
                         else if (leaseDec.shouldBroadcastLeaseSync)

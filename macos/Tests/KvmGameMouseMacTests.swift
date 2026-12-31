@@ -1,12 +1,12 @@
 import Foundation
 
-/// 独立核心回归测试：覆盖 `SYMMETRIC_KVM_SPEC.md` §5.2.1、`KvmBatchFlags.rawUnscaledMouseDelta`、
-/// `CrossMouseSpeed` LWW、`PeerHostTopology`、`Config` 双 ID 隔离持久化与 `KvmRelativeMouseScaler`。
-func runKvmCrossMouseSpeedMacTests() {
+/// 独立核心回归测试：覆盖 `SYMMETRIC_KVM_SPEC.md` §5.2.1、`FORMAT.md`、`KvmBatchFlags.rawUnscaledMouseDelta`、
+/// `CrossMouseSpeed` LWW、`PeerHostTopology`、`Config` 双 ID 隔离持久化、`KvmRelativeMouseScaler` 与 `GameMouseTrace.RawMove`。
+func runKvmGameMouseMacTests() {
     var failed = false
     func expect(_ condition: Bool, _ message: String, line: Int = #line) {
         if !condition {
-            fputs("❌ [KvmCrossMouseSpeedMacTests:\(line)] \(message)\n", stderr)
+            fputs("❌ [KvmGameMouseMacTests:\(line)] \(message)\n", stderr)
             failed = true
         }
     }
@@ -226,8 +226,76 @@ func runKvmCrossMouseSpeedMacTests() {
         expect(maxDrift <= 0.500001, "25..=200 random walk max cumulative error must be <= 0.500001, got \(maxDrift)")
     }
 
+    // 7. GameMouseTrace RawMove = 32 (0x0020) 标志位对齐 tools/game_mouse/FORMAT.md
+    do {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("midisplay-mgt-raw-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let expiry = nowSec + 60
+        try! "\(expiry)\n".write(to: dir.appendingPathComponent("active.txt"), atomically: true, encoding: .utf8)
+
+        let trace = GameMouseTrace(directory: dir, capacity: 64)
+        trace.pollOnce(now: nowSec)
+        let clock = PeerClockSync()
+        let time = trace.tapTime()!
+        let rawTap = trace.capture(.mouseMove(dx: 2, dy: -1), session: 5, time: time, eventNs: time.uptimeNs, clock: clock, rawUnscaledMouseDelta: true)
+        let legacyTap = trace.capture(.mouseMove(dx: 2, dy: -1), session: 5, time: time, eventNs: time.uptimeNs, clock: clock, rawUnscaledMouseDelta: false)
+        _ = trace.capture(.mouseButton(.left, isDown: true), session: 5, time: time, eventNs: time.uptimeNs, clock: clock, rawUnscaledMouseDelta: true)
+
+        let rawBatch = KvmInputBatch(
+            sessionId: 5,
+            flags: [.rawUnscaledMouseDelta],
+            events: [.mouseMove(dx: 2, dy: -1), .mouseButton(.left, isDown: true)]
+        )
+        let d1 = trace.enqueue(rawBatch, clock: clock, buildStartUs: time.monoUs, directByIndex: [rawTap, nil])
+        d1?.willSend()
+        d1?.didSend(durationUs: 10, success: true)
+
+        let legacyBatch = KvmInputBatch(
+            sessionId: 5,
+            flags: [],
+            events: [.mouseMove(dx: 2, dy: -1)]
+        )
+        let d2 = trace.enqueue(legacyBatch, clock: clock, buildStartUs: time.monoUs, directByIndex: [legacyTap])
+        d2?.willSend()
+        d2?.didSend(durationUs: 10, success: true)
+
+        trace.stopMonitoring()
+        let data = try! Data(contentsOf: dir.appendingPathComponent("mac-\(expiry).mgt"))
+        expect(data.count % 64 == 0 && data.count >= 64 * 12, "mgt file written in 64-byte records")
+
+        func readU16(_ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        var rawMoveStages: [UInt16] = []
+        var legacyMoveStages: [UInt16] = []
+        var buttonWithRawFlagCount = 0
+        var offset = 0
+        while offset + 64 <= data.count {
+            let stage = readU16(offset + 4)
+            let flags = readU16(offset + 6)
+            if (1...4).contains(stage) {
+                let isBtn = (flags & 8) != 0
+                let isRaw = (flags & 32) != 0
+                if isBtn {
+                    if isRaw { buttonWithRawFlagCount += 1 }
+                } else if isRaw {
+                    rawMoveStages.append(stage)
+                } else {
+                    legacyMoveStages.append(stage)
+                }
+            }
+            offset += 64
+        }
+        expect(rawMoveStages == [1, 2, 3, 4], "raw move must set bit 5 (32) across stages 1..4, got \(rawMoveStages)")
+        expect(legacyMoveStages == [1, 2, 3, 4], "legacy move must NOT set bit 5 (32) across stages 1..4, got \(legacyMoveStages)")
+        expect(buttonWithRawFlagCount == 0, "mouse button must NEVER set rawMove flag")
+    }
+
     if failed {
         exit(1)
     }
-    print("KvmCrossMouseSpeedMac tests passed")
+    print("KvmGameMouseMac tests passed")
 }
