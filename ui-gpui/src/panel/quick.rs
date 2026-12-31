@@ -71,27 +71,23 @@ impl Kit {
     }
 
     fn quick_header(&self) -> Div {
-        self.track()
-            .h(ui(if cfg!(windows) { 45. } else { 42. }))
-            .mb(ui(if cfg!(windows) { 12. } else { 10. }))
-            .flex_none()
-            .children(
-                TABS.into_iter()
-                    .enumerate()
-                    .filter(|(_, (tab, ..))| *tab != MIXER_PANEL || self.m.enabled(1))
-                    .map(|(order, (tab, symbol, label))| {
-                        self.segment("tray-tabs", label, Tab(tab), self.m.tab == tab)
-                            .tab_index([-3, -2, -1][order])
-                            .gap(ui(5.))
-                            .min_w_0()
-                            .child(icon(symbol, 17.).text_color(if self.m.tab == tab {
-                                self.ink
-                            } else {
-                                self.sub
-                            }))
-                            .child(bold(label, 14.))
-                    }),
-            )
+        self.track().h(ui(42.)).mb(ui(10.)).flex_none().children(
+            TABS.into_iter()
+                .enumerate()
+                .filter(|(_, (tab, ..))| *tab != MIXER_PANEL || self.m.enabled(1))
+                .map(|(order, (tab, symbol, label))| {
+                    self.segment("tray-tabs", label, Tab(tab), self.m.tab == tab)
+                        .tab_index([-3, -2, -1][order])
+                        .gap(ui(5.))
+                        .min_w_0()
+                        .child(icon(symbol, 17.).text_color(if self.m.tab == tab {
+                            self.ink
+                        } else {
+                            self.sub
+                        }))
+                        .child(bold(label, 14.))
+                }),
+        )
     }
 
     fn quick_footer(&self, message: String) -> Button {
@@ -106,7 +102,7 @@ impl Kit {
             message
         };
         let button = act("quick-center", Page(page))
-            .h(ui(if cfg!(windows) { 53. } else { 48. }))
+            .h(ui(48.))
             .flex_none()
             .rounded(ui(14.))
             .px(ui(7.))
@@ -245,7 +241,7 @@ impl Kit {
             .rounded_full()
             .gap(ui(3.))
             .px(ui(6.))
-            .max_w(ui(if cfg!(windows) { 135. } else { 119. }))
+            .max_w(ui(119.))
             .flex_none();
         // A single reported cable is a label. For multiple inputs reuse the
         // workbench's vertical picker, anchored in the tray window itself.
@@ -337,11 +333,7 @@ impl Kit {
             .gap(ui(6.))
             .justify_start()
             .child(self.quick_monitor(panel))
-            .child(
-                bold(card.name.clone(), if cfg!(windows) { 14. } else { 13.5 })
-                    .min_w_0()
-                    .truncate(),
-            );
+            .child(bold(card.name.clone(), 13.5).min_w_0().truncate());
         let hint = if card.asleep {
             None
         } else {
@@ -373,13 +365,7 @@ impl Kit {
         }
         let with_slider =
             !card.asleep && matches!(card.brightness, V27Brightness::Available { .. });
-        let height = if !with_slider {
-            62.
-        } else if cfg!(windows) {
-            117.
-        } else {
-            102.
-        };
+        let height = if with_slider { 102. } else { 62. };
         let mut d = col()
             .flex_none()
             .justify_center()
@@ -441,7 +427,7 @@ impl Kit {
             .min_w_0()
             .max_w(ui(156.));
         let d = row()
-            .h(ui(if cfg!(windows) { 56. } else { 50. }))
+            .h(ui(50.))
             .when(self.m.enabled(1), |d| {
                 d.border_t_1().border_color(self.line)
             })
@@ -650,8 +636,8 @@ impl Kit {
             .overflow_hidden()
             .relative()
             .text_color(self.ink)
-            .px(ui(if cfg!(windows) { 15. } else { 13. }))
-            .pt(ui(if cfg!(windows) { 15. } else { 13. }))
+            .px(ui(13.))
+            .pt(ui(13.))
             .child(self.backdrop(true))
             .child(
                 div()

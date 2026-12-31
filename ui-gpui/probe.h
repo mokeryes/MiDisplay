@@ -20,6 +20,7 @@ void md_name(uint32_t index, const uint8_t *data, uintptr_t length);
 typedef void (*MDProbeEvent)(uint32_t, uintptr_t, uint32_t);
 #ifdef _WIN32
 int32_t md_panel_radius(uint32_t client_width, uint32_t dpi);
+float md_ui_scale(void);
 float md_layout_scale(float width, float height);
 #endif
 void md_run(MDProbeEvent callback);

@@ -668,6 +668,7 @@ pub fn run() {
                     cx.update_window(window.into(), |_, w, cx| {
                         #[cfg(windows)]
                         if static_reference
+                            || role == PANEL
                             || bench.is_some()
                             || (role == CENTER && matches!(tab, 3 | 4))
                         {
@@ -726,6 +727,16 @@ pub fn run() {
                     cx.update_window(window.into(), |_, w, cx| {
                         material::take_glass_requests();
                         draw(w, cx);
+                        // Win32 delivers the requested resize asynchronously.
+                        #[cfg(windows)]
+                        if role == PANEL {
+                            let actual = w.viewport_size();
+                            assert!(
+                                (actual.width - requested.width).abs() <= px(1.)
+                                    && (actual.height - requested.height).abs() <= px(1.),
+                                "unexpected tray viewport {actual:?}, requested {requested:?}"
+                            );
+                        }
                         let name = format!(
                             "{}{}-{}",
                             if soft { "soft-" } else { "" },

@@ -1,14 +1,15 @@
 use gpui::*;
-pub const PANEL_WIDTH: f32 = if cfg!(target_os = "macos") {
-    348.
-} else {
-    388.
-};
-pub const PANEL_HEIGHT: f32 = if cfg!(target_os = "macos") {
-    556.
-} else {
-    620.
-};
+// Keep one set of design dimensions. Monitor DPI is applied by GPUI afterwards.
+pub const PANEL_WIDTH: f32 = 348.;
+pub const PANEL_HEIGHT: f32 = 556.;
+pub const WINDOWS_UI_SCALE: f32 = 0.85;
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn md_ui_scale() -> f32 {
+    WINDOWS_UI_SCALE
+}
+
 pub fn ui(value: f32) -> Rems {
     rems(value / 16.)
 }
@@ -19,9 +20,13 @@ pub fn scale(window: &Window) -> f32 {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn layout_scale(width: f32, height: f32) -> f32 {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return 1.0;
+        return WINDOWS_UI_SCALE;
     }
-    (width / 1480.).min(height / 840.).clamp(0.8, 1.)
+    // A compact desktop may already require a smaller layout. Don't apply
+    // the reduction twice or let a resize change the chosen font size.
+    (width / 1480.)
+        .min(height / 840.)
+        .clamp(0.8, WINDOWS_UI_SCALE)
 }
 
 // Allow room for the taskbar, title bar and desktop. Below the readability
@@ -29,7 +34,7 @@ pub(crate) fn layout_scale(width: f32, height: f32) -> f32 {
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "C" fn md_layout_scale(width: f32, height: f32) -> f32 {
-    crate::ffi_guard(1.0, || layout_scale(width, height))
+    crate::ffi_guard(WINDOWS_UI_SCALE, || layout_scale(width, height))
 }
 
 // The center keeps the density selected at creation for its entire lifetime.
@@ -65,7 +70,7 @@ mod scale_tests {
     use gpui::{px, size};
 
     #[test]
-    fn layout_scale_returns_one_for_non_finite_and_non_positive_inputs() {
+    fn layout_scale_uses_app_default_for_non_finite_and_non_positive_inputs() {
         for (w, h) in [
             (f32::NAN, 1080.0),
             (1920.0, f32::NAN),
@@ -76,16 +81,16 @@ mod scale_tests {
             (-1280.0, 720.0),
             (1280.0, -720.0),
         ] {
-            assert_eq!(layout_scale(w, h), 1.0, "w={w} h={h}");
+            assert_eq!(layout_scale(w, h), 0.85, "w={w} h={h}");
         }
-        assert_eq!(layout_scale(1920.0, 1032.0), 1.0);
+        assert_eq!(layout_scale(1920.0, 1032.0), 0.85);
         assert_eq!(layout_scale(1280.0, 630.0), 0.8);
     }
 
     #[test]
     fn center_limits_use_the_opening_density_and_fit_small_work_areas() {
         for (width, height, min_w, min_h) in [
-            (1920., 1032., 962., 570.),
+            (1920., 1032., 818., 485.),
             (1280., 630., 770., 456.),
             (1024., 728., 770., 456.),
             (750., 420., 750., 420.),
@@ -114,17 +119,21 @@ mod tests {
 
     #[test]
     fn popup_clip_tracks_dpi_and_layout() {
-        assert_eq!(super::md_panel_radius(388, 96), 31);
-        assert_eq!(super::md_panel_radius(566, 168), 46);
-        assert_eq!(super::md_panel_radius(776, 192), 62);
+        assert_eq!(super::md_panel_radius(348, 96), 31);
+        assert_eq!(super::md_panel_radius(518, 168), 47);
+        assert_eq!(super::md_panel_radius(696, 192), 62);
     }
 
     #[test]
     fn windows_opening_density_tracks_logical_work_area() {
         let zoom = md_layout_scale(2160. / 1.75, 3756. / 1.75);
         assert!((1110. * zoom * 1.75 - 1620.).abs() < 0.01);
-        assert!((panel_scale(px(388. * zoom)) - zoom).abs() < 0.001);
-        assert_eq!(md_layout_scale(1920., 1032.), 1.);
+        assert!((panel_scale(px(348. * zoom)) - zoom).abs() < 0.001);
+        let desktop = md_layout_scale(3840. / 1.75, 2076. / 1.75);
+        assert_eq!(desktop, 0.85);
+        assert_eq!((super::PANEL_WIDTH * desktop * 1.75).round(), 518.);
+        assert_eq!((super::PANEL_HEIGHT * desktop * 1.75).round(), 827.);
+        assert_eq!(md_layout_scale(1920., 1032.), 0.85);
         assert_eq!(md_layout_scale(1280., 630.), 0.8);
     }
 }

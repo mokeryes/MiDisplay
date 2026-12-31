@@ -203,9 +203,10 @@ fn snapshot(index: u32, windows: &[Opened], cx: &mut App) {
 
 fn notice_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels> {
     if is_windows {
+        let width = px(NOTICE_WIDTH * layout::WINDOWS_UI_SCALE);
         Bounds {
-            origin: point(safe.right() - px(NOTICE_WIDTH + 20.), safe.top() + px(20.)),
-            size: size(px(NOTICE_WIDTH), px(NOTICE_HEIGHT)),
+            origin: point(safe.right() - width - px(20.), safe.top() + px(20.)),
+            size: size(width, px(NOTICE_HEIGHT * layout::WINDOWS_UI_SCALE)),
         }
     } else {
         Bounds::centered_at(
@@ -220,7 +221,10 @@ fn hud_window_bounds(safe: Bounds<Pixels>, is_windows: bool) -> Bounds<Pixels> {
         point(safe.center().x, safe.bottom() - px(108.)),
         // Windows composites the whole popup backdrop, including shadow padding.
         if is_windows {
-            size(px(HUD_WIDTH), px(HUD_HEIGHT))
+            size(
+                px(HUD_WIDTH * layout::WINDOWS_UI_SCALE),
+                px(HUD_HEIGHT * layout::WINDOWS_UI_SCALE),
+            )
         } else {
             size(px(HUD_WIDTH + 76.), px(HUD_HEIGHT + 76.))
         },
@@ -297,10 +301,11 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> (WindowOptions, Pixels) 
         is_minimizable: role == CENTER,
         ..Default::default()
     };
-    let rem = if role == CENTER {
-        px(16. * factor)
-    } else {
-        px(16.)
+    let rem = match role {
+        CENTER => px(16. * factor),
+        HUD | NOTICE if cfg!(windows) => px(16. * layout::WINDOWS_UI_SCALE),
+        // The panel adapts to its actual client width, rulers use display coordinates.
+        _ => px(16.),
     };
     (options, rem)
 }
@@ -836,8 +841,8 @@ mod tests {
             size: size(px(1920.), px(1040.)),
         };
         let win_bounds = hud_window_bounds(safe, true);
-        assert_eq!(win_bounds.size.width, px(356.));
-        assert_eq!(win_bounds.size.height, px(68.));
+        assert_eq!(win_bounds.size.width, px(356. * 0.85));
+        assert_eq!(win_bounds.size.height, px(68. * 0.85));
 
         let mac_bounds = hud_window_bounds(safe, false);
         assert_eq!(mac_bounds.size.width, px(432.));
@@ -853,9 +858,9 @@ mod tests {
             size: size(px(1920.), px(1040.)),
         };
         let win_bounds = notice_window_bounds(safe, true);
-        assert_eq!(win_bounds.size.width, px(NOTICE_WIDTH));
-        assert_eq!(win_bounds.size.height, px(NOTICE_HEIGHT));
-        assert_eq!(win_bounds.origin.x, px(1920. - (NOTICE_WIDTH + 20.)));
+        assert_eq!(win_bounds.size.width, px(NOTICE_WIDTH * 0.85));
+        assert_eq!(win_bounds.size.height, px(NOTICE_HEIGHT * 0.85));
+        assert_eq!(win_bounds.right(), safe.right() - px(20.));
         assert_eq!(win_bounds.origin.y, px(20.));
 
         let mac_bounds = notice_window_bounds(safe, false);

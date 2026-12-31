@@ -589,7 +589,7 @@ void TestHostCppStaticSourceContract()
     assert(clipEnd != std::string::npos);
     const std::string_view clipBody = std::string_view(src).substr(clipPos, clipEnd - clipPos);
     assert(clipBody.find("role == 16") != std::string_view::npos);
-    assert(clipBody.find("21.0f") != std::string_view::npos);
+    assert(clipBody.find("21.0f * md_ui_scale() * dpi") != std::string_view::npos);
 
     // 5. configure() checks:
     const size_t cfgPos = src.find("void configure(HWND win, unsigned role)");
@@ -607,8 +607,9 @@ void TestHostCppStaticSourceContract()
     assert(role16Block.find("WS_EX_NOACTIVATE") != std::string_view::npos);
     assert(role16Block.find("WS_EX_TRANSPARENT") == std::string_view::npos);
     assert(role16Block.find("MONITOR_DEFAULTTOPRIMARY") != std::string_view::npos);
-    assert(role16Block.find("MulDiv(347,") != std::string_view::npos);
-    assert(role16Block.find("MulDiv(77,") != std::string_view::npos);
+    assert(role16Block.find("pixelsPerUnit = md_ui_scale() * targetDpi / 96.f") != std::string_view::npos);
+    assert(role16Block.find("std::lround(347.f * pixelsPerUnit)") != std::string_view::npos);
+    assert(role16Block.find("std::lround(77.f * pixelsPerUnit)") != std::string_view::npos);
 
     // 5b. role == 3 uses MonitorFromRect + cursor fallback, and SetWindowPos runs strictly BEFORE clipPopup(win, 3) & clipPopup(win, 16).
     const size_t role3Pos = cfgBody.find("else if (role == 3)");
@@ -619,8 +620,9 @@ void TestHostCppStaticSourceContract()
     assert(role3Block.find("WS_EX_NOACTIVATE | WS_EX_TRANSPARENT") != std::string_view::npos);
     assert(role3Block.find("MonitorFromRect") != std::string_view::npos);
     assert(role3Block.find("GetCursorPos") != std::string_view::npos);
-    assert(role3Block.find("MulDiv(356,") != std::string_view::npos);
-    assert(role3Block.find("MulDiv(68,") != std::string_view::npos);
+    assert(role3Block.find("pixelsPerUnit = md_ui_scale() * targetDpi / 96.f") != std::string_view::npos);
+    assert(role3Block.find("std::lround(356.f * pixelsPerUnit)") != std::string_view::npos);
+    assert(role3Block.find("std::lround(68.f * pixelsPerUnit)") != std::string_view::npos);
 
     const size_t clipHudPos = cfgBody.find("clipPopup(win, 3)", setPosCall);
     const size_t clipNoticePos = cfgBody.find("clipPopup(win, 16)", setPosCall);

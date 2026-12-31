@@ -315,22 +315,17 @@ impl Kit {
         let mut item = col()
             .flex_none()
             .when(border, |d| d.border_t_1().border_color(self.line))
-            .child(
-                row()
-                    .min_h(ui(if cfg!(windows) { 87. } else { 77. }))
-                    .child(button)
-                    .when(copy, |r| {
-                        let key = format!("peer-{id}-copy");
-                        let copy = act(&key, command("peer.copy", id))
-                            .size(ui(32.))
-                            .flex_none()
-                            .rounded_full()
-                            .child(self.icon("copy", 17.).text_color(self.sub));
-                        #[cfg(feature = "snapshots")]
-                        let copy = crate::glass_check::buttons::observe(&key, copy);
-                        r.child(self.panel_tip(copy, "复制"))
-                    }),
-            );
+            .child(row().min_h(ui(77.)).child(button).when(copy, |r| {
+                let key = format!("peer-{id}-copy");
+                let copy = act(&key, command("peer.copy", id))
+                    .size(ui(32.))
+                    .flex_none()
+                    .rounded_full()
+                    .child(self.icon("copy", 17.).text_color(self.sub));
+                #[cfg(feature = "snapshots")]
+                let copy = crate::glass_check::buttons::observe(&key, copy);
+                r.child(self.panel_tip(copy, "复制"))
+            }));
         if expanded && let Some(thumb) = &e.thumbnail {
             item = item.child(
                 img(thumb.clone())

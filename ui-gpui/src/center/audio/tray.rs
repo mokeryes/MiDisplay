@@ -2,11 +2,11 @@
 //! and absolute endpoint indices even when a column is absent or reordered.
 use super::*;
 
-const CELL: f32 = if cfg!(windows) { 56. } else { 50. };
-const GAP: f32 = if cfg!(windows) { 9. } else { 8. };
-const INSET: f32 = if cfg!(windows) { 14. } else { 12. };
-const HEADER: f32 = if cfg!(windows) { 82. } else { 74. };
-const ROW: f32 = if cfg!(windows) { 103. } else { 92. };
+const CELL: f32 = 50.;
+const GAP: f32 = 8.;
+const INSET: f32 = 12.;
+const HEADER: f32 = 74.;
+const ROW: f32 = 92.;
 
 fn columns<T>(hosts: &[Option<T>; 2], local: usize) -> impl Iterator<Item = (usize, &T)> {
     [local, 1 - local]
@@ -28,7 +28,7 @@ impl Kit {
                 self.segment("tray-kind", id, Mic(i), active)
                     .gap(ui(3.))
                     .child(icon(glyph, 15.).text_color(if active { self.ink } else { self.sub }))
-                    .child(bold(title, if cfg!(windows) { 14. } else { 13. }))
+                    .child(bold(title, 13.))
             }),
         )
     }
@@ -118,11 +118,7 @@ impl Kit {
             .min_w_0()
             .h(ui(30.))
             .hover(|b| b.text_color(self.accent))
-            .child(
-                bold(t.name.clone(), if cfg!(windows) { 14.5 } else { 13.5 })
-                    .truncate()
-                    .min_w_0(),
-            );
+            .child(bold(t.name.clone(), 13.5).truncate().min_w_0());
         let action = if !mic {
             "设为快捷音量设备"
         } else if t.muted {
@@ -133,7 +129,7 @@ impl Kit {
         col()
             .min_w_0()
             .flex_1()
-            .gap(ui(if cfg!(windows) { 6. } else { 3. }))
+            .gap(ui(3.))
             .child(
                 row()
                     .min_w_0()
