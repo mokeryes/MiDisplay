@@ -546,7 +546,7 @@ namespace MiDisplay::InputService
         return queuedEpoch == currentEpoch && kind == DesktopKind::Default && attached;
     }
 
-    // Same monotonic clock as Windows MGT1. desktopUs is the duration of
+    // Monotonic microsecond timestamps. desktopUs is the duration of
     // desktop validation. Send timestamps bracket the batch's sends.
     struct InjectTiming
     {

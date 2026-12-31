@@ -10,7 +10,6 @@
 // - 全自动零配置三档链路自适应回报率决策器、热更新鼠标增量合并器、WHEEL_DELTA(120) 亚格小数累积器、3×Esc (800ms) 紧急收回、KeyUpSweepTracker (1500ms 看门狗)
 // - 注入安全 schtasks.exe HighestAvailable 计划任务参数构造器
 
-#include "GameMouseTrace.h"
 #include "HidKeyMap.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
@@ -2813,35 +2812,6 @@ namespace SoftKvm
         KeyHid = 5,
     };
 
-    inline GameMouse::Tag MouseTraceTag(
-        KvmInputBatch const& batch, size_t index, uint64_t run, bool synchronized,
-        int64_t offsetUs, uint32_t epsilonUs) noexcept
-    {
-        GameMouse::Tag tag;
-        if (!run || index >= batch.events.size()) return tag;
-        auto const& rec = batch.events[index];
-        if (rec.eventKind == InputEventKind::MouseButton)
-            tag.flags = GameMouse::Button | ((rec.argU8 & 1u) ? GameMouse::Down : 0);
-        else if (rec.eventKind != InputEventKind::MouseMoveRelative)
-            return tag;
-        if (rec.eventKind == InputEventKind::MouseMoveRelative && batch.HasRawUnscaledMouseDelta())
-            tag.flags |= GameMouse::RawMove;
-        tag.run = run;
-        tag.count = 1;
-        if (batch.HasTimingTrailer())
-        {
-            tag.flags |= GameMouse::Sequence;
-            tag.seq = tag.lastSeq = batch.EventSourceSeq(index).value_or(0);
-            if (synchronized && batch.IsSenderClockSynced())
-            {
-                tag.flags |= GameMouse::Synced;
-                tag.offsetUs = offsetUs;
-                tag.epsilonUs = epsilonUs;
-            }
-        }
-        return tag;
-    }
-
     // One instance on the injection thread. Do not move this state into the
     // network reader: a queued move can still be discarded at a session fence.
     class CrossMouseScaler
@@ -2899,7 +2869,6 @@ namespace SoftKvm
         uint64_t returnWarpSeq{ 0 }; // >0 表示完成后须调用 ReturnWarpFence::Ack(returnWarpSeq)
         uint64_t parkWarpEpoch{ 0 }; // >0 表示跨出停泊 parkWarp 的代际号，完成后需采样确认 ParkWarpConfirmationGate
 
-        GameMouse::Tag trace{}; // local metadata, never part of the wire/IPC payload
         bool rawUnscaledMouseDelta{};
         double appliedMouseScale{ 1.0 };
 
@@ -2911,28 +2880,6 @@ namespace SoftKvm
             if (kind != PendingInjectKind::MouseMoveRelative || !rawUnscaledMouseDelta) return;
             appliedMouseScale = CrossMouseScaler::Normalize(scale);
             scaler.Apply(sessionId, enqueueUs, appliedMouseScale, x, y);
-        }
-
-        bool IsTracedCancellation() const noexcept
-        {
-            return trace.run && (trace.count > 1 || rawUnscaledMouseDelta) && kind == PendingInjectKind::MouseMoveRelative && x == 0 && y == 0;
-        }
-
-        void Trace(GameMouse::Buffer& buffer, GameMouse::Stage stage, uint64_t monoUs,
-                   int64_t auxUs = 0, bool failed = false, uint32_t extra = 0, bool unconfirmed = false) const noexcept
-        {
-            if (!trace.run) return;
-            bool const button = kind == PendingInjectKind::MouseButton;
-            auto record = trace.At(stage, sessionId, button ? code : x, button ? 0 : y, monoUs, auxUs, failed);
-            if (rawUnscaledMouseDelta && kind == PendingInjectKind::MouseMoveRelative)
-            {
-                record.flags |= GameMouse::RawMove;
-                if (stage == GameMouse::Submit || stage == GameMouse::NetZero)
-                    record.auxUs = static_cast<int64_t>(std::llround(appliedMouseScale * 1'000'000.0));
-            }
-            if (unconfirmed) record.flags |= GameMouse::Unconfirmed;
-            record.reserved = extra; // S6 queue depth, S8 helper batch ID
-            buffer.Push(trace.run, record);
         }
 
         bool operator==(PendingInjectOp const&) const = default;
@@ -3008,7 +2955,6 @@ namespace SoftKvm
                         prev.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
                         prev.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
                         prev.checkReturnSeam = prev.checkReturnSeam || effectiveOp.checkReturnSeam;
-                        if (prev.trace.run || effectiveOp.trace.run) prev.trace.Merge(effectiveOp.trace);
                         if (effectiveOp.enqueueUs != 0 && (prev.enqueueUs == 0 || effectiveOp.enqueueUs < prev.enqueueUs))
                         {
                             prev.enqueueUs = effectiveOp.enqueueUs;
