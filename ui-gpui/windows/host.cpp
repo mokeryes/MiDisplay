@@ -632,7 +632,7 @@ bool clipPopup(HWND win, unsigned role)
     }
     else if (role == 16)
     {
-        int const r = static_cast<int>(std::ceil(21.0f * static_cast<float>(dpi) / 96.0f));
+        int const r = static_cast<int>(std::ceil(21.0f * md_ui_scale() * dpi / 96.0f));
         diameter = 2 * r;
     }
     else
@@ -764,8 +764,9 @@ void configure(HWND win, unsigned role)
             targetInfo = info;
 
         UINT const targetDpi = GetMonitorDpi(targetMonitor, win);
-        width = MulDiv(356, static_cast<int>(targetDpi), 96);
-        height = MulDiv(68, static_cast<int>(targetDpi), 96);
+        float const pixelsPerUnit = md_ui_scale() * targetDpi / 96.f;
+        width = static_cast<int>(std::lround(356.f * pixelsPerUnit));
+        height = static_cast<int>(std::lround(68.f * pixelsPerUnit));
         int const bottomInset = MulDiv(74, static_cast<int>(targetDpi), 96);
         x = targetInfo.rcWork.left + ((targetInfo.rcWork.right - targetInfo.rcWork.left) - width) / 2;
         y = targetInfo.rcWork.bottom - bottomInset - height;
@@ -809,8 +810,9 @@ void configure(HWND win, unsigned role)
         }
         UINT const targetDpi = GetMonitorDpi(primaryMon, win);
         int const margin = MulDiv(20, static_cast<int>(targetDpi), 96);
-        width = MulDiv(347, static_cast<int>(targetDpi), 96);
-        height = MulDiv(77, static_cast<int>(targetDpi), 96);
+        float const pixelsPerUnit = md_ui_scale() * targetDpi / 96.f;
+        width = static_cast<int>(std::lround(347.f * pixelsPerUnit));
+        height = static_cast<int>(std::lround(77.f * pixelsPerUnit));
         x = primaryInfo.rcWork.right - width - margin;
         y = primaryInfo.rcWork.top + margin;
         flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
@@ -859,8 +861,8 @@ void configure(HWND win, unsigned role)
         const float workWidth = (work.right - work.left) / scale;
         const float workHeight = (work.bottom - work.top) / scale;
         const float zoom = md_layout_scale(workWidth, workHeight);
-        if (std::abs(rect.right - std::min(workWidth, 388.f * zoom) * scale) > 1.f ||
-            std::abs(rect.bottom - std::min(workHeight, 620.f * zoom) * scale) > 1.f)
+        if (std::abs(rect.right - std::min(workWidth, 348.f * zoom) * scale) > 1.f ||
+            std::abs(rect.bottom - std::min(workHeight, 556.f * zoom) * scale) > 1.f)
             fail();
     }
 }

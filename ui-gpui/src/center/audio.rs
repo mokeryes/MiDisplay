@@ -494,11 +494,7 @@ impl Kit {
             .mixer_button(&id, Route(i, h))
             .w(ui(w))
             .flex_none()
-            .h(ui(if tray {
-                if cfg!(windows) { 48. } else { 44. }
-            } else {
-                49.
-            }))
+            .h(ui(if tray { 44. } else { 49. }))
             .gap(ui(7.))
             .rounded(ui(if tray { 13. } else { 15. }))
             .border_1()
