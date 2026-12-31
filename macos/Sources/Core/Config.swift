@@ -504,6 +504,7 @@ enum Config {
     static let softKvmTriggerConfigKey = "MiDisplay.synergy.softKvmTriggerConfig"
     static let softKvmSwapCmdCtrlKey = "MiDisplay.synergy.softKvmSwapCmdCtrl"
     static let softKvmSwitchFocusFollowKey = "MiDisplay.synergy.softKvmSwitchFocusFollow"
+    static let softKvmCrossMouseSpeedKeyPrefix = "MiDisplay.synergy.crossMouseSpeed."
     /// 旧版主从角色配置键（Soft KVM v2 已彻底对等无主从，仅保留只读兼容解码并静默忽略）
     static let softKvmRoleKey = "MiDisplay.synergy.softKvmRole"
     static let softKvmControllerHostIdKey = "MiDisplay.synergy.softKvmControllerHostId"
@@ -1106,6 +1107,66 @@ enum Config {
     static var softKvmSwitchFocusFollow: Bool {
         get { softKvmSwitchFocusFollow() }
         set { setSoftKvmSwitchFocusFollow(newValue) }
+    }
+
+    private struct PersistedCrossMouseSpeedRecord: Codable {
+        let crossMouseSpeedScale: Double
+        let crossMouseSpeedUpdatedAtMs: Int64
+        let crossMouseSpeedUpdatedBy: String
+    }
+
+    private static func hexEncodeHostId(_ value: String) -> String {
+        value.utf8.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func crossMouseSpeedStorageKey(localHostId: String, peerHostId: String) -> String {
+        "\(softKvmCrossMouseSpeedKeyPrefix)\(hexEncodeHostId(localHostId)).\(hexEncodeHostId(peerHostId))"
+    }
+
+    /// 跨屏鼠标速度倍率（按 `(localHostId, peerHostId)` 严格隔离持久化，未设置返回 `.unedited`）
+    static func loadCrossMouseSpeed(
+        localHostId: String,
+        peerHostId: String,
+        in defaults: UserDefaults = .standard
+    ) -> CrossMouseSpeed {
+        guard !localHostId.isEmpty, !peerHostId.isEmpty else { return .unedited }
+        let key = crossMouseSpeedStorageKey(localHostId: localHostId, peerHostId: peerHostId)
+        guard let raw = defaults.string(forKey: key),
+              let data = raw.data(using: .utf8),
+              let record = try? JSONDecoder().decode(PersistedCrossMouseSpeedRecord.self, from: data),
+              let speed = CrossMouseSpeed.fromWire(
+                  scale: record.crossMouseSpeedScale,
+                  updatedAtMs: record.crossMouseSpeedUpdatedAtMs,
+                  updatedBy: record.crossMouseSpeedUpdatedBy
+              ),
+              speed.shouldReplace(.unedited, localHostId: localHostId, peerHostId: peerHostId) else {
+            return .unedited
+        }
+        return speed
+    }
+
+    @discardableResult
+    static func saveCrossMouseSpeed(
+        _ speed: CrossMouseSpeed,
+        localHostId: String,
+        peerHostId: String,
+        in defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard speed.shouldReplace(.unedited, localHostId: localHostId, peerHostId: peerHostId) else {
+            return false
+        }
+        let record = PersistedCrossMouseSpeedRecord(
+            crossMouseSpeedScale: speed.scale,
+            crossMouseSpeedUpdatedAtMs: speed.updatedAtMs,
+            crossMouseSpeedUpdatedBy: speed.updatedBy
+        )
+        guard let data = try? JSONEncoder().encode(record),
+              let json = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        let key = crossMouseSpeedStorageKey(localHostId: localHostId, peerHostId: peerHostId)
+        defaults.set(json, forKey: key)
+        return true
     }
 
     /// 兼容旧版偏好存储中的 `softKvmRole` 键：v2 运行时彻底对等无主从，旧角色键仅静默兼容读取/保留，不再门控任何跨屏能力。

@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace fs = std::filesystem;
 using namespace MiDisplay;
@@ -210,6 +211,82 @@ namespace
             t.Check(Contains(header, "arch="), "contains arch=: " + header);
             t.Check(Contains(header, "os="), "contains os=: " + header);
             t.Check(!AppLogger::BuildGitCommit().empty(), "git commit non-empty");
+        });
+    }
+
+    void TestAsyncLogger(TestRunner& t)
+    {
+        t.Case("控制线程日志：异步排空、顺序、脱敏、级别和作用域恢复", [&] {
+            TempDir tmp("async_control");
+            AppLoggerOptions opts;
+            opts.directory = tmp.path;
+            opts.mirrorToDebugger = false;
+            AppLogger logger(opts);
+            {
+                AppLogger::ScopedAsyncLog const control(true);
+                logger.Debug("filtered");
+                logger.Info("AUTH secret\nnext", LogCategory::Peer);
+                {
+                    AppLogger::ScopedAsyncLog const nested(true);
+                    logger.Warn("input 42", LogCategory::Input);
+                }
+                logger.SetDebugEnabled(true);
+                logger.Debug("last", LogCategory::Input);
+                logger.SetDebugEnabled(false);
+            }
+            logger.Flush();
+            auto text = ReadAll(logger.ActiveLogFile());
+            t.Check(!Contains(text, "secret") && !Contains(text, "filtered"), "redaction and level at submission");
+            auto lines = logger.ReadRecentLines();
+            t.Eq(lines.size(), std::size_t(3), "exactly three lines after drain");
+            t.Check(Contains(lines[0], "[INFO] [Peer] AUTH [REDACTED]") && Contains(lines[0], "next"), "redacted line");
+            t.Check(Contains(lines[1], "[WARN] [Input] input 42"), "second warning");
+            t.Check(Contains(lines[2], "[DEBUG] [Input] last"), "third debug");
+            logger.Info("sync after scope");
+            t.Check(Contains(ReadAll(logger.ActiveLogFile()), "sync after scope"), "caller returns to synchronous mode");
+        });
+
+        t.Case("异步日志：超限丢弃有计数，导出、清理和析构排空队列", [&] {
+            TempDir tmp("async_drain");
+            AppLoggerOptions opts;
+            opts.directory = tmp.path;
+            opts.mirrorToDebugger = false;
+            auto const combined = tmp.path / "all.txt";
+            {
+                AppLogger logger(opts);
+                AppLogger::ScopedAsyncLog const control(true);
+                logger.Info(std::string(600 * 1024, 'x'));
+                logger.Warn("before export");
+                t.Check(logger.ExportCombinedLog(combined, ""), "export");
+                auto text = ReadAll(combined);
+                t.Check(Contains(text, "overflow: dropped=1") && !Contains(text, "xxxx"), "bounded queue");
+                t.Check(Contains(text, "before export"), "export sees queued lines");
+                logger.Info("before clear");
+                logger.ClearLogs();
+                t.Eq(logger.TotalLogSizeBytes(), std::uint64_t(0), "clear drains prior lines");
+                logger.Info("last before destruction");
+            }
+            auto text = ReadAll(tmp.path / opts.fileName);
+            t.Check(!Contains(text, "before clear") && Contains(text, "last before destruction"), "destructor drained");
+        });
+
+        t.Case("异步日志：多生产者与同步诊断摘要并发", [&] {
+            TempDir tmp("async_concurrent");
+            AppLoggerOptions opts;
+            opts.directory = tmp.path;
+            opts.mirrorToDebugger = false;
+            AppLogger logger(opts);
+            auto produce = [&](std::string const& prefix) {
+                AppLogger::ScopedAsyncLog const control(true);
+                for (int i = 0; i < 40; ++i) logger.Info(prefix + std::to_string(i));
+            };
+            std::thread a(produce, "control-");
+            std::thread b(produce, "inject-");
+            bool const written = logger.WriteRuntimeDiagnosticSummary("test summary");
+            a.join();
+            b.join();
+            t.Check(written && logger.ReadRuntimeDiagnosticSummary() == "test summary", "summary intact");
+            t.Eq(logger.ReadRecentLines().size(), std::size_t(80), "all lines visible to diagnostics");
         });
     }
 
@@ -761,6 +838,7 @@ int main()
         std::cout << "Running Windows AppLogger & Updater C++20 Tests:\n";
         TestSanitize(t);
         TestLoggerBasics(t);
+        TestAsyncLogger(t);
         TestRotationAndExport(t);
         TestSemVer(t);
         TestReleaseParsing(t);

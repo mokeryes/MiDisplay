@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-Hans"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MiDisplay · 鼠标性能分析</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f4;--ink:#191f1c;--muted:#5e6864;--line:#dde2de;--paper:#fff;--glass:#ffffffe0;--green:#086c4c;--soft:#e1f3e9;--gold:#865516}
+@media(prefers-color-scheme:dark){:root{--bg:#121514;--ink:#edf3f0;--muted:#acb7b1;--line:#303934;--paper:#1c211f;--glass:#1c211fe6;--green:#8bddb1;--soft:#243d32;--gold:#ebc78b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,header>div{width:min(1232px,94%);margin:auto}main{padding:30px 0 80px}header{background:var(--glass);border-bottom:1px solid var(--line);backdrop-filter:blur(22px);position:sticky;top:0;z-index:2}
+header>div,.line,.actions,.tabs{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header>div{min-height:62px;padding:9px 0}header b{letter-spacing:-.45px;font-size:17px}
+.logo{width:24px;height:19px;border:2px solid var(--green);box-shadow:4px -4px var(--paper),6px -6px var(--green);border-radius:5px;margin:5px 6px 0 1px}
+.actions{margin-left:auto}.line{justify-content:space-between}
+button,select,.load{cursor:pointer;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:22px;padding:8px 15px;font:inherit;font-weight:520}
+button:hover,.load:hover,select:hover,button:focus-visible,.load:focus-within{outline:1px solid var(--green)}
+.primary{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+input[type=file]{width:1px;height:1px;position:absolute;clip-path:inset(100%)}
+input[type=range]{flex:1;min-width:80px;accent-color:var(--green)}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,3vw,32px);letter-spacing:-.9px;font-weight:620}h2{font-size:17px;font-weight:610}
+small,.muted,.note,footer{color:var(--muted);font-size:13px}.note{margin:8px 0}.badge{display:inline-block;background:var(--soft);color:var(--green);font-size:12px;border-radius:20px;padding:4px 10px;font-weight:600}#message{color:var(--gold);overflow-wrap:anywhere}
+.panel,.cards>div,#empty{background:var(--paper);border:1px solid var(--line);border-radius:19px;padding:20px;margin-top:16px}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.cards>div{padding:16px 20px}
+.cards strong{font-size:clamp(22px,2.7vw,33px);letter-spacing:-.9px;font-weight:570;display:block;margin:4px 0}
+.cards strong span{font-size:14px;font-weight:400;letter-spacing:0;color:var(--muted);margin-left:5px}
+.columns{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:16px}.columns>*{min-width:0}
+#empty{padding:70px 6%;text-align:center;border:1px dashed var(--line)}#empty p{margin:14px auto;max-width:560px}
+canvas{width:100%;height:225px;display:block}.chart{cursor:crosshair;margin:10px 0}#path{height:230px}
+.legend{display:inline-block;width:18px;margin-right:5px;border-top:2px solid var(--green);vertical-align:middle}
+.legend.dashed{border-top:2px dashed var(--muted);margin-left:10px}#hover{min-height:24px;color:var(--green);font-size:13px}
+.scroll{overflow:auto;max-height:580px}table{border-collapse:collapse;width:100%;text-align:right;font-size:13px;white-space:nowrap}td,th{padding:10px 12px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:500;background:var(--paper);position:sticky;top:0}th:first-child,td:first-child{text-align:left;padding-left:0}
+td:first-child{font-weight:530}tr:last-child td{border:0}tbody tr:hover{background:var(--bg)}
+summary{cursor:pointer;font-weight:580}.amber{color:var(--gold)}li{margin:4px 0}footer{margin-top:18px}#selection{overflow-wrap:anywhere}
+@media(max-width:860px){.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}.columns{display:block}header{position:static}.actions{margin:0}main{padding-top:18px}.panel,.cards>div{padding:14px}h2{font-size:16px}}
+@media print{.actions,#controls,#inspect,.load{display:none}header{position:static}.panel{break-inside:avoid}.scroll{max-height:none}}
+#comparison{overflow:auto}
+#time{font:inherit;padding:6px 8px;background:var(--bg);color:var(--ink);width:120px;border-radius:10px;border:1px solid var(--line)}
+</style>
+<header><div><span class="logo"></span><b>MiDisplay</b><span class="muted">鼠标性能分析</span><div class="actions">
+<label class="load primary">打开记录<input id="files" type="file" multiple accept=".mgt,.csv"></label>
+<label class="load">加入对照<input id="compare" type="file" multiple accept=".mgt,.csv"></label>
+<button id="save" hidden>导出摘要</button>
+</div></div></header>
+<main><div id="message" role="status"></div>
+<section id="empty"><h1>还原每一步鼠标移动</h1>
+<p>同时选择同一轮采集的 Mac 和 Windows 文件，或打开一份直连基线。可以一并选择帧时间 CSV。所有分析都在本机完成。</p>
+<p class="muted">支持拖入 .mgt 文件。不会上传鼠标轨迹。</p></section>
+<div id="result" hidden>
+<div class="line"><h1 id="title"></h1><span class="badge" id="tag"></span></div>
+<p class="note" id="selection"></p>
+<div class="cards" id="cards"></div>
+<section class="panel" id="quality"></section>
+<div class="columns">
+<section class="panel">
+<div class="line"><h2>延迟与间隔</h2><select aria-label="分析指标" id="metric"></select></div>
+<div class="note" id="scale"></div>
+<canvas id="chart" class="chart" aria-label="延迟峰值时间序列"></canvas>
+<div id="hover"></div>
+<div class="tabs" id="controls"><select id="zoom" aria-label="缩放"><option value="1">全程</option><option value="4">4 倍</option><option value="16">16 倍</option><option value="64">64 倍</option></select><input type="range" id="pan" min="0" max="1000" value="0" aria-label="平移"><button id="peak">定位最大值</button></div>
+</section>
+<section class="panel"><div class="line"><h2>累计相对位移</h2><span class="muted">同一时间区间</span></div>
+<p id="legend" class="note"></p><canvas id="path" aria-label="累计位移轨迹"></canvas>
+<p class="muted" id="distance"></p></section></div>
+<section class="panel" id="inspect"><div class="line"><h2>逐事件检查</h2><span class="muted" id="focus">单击时间曲线查看前后 10 ms</span></div>
+<div class="tabs note"><label>时间（秒） <input id="time" type="number" min="0" step="0.001" value="0"></label><button id="jump">查看附近事件</button><button id="slice" hidden>导出这段 CSV</button><small>阶段 5 扩展值为状态锁等待 µs，阶段 6 为入队前队列深度</small></div>
+<div class="scroll" id="events"></div></section>
+<section class="panel"><div class="line"><h2>分阶段统计</h2><small>毫秒 · 有效样本，最近秩分位数</small></div><div class="scroll" id="stats"></div></section>
+<section class="panel" id="comparison" hidden></section>
+<footer>间隔包含主动停手，不能单独判为卡顿。注入返回可能包含助手通信，不能代表游戏呈现完成。轨迹由相对位移累加，未考虑系统指针曲线和屏幕边界。合并比例只表示操作条数减少。</footer>
+</div></main>
+<script src="analysis.js"></script>
+<script>
+// PRELOAD
+'use strict';
+const $=id=>document.getElementById(id), api=mouseAnalysis();
+const ms=u=>u==null?'—':(u/1000).toFixed(3), seconds=u=>(u/1e6).toFixed(3), fmt=n=>n.toLocaleString('zh-CN');
+const workers={}, job={}, names={}, results={};
+const extra={};
+function download(name,text,type){
+  const blob=new Blob([text],{type});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),15000);
+}
+function analyzeFiles(group,list){
+  if(!list.length)return;
+  const files=Array.from(list), traces=files.filter(f=>/\.mgt$/i.test(f.name)), csv=files.filter(f=>/\.csv$/i.test(f.name));
+  if(!traces.length||traces.length>2||csv.length>1||files.length!==traces.length+csv.length){
+    $('message').textContent='一次选择同一轮的一至两份 .mgt 文件，可附一份帧时间 .csv。';return;
+  }
+  if(group==='B'&&!results.A){$('message').textContent='请先打开主记录，再加入对照。';return;}
+  $('message').textContent='正在本机分析 '+traces.length+' 份记录…';
+  const body=mouseAnalysis.toString()+';('+workerMain.toString()+')()';
+  const url=URL.createObjectURL(new Blob([body],{type:'text/javascript'}));
+  const w=new Worker(url);URL.revokeObjectURL(url);
+  if(job[group])job[group].terminate();job[group]=w;
+  w.onerror=e=>{$('message').textContent=e.message||'无法启动分析线程';w.terminate();};
+  w.onmessage=({data})=>{
+    if(data.error){$('message').textContent=data.error;w.terminate();return;}
+    if(data.events){showEvents(data.events);return;}
+    if(workers[group])workers[group].terminate();
+    workers[group]=w;delete job[group];
+    results[group]=data.report;names[group]=files.map(f=>f.name).join(' ＋ ');
+    if(group==='B'){w.terminate();delete workers.B;}
+    $('message').textContent='';render();
+  };
+  w.postMessage({traces,csv:csv[0]});
+}
+function workerMain(){
+  const api=mouseAnalysis();let inputs,report;
+  onmessage=async ({data})=>{
+    try{
+      if(data.traces){
+        inputs=await Promise.all(data.traces.map(async f=>new Uint8Array(await f.arrayBuffer())));
+        report=api.analyze(inputs,data.csv?await data.csv.text():'');
+        postMessage({report});
+      }else postMessage({events:api.inspect(inputs,report,data.start,data.end)});
+    }catch(e){postMessage({error:e.message});}
+  };
+}
+function table(head,rows){
+  const t=document.createElement('table');
+  const append=(parent,row,tag)=>{const tr=parent.insertRow();for(const s of row){const c=document.createElement(tag);c.textContent=s;tr.append(c);}};
+  append(t.createTHead(),head,'th');const b=t.createTBody();
+  rows.forEach(row=>append(b,row,'td'));return t;
+}
+function showEvents(events){
+  $('slice').hidden=!events.length;
+  $('slice').onclick=()=>{
+    if(!events.length)return;
+    const keys=Object.keys(events[0]);
+    const rows=[keys.join(','),...events.map(r=>keys.map(k=>r[k]).join(','))];
+    download('mouse-events.csv',rows.join('\r\n'),'text/csv');
+  };
+  $('events').replaceChildren(table(['相对 ms','阶段','会话','序号范围','条数','Δx / 按钮','Δy','源 ID / 扩展','时钟误差 µs','辅助 µs','标记'],
+    events.map(r=>[ms(r.elapsed),api.stages[r.stage],r.sid,r.flags&1?r.seq+(r.last===r.seq?'':'–'+r.last):'—',
+      r.stage===11?'—':r.n,r.stage===11?'—':r.x,r.stage===11?'—':r.y,r.id,r.flags&2?r.eps:'—',r.aux,
+      r.stage===11?'排队 '+r.x+' / 桌面 '+r.y+' / 准备 '+r.seq+' / 注入 '+r.last+' / 回复准备 '+r.n+' / 确认 '+r.eps+' µs':
+      r.stage===12?'成功 '+r.x+'，失败 '+r.y:
+      [(r.flags&64?'未确认':r.flags&4?'失败':''),r.flags&32?([7,10].includes(r.stage)?(r.aux/1e6)+'×':'原始输入链路'):'',
+        (r.flags&8?(r.flags&16?'按下':'释放'):'')].filter(Boolean).join(' ')])));
+}
+function render(){
+  const r=results.A,q=r.q,s=r.summary, d=!!r.paths.physical, isMac=!!r.paths.source;
+  $('empty').hidden=true;$('result').hidden=false;$('save').hidden=false;
+  $('title').textContent=d?'物理直连基线':r.rows.length===2?'Mac 到 Windows':isMac?'Mac 发送端':'Windows 接收端';
+  $('tag').textContent=/synthetic/i.test(names.A)?'合成样本 · 不代表真实对局':r.warnings.length?'有 '+r.warnings.length+' 项数据提示':'已完成分析';
+  $('selection').textContent=names.A+'  ·  '+seconds(r.duration)+' 秒  ·  '+fmt(r.rows.reduce((s,f)=>s+f.size,0))+' 条记录';
+  const primary=['total','directGap','tap','local','inject','wire','rawGap','inGap','frame'].find(k=>s[k])||Object.keys(s)[0];
+  const top=s[primary], gap=s.directGap||s.endGap||s.rawGap||s.inGap;
+  const card=(k,v,u,n)=>'<div><small>'+k+'</small><strong>'+v+'<span>'+u+'</span></strong><small>'+n+'</small></div>';
+  $('cards').innerHTML=card('P95',ms(top?.p95),'ms',api.labels[primary]||'无时延样本')+
+    card('P99.9',ms(top?.p999),'ms',fmt(top?.n||0)+' 个有效样本')+
+    (q.inputs?card('移动提交数降幅',((1-(q.groups-q.netZero)/q.inputs)*100).toFixed(1),'%',fmt(q.inputs)+' → '+fmt(q.groups-q.netZero)+' 次提交'):
+      card('累计移动',fmt(r.paths.physical?.n||r.paths.source?.n||q.wireMoves),'次','移动记录，不含按键'))+
+    card('超过 50 ms 的间隔',gap?fmt(gap.over50):'—','次',s.directGap?'直连消息间隔':s.endGap?'注入返回间隔':s.rawGap?'原始事件间隔':'收包间隔');
+  const quality=$('quality');quality.replaceChildren();
+  const h=document.createElement('h2');h.textContent='数据质量与轨迹核对';quality.append(h);
+  const p=document.createElement('p');p.className='note';
+  p.textContent=['采集丢弃 '+fmt(r.rows.reduce((a,b)=>a+b.drops,0))+' 条',
+    ...(r.rows.length>1?['可配对收包 '+fmt(q.matched)+' / '+fmt(q.wireMoves)]:[]),
+    ...(q.groups?['位移核对通过 '+fmt(q.checked)+' / '+fmt(q.groups)+' 组','反向合并 '+fmt(q.opposed)+' 组',
+      '零位移未提交 '+fmt(q.netZero)+' 组','缩放核对 '+fmt(q.scaledGroups)+' 组','最大合并 '+fmt(q.largestGroup)+' 条','核对范围内路径长度 '+fmt(Math.round(q.pathBefore))+' → '+fmt(Math.round(q.pathAfter))]:[])].join('   ·   ');
+  quality.append(p);
+  if(q.queueSamples||q.frameFPS){
+    const detail=document.createElement('p');detail.className='note';
+    detail.textContent=[q.helperBatches?'助手计时 '+fmt(q.helperBatches)+' 批，桌面检查包含在出队至首次注入耗时内':'',
+      q.queueSamples?'注入前队列深度均值 '+(q.queueSum/q.queueSamples).toFixed(2)+'，最大 '+q.queueMax:'',
+      q.frameFPS?'导入帧数据平均 '+q.frameFPS.toFixed(1)+' FPS':''].filter(Boolean).join(' · ');
+    quality.append(detail);
+  }
+  if(r.warnings.length){
+    const ul=document.createElement('ul');ul.className='amber';
+    for(const w of r.warnings){const li=document.createElement('li');li.textContent=w;ul.append(li);}
+    quality.append(ul);
+  }
+  for(const key of Object.keys(extra))delete extra[key];
+  const paths={source:'Mac 回调',injected:'注入返回',physical:'直连',sent:'发送',arrived:'收包'};
+  for(const key of Object.keys(r.paths)){
+    extra[key+'Hz']={label:paths[key]+' · 事件频率',unit:'Hz',path:key,field:2};
+    extra[key+'Speed']={label:paths[key]+' · 移动速率',unit:'相对单位/s',path:key,field:3};
+  }
+  $('metric').replaceChildren(...Object.keys(s).map(k=>new Option(api.labels[k],k)),
+    ...Object.keys(extra).map(k=>new Option(extra[k].label,k)));
+  if(primary)$('metric').value=primary;
+  $('stats').replaceChildren(table(['阶段','样本','均值','P50','P95','P99','P99.9','最大','> 10 ms','> 50 ms'],
+    Object.entries(s).map(([k,h])=>[api.labels[k],fmt(h.n),...[h.mean,h.p50,h.p95,h.p99,h.p999,h.max].map(ms),fmt(h.over10),fmt(h.over50)])));
+  $('comparison').hidden=!results.B;
+  if(results.B){
+    const box=$('comparison'),title=document.createElement('h2'),note=document.createElement('p');
+    title.textContent='对照结果';note.className='note';note.textContent='B 组 · '+names.B+' · '+results.B.warnings.join(' ');
+    const rows=[];
+    const b=results.B.summary;
+    for(const k of Object.keys(s))if(b[k])rows.push([api.labels[k],ms(s[k].p95),ms(b[k].p95),ms(b[k].p95-s[k].p95),ms(s[k].p99),ms(b[k].p99)]);
+    if(!rows.length){
+      const g=b.directGap||b.endGap||b.rawGap||b.inGap;
+      if(gap&&g)rows.push(['不同阶段的间隔，仅供参考',ms(gap.p95),ms(g.p95),'—',ms(gap.p99),ms(g.p99)]);
+    }
+    box.replaceChildren(title,note,table(['指标','A · P95','B · P95','B − A','A · P99','B · P99'],rows));
+  }
+  $('zoom').value='1';$('pan').value='0';$('events').replaceChildren();$('inspect').hidden=!workers.A;
+  $('slice').hidden=true;$('slice').onclick=null;$('time').value=0;
+  $('focus').textContent='单击时间曲线查看前后 10 ms';draw();
+}
+function context(id){
+  const el=$(id),ratio=window.devicePixelRatio||1,w=el.clientWidth,h=el.clientHeight;
+  el.width=w*ratio;el.height=h*ratio;
+  const ctx=el.getContext('2d');ctx.scale(ratio,ratio);ctx.font='11px system-ui';
+  const css=getComputedStyle(el);
+  return {ctx,w,h,color:name=>css.getPropertyValue('--'+name).trim()};
+}
+function range(){
+  const r=results.A,n=r.bins.length,len=Math.min(n,Math.max(2,Math.ceil(n/Number($('zoom').value))));
+  const first=Math.round((n-len)*$('pan').value/1000);
+  return {r,n,len,first,bs:r.bins.slice(first,first+len),k:$('metric').value};
+}
+function plotted(r,b,k){
+  const m=extra[k];
+  if(!m)return b[k];
+  return (b[m.path]?.[m.field]||0)*1e6/r.step;
+}
+function units(k,value){return extra[k]?value.toFixed(1)+' '+extra[k].unit:ms(value)+' ms';}
+function draw(){
+  if(!results.A)return;
+  const {r,len,first,bs,k}=range();
+  const vals=bs.map(b=>plotted(r,b,k)),highest=Math.max(0,...vals.map(v=>v||0));
+  const {ctx,w,h,color}=context('chart'),bottom=h-24, peak=Math.max(1,highest);
+  $('pan').disabled=len===r.bins.length;
+  $('scale').textContent='每 '+ms(r.step)+' ms '+(extra[k]?'平均速率 · 末窗可能不完整':'取一次峰值')+' · 点击检查原始记录';
+  const x=i=>52+(w-60)*i/Math.max(len-1,1),y=u=>bottom-(bottom-15)*u/peak;
+  for(let i=0;i<=4;i++){
+    const yy=y(peak*i/4);
+    ctx.strokeStyle=color('line');ctx.beginPath();ctx.moveTo(52,yy);ctx.lineTo(w-8,yy);ctx.stroke();
+    ctx.fillStyle=color('muted');ctx.fillText(extra[k]?Math.round(peak*i/4):(peak*i/4000).toFixed(2),1,yy+4);
+  }
+  ctx.fillText(seconds(first*r.step)+' s',52,h-2);
+  ctx.textAlign='right';ctx.fillText(seconds(Math.min(r.duration,(first+len)*r.step))+' s',w-8,h-2);
+  ctx.strokeStyle=color('green');ctx.lineWidth=1.6;ctx.beginPath();let has=false;
+  vals.forEach((value,i)=>{if(value==null){has=false;return;}
+    if(!has){ctx.moveTo(x(i),y(value));ctx.lineTo(x(i)+1,y(value));}else ctx.lineTo(x(i),y(value));
+    has=true;
+  });ctx.stroke();$('hover').textContent='区间峰值 '+(vals.some(v=>v!=null)?units(k,highest):'—');
+  drawPath(bs,r);
+}
+function drawPath(bs,r){
+  const {ctx,w,h,color}=context('path'),names={source:'Mac 回调',physical:'WM_INPUT',injected:'注入返回',arrived:'收包',sent:'发送'};
+  const keys=r.paths.physical?['physical']:[r.paths.source?'source':'arrived',r.paths.injected?'injected':r.paths.sent?'sent':'arrived'];
+  const paths=Array.from(new Set(keys.filter(k=>r.paths[k])));
+  $('legend').innerHTML=paths.map((k,i)=>'<span class="legend '+(i?'dashed':'')+'"></span>'+names[k]).join('');
+  const all=paths.flatMap(k=>bs.map(b=>b[k]).filter(Boolean));
+  $('distance').textContent='全程相对路径长度　'+paths.map(k=>fmt(Math.round(r.paths[k].distance))).join(' / ')+
+    '　方向变化超过 90°　'+paths.map(k=>fmt(r.paths[k].reversals)).join(' / ');
+  if(!all.length)return;
+  const xs=all.map(p=>p[0]),ys=all.map(p=>p[1]),xmin=Math.min(...xs),ymin=Math.min(...ys);
+  const dx=Math.max(...xs)-xmin,dy=Math.max(...ys)-ymin,scale=Math.min((w-22)/Math.max(dx,1),(h-22)/Math.max(dy,1));
+  paths.forEach((k,i)=>{
+    ctx.beginPath();ctx.strokeStyle=color(i?'muted':'green');ctx.lineWidth=i?1.5:2.3;ctx.setLineDash(i?[5,4]:[]);
+    for(const b of bs)if(b[k])ctx.lineTo((b[k][0]-xmin-dx/2)*scale+w/2,(b[k][1]-ymin-dy/2)*scale+h/2);
+    ctx.stroke();
+  });
+}
+function readPosition(e,open){
+  const {r,len,first,k}=range();
+  const p=Math.max(0,Math.min(1,(e.offsetX-52)/Math.max(1,$('chart').clientWidth-60)));
+  const i=first+Math.round(p*(len-1)),b=r.bins[i], t=Math.min(r.duration,Math.round((first+p*(len-1))*r.step));
+  $('hover').textContent=seconds(t)+' s　'+(api.labels[k]||extra[k]?.label||'')+' '+units(k,plotted(r,b,k))+'　合并组 '+(b.merge||0);
+  if(open)inspectAt(t);
+}
+function inspectAt(t){
+  if(!workers.A)return;
+  if(!Number.isFinite(t))return;
+  t=Math.min(results.A.duration,Math.max(0,t));
+  $('time').value=seconds(t);
+  $('focus').textContent=seconds(t)+' s 附近 · 各端最多 256 条';
+  workers.A.postMessage({start:t-10000,end:t+10000});
+}
+$('chart').onmousemove=e=>readPosition(e,false);
+$('chart').onclick=e=>readPosition(e,true);
+$('jump').onclick=()=>inspectAt(Math.round($('time').valueAsNumber*1e6));
+$('peak').onclick=()=>{
+  const {r,k,n}=range();
+  if(!r.summary[k]&&!extra[k])return;
+  const max=r.summary[k]?.max??Math.max(...r.bins.map(b=>plotted(r,b,k)));
+  const i=r.bins.findIndex(b=>plotted(r,b,k)===max);
+  $('zoom').value='16';const len=range().len;
+  $('pan').value=String(Math.round((i-len/2)*1000/Math.max(1,n-len)));
+  draw();const t=r.summary[k]?.peakAt??i*r.step;
+  $('hover').textContent='峰值 '+units(k,max)+'　'+seconds(t)+' s';
+  inspectAt(t);
+};
+$('pan').oninput=draw;$('zoom').onchange=draw;$('metric').onchange=draw;
+window.onresize=draw;matchMedia('(prefers-color-scheme: dark)').onchange=draw;
+for(const [id,group] of [['files','A'],['compare','B']]){
+  $(id).onchange=e=>{analyzeFiles(group,e.target.files);e.target.value='';};
+}
+document.ondragover=e=>e.preventDefault();
+document.ondrop=e=>{e.preventDefault();analyzeFiles('A',e.dataTransfer.files);};
+$('save').onclick=()=>{
+  download('mouse-summary.json',JSON.stringify({names,results},null,2),'application/json');
+};
+if(typeof embedded!=='undefined'){
+  Object.assign(results,embedded.results);Object.assign(names,embedded.names);render();
+}
+</script></html>

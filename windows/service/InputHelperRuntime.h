@@ -137,6 +137,9 @@ namespace MiDisplay::InputService
         struct InjectRequest
         {
             uint32_t seq{ 0u };
+            uint64_t connection{};
+            uint64_t receivedUs{};
+            uint64_t moveEpoch{};
             bool isRecoveryUnclipAndSweep{ false };
             bool isExplicitUnclipOnly{ false };
             bool expectAck{ false };
@@ -176,7 +179,8 @@ namespace MiDisplay::InputService
             std::array<bool, 6>& pressedMouseButtons,
             uint32_t& sendOkCount,
             uint32_t& sendFailCount,
-            uint32_t& maxSendUs) noexcept;
+            uint32_t& maxSendUs,
+            InjectTiming* timing = nullptr) noexcept;
 
         // HookThread 生命周期与低级钩子回调（仅 DesktopWatcher 负责启停）
         void StartHookThreadLocked(std::string const& expectedDesktopName);
@@ -226,6 +230,10 @@ namespace MiDisplay::InputService
 
         std::mutex injectAckMutex_;
         std::deque<InjectAckPayload> injectAckQueue_;
+        // Pipe I/O increments on disconnect. A previous client's last
+        // in-flight injection must not acknowledge the new client's sequence.
+        std::atomic<uint64_t> connection_{ 1u };
+        std::atomic<uint64_t> moveEpoch_{ 1u };
 
         // DesktopChanged 队列
         std::mutex desktopChangedMutex_;

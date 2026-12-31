@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -20,6 +21,8 @@
 #include <iterator>
 #include <regex>
 #include <system_error>
+#include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -66,6 +69,7 @@ namespace MiDisplay
 
     namespace
     {
+        thread_local bool useAsyncLog = false;
         constexpr std::string_view kRedacted = "[REDACTED]";
 
         std::string ToLowerAscii(std::string_view text)
@@ -329,6 +333,96 @@ namespace MiDisplay
         }
     }
 
+    AppLogger::ScopedAsyncLog::ScopedAsyncLog(bool enabled) noexcept
+        : previous(std::exchange(useAsyncLog, enabled))
+    {
+    }
+
+    AppLogger::ScopedAsyncLog::~ScopedAsyncLog()
+    {
+        useAsyncLog = previous;
+    }
+
+    // 读控制通道的线程不持有日志文件锁，也不调用 OutputDebugString。
+    // 单写线程在队列锁外写盘。生产者和正在写出的批次各有同一上限。
+    struct AppLogger::AsyncWriter
+    {
+        static constexpr std::size_t maxLines = 256;
+        static constexpr std::size_t maxBytes = 512 * 1024;
+        std::mutex gate;
+        std::condition_variable ready, drained;
+        std::thread worker;
+        std::vector<std::string> pending;
+        std::size_t bytes{}, dropped{};
+        std::uint64_t submitted{}, completed{};
+        bool stopping{};
+
+        void Enqueue(AppLogger& logger, std::string line) noexcept
+        {
+            try
+            {
+                std::lock_guard lock(gate);
+                if (!worker.joinable()) worker = std::thread([this, &logger] { Run(logger); });
+                if (pending.size() >= maxLines || line.size() > maxBytes - bytes)
+                    ++dropped;
+                else
+                {
+                    pending.push_back(std::move(line));
+                    bytes += pending.back().size();
+                }
+                ++submitted;
+                ready.notify_one();
+            }
+            catch (...) {} // 资源不足时不在输入线程回退到同步写盘
+        }
+
+        void Run(AppLogger& logger)
+        {
+            std::vector<std::string> batch;
+            for (;;)
+            {
+                std::unique_lock lock(gate);
+                ready.wait(lock, [&] { return stopping || completed != submitted; });
+                if (completed == submitted) return;
+                batch.swap(pending);
+                bytes = 0;
+                auto const lost = std::exchange(dropped, 0);
+                auto const through = submitted;
+                lock.unlock();
+                try
+                {
+                    for (auto const& line : batch) logger.WriteLine(line);
+                    if (lost)
+                        logger.WriteLine(FormatLine(LogLevel::Warn, LogCategory::App,
+                            "Async log queue overflow: dropped=" + std::to_string(lost)));
+                }
+                catch (...) {} // 写入失败不应导致进程退出或阻塞 Flush
+                batch.clear();
+                lock.lock();
+                completed = through;
+                drained.notify_all();
+            }
+        }
+
+        ~AsyncWriter()
+        {
+            if (!worker.joinable()) return;
+            {
+                std::lock_guard lock(gate);
+                stopping = true;
+            }
+            ready.notify_one();
+            worker.join();
+        }
+    };
+
+    void AppLogger::Flush() const noexcept
+    {
+        std::unique_lock lock(m_async->gate);
+        auto const target = m_async->submitted;
+        m_async->drained.wait(lock, [&] { return m_async->completed >= target; });
+    }
+
     // ------------------------------------------------------------------ 构造 / 目录
 
     fs::path AppLogger::DefaultLogDirectory()
@@ -365,9 +459,12 @@ namespace MiDisplay
         , m_maxBackupCount(std::max(0, options.maxBackupCount))
         , m_mirrorToDebugger(options.mirrorToDebugger)
         , m_debugEnabled(options.debugEnabled)
+        , m_async(std::make_unique<AsyncWriter>())
     {
         m_activeFile = m_directory / m_fileName;
     }
+
+    AppLogger::~AppLogger() = default;
 
     AppLogger& AppLogger::Shared()
     {
@@ -477,8 +574,14 @@ namespace MiDisplay
             return;
         }
 
+        // 先打上当前时间并脱敏，不保留调用方的 string_view 或密钥。
         std::string line = FormatLine(level, category, Sanitize(message));
+        if (useAsyncLog) m_async->Enqueue(*this, std::move(line));
+        else WriteLine(line);
+    }
 
+    void AppLogger::WriteLine(std::string const& line)
+    {
 #ifdef _WIN32
         if (m_mirrorToDebugger)
         {
@@ -639,12 +742,14 @@ namespace MiDisplay
 
     std::vector<fs::path> AppLogger::LogFilesOldestFirst() const
     {
+        Flush();
         std::lock_guard<std::mutex> lock(m_mutex);
         return LogFilesOldestFirstLocked();
     }
 
     std::uint64_t AppLogger::TotalLogSizeBytes() const
     {
+        Flush();
         std::lock_guard<std::mutex> lock(m_mutex);
         std::uint64_t total = 0;
         for (auto const& file : LogFilesOldestFirstLocked())
@@ -659,6 +764,7 @@ namespace MiDisplay
         std::vector<std::string> collected;
         if (maxLines == 0) return collected;
 
+        Flush();
         std::lock_guard<std::mutex> lock(m_mutex);
         auto files = LogFilesOldestFirstLocked();
         for (auto it = files.rbegin(); it != files.rend(); ++it)
@@ -693,6 +799,7 @@ namespace MiDisplay
 
     bool AppLogger::ExportCombinedLog(fs::path const& destFile, std::string_view diagnosticHeader)
     {
+        Flush();
         std::lock_guard<std::mutex> lock(m_mutex);
 
         std::error_code ec;
@@ -737,6 +844,7 @@ namespace MiDisplay
 
     void AppLogger::ClearLogs()
     {
+        Flush();
         std::lock_guard<std::mutex> lock(m_mutex);
         std::error_code ec;
         fs::remove(m_activeFile, ec);

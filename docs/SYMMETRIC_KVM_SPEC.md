@@ -483,6 +483,7 @@ Offset  Size   Type        Field        Description
     - **`0x0008` = `kBatchFlagHasTimingTrailer`（v2 新增：指示紧随 `N` 条 12B 记录之后存在 `20 + 4N` 字节微秒时标尾部）**
     - **`0x0010` = `kBatchFlagMotionLeaseClaim`（v2 新增：指示本批次声明或续期发送端 `MotionLease`，起点为 `leaseStartUnifiedTsUs`）**
     - **`0x0020` = `kBatchFlagSenderClockSynced`（v2 新增：指示发送端已完成至少 1 组 `0x35` 校准，`baseUnifiedTsUs` 与 `leaseStartUnifiedTsUs` 已处于权威统一时间轴；若为 `0`，则填发送端原始 `monoUs`，由接收端用自身 `-Δθ` 换算）**
+    - **`0x0040` = `kBatchFlagRawUnscaledMouseDelta`**，仅在原生 v2 中表示本批次的相对移动使用未缩放传感器计数。它是 `0x32` 负载内的标志位，与控制通道操作码和 Rust v3 actor 报文相互独立。
 - **中部 `N × 12` 字节 Event Records（与 v1 `100%` 逐字节一致）**：
   `[0: uint8 kind (1=MoveRel, 2=Button, 3=Wheel, 4=Key)][1: uint8 argU8][2..3: uint16_be code][4..7: int32_be valX][8..11: int32_be valY]`。
 - **尾部 `20 + 4 × N` 字节 Timing & Lease Trailer（仅当 `(batchFlags & 0x0008) != 0` 时存在）**：
@@ -496,6 +497,24 @@ Offset  Size   Type        Field        Description
   - **解码长度严格校验**：
     - 当 `(batchFlags & 0x0008) == 0` 时：要求 `payloadLen == 8 + 12 * N`（现有 56/57 套单测零改动全绿）；
     - 当 `(batchFlags & 0x0008) != 0` 时：要求 `payloadLen == 28 + 16 * N`（例如单键按下 `N = 1` 时负载仅 `44` 字节）。
+
+#### 5.2.1 跨屏鼠标速度协商
+
+`TopologyHello` 中的以下字段全部可选。接收端忽略不识别的字段。
+
+| 字段 | 值 | 用途 |
+|---|---|---|
+| `rawUnscaledMouseDeltaSupported` | Bool | 当前连接的对端能够接收并缩放原始位移 |
+| `systemMouseSpeedScale` | Double，正有限数 | 仅作源主机速度标记，不参与再次乘算 |
+| `crossMouseSpeedScale` | Double，0.25 至 2.00 | 配对共享倍率，精度 0.01 |
+| `crossMouseSpeedUpdatedAtMs` | Int64 | 用户编辑时的对齐时间戳，须比本地已知版本新 |
+| `crossMouseSpeedUpdatedBy` | String | 修改方主机 ID，必须是本配对的任一主机 |
+
+未设置倍率时本机默认 1.00，省略末三项。一次设置须同时发送末三项。按时间戳再按主机 ID 的字典序取较新值，收到后持久化，不重写版本、不回传。按本机和配对端 ID 隔离配置。重新连接必须重新获知对端能力。
+
+仅在对端本次连接已声明支持，且发送源确实取得未缩放硬件增量时，发送方才置 `0x0040`。例如同时声明租约且带同步时标时，标志为 `0x0078`，同条件旧式移动为 `0x0038`。不改变报文长度。同批次内不得混用两种移动单位。Windows 当前以系统光标差分发送，继续保留旧格式。接收端按标志逐批判断，只有相对移动参与缩放。旧式增量、按钮、滚轮与绝对定位保持原值。
+
+Windows 在注入线程用双精度分轴保留舍入余量，在倍率或会话改变、绝对定位、切回旧式增量、静止 250 ms 后重置。GPUI 快照的 `mouse_speed` 和 `source_mouse_speed` 为 25–200 的百分数，命令为 `Op::Setting(0, "peer.mouse_speed", value)`。例如源标记 0.6875 对应 69，默认倍率 100 仍独立于该标记。采集和对账见 [MGT1 字段定义](../tools/game_mouse/FORMAT.md)。
 
 ### 5.3 JSON 控制报文扩展规范（`0x34` / `0x30` / `0x01–0x02`）
 

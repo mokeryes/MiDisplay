@@ -86,7 +86,7 @@ fn fixture() -> Vec<u8> {
     let collaboration = if std::env::var_os("MIDISPLAY_RESIZE_CHECK").is_some() {
         json!({"active":[peer],"nearby":[],"trusted":[],"relay":[],"keyboard":[keyboard],
             "sharing":[],"pending":[],"clipboard":[],"transfers":[],"directory":[],
-            "scanning":false,"status":"已连接"})
+            "scanning":false,"status":"已连接","mouse_speed":100,"source_mouse_speed":69})
     } else {
         peer["device"] = json!(2);
         json!({"active":[peer],"nearby":[],
@@ -101,7 +101,7 @@ fn fixture() -> Vec<u8> {
                 {"id":25,"title":"项目资料","host":1,"detail":"Mac · 14:26","stamp":12,"link":"","actions":[],"kind":"folder"},
                 {"id":26,"title":"界面说明.pdf","host":1,"detail":"Mac · 14:25","stamp":11,"link":"","actions":[],"kind":"file"}],
             "transfers":[{"id":27,"title":"设计稿.zip","host":0,"detail":"接收 · 4.2 MB · 已完成 · Windows · 14:31","stamp":17,"link":"","actions":["dismiss","reveal"]}],
-            "directory":[{"id":28,"title":"默认接收目录","host":-1,"detail":"Downloads","link":"","actions":["open","choose"]}],"scanning":false,"status":"已连接"})
+            "directory":[{"id":28,"title":"默认接收目录","host":-1,"detail":"Downloads","link":"","actions":["open","choose"]}],"scanning":false,"status":"已连接","mouse_speed":100,"source_mouse_speed":69})
     };
     json!({
         "version":1,"session":1,"generation":1,"ack":0,"result":"ok","overflow":false,

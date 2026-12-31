@@ -73,6 +73,9 @@ namespace MiDisplay::InputService
         | kPolicyFlagSwallowLocalMouseForPeerLease
         | kPolicyFlagSwallowLocalLeftForDrag;
     inline constexpr uint16_t kFrameFlagMicrosecondTimestamps = 0x0100u;
+    // Only requested on InjectBatch after HelloAck advertises kCapInjectTiming.
+    inline constexpr uint16_t kFrameFlagInjectTiming = 0x0200u;
+    inline constexpr uint16_t kFrameFlagPipelinedMove = 0x0400u;
 
     // HookEvent 主键索引约定（兼容 InputHelperRuntime 传入的 1u 与历史单测传入的 0u；Right..Forward 为 2..5）
     inline constexpr uint32_t kHookMouseBtnLeft = 1u;
@@ -87,6 +90,7 @@ namespace MiDisplay::InputService
     inline constexpr uint32_t kCapWinlogonDesktop = 1u << 2;
     inline constexpr uint32_t kCapUiAccess = 1u << 3;
     inline constexpr uint32_t kCapToggleHotkey = 1u << 4;
+    inline constexpr uint32_t kCapInjectTiming = 1u << 5;
 
     enum class MessageType : uint16_t
     {
@@ -521,6 +525,41 @@ namespace MiDisplay::InputService
         bool operator==(InjectBatchPayload const&) const = default;
     };
 
+    // Restrict pipelining and cached desktop checks to non-interactive motion.
+    // A button, wheel, warp, cursor readback or release sweep remains a barrier.
+    inline bool IsRelativeMotionOnly(InjectBatchPayload const& batch) noexcept
+    {
+        if (!batch.sessionId || batch.requestCursorSample || !batch.opCount || batch.opCount > kMaxInjectOpsPerBatch)
+            return false;
+        for (uint32_t i = 0; i < batch.opCount; ++i)
+        {
+            if (batch.ops[i].kind != InjectOpKind::MoveRelative) return false;
+        }
+        return true;
+    }
+
+    // An earlier pure move must never be replayed on a newly active desktop
+    // or after a capture-mode change, emergency unlock or release fence.
+    inline bool CanExecutePipelineMove(uint64_t queuedEpoch, uint64_t currentEpoch,
+                                       DesktopKind kind, bool attached) noexcept
+    {
+        return queuedEpoch == currentEpoch && kind == DesktopKind::Default && attached;
+    }
+
+    // Same monotonic clock as Windows MGT1. desktopUs is the duration of
+    // desktop validation. Send timestamps bracket the batch's sends.
+    struct InjectTiming
+    {
+        uint64_t receivedUs{};
+        uint64_t dequeuedUs{};
+        uint64_t desktopUs{};
+        uint64_t sendBeginUs{};
+        uint64_t sendEndUs{};
+        uint64_t replyUs{};
+
+        bool operator==(InjectTiming const&) const = default;
+    };
+
     struct InjectAckPayload
     {
         uint32_t seq{ 0 };
@@ -532,6 +571,7 @@ namespace MiDisplay::InputService
         uint32_t sendOkCount{ 0 };
         uint32_t sendFailCount{ 0 };
         uint32_t maxSendUs{ 0 };
+        InjectTiming timing{};
 
         bool operator==(InjectAckPayload const&) const = default;
     };
@@ -910,7 +950,7 @@ namespace MiDisplay::InputService
         {
             return false;
         }
-        out.reserve(27u);
+        out.reserve(payload.timing.receivedUs ? 75u : 27u);
         detail::ByteWriter w(out);
         w.WriteU32(payload.seq);
         w.WriteI32(payload.cursorX);
@@ -921,6 +961,16 @@ namespace MiDisplay::InputService
         w.WriteU32(payload.sendOkCount);
         w.WriteU32(payload.sendFailCount);
         w.WriteU32(payload.maxSendUs);
+        if (payload.timing.receivedUs)
+        {
+            auto const& t = payload.timing;
+            w.WriteU64(t.receivedUs);
+            w.WriteU64(t.dequeuedUs);
+            w.WriteU64(t.desktopUs);
+            w.WriteU64(t.sendBeginUs);
+            w.WriteU64(t.sendEndUs);
+            w.WriteU64(t.replyUs);
+        }
         return true;
     }
 
@@ -938,8 +988,16 @@ namespace MiDisplay::InputService
             || !r.ReadBool(out.desktopAttached)
             || !r.ReadU32(out.sendOkCount)
             || !r.ReadU32(out.sendFailCount)
-            || !r.ReadU32(out.maxSendUs)
-            || !r.AtEnd())
+            || !r.ReadU32(out.maxSendUs))
+        {
+            out = {};
+            return false;
+        }
+        auto& t = out.timing;
+        if (!r.AtEnd() && (!r.ReadU64(t.receivedUs) || !t.receivedUs
+            || !r.ReadU64(t.dequeuedUs) || !r.ReadU64(t.desktopUs)
+            || !r.ReadU64(t.sendBeginUs) || !r.ReadU64(t.sendEndUs)
+            || !r.ReadU64(t.replyUs) || !r.AtEnd()))
         {
             out = {};
             return false;

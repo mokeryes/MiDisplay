@@ -60,6 +60,8 @@ struct CollaborationStateDto
     std::vector<PeerEntryDto> directory;
     bool scanning{ false };
     std::string status;
+    std::optional<uint32_t> mouseSpeed;
+    std::optional<uint32_t> sourceMouseSpeed;
 };
 
 // Pure C++20 host collaboration snapshot inputs (zero <windows.h> dependency).
@@ -129,6 +131,8 @@ struct KvmInputState
     int32_t serviceUpdateState{ 0 }; // ServiceUpdateState: absent, current, compatible, incompatible
     bool serviceUipiBlockedHint{ false };
     bool serviceBusy{ false };
+    std::optional<uint32_t> mouseSpeed;
+    std::optional<uint32_t> sourceMouseSpeed;
 
     InputServicePresentation InputService() const
     {
@@ -279,6 +283,7 @@ struct ICollaborationBackend
 
     // Soft KVM & K06 MiDisplayInputService ops
     virtual bool ToggleKvmCrossing() { return false; }
+    virtual bool SetCrossMouseSpeed(uint32_t) { return false; }
     virtual bool LockKvmCursor() { return false; }
     virtual bool UnlockKvmCursor() { return false; }
     virtual bool ReclaimKvmCursor() { return false; }
@@ -601,6 +606,8 @@ inline bool SerializeCollaborationSection(
     detail::WritePeerList(w, "trusted", state.trusted, 300u, idTable);
     detail::WritePeerList(w, "relay", state.relay, 400u, idTable);
     detail::WritePeerList(w, "keyboard", state.keyboard, 500u, idTable);
+    if (state.mouseSpeed) w.KeyUint("mouse_speed", *state.mouseSpeed);
+    if (state.sourceMouseSpeed) w.KeyUint("source_mouse_speed", *state.sourceMouseSpeed);
 
     // Only bounded, re-encoded previews enter the GUI process. Drop them before
     // sacrificing controls when the 128 KiB snapshot needs to be trimmed.
@@ -918,6 +925,9 @@ public:
 
         // 6. keyboard (exact 6 rows including K06 Windows MiDisplayInputService)
         const auto& k = in.kvm;
+        model.mouseSpeed = k.mouseSpeed;
+        model.sourceMouseSpeed = k.sourceMouseSpeed;
+        mouseSpeedEnabled_ = in.active && in.active->connected && k.crossingActive && k.mouseSpeed.has_value();
         const std::string crossDetail = !k.lastStatusNotice.empty()
             ? k.lastStatusNotice
             : ("鼠标采样率 · " + std::to_string(k.pollingHz) + " Hz");
@@ -1219,6 +1229,13 @@ public:
             return "denied";
         }
 
+        // Scalar percentages must not be resolved as stable peer row IDs.
+        if (op == "mouse_speed")
+        {
+            if (!mouseSpeedEnabled_ || cmd.key != 0 || cmd.value < 25 || cmd.value > 200) return "denied";
+            return backend.SetCrossMouseSpeed(cmd.value) ? "ok" : "denied";
+        }
+
         // Global peer.* actions (must have value == 0)
         if (cmd.value == 0u)
         {
@@ -1328,6 +1345,7 @@ public:
     const StableIdTable& IdTable() const noexcept { return internalIds_; }
 
 private:
+    bool mouseSpeedEnabled_{ false };
     StableIdTable internalIds_;
     CollaborationStateDto lastState_;
     FirewallInput lastFirewall_;

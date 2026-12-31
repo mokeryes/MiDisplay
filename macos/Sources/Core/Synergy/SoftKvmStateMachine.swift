@@ -2,6 +2,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit
 
 // MARK: - Soft KVM Wire Contract v1 常量与消息载荷（0x30..0x34）
 
@@ -532,6 +533,139 @@ struct KvmBatchFlags: OptionSet, Equatable, Hashable, Sendable {
     static let motionLeaseClaim = KvmBatchFlags(rawValue: 0x0010)
     /// v2 新增：发送端已完成 `0x35` 时钟校准，`baseUnifiedTsUs` / `leaseStartUnifiedTsUs` 已处于权威统一时间轴
     static let senderClockSynced = KvmBatchFlags(rawValue: 0x0020)
+    /// 发送端原始未缩放鼠标相对位移；仅置位时接收端按 `KvmRelativeMouseScaler` 缩放，避免旧版二次缩放
+    static let rawUnscaledMouseDelta = KvmBatchFlags(rawValue: 0x0040)
+}
+
+public struct KvmRelativeMouseScaler: Equatable, Sendable {
+    public static let minScale: Double = 0.25
+    public static let maxScale: Double = 2.00
+    public static let idleResetUs: UInt64 = 250_000
+
+    public private(set) var scale: Double
+    public private(set) var sessionId: UInt32 = 0
+    public private(set) var remX: Double = 0.0
+    public private(set) var remY: Double = 0.0
+    public private(set) var lastMoveUs: UInt64? = nil
+
+    public init(scale: Double = 1.0) {
+        self.scale = Self.clampScale(scale)
+    }
+
+    public static func clampScale(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 1.0 }
+        return min(maxScale, max(minScale, raw))
+    }
+
+    public mutating func setScale(_ newScale: Double) {
+        let clamped = Self.clampScale(newScale)
+        if clamped != scale {
+            scale = clamped
+            reset()
+        }
+    }
+
+    public mutating func reset() {
+        sessionId = 0
+        remX = 0.0
+        remY = 0.0
+        lastMoveUs = nil
+    }
+
+    /// 严格对齐 `windows/SoftKvmProtocol.h` `CrossMouseScaler`：
+    /// - 未置 `0x0040` 的旧式增量直接重置余数池并原样返回；
+    /// - `sessionId` 变更、时间回退或静止间隔 `>= 250_000 µs` 时清零余数；
+    /// - 静止轴（`delta == 0`）直接返回 `0` 且不修改该轴余数；
+    /// - 非零轴使用最近整数舍入（`.toNearestOrAwayFromZero`，等价 C++ `std::round`），将累计误差严格约束在 `<= 0.5`。
+    public mutating func scaleDelta(
+        sessionId: UInt32,
+        dx: Int32,
+        dy: Int32,
+        isRawUnscaled: Bool,
+        nowUs: UInt64
+    ) -> (dx: Int32, dy: Int32) {
+        guard isRawUnscaled else {
+            reset()
+            return (dx, dy)
+        }
+        let normalizedScale = Self.clampScale(scale)
+        if normalizedScale != scale {
+            scale = normalizedScale
+            remX = 0.0
+            remY = 0.0
+        }
+        if sessionId != self.sessionId {
+            remX = 0.0
+            remY = 0.0
+        } else if let last = lastMoveUs, nowUs < last || (nowUs - last) >= Self.idleResetUs {
+            remX = 0.0
+            remY = 0.0
+        }
+        self.sessionId = sessionId
+        self.lastMoveUs = nowUs
+        let outX = Self.step(delta: dx, scale: normalizedScale, remainder: &remX)
+        let outY = Self.step(delta: dy, scale: normalizedScale, remainder: &remY)
+        return (outX, outY)
+    }
+
+    private static func step(delta: Int32, scale: Double, remainder: inout Double) -> Int32 {
+        if delta == 0 {
+            return 0
+        }
+        let value = Double(delta) * scale + remainder
+        guard value.isFinite else {
+            remainder = 0.0
+            return delta
+        }
+        let rounded = value.rounded(.toNearestOrAwayFromZero)
+        let clamped = min(Double(Int32.max), max(Double(Int32.min), rounded))
+        remainder = (rounded == clamped) ? (value - rounded) : 0.0
+        return Int32(clamped)
+    }
+}
+
+public enum KvmSystemMouseSpeed {
+    /// 线协议允许任意正有限浮点数，不在此处预钳制到 `0.25...2.00`；负值/零/非有限视为 `1.0`。
+    public static func normalizeRawScale(_ raw: Double?) -> Double {
+        guard let raw, raw.isFinite, raw > 0.0 else { return 1.0 }
+        return raw
+    }
+
+    public static func readMacSystemMouseSpeedScale() -> Double {
+        if let matching = IOServiceMatching("IOHIDSystem") {
+            let service: io_service_t
+            if #available(macOS 12.0, *) {
+                service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+            } else {
+                service = IOServiceGetMatchingService(0, matching)
+            }
+            if service != 0 {
+                defer { IOObjectRelease(service) }
+                if let cfProps = IORegistryEntryCreateCFProperty(
+                    service,
+                    "HIDParameters" as CFString,
+                    kCFAllocatorDefault,
+                    0
+                )?.takeRetainedValue() as? NSDictionary {
+                    let rawNumber = (cfProps["HIDMouseAcceleration"] as? NSNumber)
+                        ?? (cfProps["HIDPointerAcceleration"] as? NSNumber)
+                    if let rawNumber {
+                        let speed = Double(rawNumber.int64Value) / 65536.0
+                        return normalizeRawScale(speed)
+                    }
+                }
+            }
+        }
+        if let pref = CFPreferencesCopyValue(
+            "com.apple.mouse.scaling" as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? NSNumber {
+            return normalizeRawScale(pref.doubleValue)
+        }
+        return 1.0
+    }
 }
 
 enum KvmInputEventKind: UInt8, Equatable, Hashable, Sendable {

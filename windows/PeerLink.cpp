@@ -1143,6 +1143,7 @@ namespace PeerLink
 
         void ChannelReadLoop(bool isBulk, std::shared_ptr<ActiveChannel> ch)
         {
+            MiDisplay::AppLogger::ScopedAsyncLog const asyncLog(!isBulk);
             if (!isBulk)
             {
                 // 控制通道读线程承载心跳 + Soft KVM 0x30..0x34 高频输入帧：提升优先级避免被 UI / 扫描线程抢占造成抖动
@@ -3317,6 +3318,11 @@ namespace PeerLink
             streamId);
     }
 
+    bool Manager::SendTopologyHello(std::string_view jsonPayload, uint64_t generation, std::string_view peerId)
+    {
+        return SendSessionJson(PeerProtocol::PeerMessageType::TopologyHello, jsonPayload, generation, peerId);
+    }
+
     bool Manager::SendDisplayIdentify(std::string_view jsonPayload, uint64_t generation, std::string_view peerId)
     {
         return SendSessionJson(PeerProtocol::PeerMessageType::DisplayIdentify, jsonPayload, generation, peerId);
@@ -3592,6 +3598,7 @@ namespace PeerLink
     }
     bool Manager::SendControlMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }
     bool Manager::SendControlJson(PeerProtocol::PeerMessageType, std::string_view, uint16_t) { return false; }
+    bool Manager::SendTopologyHello(std::string_view, uint64_t, std::string_view) { return false; }
     bool Manager::SendDisplayIdentify(std::string_view, uint64_t, std::string_view) { return false; }
     bool Manager::SendDisplayHandoff(std::string_view, uint64_t, std::string_view) { return false; }
     bool Manager::SendBulkMessage(PeerProtocol::PeerMessageType, uint8_t const*, size_t, uint16_t) { return false; }

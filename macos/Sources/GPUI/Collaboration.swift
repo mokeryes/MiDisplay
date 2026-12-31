@@ -23,6 +23,15 @@ extension DisplaySession {
     var keyboard = [PeerRow](), sharing = [PeerRow](), pending = [PeerRow]()
     var clipboard = [PeerRow](), transfers = [PeerRow](), directory = [PeerRow]()
     var scanning = false, status = ""
+    var mouseSpeed: Int? = nil
+    var sourceMouseSpeed: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+      case active, nearby, trusted, relay, keyboard, sharing, pending, clipboard, transfers, directory
+      case scanning, status
+      case mouseSpeed = "mouse_speed"
+      case sourceMouseSpeed = "source_mouse_speed"
+    }
   }
 
   func bindCollaboration() {
@@ -157,12 +166,32 @@ extension DisplaySession {
     peerHandles[token] = id
     return id
   }
+  private func cachedLocalMouseSpeedScale() -> Double {
+    let now = ProcessInfo.processInfo.systemUptime
+    if (now - lastMacMouseSpeedReadUptime) >= 1.0 {
+      cachedMacMouseSpeedScale = KvmSystemMouseSpeed.readMacSystemMouseSpeedScale()
+      lastMacMouseSpeedReadUptime = now
+    }
+    return cachedMacMouseSpeedScale
+  }
+
   func collaboration() -> Collaboration {
     syncOwner()
     let p = state.peerLink
     let k = state.softKvm
     let c = state.clipboardSync
     var model = Collaboration()
+    model.mouseSpeed = p.isPeerRawUnscaledMouseDeltaSupported ? p.crossMouseSpeed.percent : nil
+    let isPeerMouseSource = p.isConnected && (k.currentState.isControlledByPeer || k.isPeerLeaseHoldingLocalCursor)
+    if isPeerMouseSource {
+      if let peerTopo = p.peerTopology, peerTopo.hostId == p.pairedPeer?.peerHostId {
+        model.sourceMouseSpeed = CrossMouseSpeed.mouseSpeedMarker(peerTopo.systemMouseSpeedScale)
+      } else {
+        model.sourceMouseSpeed = nil
+      }
+    } else {
+      model.sourceMouseSpeed = CrossMouseSpeed.mouseSpeedMarker(cachedLocalMouseSpeedScale())
+    }
     func row(
       _ token: String, _ title: String, _ detail: String, _ actions: [String], _ os: String = "",
       _ link: String = "", on: Bool? = nil, device: String? = nil
@@ -351,6 +380,10 @@ extension DisplaySession {
     let k = state.softKvm
     let c = state.clipboardSync
     let op = String(cmd.op.dropFirst(5))
+    if op == "mouse_speed" {
+      guard !stopped, cmd.key == 0, (25...200).contains(cmd.value) else { return false }
+      return k.setCrossMouseSpeedPercentFromUI(Int(cmd.value))
+    }
     func allowed() -> Bool {
       guard !stopped, let m = lastCollaboration else { return false }
       let groups = [

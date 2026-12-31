@@ -1,5 +1,6 @@
 #include "FirewallHelper.h"
 #include "InputServiceProtocol.h"
+#include "InputServicePipeline.h"
 
 #include <array>
 #include <cstdint>
@@ -359,12 +360,27 @@ namespace
         iack.sendFailCount = 1u;
         iack.maxSendUs = 1450u;
         EXPECT_TRUE(EncodeInjectAck(iack, buf));
+        EXPECT_EQ(buf.size(), 27u);
         InjectAckPayload iackOut{};
         EXPECT_TRUE(DecodeInjectAck(buf, iackOut));
         EXPECT_EQ(iackOut, iack);
         auto badIack = buf;
         badIack[13] = 8u; // invalid DesktopKind
         EXPECT_FALSE(DecodeInjectAck(badIack, iackOut));
+
+        iack.timing = { 10000000000ULL, 10000000002ULL, 1, 10000000005ULL,
+                        10000000009ULL, 10000000018ULL };
+        EXPECT_TRUE(EncodeInjectAck(iack, buf));
+        EXPECT_EQ(buf.size(), 75u);
+        EXPECT_TRUE(DecodeInjectAck(buf, iackOut));
+        EXPECT_EQ(iackOut, iack);
+        for (size_t n = 28; n < buf.size(); ++n)
+            EXPECT_FALSE(DecodeInjectAck(std::span<const uint8_t>(buf).first(n), iackOut));
+        buf.push_back(0u);
+        EXPECT_FALSE(DecodeInjectAck(buf, iackOut));
+        std::vector<uint8_t> legacy(buf.begin(), buf.begin() + 27);
+        EXPECT_TRUE(DecodeInjectAck(legacy, iackOut));
+        EXPECT_EQ(iackOut.timing, InjectTiming{});
 
         // UpdateCapturePolicy（含最大 16 个 seamRects 与负坐标）
         UpdateCapturePolicyPayload pol{};
@@ -434,6 +450,90 @@ namespace
     }
 
     // 5. 受信任客户端路径规范化与安全攻击绕过测试
+    void TestPipelinedMoveBoundaries()
+    {
+        EXPECT_TRUE(CanExecutePipelineMove(1, 1, DesktopKind::Default, true));
+        EXPECT_FALSE(CanExecutePipelineMove(1, 2, DesktopKind::Default, true));
+        EXPECT_FALSE(CanExecutePipelineMove(1, 1, DesktopKind::Default, false));
+        EXPECT_FALSE(CanExecutePipelineMove(1, 1, DesktopKind::Winlogon, true));
+        EXPECT_FALSE(CanExecutePipelineMove(1, 1, DesktopKind::Unknown, true));
+        InjectBatchPayload batch{};
+        batch.sessionId = 51;
+        EXPECT_FALSE(IsRelativeMotionOnly(batch));
+        batch.opCount = 2;
+        batch.ops[0].param1 = 3;
+        batch.ops[1].param2 = -5;
+        EXPECT_TRUE(IsRelativeMotionOnly(batch));
+        batch.requestCursorSample = true;
+        EXPECT_FALSE(IsRelativeMotionOnly(batch));
+        batch.requestCursorSample = false;
+        batch.sessionId = 0;
+        EXPECT_FALSE(IsRelativeMotionOnly(batch));
+        batch.sessionId = 1;
+        batch.opCount = 33;
+        EXPECT_FALSE(IsRelativeMotionOnly(batch));
+        batch.opCount = 2;
+        for (auto kind : { InjectOpKind::MouseButton, InjectOpKind::KeyUpSweep, InjectOpKind::MoveAbsoluteWarp })
+        {
+            batch.ops[1].kind = kind;
+            EXPECT_FALSE(IsRelativeMotionOnly(batch));
+        }
+    }
+
+    void TestPipelinedAckWindow()
+    {
+        MoveAckWindow window;
+        EXPECT_TRUE(window.Empty());
+        EXPECT_FALSE(window.TryReserve(0, 1, 100, {}));
+        EXPECT_FALSE(window.TryReserve(1, 0, 100, {}));
+        EXPECT_TRUE(window.TryReserve(1, 9, 100, {}));
+        EXPECT_FALSE(window.TryReserve(2, 8, 101, {}));
+        EXPECT_FALSE(window.Empty());
+        for (uint32_t i = 2; i <= MoveAckWindow::kCapacity; ++i)
+            EXPECT_TRUE(window.TryReserve(i, 9, 100 + i, {}));
+        EXPECT_FALSE(window.TryReserve(10, 9, 110, {}));
+        EXPECT_EQ(window.Take(301).seq, 0u);
+        EXPECT_EQ(window.Take(2).seq, 2u);
+        EXPECT_EQ(window.Take(2).seq, 0u);
+        EXPECT_TRUE(window.TryReserve(10, 9, 110, {}));
+        EXPECT_EQ(window.NextDeadline(), 200u);
+        EXPECT_EQ(window.ExpireOne(199).seq, 0u);
+        EXPECT_EQ(window.ExpireOne(200).seq, 1u);
+        EXPECT_FALSE(window.TryReserve(11, 9, 201, {}));
+        EXPECT_TRUE(window.TakeLate(1));
+        EXPECT_FALSE(window.TakeLate(1));
+        EXPECT_FALSE(window.TakeLate(301));
+        EXPECT_EQ(window.Take(10).seq, 10u);
+        for (uint32_t i = 3; i <= MoveAckWindow::kCapacity; ++i) EXPECT_EQ(window.Take(i).seq, i);
+        EXPECT_TRUE(window.Empty());
+        window.OnAck(false, true);
+        EXPECT_FALSE(window.TryReserve(11, 9, 201, {}));
+        window.OnAck(true, true);
+        EXPECT_TRUE(window.TryReserve(11, 9, 201, {}));
+        EXPECT_EQ(window.ExpireOne(301).seq, 11u);
+        EXPECT_FALSE(window.Empty());
+        window.OnAck(true, true);
+        EXPECT_TRUE(window.Empty());
+        EXPECT_TRUE(window.TakeLate(11));
+        window.OnAck(false, false);
+        EXPECT_FALSE(window.TryReserve(12, 9, 302, {}));
+        window.OnAck(true, true);
+        EXPECT_TRUE(window.TryReserve(12, 9, 302, {}));
+        auto cancelled = window.Cancel();
+        EXPECT_EQ(cancelled[0].seq, 12u);
+        EXPECT_TRUE(window.Empty());
+        EXPECT_EQ(window.NextDeadline(), 0u);
+        EXPECT_FALSE(window.TakeLate(12));
+        EXPECT_TRUE(window.TryReserve(12, 10, 303, {}));
+        window.Cancel();
+        window.MarkUnknown(2);
+        window.MarkUnknown(0xffffffffu);
+        EXPECT_TRUE(window.TakeLate(0xffffffffu));
+        EXPECT_FALSE(window.Empty());
+        EXPECT_TRUE(window.TakeLate(2));
+        EXPECT_TRUE(window.Empty());
+    }
+
     void TestTrustedClientPathSecurity()
     {
         std::string norm;
@@ -1440,6 +1540,8 @@ int main()
     RunTest("FrameHeaderCodecAndBoundaries", TestFrameHeaderCodecAndBoundaries);
     RunTest("ControlMessageCodecs", TestControlMessageCodecs);
     RunTest("BatchAndPolicyCodecs", TestBatchAndPolicyCodecs);
+    RunTest("PipelinedMoveBoundaries", TestPipelinedMoveBoundaries);
+    RunTest("PipelinedAckWindow", TestPipelinedAckWindow);
     RunTest("TrustedClientPathSecurity", TestTrustedClientPathSecurity);
     RunTest("ClassifyDesktopName", TestClassifyDesktopName);
     RunTest("HookEngineSelfInjectedAndModes", TestHookEngineSelfInjectedAndModes);

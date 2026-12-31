@@ -54,10 +54,30 @@ final class PeerLinkController: ObservableObject {
 
     @Published private(set) var localTopology: PeerHostTopology?
     @Published private(set) var peerTopology: PeerHostTopology?
+    @Published private(set) var crossMouseSpeed: CrossMouseSpeed = .unedited
     @Published private(set) var unifiedLayout: UnifiedWorkspaceLayout?
     @Published private(set) var physicalTopology: PhysicalTopologyConfig = .empty
     @Published private(set) var matchedDdcMonitors: [PeerMatchedDdcMonitor] = []
     private(set) var linkDiagnostics: PeerLinkDiagnosticReport = .empty
+
+    /// 跨屏鼠标速度倍率变化回调（供 `SoftKvmController` 同步入站缩放器）
+    var onCrossMouseSpeedChanged: ((CrossMouseSpeed) -> Void)?
+    private var crossMouseSpeedPeerId: String = ""
+    private var lastSentMouseTopology: PeerHostTopology?
+    private var lastRawMouseSpeedHelloGeneration: UInt64 = 0
+    private var pendingMouseSpeedSaveWorkItem: DispatchWorkItem?
+    private var pendingMouseSpeedSavePeerId: String?
+
+    /// 当前连接会话内对端是否已显式声明支持 `0x0040` 未缩放传感器增量（重连须重新获知）
+    var isPeerRawUnscaledMouseDeltaSupported: Bool {
+        guard isConnected,
+              let peerId = pairedPeer?.peerHostId, !peerId.isEmpty,
+              let peerTopo = peerTopology,
+              peerTopo.hostId == peerId else {
+            return false
+        }
+        return peerTopo.rawUnscaledMouseDeltaSupported
+    }
 
     /// 收到对端 `DdcRelayRequest`（0x12）时由 `AppState` 执行本机 DDC 切源并返回 `DdcRelayAck`（0x13）
     var onIncomingDdcRelayRequest: ((DdcRelayRequest) -> DdcRelayAck)?
@@ -254,6 +274,7 @@ final class PeerLinkController: ObservableObject {
         self.physicalTopology = restoredPhysicalTopology
         self.lastReconciledTopologyRevision = restoredPhysicalTopology.revision
         self.linkStatus = identityStore.pairedPeer == nil ? .unpaired : .disconnected
+        selectMouseSpeedPeer(identityStore.pairedPeer?.peerHostId ?? "")
 
         wireCallbacks()
         reconcileDiscoveryBeaconPolicy()
@@ -417,6 +438,7 @@ final class PeerLinkController: ObservableObject {
     }
 
     func stop() {
+        flushPendingMouseSpeedPersistence()
         custodyPipelineGeneration &+= 1
         custodyPipelineTask?.cancel()
         custodyPipelineTask = nil
@@ -690,6 +712,9 @@ final class PeerLinkController: ObservableObject {
         pairedPeer = nil
         resetHandoff()
         peerTopology = nil
+        lastSentMouseTopology = nil
+        lastRawMouseSpeedHelloGeneration = 0
+        selectMouseSpeedPeer("")
         matchedDdcMonitors = []
         lastMergedPhysicalGroupId = nil
         connectionError = nil
@@ -1646,7 +1671,9 @@ final class PeerLinkController: ObservableObject {
             localTransport: isConnected ? linkDiagnostics.transport.rawValue : nil,
             localLinkLocal: isConnected ? linkDiagnostics.isLinkLocal : nil,
             advertisedEndpoints: buildLocalAdvertisedEndpoints(),
-            smartPortClaims: PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims)
+            smartPortClaims: PeerSmartPortClaim.sanitizedAndSorted(smartPortClaims),
+            rawUnscaledMouseDeltaSupported: true,
+            systemMouseSpeedScale: KvmSystemMouseSpeed.readMacSystemMouseSpeedScale()
         )
     }
 
@@ -3074,6 +3101,17 @@ final class PeerLinkController: ObservableObject {
             && currentControlGen != lastConnectedControlGeneration
         if isConnected != wasConnected || controlSessionReplaced {
             lastClipboardClockRequest = nil
+            lastSentMouseTopology = nil
+            selectMouseSpeedPeer(pairedPeer?.peerHostId ?? "")
+            if var peer = peerTopology,
+               !(isConnected && lastRawMouseSpeedHelloGeneration == currentControlGen && currentControlGen != 0) {
+                if peer.rawUnscaledMouseDeltaSupported || peer.systemMouseSpeedScale != nil || peer.crossMouseSpeed != nil {
+                    peer.rawUnscaledMouseDeltaSupported = false
+                    peer.systemMouseSpeedScale = nil
+                    peer.crossMouseSpeed = nil
+                    peerTopology = peer
+                }
+            }
             onClipboardSessionChanged?(isConnected)
         }
 
@@ -3405,6 +3443,102 @@ final class PeerLinkController: ObservableObject {
         return result
     }
 
+    func selectMouseSpeedPeer(_ peerId: String) {
+        let normalized = peerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized != crossMouseSpeedPeerId else { return }
+        flushPendingMouseSpeedPersistence()
+        crossMouseSpeedPeerId = normalized
+        let loaded = Config.loadCrossMouseSpeed(
+            localHostId: identityStore.hostId,
+            peerHostId: normalized
+        )
+        if crossMouseSpeed != loaded {
+            crossMouseSpeed = loaded
+        }
+        onCrossMouseSpeedChanged?(loaded)
+    }
+
+    func flushPendingMouseSpeedPersistence() {
+        pendingMouseSpeedSaveWorkItem?.cancel()
+        pendingMouseSpeedSaveWorkItem = nil
+        let targetPeer = pendingMouseSpeedSavePeerId ?? crossMouseSpeedPeerId
+        pendingMouseSpeedSavePeerId = nil
+        guard !targetPeer.isEmpty, targetPeer == crossMouseSpeedPeerId, crossMouseSpeed.isValid else {
+            return
+        }
+        Config.saveCrossMouseSpeed(
+            crossMouseSpeed,
+            localHostId: identityStore.hostId,
+            peerHostId: targetPeer
+        )
+    }
+
+    private func scheduleMouseSpeedPersistence() {
+        pendingMouseSpeedSaveWorkItem?.cancel()
+        let peerId = crossMouseSpeedPeerId
+        let speed = crossMouseSpeed
+        let localId = identityStore.hostId
+        pendingMouseSpeedSavePeerId = peerId
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingMouseSpeedSaveWorkItem = nil
+            self.pendingMouseSpeedSavePeerId = nil
+            guard !peerId.isEmpty, speed.isValid else { return }
+            Config.saveCrossMouseSpeed(speed, localHostId: localId, peerHostId: peerId)
+        }
+        pendingMouseSpeedSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+    }
+
+    private func publishMouseSpeedOnly() {
+        guard isConnected,
+              let peerId = pairedPeer?.peerHostId, !peerId.isEmpty,
+              crossMouseSpeedPeerId == peerId else {
+            return
+        }
+        guard var topo = lastSentMouseTopology else {
+            sendLocalTopologyWithCurrentTransport()
+            return
+        }
+        topo.rawUnscaledMouseDeltaSupported = true
+        topo.systemMouseSpeedScale = KvmSystemMouseSpeed.readMacSystemMouseSpeedScale()
+        topo.crossMouseSpeed = crossMouseSpeed.isValid ? crossMouseSpeed : nil
+        topo.clipboardClock = nil
+        topo.clipboardClockRequest = nil
+        topo.clipboardClockReply = nil
+        _ = connection.sendControlJSON(msgType: .topologyHello, value: topo)
+        lastSentMouseTopology = topo
+    }
+
+    /// 供 GPUI 滑条修改跨屏鼠标速度倍率（严格遵循 `SYMMETRIC_KVM_SPEC.md` §5.2.1）：
+    /// 仅在已连接、对端本次连接声明 `rawUnscaledMouseDeltaSupported` 且 KVM 跨屏开启时允许修改。
+    func updateCrossMouseSpeedFromUI(percent: Int, kvmCrossingActive: Bool) -> Bool {
+        guard (CrossMouseSpeed.minPercent...CrossMouseSpeed.maxPercent).contains(percent),
+              isPeerRawUnscaledMouseDeltaSupported,
+              kvmCrossingActive,
+              let peerId = pairedPeer?.peerHostId, !peerId.isEmpty else {
+            return false
+        }
+        selectMouseSpeedPeer(peerId)
+        if percent == crossMouseSpeed.percent {
+            return true
+        }
+        let localId = identityStore.hostId
+        let stamp = clockCalibrator.canonicalNowMs(
+            localEpochMs: PeerLayoutEngine.currentEpochMs(),
+            currentLayoutUpdatedAtMs: crossMouseSpeed.updatedAtMs
+        )
+        let next = CrossMouseSpeed(percent: percent, updatedAtMs: stamp, updatedBy: localId)
+        guard next.shouldReplace(crossMouseSpeed, localHostId: localId, peerHostId: peerId) else {
+            return false
+        }
+        crossMouseSpeed = next
+        onCrossMouseSpeedChanged?(next)
+        publishMouseSpeedOnly()
+        scheduleMouseSpeedPersistence()
+        return true
+    }
+
     func requestClipboardClock(_ request: UInt64) {
         sendLocalTopologyWithCurrentTransport(clipboardClockRequest: request)
     }
@@ -3417,6 +3551,7 @@ final class PeerLinkController: ObservableObject {
         let transportStr = isConnected ? linkDiagnostics.transport.rawValue : nil
         let linkLocalFlag = isConnected ? linkDiagnostics.isLinkLocal : nil
         let endpoints = buildLocalAdvertisedEndpoints()
+        let currentMouseSpeedScale = KvmSystemMouseSpeed.readMacSystemMouseSpeedScale()
         let updated = PeerHostTopology(
             hostId: current.hostId,
             hostName: current.hostName,
@@ -3426,20 +3561,41 @@ final class PeerLinkController: ObservableObject {
             localTransport: transportStr,
             localLinkLocal: linkLocalFlag,
             advertisedEndpoints: endpoints,
-            smartPortClaims: current.smartPortClaims
+            smartPortClaims: current.smartPortClaims,
+            rawUnscaledMouseDeltaSupported: true,
+            systemMouseSpeedScale: currentMouseSpeedScale
         )
         if updated != localTopology {
             localTopology = updated
         }
         if isConnected {
+            if let peerId = pairedPeer?.peerHostId, !peerId.isEmpty {
+                selectMouseSpeedPeer(peerId)
+            }
             var hello = updated
             hello.supportsDisplayIdentify = true
             hello.supportsDisplayHandoff = true
             hello.supportsRebuildProxy = true
+            hello.rawUnscaledMouseDeltaSupported = true
+            hello.systemMouseSpeedScale = currentMouseSpeedScale
+            if let peerId = pairedPeer?.peerHostId,
+               !peerId.isEmpty,
+               crossMouseSpeedPeerId == peerId,
+               crossMouseSpeed.isValid {
+                hello.crossMouseSpeed = crossMouseSpeed
+            } else {
+                hello.crossMouseSpeed = nil
+            }
             hello.clipboardClock = clipboardClockProvider?()
             hello.clipboardClockRequest = clipboardClockRequest
             hello.clipboardClockReply = clipboardClockReply
-            _ = connection.sendControlJSON(msgType: .topologyHello, value: hello)
+            if connection.sendControlJSON(msgType: .topologyHello, value: hello) {
+                var base = hello
+                base.clipboardClock = nil
+                base.clipboardClockRequest = nil
+                base.clipboardClockReply = nil
+                lastSentMouseTopology = base
+            }
             lastSentTransportKey = "\(linkDiagnostics.transport.rawValue)|\(linkDiagnostics.isLinkLocal)"
         }
     }
@@ -4018,7 +4174,10 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func handleIncomingTopology(_ hello: PeerHostTopology) {
-        if isConnected, pairedPeer?.peerHostId == hello.hostId {
+        let currentControlGen = connection.activeControlSessionGeneration
+        let matchesActivePeer = isConnected && pairedPeer?.peerHostId == hello.hostId
+        if matchesActivePeer {
+            lastRawMouseSpeedHelloGeneration = currentControlGen
             if let clock = hello.clipboardClock {
                 onPeerClipboardClock?(clock, hello.clipboardClockReply)
             }
@@ -4031,10 +4190,40 @@ final class PeerLinkController: ObservableObject {
         // A refresh carries a full Hello for legacy clients. Its transient fields
         // must not change display equality or trigger layout / audio negotiation.
         var topo = hello
+        if !matchesActivePeer {
+            topo.rawUnscaledMouseDeltaSupported = false
+            topo.systemMouseSpeedScale = nil
+            topo.crossMouseSpeed = nil
+        }
         topo.clipboardClock = nil
         topo.clipboardClockRequest = nil
         topo.clipboardClockReply = nil
-        if (hello.clipboardClockRequest != nil || hello.clipboardClockReply != nil), topo == peerTopology { return }
+
+        let mouseUpdate = (topo.crossMouseSpeed != nil)
+        var mouseChanged = false
+        if matchesActivePeer, let peerId = pairedPeer?.peerHostId, !peerId.isEmpty {
+            selectMouseSpeedPeer(peerId)
+            if let incomingSpeed = topo.crossMouseSpeed,
+               incomingSpeed.shouldReplace(crossMouseSpeed, localHostId: identityStore.hostId, peerHostId: peerId) {
+                // 收到更胜出的对端倍率：原样保留版本号与作者，落盘并更新缩放器，绝不回传 TopologyHello 回声。
+                crossMouseSpeed = incomingSpeed
+                onCrossMouseSpeedChanged?(incomingSpeed)
+                scheduleMouseSpeedPersistence()
+                mouseChanged = true
+            }
+            if var existing = peerTopology,
+               existing.hostId == topo.hostId,
+               existing.systemMouseSpeedScale != topo.systemMouseSpeedScale {
+                existing.systemMouseSpeedScale = topo.systemMouseSpeedScale
+                peerTopology = existing
+                mouseChanged = true
+            }
+        }
+        topo.crossMouseSpeed = nil
+        let clockExchange = (hello.clipboardClockRequest != nil || hello.clipboardClockReply != nil)
+        if (clockExchange || mouseUpdate || mouseChanged), topo == peerTopology {
+            return
+        }
         peerTopology = topo
         peerReportedTransport = PeerTransportKind.parse(topo.localTransport)
         peerReportedLinkLocal = topo.localLinkLocal ?? false

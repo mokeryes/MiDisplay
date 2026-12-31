@@ -43,7 +43,7 @@ extension MonitorController {
         }
         portHostLockedPort = nil
         updatePeerClaimedPorts([])
-        if !portHosts.isEmpty { portHosts = [:] }
+        setIfChanged(\.portHosts, to: [:])
     }
 
     private func portHostTick() {
@@ -175,9 +175,9 @@ extension MonitorController {
                 if let localPort = portHostLockedPort ?? activePin?.localPort {
                     fallbackHosts[localPort] = .mac
                 }
-                if portHosts != fallbackHosts { portHosts = fallbackHosts }
+                setIfChanged(\.portHosts, to: fallbackHosts)
             } else {
-                if !portHosts.isEmpty { portHosts = [:] }
+                setIfChanged(\.portHosts, to: [:])
             }
             if activePin == nil, case .none = transport, portHostLockedPort != nil {
                 portHostLockedPort = nil
@@ -229,10 +229,10 @@ extension MonitorController {
             input: portHostInput
         ) ?? PortHostAttributionEngine.evaluate(portHostInput)
 
-        portHostLockedPort = output.lockedLocalPort
-        if portHosts != output.portHosts {
-            portHosts = output.portHosts
+        if portHostLockedPort != output.lockedLocalPort {
+            portHostLockedPort = output.lockedLocalPort
         }
+        setIfChanged(\.portHosts, to: output.portHosts)
         if output.lockedLocalPort != previousLock {
             AppLogger.shared.info(
                 "[\(profile.displayName)] 端口归属 lockedLocalPort: \(previousLock.map(String.init) ?? "-") -> \(output.lockedLocalPort.map(String.init) ?? "-") (connected=\(display != nil), source=\(currentSource.map(String.init) ?? "-"))",

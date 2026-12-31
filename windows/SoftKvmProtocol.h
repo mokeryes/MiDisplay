@@ -10,6 +10,7 @@
 // - 全自动零配置三档链路自适应回报率决策器、热更新鼠标增量合并器、WHEEL_DELTA(120) 亚格小数累积器、3×Esc (800ms) 紧急收回、KeyUpSweepTracker (1500ms 看门狗)
 // - 注入安全 schtasks.exe HighestAvailable 计划任务参数构造器
 
+#include "GameMouseTrace.h"
 #include "HidKeyMap.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
@@ -89,6 +90,11 @@ namespace SoftKvm
     inline constexpr uint16_t kBatchFlagHasTimingTrailer = 0x0008u;
     inline constexpr uint16_t kBatchFlagMotionLeaseClaim = 0x0010u;
     inline constexpr uint16_t kBatchFlagSenderClockSynced = 0x0020u;
+    // Native v2 only. 0x10 is the existing lease flag, set on ordinary legacy moves.
+    inline constexpr uint16_t kBatchFlagRawUnscaledMouseDelta = 0x0040u;
+    static_assert(!(kBatchFlagRawUnscaledMouseDelta & (kBatchFlagKeepalive | kBatchFlagSwapCmdCtrl |
+        kBatchFlagCrossingArmedOnRemote | kBatchFlagHasTimingTrailer | kBatchFlagMotionLeaseClaim |
+        kBatchFlagSenderClockSynced)));
 
     inline constexpr size_t kBatchTimingTrailerFixedBytes = 20;
     inline constexpr size_t kBatchTimingTrailerPerEventBytes = 4;
@@ -191,6 +197,7 @@ namespace SoftKvm
         {
             return (batchFlags & kBatchFlagHasTimingTrailer) != 0 && timingTrailer.has_value();
         }
+        bool HasRawUnscaledMouseDelta() const noexcept { return (batchFlags & kBatchFlagRawUnscaledMouseDelta) != 0; }
         bool IsMotionLeaseClaim() const noexcept { return (batchFlags & kBatchFlagMotionLeaseClaim) != 0; }
         bool IsSenderClockSynced() const noexcept { return (batchFlags & kBatchFlagSenderClockSynced) != 0; }
 
@@ -2806,6 +2813,79 @@ namespace SoftKvm
         KeyHid = 5,
     };
 
+    inline GameMouse::Tag MouseTraceTag(
+        KvmInputBatch const& batch, size_t index, uint64_t run, bool synchronized,
+        int64_t offsetUs, uint32_t epsilonUs) noexcept
+    {
+        GameMouse::Tag tag;
+        if (!run || index >= batch.events.size()) return tag;
+        auto const& rec = batch.events[index];
+        if (rec.eventKind == InputEventKind::MouseButton)
+            tag.flags = GameMouse::Button | ((rec.argU8 & 1u) ? GameMouse::Down : 0);
+        else if (rec.eventKind != InputEventKind::MouseMoveRelative)
+            return tag;
+        if (rec.eventKind == InputEventKind::MouseMoveRelative && batch.HasRawUnscaledMouseDelta())
+            tag.flags |= GameMouse::RawMove;
+        tag.run = run;
+        tag.count = 1;
+        if (batch.HasTimingTrailer())
+        {
+            tag.flags |= GameMouse::Sequence;
+            tag.seq = tag.lastSeq = batch.EventSourceSeq(index).value_or(0);
+            if (synchronized && batch.IsSenderClockSynced())
+            {
+                tag.flags |= GameMouse::Synced;
+                tag.offsetUs = offsetUs;
+                tag.epsilonUs = epsilonUs;
+            }
+        }
+        return tag;
+    }
+
+    // One instance on the injection thread. Do not move this state into the
+    // network reader: a queued move can still be discarded at a session fence.
+    class CrossMouseScaler
+    {
+    public:
+        static constexpr uint64_t idleUs = 250'000;
+        static double Normalize(double scale) noexcept
+        {
+            return std::isfinite(scale) ? std::clamp(scale, 0.25, 2.0) : 1.0;
+        }
+
+        void Reset() noexcept { *this = {}; }
+
+        void Apply(uint32_t session, uint64_t whenUs, double scale, int32_t& x, int32_t& y) noexcept
+        {
+            scale = Normalize(scale);
+            if (session != sessionId || scale != lastScale || whenUs < lastUs || whenUs - lastUs >= idleUs)
+            {
+                remX = remY = 0.0;
+            }
+            sessionId = session;
+            lastUs = whenUs;
+            lastScale = scale;
+            x = Step(x, scale, remX);
+            y = Step(y, scale, remY);
+        }
+
+    private:
+        static int32_t Step(int32_t delta, double scale, double& remainder) noexcept
+        {
+            double const value = static_cast<double>(delta) * scale + remainder;
+            // Nearest integer bounds the cumulative error by 0.5, including
+            // reversals. A half-unit on an idle axis must never oscillate.
+            if (!delta) return 0;
+            double const rounded = std::round(value);
+            double const clamped = std::clamp(rounded, double(INT32_MIN), double(INT32_MAX));
+            remainder = rounded == clamped ? value - rounded : 0.0;
+            return static_cast<int32_t>(clamped);
+        }
+        uint32_t sessionId{};
+        uint64_t lastUs{};
+        double lastScale{ 1.0 }, remX{}, remY{};
+    };
+
     struct PendingInjectOp
     {
         PendingInjectKind kind{ PendingInjectKind::MouseMoveRelative };
@@ -2818,6 +2898,42 @@ namespace SoftKvm
         uint64_t enqueueUs{ 0 }; // 入队单调时间戳（µs）；0 = 未打标
         uint64_t returnWarpSeq{ 0 }; // >0 表示完成后须调用 ReturnWarpFence::Ack(returnWarpSeq)
         uint64_t parkWarpEpoch{ 0 }; // >0 表示跨出停泊 parkWarp 的代际号，完成后需采样确认 ParkWarpConfirmationGate
+
+        GameMouse::Tag trace{}; // local metadata, never part of the wire/IPC payload
+        bool rawUnscaledMouseDelta{};
+        double appliedMouseScale{ 1.0 };
+
+        void PrepareMove(CrossMouseScaler& scaler, double scale) noexcept
+        {
+            if (kind == PendingInjectKind::WarpAbsolute ||
+                (kind == PendingInjectKind::MouseMoveRelative && !rawUnscaledMouseDelta))
+                scaler.Reset();
+            if (kind != PendingInjectKind::MouseMoveRelative || !rawUnscaledMouseDelta) return;
+            appliedMouseScale = CrossMouseScaler::Normalize(scale);
+            scaler.Apply(sessionId, enqueueUs, appliedMouseScale, x, y);
+        }
+
+        bool IsTracedCancellation() const noexcept
+        {
+            return trace.run && (trace.count > 1 || rawUnscaledMouseDelta) && kind == PendingInjectKind::MouseMoveRelative && x == 0 && y == 0;
+        }
+
+        void Trace(GameMouse::Buffer& buffer, GameMouse::Stage stage, uint64_t monoUs,
+                   int64_t auxUs = 0, bool failed = false, uint32_t extra = 0, bool unconfirmed = false) const noexcept
+        {
+            if (!trace.run) return;
+            bool const button = kind == PendingInjectKind::MouseButton;
+            auto record = trace.At(stage, sessionId, button ? code : x, button ? 0 : y, monoUs, auxUs, failed);
+            if (rawUnscaledMouseDelta && kind == PendingInjectKind::MouseMoveRelative)
+            {
+                record.flags |= GameMouse::RawMove;
+                if (stage == GameMouse::Submit || stage == GameMouse::NetZero)
+                    record.auxUs = static_cast<int64_t>(std::llround(appliedMouseScale * 1'000'000.0));
+            }
+            if (unconfirmed) record.flags |= GameMouse::Unconfirmed;
+            record.reserved = extra; // S6 queue depth, S8 helper batch ID
+            buffer.Push(trace.run, record);
+        }
 
         bool operator==(PendingInjectOp const&) const = default;
     };
@@ -2885,11 +3001,14 @@ namespace SoftKvm
                     }
                     if (prev.kind == effectiveOp.kind)
                     {
+                        // Raw counts and legacy desktop deltas use different units.
+                        if (prev.rawUnscaledMouseDelta != effectiveOp.rawUnscaledMouseDelta) break;
                         int64_t sumX = static_cast<int64_t>(prev.x) + static_cast<int64_t>(effectiveOp.x);
                         int64_t sumY = static_cast<int64_t>(prev.y) + static_cast<int64_t>(effectiveOp.y);
                         prev.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));
                         prev.y = static_cast<int32_t>(std::clamp<int64_t>(sumY, INT32_MIN, INT32_MAX));
                         prev.checkReturnSeam = prev.checkReturnSeam || effectiveOp.checkReturnSeam;
+                        if (prev.trace.run || effectiveOp.trace.run) prev.trace.Merge(effectiveOp.trace);
                         if (effectiveOp.enqueueUs != 0 && (prev.enqueueUs == 0 || effectiveOp.enqueueUs < prev.enqueueUs))
                         {
                             prev.enqueueUs = effectiveOp.enqueueUs;
