@@ -9718,6 +9718,142 @@ namespace
             EXPECT_NEAR(normCross.sendCrossEnter->entryX, 1511.0 - 6.0, 0.01);
         }
     }
+
+    // 111. 反向三屏夹心 [WinLeft] <-> [MacMid] <-> [WinRight] 越屏防护：
+    //      异构 PPI 溢出段物理挡墙 (Scheme A)、内接缝免 12px 死区、共线 ±3px 零串扰、28ms 共线反向驻留护盾与真相邻直通
+    void TestReverseSandwichBezelWallInnerCornerAndColinearShield()
+    {
+        PeerProtocol::PeerDisplayDescriptor winLeft{};
+        winLeft.displayKey = "win-left"; winLeft.isActive = true; winLeft.isPrimary = true;
+        winLeft.boundsX = 0.0; winLeft.boundsY = 0.0; winLeft.boundsW = 1440.0; winLeft.boundsH = 2560.0;
+        winLeft.orientedWidthMm = 340.2; winLeft.orientedHeightMm = 599.3;
+
+        PeerProtocol::PeerDisplayDescriptor winRight{};
+        winRight.displayKey = "win-right"; winRight.isActive = true;
+        winRight.boundsX = 1440.0; winRight.boundsY = 808.0; winRight.boundsW = 1512.0; winRight.boundsH = 982.0;
+        winRight.orientedWidthMm = 301.2; winRight.orientedHeightMm = 195.6;
+
+        PeerProtocol::PeerDisplayDescriptor macMid{};
+        macMid.displayKey = "mac-mid"; macMid.isActive = true; macMid.isPrimary = true;
+        macMid.boundsX = 0.0; macMid.boundsY = 0.0; macMid.boundsW = 1920.0; macMid.boundsH = 1080.0;
+        macMid.orientedWidthMm = 597.0; macMid.orientedHeightMm = 336.0;
+
+        PeerProtocol::PeerHostTopology winTopo{};
+        winTopo.hostId = "win-host"; winTopo.hostName = "Win"; winTopo.os = "windows";
+        winTopo.activeDisplayCount = 2; winTopo.displays = { winLeft, winRight };
+
+        PeerProtocol::PeerHostTopology macTopo{};
+        macTopo.hostId = "mac-host"; macTopo.hostName = "Mac"; macTopo.os = "macos";
+        macTopo.activeDisplayCount = 1; macTopo.displays = { macMid };
+
+        PeerProtocol::UnifiedWorkspaceLayout unified{};
+        unified.v = 2; unified.updatedAtMs = 1000; unified.updatedByHostId = "win-host";
+        unified.displays = {
+            { "win-host", "windows", "Win", "win-left",  "", 0, "Win Left",  false, true,  90, 340.2, 599.3, 1440.0, 2560.0,  266.1, 547.7, "" },
+            { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,   0, 597.0, 336.0, 1920.0, 1080.0,  604.3, 618.5, "" },
+            { "win-host", "windows", "Win", "win-right", "", 0, "Win Right", false, false,  0, 301.2, 195.6, 1512.0,  982.0, 1202.4, 754.1, "" },
+        };
+
+        // 1) 漏洞 ①：低于中间屏物理底边的异构 PPI 溢出段 (Y = 1760 > 1737.7) 向右推 -> 钳位在 win-left 右边框 x=1439，不跳过 Mac
+        {
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host", "windows");
+            sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+            EXPECT_EQ(sm.Geometries().size(), 2u);
+            (void)sm.ToggleCrossingMode(1000);
+
+            (void)sm.OnLocalCursorAt(1428.0, 1760.0, 5, 0, 1010, 1010ULL);
+            auto blockedFx = sm.OnLocalCursorAt(1446.0, 1762.0, 18, 2, 1020, 1020ULL);
+            EXPECT_TRUE(!blockedFx.sendCrossEnter.has_value());
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+            EXPECT_TRUE(blockedFx.clampLocalCursor.has_value());
+            EXPECT_NEAR(blockedFx.clampLocalCursor->first, 1439.0, 0.01);
+            EXPECT_NEAR(blockedFx.clampLocalCursor->second, 1762.0, 0.01);
+
+            // 沿边框上滑进入物理重叠区 (Y=1735 钳位至 (1439, 1735)，下一帧 Y=1732 交点 crossY=1734.5 <= 1737.7) -> 立即跨入 mac-mid 左缘
+            auto slideOnWallFx = sm.OnLocalCursorAt(1442.0, 1735.0, 3, -27, 1028, 1028ULL);
+            EXPECT_TRUE(!slideOnWallFx.sendCrossEnter.has_value());
+            EXPECT_TRUE(slideOnWallFx.clampLocalCursor.has_value());
+            EXPECT_NEAR(slideOnWallFx.clampLocalCursor->first, 1439.0, 0.01);
+            EXPECT_NEAR(slideOnWallFx.clampLocalCursor->second, 1735.0, 0.01);
+
+            auto crossFx = sm.OnLocalCursorAt(1445.0, 1732.0, 6, -3, 1035, 1035ULL);
+            EXPECT_TRUE(crossFx.sendCrossEnter.has_value());
+            EXPECT_EQ(crossFx.sendCrossEnter->targetDisplayKey, std::string("mac-mid"));
+            EXPECT_TRUE(crossFx.sendCrossEnter->entryX < 20.0);
+        }
+
+        // 2) 漏洞 ②：右屏左上角 Y=812 (< 820) 与左下角 Y=1788 (> 1778) 向左推 -> 0 死区直接跨入 mac-mid 右缘
+        for (double cornerY : { 808.5, 815.0, 1785.0, 1789.0 })
+        {
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host", "windows");
+            sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+            (void)sm.ToggleCrossingMode(2000);
+
+            (void)sm.OnLocalCursorAt(1446.0, cornerY, -2, 0, 2010, 2010ULL);
+            auto fx = sm.OnLocalCursorAt(1438.0, cornerY, -8, 0, 2040, 2040ULL);
+            EXPECT_TRUE(fx.sendCrossEnter.has_value());
+            EXPECT_EQ(fx.sendCrossEnter->targetDisplayKey, std::string("mac-mid"));
+            EXPECT_TRUE(fx.sendCrossEnter->entryX > 1900.0);
+        }
+
+        // 3) 漏洞 ③：共线 x=1440 左屏 x=1438.5 向左回拉 (-5, 0) 绝不误触发右屏左缝；
+        //            刚跨回左屏 8ms (<28ms) 内共线对侧驻留护盾拦截对侧误触发
+        {
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host", "windows");
+            sm.UpdateUnifiedContext(true, winTopo, macTopo, unified);
+            (void)sm.ToggleCrossingMode(3000);
+
+            (void)sm.OnLocalCursorAt(1439.2, 1200.0, -1, 0, 3010, 3010ULL);
+            auto pullLeft = sm.OnLocalCursorAt(1438.5, 1200.0, -5, 0, 3050, 3050ULL);
+            EXPECT_TRUE(!pullLeft.sendCrossEnter.has_value());
+            EXPECT_TRUE(!pullLeft.clampLocalCursor.has_value());
+
+            SoftKvm::KvmCrossEnterMessage enterLeft{};
+            enterLeft.sessionId = 77u;
+            enterLeft.fromHostId = "mac-host";
+            enterLeft.targetDisplayKey = "win-left";
+            enterLeft.entryX = 1434.0;
+            enterLeft.entryY = 1280.0;
+            enterLeft.tsMs = 4000;
+            enterLeft.unifiedTsUs = 4000000LL;
+            enterLeft.leaseOwnerHostId = "win-host";
+            (void)sm.OnRemoteCrossEnter(enterLeft, 4000ULL);
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+
+            // +8ms 即使出现右屏 (1441 -> 1433, dx=-8) 的旧管道轨迹，28ms 共线对侧护盾也必须拦截
+            sm.SyncCursorAnchor(1441.0, 1280.0);
+            auto race8ms = sm.OnLocalCursorAt(1433.0, 1280.0, -8, 0, 4008, 4008ULL);
+            EXPECT_TRUE(!race8ms.sendCrossEnter.has_value());
+            EXPECT_EQ(sm.State(), SoftKvm::KvmState::PooledLocalFocus);
+        }
+
+        // 4) 物理上真正相邻的两块同机屏 [WinLeft <-> WinRight <-> Mac] 绝不触发挡墙钳位
+        {
+            PeerProtocol::UnifiedWorkspaceLayout adjUnified{};
+            adjUnified.v = 2; adjUnified.updatedAtMs = 2000; adjUnified.updatedByHostId = "win-host";
+            adjUnified.displays = {
+                { "win-host", "windows", "Win", "win-left",  "", 0, "Win Left",  false, true,  90, 340.2, 599.3, 1440.0, 2560.0,   0.0,   0.0, "" },
+                { "win-host", "windows", "Win", "win-right", "", 0, "Win Right", false, false,  0, 301.2, 195.6, 1512.0,  982.0, 340.2, 200.0, "" },
+                { "mac-host", "macos",   "Mac", "mac-mid",   "", 0, "Mac Mid",   false, true,   0, 597.0, 336.0, 1920.0, 1080.0, 641.4, 130.0, "" },
+            };
+            SoftKvm::SoftKvmStateMachine sm;
+            SoftKvm::SoftKvmConfig cfg{}; cfg.enabled = true; cfg.role = SoftKvm::KvmRole::Controller;
+            sm.Configure(cfg, "win-host", "windows");
+            sm.UpdateUnifiedContext(true, winTopo, macTopo, adjUnified);
+            (void)sm.ToggleCrossingMode(5000);
+
+            (void)sm.OnLocalCursorAt(1430.0, 1200.0, 5, 0, 5010, 5010ULL);
+            auto adjMove = sm.OnLocalCursorAt(1450.0, 1200.0, 20, 0, 5020, 5020ULL);
+            EXPECT_TRUE(!adjMove.sendCrossEnter.has_value());
+            EXPECT_TRUE(!adjMove.clampLocalCursor.has_value());
+        }
+    }
 } // namespace
 
 int main()
@@ -9838,6 +9974,7 @@ int main()
     RunTest("Calibration edge damping wall: blue-zone hover 0 false cross, 1x/1.5x/2x push thresholds, 4 DIP retreat & 250ms window", TestCalibrationEdgeDampingWallBlueZoneAndDpiThresholds);
     RunTest("Calibration internal sandwich seam damping (4K 1.5x absorb, retreat reset & full push cross)", TestCalibrationInternalSandwichSeamDamping);
     RunTest("Calibration DPI deep landing (60/80/40/25%), 180ms bounce dwell & non-calibration zero regression", TestCalibrationDeepLanding180MsDwellAndNonCalibrationZeroRegression);
+    RunTest("Reverse sandwich bezel wall (Scheme A), inner corner exemption & co-linear shield", TestReverseSandwichBezelWallInnerCornerAndColinearShield);
 
     std::cout << "SoftKvmTests summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

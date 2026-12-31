@@ -4338,6 +4338,8 @@ namespace SoftKvm
         bool valid{ false };
         bool localIsAnchor{ true };
         bool isInternalLocalSeam{ false };
+        bool startBackedByLocalDisplay{ false };
+        bool endBackedByLocalDisplay{ false };
         PeerLayout::AdjacencyEdge localExitEdge{ PeerLayout::AdjacencyEdge::Right };
         PeerLayout::AdjacencyEdge edgeOnAnchor{ PeerLayout::AdjacencyEdge::Right };
         double offsetMm{ 0.0 };
@@ -4355,6 +4357,246 @@ namespace SoftKvm
             return localIsAnchor ? seam.anchorEndLogical : seam.peerEndLogical;
         }
     };
+
+    struct AdjacentLocalBackingInfo
+    {
+        bool isInternal{ false };
+        bool startBacked{ false };
+        bool endBacked{ false };
+    };
+
+    inline AdjacentLocalBackingInfo InspectAdjacentLocalDisplayBacking(
+        PeerProtocol::PeerHostTopology const& localTopology,
+        PeerProtocol::PeerDisplayDescriptor const& d,
+        PeerLayout::AdjacencyEdge edge,
+        double seamStartLogical,
+        double seamEndLogical) noexcept
+    {
+        constexpr double kEdgeGapTol = 4.0;
+        double const leftEdge = d.boundsX;
+        double const rightBoundary = d.boundsX + (std::max)(1.0, d.boundsW);
+        double const topEdge = d.boundsY;
+        double const bottomBoundary = d.boundsY + (std::max)(1.0, d.boundsH);
+        double const rawMin = (std::min)(seamStartLogical, seamEndLogical);
+        double const rawMax = (std::max)(seamStartLogical, seamEndLogical);
+        double const startCornerEnd = (std::min)(rawMax, rawMin + kCornerDeadzoneInsetLogical);
+        double const endCornerStart = (std::max)(rawMin, rawMax - kCornerDeadzoneInsetLogical);
+
+        AdjacentLocalBackingInfo info{};
+        for (auto const& other : localTopology.displays)
+        {
+            if (!other.isActive || other.displayKey == d.displayKey) continue;
+            double const oLeft = other.boundsX;
+            double const oRight = other.boundsX + (std::max)(1.0, other.boundsW);
+            double const oTop = other.boundsY;
+            double const oBottom = other.boundsY + (std::max)(1.0, other.boundsH);
+
+            bool touches = false;
+            double otherStart = 0.0;
+            double otherEnd = 0.0;
+            double selfStart = 0.0;
+            double selfEnd = 0.0;
+
+            switch (edge)
+            {
+            case PeerLayout::AdjacencyEdge::Right:
+                touches = (std::fabs(oLeft - rightBoundary) <= kEdgeGapTol);
+                otherStart = oTop; otherEnd = oBottom; selfStart = topEdge; selfEnd = bottomBoundary;
+                break;
+            case PeerLayout::AdjacencyEdge::Left:
+                touches = (std::fabs(oRight - leftEdge) <= kEdgeGapTol);
+                otherStart = oTop; otherEnd = oBottom; selfStart = topEdge; selfEnd = bottomBoundary;
+                break;
+            case PeerLayout::AdjacencyEdge::Bottom:
+                touches = (std::fabs(oTop - bottomBoundary) <= kEdgeGapTol);
+                otherStart = oLeft; otherEnd = oRight; selfStart = leftEdge; selfEnd = rightBoundary;
+                break;
+            case PeerLayout::AdjacencyEdge::Top:
+                touches = (std::fabs(oBottom - topEdge) <= kEdgeGapTol);
+                otherStart = oLeft; otherEnd = oRight; selfStart = leftEdge; selfEnd = rightBoundary;
+                break;
+            }
+
+            if (!touches || ((std::min)(otherEnd, selfEnd) - (std::max)(otherStart, selfStart)) <= 0.5)
+            {
+                continue;
+            }
+            info.isInternal = true;
+            if (otherEnd > rawMin + 0.5 && otherStart < startCornerEnd - 0.5)
+            {
+                info.startBacked = true;
+            }
+            if (otherEnd > endCornerStart + 0.5 && otherStart < rawMax - 0.5)
+            {
+                info.endBacked = true;
+            }
+        }
+        return info;
+    }
+
+    struct BlockedLocalBoundary
+    {
+        PeerProtocol::PeerDisplayDescriptor sourceDisplay{};
+        PeerProtocol::PeerDisplayDescriptor neighborDisplay{};
+        PeerLayout::AdjacencyEdge sourceEdge{ PeerLayout::AdjacencyEdge::Right };
+        double osOverlapStartLogical{ 0.0 };
+        double osOverlapEndLogical{ 0.0 };
+    };
+
+    inline std::vector<BlockedLocalBoundary> ResolveBlockedLocalBoundaries(
+        std::string_view localHostId,
+        PeerProtocol::PeerHostTopology const& localTopology,
+        std::vector<ResolvedCrossingGeometry> const& activeGeometries,
+        PeerProtocol::UnifiedWorkspaceLayout const* unifiedLayout)
+    {
+        std::vector<BlockedLocalBoundary> blocked;
+        if (activeGeometries.empty() || CountActiveDisplays(localTopology) < 2)
+        {
+            return blocked;
+        }
+
+        std::set<std::string> physicalIntraHostPairs;
+        bool hasAuthoritativePhysicalPositions = false;
+        if (unifiedLayout != nullptr)
+        {
+            auto hasExactActiveLocal = [&](std::string_view key) noexcept -> bool {
+                if (key.empty()) return false;
+                for (auto const& d : localTopology.displays)
+                {
+                    if (d.isActive && d.displayKey == key) return true;
+                }
+                return false;
+            };
+            std::vector<PeerProtocol::UnifiedDisplayPlacement const*> localPlacements;
+            for (auto const& p : unifiedLayout->displays)
+            {
+                if (p.hostId == localHostId && hasExactActiveLocal(p.displayKey))
+                {
+                    localPlacements.push_back(&p);
+                }
+            }
+            if (localPlacements.size() >= 2u)
+            {
+                hasAuthoritativePhysicalPositions = true;
+                constexpr double kTouchGapMaxMm = 15.0;
+                constexpr double kMinOverlapMm = 20.0;
+                for (size_t i = 0; i < localPlacements.size(); ++i)
+                {
+                    auto const& a = *localPlacements[i];
+                    double const aMaxX = a.xMm + a.widthMm;
+                    double const aMaxY = a.yMm + a.heightMm;
+                    for (size_t j = 0; j < localPlacements.size(); ++j)
+                    {
+                        if (i == j) continue;
+                        auto const& b = *localPlacements[j];
+                        double const bMaxX = b.xMm + b.widthMm;
+                        double const bMaxY = b.yMm + b.heightMm;
+                        double const vOverlap = (std::min)(aMaxY, bMaxY) - (std::max)(a.yMm, b.yMm);
+                        double const hOverlap = (std::min)(aMaxX, bMaxX) - (std::max)(a.xMm, b.xMm);
+                        if (std::fabs(b.xMm - aMaxX) <= kTouchGapMaxMm && vOverlap >= kMinOverlapMm)
+                        {
+                            physicalIntraHostPairs.insert(a.displayKey + "|R|" + b.displayKey);
+                        }
+                        if (std::fabs(bMaxX - a.xMm) <= kTouchGapMaxMm && vOverlap >= kMinOverlapMm)
+                        {
+                            physicalIntraHostPairs.insert(a.displayKey + "|L|" + b.displayKey);
+                        }
+                        if (std::fabs(b.yMm - aMaxY) <= kTouchGapMaxMm && hOverlap >= kMinOverlapMm)
+                        {
+                            physicalIntraHostPairs.insert(a.displayKey + "|B|" + b.displayKey);
+                        }
+                        if (std::fabs(bMaxY - a.yMm) <= kTouchGapMaxMm && hOverlap >= kMinOverlapMm)
+                        {
+                            physicalIntraHostPairs.insert(a.displayKey + "|T|" + b.displayKey);
+                        }
+                    }
+                }
+            }
+        }
+
+        auto edgeCode = [](PeerLayout::AdjacencyEdge e) noexcept -> char const* {
+            switch (e)
+            {
+            case PeerLayout::AdjacencyEdge::Right:  return "R";
+            case PeerLayout::AdjacencyEdge::Left:   return "L";
+            case PeerLayout::AdjacencyEdge::Bottom: return "B";
+            case PeerLayout::AdjacencyEdge::Top:    return "T";
+            }
+            return "R";
+        };
+
+        constexpr double kEdgeGapTol = 4.0;
+        for (auto const& src : localTopology.displays)
+        {
+            if (!src.isActive) continue;
+            double const minX = src.boundsX;
+            double const maxX = minX + (std::max)(1.0, src.boundsW);
+            double const minY = src.boundsY;
+            double const maxY = minY + (std::max)(1.0, src.boundsH);
+
+            for (auto const& dst : localTopology.displays)
+            {
+                if (!dst.isActive || dst.displayKey == src.displayKey) continue;
+                double const dMinX = dst.boundsX;
+                double const dMaxX = dMinX + (std::max)(1.0, dst.boundsW);
+                double const dMinY = dst.boundsY;
+                double const dMaxY = dMinY + (std::max)(1.0, dst.boundsH);
+
+                struct Candidate
+                {
+                    PeerLayout::AdjacencyEdge edge;
+                    bool touches;
+                    double ovStart;
+                    double ovEnd;
+                };
+                std::array<Candidate, 4> const candidates = {{
+                    { PeerLayout::AdjacencyEdge::Right,  std::fabs(dMinX - maxX) <= kEdgeGapTol, (std::max)(minY, dMinY), (std::min)(maxY, dMaxY) },
+                    { PeerLayout::AdjacencyEdge::Left,   std::fabs(dMaxX - minX) <= kEdgeGapTol, (std::max)(minY, dMinY), (std::min)(maxY, dMaxY) },
+                    { PeerLayout::AdjacencyEdge::Bottom, std::fabs(dMinY - maxY) <= kEdgeGapTol, (std::max)(minX, dMinX), (std::min)(maxX, dMaxX) },
+                    { PeerLayout::AdjacencyEdge::Top,    std::fabs(dMaxY - minY) <= kEdgeGapTol, (std::max)(minX, dMinX), (std::min)(maxX, dMaxX) },
+                }};
+
+                for (auto const& c : candidates)
+                {
+                    if (!c.touches || (c.ovEnd - c.ovStart) <= 0.5) continue;
+                    std::string const pairKey = src.displayKey + "|" + edgeCode(c.edge) + "|" + dst.displayKey;
+                    if (hasAuthoritativePhysicalPositions)
+                    {
+                        if (physicalIntraHostPairs.count(pairKey) > 0u)
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        bool occupiedByPeer = false;
+                        PeerLayout::AdjacencyEdge const opp = PeerLayout::OppositeEdge(c.edge);
+                        for (auto const& g : activeGeometries)
+                        {
+                            if ((g.localDisplay.displayKey == src.displayKey && g.localExitEdge == c.edge)
+                                || (g.localDisplay.displayKey == dst.displayKey && g.localExitEdge == opp))
+                            {
+                                occupiedByPeer = true;
+                                break;
+                            }
+                        }
+                        if (!occupiedByPeer)
+                        {
+                            continue;
+                        }
+                    }
+                    BlockedLocalBoundary b{};
+                    b.sourceDisplay = src;
+                    b.neighborDisplay = dst;
+                    b.sourceEdge = c.edge;
+                    b.osOverlapStartLogical = c.ovStart;
+                    b.osOverlapEndLogical = c.ovEnd;
+                    blocked.push_back(std::move(b));
+                }
+            }
+        }
+        return blocked;
+    }
 
     inline bool HasAdjacentLocalDisplay(
         PeerProtocol::PeerHostTopology const& localTopology,
@@ -4441,11 +4683,15 @@ namespace SoftKvm
         out.localIsAnchor = localIsAnchor;
         out.edgeOnAnchor = edgeOnAnchor;
         out.localExitEdge = localIsAnchor ? edgeOnAnchor : PeerLayout::OppositeEdge(edgeOnAnchor);
-        out.isInternalLocalSeam = HasAdjacentLocalDisplay(localTopology, *localDisp, out.localExitEdge);
         out.offsetMm = adj.offsetMm;
         out.localDisplay = *localDisp;
         out.peerDisplay = *peerDisp;
         out.seam = seam;
+        auto const backing = InspectAdjacentLocalDisplayBacking(
+            localTopology, *localDisp, out.localExitEdge, out.LocalSeamStart(), out.LocalSeamEnd());
+        out.isInternalLocalSeam = backing.isInternal;
+        out.startBackedByLocalDisplay = backing.startBacked;
+        out.endBackedByLocalDisplay = backing.endBacked;
         return out;
     }
 
@@ -4492,11 +4738,15 @@ namespace SoftKvm
             g.localIsAnchor = true;
             g.edgeOnAnchor = s.localExitEdge;
             g.localExitEdge = s.localExitEdge;
-            g.isInternalLocalSeam = HasAdjacentLocalDisplay(localTopology, *localDisp, s.localExitEdge);
             g.offsetMm = s.offsetMm;
             g.localDisplay = *localDisp;
             g.peerDisplay = *peerDisp;
             g.seam = overlapSeam;
+            auto const backing = InspectAdjacentLocalDisplayBacking(
+                localTopology, *localDisp, g.localExitEdge, g.LocalSeamStart(), g.LocalSeamEnd());
+            g.isInternalLocalSeam = backing.isInternal;
+            g.startBackedByLocalDisplay = backing.startBacked;
+            g.endBackedByLocalDisplay = backing.endBacked;
             out.push_back(std::move(g));
         }
 
@@ -4635,8 +4885,27 @@ namespace SoftKvm
         uint64_t landedAtMs{ 0 };
         bool spatialCleared{ false };
         double outwardAccum{ 0.0 };
+        std::optional<double> enteredEdgeCoord;
 
-        void Arm(std::string key, PeerLayout::AdjacencyEdge edge, uint64_t nowMs)
+        static double EdgeCoordinate(
+            PeerProtocol::PeerDisplayDescriptor const& d,
+            PeerLayout::AdjacencyEdge edge) noexcept
+        {
+            switch (edge)
+            {
+            case PeerLayout::AdjacencyEdge::Left:   return d.boundsX;
+            case PeerLayout::AdjacencyEdge::Right:  return d.boundsX + (std::max)(1.0, d.boundsW);
+            case PeerLayout::AdjacencyEdge::Top:    return d.boundsY;
+            case PeerLayout::AdjacencyEdge::Bottom: return d.boundsY + (std::max)(1.0, d.boundsH);
+            }
+            return d.boundsX;
+        }
+
+        void Arm(
+            std::string key,
+            PeerLayout::AdjacencyEdge edge,
+            uint64_t nowMs,
+            std::optional<double> edgeCoord = std::nullopt)
         {
             active = true;
             displayKey = std::move(key);
@@ -4644,6 +4913,7 @@ namespace SoftKvm
             landedAtMs = nowMs;
             spatialCleared = false;
             outwardAccum = 0.0;
+            enteredEdgeCoord = edgeCoord;
         }
 
         void Reset() noexcept
@@ -4653,6 +4923,7 @@ namespace SoftKvm
             landedAtMs = 0;
             spatialCleared = false;
             outwardAccum = 0.0;
+            enteredEdgeCoord.reset();
         }
 
         void Observe(
@@ -4705,11 +4976,24 @@ namespace SoftKvm
             std::string_view key,
             PeerLayout::AdjacencyEdge edge,
             uint64_t nowMs,
-            uint64_t minDwellMs = kReCrossMinDwellMs) const noexcept
+            uint64_t minDwellMs = kReCrossMinDwellMs,
+            std::optional<double> candidateEdgeCoord = std::nullopt) const noexcept
         {
             if (!active) return false;
-            if (displayKey != key || enteredEdge != edge) return false;
             uint64_t const elapsedMs = (nowMs >= landedAtMs) ? (nowMs - landedAtMs) : 0ULL;
+            if (displayKey != key || enteredEdge != edge)
+            {
+                if (elapsedMs < minDwellMs
+                    && displayKey != key
+                    && edge == PeerLayout::OppositeEdge(enteredEdge)
+                    && enteredEdgeCoord.has_value()
+                    && candidateEdgeCoord.has_value()
+                    && std::fabs(*candidateEdgeCoord - *enteredEdgeCoord) <= 4.0)
+                {
+                    return true;
+                }
+                return false;
+            }
             if (elapsedMs < minDwellMs) return true;
             if (spatialCleared) return false;
             if (outwardAccum >= kShallowPullbackPushLogical) return false;
@@ -4863,15 +5147,34 @@ namespace SoftKvm
         double const rawSeamEnd = (std::max)(geom.LocalSeamStart(), geom.LocalSeamEnd());
         double seamStart = rawSeamStart;
         double seamEnd = rawSeamEnd;
-        bool const cornerDeadzoneApplied = !isCalibrationMode
+        bool const cornerDeadzoneCandidate = !isCalibrationMode
             && ((rawSeamEnd - rawSeamStart) >= kCornerDeadzoneMinSeamLengthLogical);
-        if (cornerDeadzoneApplied)
+        double seamStartTol = 2.0;
+        double seamEndTol = 2.0;
+        if (cornerDeadzoneCandidate)
         {
-            seamStart = rawSeamStart + kCornerDeadzoneInsetLogical;
-            seamEnd = rawSeamEnd - kCornerDeadzoneInsetLogical;
+            if (geom.startBackedByLocalDisplay)
+            {
+                seamStart = rawSeamStart;
+                seamStartTol = 0.5;
+            }
+            else
+            {
+                seamStart = rawSeamStart + kCornerDeadzoneInsetLogical;
+                seamStartTol = 0.0;
+            }
+            if (geom.endBackedByLocalDisplay)
+            {
+                seamEnd = rawSeamEnd;
+                seamEndTol = 0.5;
+            }
+            else
+            {
+                seamEnd = rawSeamEnd - kCornerDeadzoneInsetLogical;
+                seamEndTol = 0.0;
+            }
         }
         double const wallThreshold = isLocalDragging ? kDragSeamEdgeToleranceLogical : kEdgeHitThresholdLogical;
-        double const seamTolerance = cornerDeadzoneApplied ? 0.0 : 2.0;
         constexpr double kDisplayPad = 2.0;
 
         std::optional<std::pair<double, double>> effectivePrev = prevPt;
@@ -4887,14 +5190,14 @@ namespace SoftKvm
         case PeerLayout::AdjacencyEdge::Right:
         {
             bool prevOnSide = !effectivePrev.has_value() || effectivePrev->first < rightBoundary;
-            bool inSeam = (cursorY >= seamStart - seamTolerance) && (cursorY <= seamEnd + seamTolerance);
+            bool inSeam = (cursorY >= seamStart - seamStartTol) && (cursorY <= seamEnd + seamEndTol);
             if (effectivePrev.has_value() && (!isLocalDragging || geom.isInternalLocalSeam))
             {
                 double px = effectivePrev->first;
                 double py = effectivePrev->second;
                 bool prevInDisplay = (px >= leftEdge - kDisplayPad) && (px < rightBoundary)
                     && (py >= topEdge - kDisplayPad) && (py <= bottomBoundary + kDisplayPad);
-                if (prevInDisplay && cursorX >= rightBoundary && cursorX > px)
+                if (prevInDisplay && cursorX >= rightBoundary && cursorX > px && pushDx >= 0)
                 {
                     double overshoot = cursorX - rightBoundary;
                     if (isLocalDragging && overshoot < kDragSeamInnerCrossThresholdLogical)
@@ -4909,14 +5212,15 @@ namespace SoftKvm
                         double t = std::clamp((rightBoundary - px) / (cursorX - px), 0.0, 1.0);
                         crossY = py + t * (cursorY - py);
                     }
-                    if (crossY >= seamStart - seamTolerance && crossY <= seamEnd + seamTolerance)
+                    if (crossY >= seamStart - seamStartTol && crossY <= seamEnd + seamEndTol)
                     {
                         return SeamCrossHit{ rightEdge, std::clamp(crossY, seamStart, seamEnd), true, overshoot };
                     }
                 }
             }
-            bool atEdge = isLocalDragging
-                ? ((cursorX >= rightEdge - wallThreshold) && (!geom.isInternalLocalSeam || cursorX <= rightBoundary + wallThreshold))
+            bool const atEdge = geom.isInternalLocalSeam
+                ? ((cursorX >= rightEdge - wallThreshold) && (cursorX < rightBoundary)
+                    && (cursorY >= topEdge) && (cursorY < bottomBoundary))
                 : ((cursorX >= rightEdge - wallThreshold) && (cursorX <= rightBoundary + wallThreshold));
             if (prevOnSide && atEdge && inSeam && pushDx > 0)
             {
@@ -4927,14 +5231,14 @@ namespace SoftKvm
         case PeerLayout::AdjacencyEdge::Left:
         {
             bool prevOnSide = !effectivePrev.has_value() || effectivePrev->first >= leftEdge;
-            bool inSeam = (cursorY >= seamStart - seamTolerance) && (cursorY <= seamEnd + seamTolerance);
+            bool inSeam = (cursorY >= seamStart - seamStartTol) && (cursorY <= seamEnd + seamEndTol);
             if (effectivePrev.has_value() && (!isLocalDragging || geom.isInternalLocalSeam))
             {
                 double px = effectivePrev->first;
                 double py = effectivePrev->second;
                 bool prevInDisplay = (px >= leftEdge) && (px <= rightBoundary + kDisplayPad)
                     && (py >= topEdge - kDisplayPad) && (py <= bottomBoundary + kDisplayPad);
-                if (prevInDisplay && cursorX < leftEdge && cursorX < px)
+                if (prevInDisplay && cursorX < leftEdge && cursorX < px && pushDx <= 0)
                 {
                     double overshoot = leftEdge - cursorX;
                     if (isLocalDragging && overshoot < kDragSeamInnerCrossThresholdLogical)
@@ -4949,14 +5253,15 @@ namespace SoftKvm
                         double t = std::clamp((leftEdge - px) / (cursorX - px), 0.0, 1.0);
                         crossY = py + t * (cursorY - py);
                     }
-                    if (crossY >= seamStart - seamTolerance && crossY <= seamEnd + seamTolerance)
+                    if (crossY >= seamStart - seamStartTol && crossY <= seamEnd + seamEndTol)
                     {
                         return SeamCrossHit{ leftEdge, std::clamp(crossY, seamStart, seamEnd), true, overshoot };
                     }
                 }
             }
-            bool atEdge = isLocalDragging
-                ? ((cursorX <= leftEdge + wallThreshold) && (!geom.isInternalLocalSeam || cursorX >= leftEdge - wallThreshold))
+            bool const atEdge = geom.isInternalLocalSeam
+                ? ((cursorX >= leftEdge) && (cursorX <= leftEdge + wallThreshold)
+                    && (cursorY >= topEdge) && (cursorY < bottomBoundary))
                 : ((cursorX <= leftEdge + wallThreshold) && (cursorX >= leftEdge - wallThreshold));
             if (prevOnSide && atEdge && inSeam && pushDx < 0)
             {
@@ -4967,14 +5272,14 @@ namespace SoftKvm
         case PeerLayout::AdjacencyEdge::Bottom:
         {
             bool prevOnSide = !effectivePrev.has_value() || effectivePrev->second < bottomBoundary;
-            bool inSeam = (cursorX >= seamStart - seamTolerance) && (cursorX <= seamEnd + seamTolerance);
+            bool inSeam = (cursorX >= seamStart - seamStartTol) && (cursorX <= seamEnd + seamEndTol);
             if (effectivePrev.has_value() && (!isLocalDragging || geom.isInternalLocalSeam))
             {
                 double px = effectivePrev->first;
                 double py = effectivePrev->second;
                 bool prevInDisplay = (px >= leftEdge - kDisplayPad) && (px <= rightBoundary + kDisplayPad)
                     && (py >= topEdge - kDisplayPad) && (py < bottomBoundary);
-                if (prevInDisplay && cursorY >= bottomBoundary && cursorY > py)
+                if (prevInDisplay && cursorY >= bottomBoundary && cursorY > py && pushDy >= 0)
                 {
                     double overshoot = cursorY - bottomBoundary;
                     if (isLocalDragging && overshoot < kDragSeamInnerCrossThresholdLogical)
@@ -4989,14 +5294,15 @@ namespace SoftKvm
                         double t = std::clamp((bottomBoundary - py) / (cursorY - py), 0.0, 1.0);
                         crossX = px + t * (cursorX - px);
                     }
-                    if (crossX >= seamStart - seamTolerance && crossX <= seamEnd + seamTolerance)
+                    if (crossX >= seamStart - seamStartTol && crossX <= seamEnd + seamEndTol)
                     {
                         return SeamCrossHit{ std::clamp(crossX, seamStart, seamEnd), bottomEdge, true, overshoot };
                     }
                 }
             }
-            bool atEdge = isLocalDragging
-                ? ((cursorY >= bottomEdge - wallThreshold) && (!geom.isInternalLocalSeam || cursorY <= bottomBoundary + wallThreshold))
+            bool const atEdge = geom.isInternalLocalSeam
+                ? ((cursorY >= bottomEdge - wallThreshold) && (cursorY < bottomBoundary)
+                    && (cursorX >= leftEdge) && (cursorX < rightBoundary))
                 : ((cursorY >= bottomEdge - wallThreshold) && (cursorY <= bottomBoundary + wallThreshold));
             if (prevOnSide && atEdge && inSeam && pushDy > 0)
             {
@@ -5007,14 +5313,14 @@ namespace SoftKvm
         case PeerLayout::AdjacencyEdge::Top:
         {
             bool prevOnSide = !effectivePrev.has_value() || effectivePrev->second >= topEdge;
-            bool inSeam = (cursorX >= seamStart - seamTolerance) && (cursorX <= seamEnd + seamTolerance);
+            bool inSeam = (cursorX >= seamStart - seamStartTol) && (cursorX <= seamEnd + seamEndTol);
             if (effectivePrev.has_value() && (!isLocalDragging || geom.isInternalLocalSeam))
             {
                 double px = effectivePrev->first;
                 double py = effectivePrev->second;
                 bool prevInDisplay = (px >= leftEdge - kDisplayPad) && (px <= rightBoundary + kDisplayPad)
                     && (py >= topEdge) && (py <= bottomBoundary + kDisplayPad);
-                if (prevInDisplay && cursorY < topEdge && cursorY < py)
+                if (prevInDisplay && cursorY < topEdge && cursorY < py && pushDy <= 0)
                 {
                     double overshoot = topEdge - cursorY;
                     if (isLocalDragging && overshoot < kDragSeamInnerCrossThresholdLogical)
@@ -5029,14 +5335,15 @@ namespace SoftKvm
                         double t = std::clamp((topEdge - py) / (cursorY - py), 0.0, 1.0);
                         crossX = px + t * (cursorX - px);
                     }
-                    if (crossX >= seamStart - seamTolerance && crossX <= seamEnd + seamTolerance)
+                    if (crossX >= seamStart - seamStartTol && crossX <= seamEnd + seamEndTol)
                     {
                         return SeamCrossHit{ std::clamp(crossX, seamStart, seamEnd), topEdge, true, overshoot };
                     }
                 }
             }
-            bool atEdge = isLocalDragging
-                ? ((cursorY <= topEdge + wallThreshold) && (!geom.isInternalLocalSeam || cursorY >= topEdge - wallThreshold))
+            bool const atEdge = geom.isInternalLocalSeam
+                ? ((cursorY >= topEdge) && (cursorY <= topEdge + wallThreshold)
+                    && (cursorX >= leftEdge) && (cursorX < rightBoundary))
                 : ((cursorY <= topEdge + wallThreshold) && (cursorY >= topEdge - wallThreshold));
             if (prevOnSide && atEdge && inSeam && pushDy < 0)
             {
@@ -5396,6 +5703,7 @@ namespace SoftKvm
         std::optional<KvmControlSyncMessage> sendRoleSync;         // 兼容旧版字段（v2 不再主动发送）
         std::optional<bool> setLocalCursorLocked;
         std::optional<std::pair<double, double>> warpLocalCursor;
+        std::optional<std::pair<double, double>> clampLocalCursor;
         std::optional<PortalVisualState> updatePortalVisual;
         bool runLocalKeyUpSweep{ false };
         ToggleRejectReason toggleRejectReason{ ToggleRejectReason::None };
@@ -5563,6 +5871,11 @@ namespace SoftKvm
             {
                 m_geometries.push_back(m_geometry);
             }
+            m_blockedLocalBoundaries = ResolveBlockedLocalBoundaries(
+                m_localHostId,
+                m_localTopology,
+                m_geometries,
+                nullptr);
         }
 
         void UpdateUnifiedContext(
@@ -5592,6 +5905,11 @@ namespace SoftKvm
                 m_peerTopology ? &(*m_peerTopology) : nullptr,
                 unifiedLayout);
             m_geometry = m_geometries.empty() ? ResolvedCrossingGeometry{} : m_geometries.front();
+            m_blockedLocalBoundaries = ResolveBlockedLocalBoundaries(
+                m_localHostId,
+                m_localTopology,
+                m_geometries,
+                &unifiedLayout);
         }
 
         KvmState State() const noexcept { return m_state; }
@@ -6222,7 +6540,12 @@ namespace SoftKvm
                 bool keepCalibrationDamping = false;
                 for (auto const& geom : m_geometries)
                 {
-                    if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs, minDwellMs))
+                    if (m_bounceGuard.Blocks(
+                            geom.localDisplay.displayKey,
+                            geom.localExitEdge,
+                            effectiveNowMs,
+                            minDwellMs,
+                            EntryBounceGuard::EdgeCoordinate(geom.localDisplay, geom.localExitEdge)))
                     {
                         continue;
                     }
@@ -6309,6 +6632,17 @@ namespace SoftKvm
                     {
                         ResetCalibrationEdgeDamping();
                     }
+                    if (!m_calibrationFreeCross && !keepDragHysteresis && !keepCalibrationDamping)
+                    {
+                        if (auto clamped = EvaluateBlockedBoundaryClamp(prevPt, cursorX, cursorY))
+                        {
+                            m_hasLastCursor = true;
+                            m_lastCursorX = clamped->first;
+                            m_lastCursorY = clamped->second;
+                            fx.clampLocalCursor = *clamped;
+                            return fx;
+                        }
+                    }
                     m_hasLastCursor = true;
                     m_lastCursorX = cursorX;
                     m_lastCursorY = cursorY;
@@ -6345,7 +6679,12 @@ namespace SoftKvm
                     bool keepCalibrationDamping = false;
                     for (auto const& geom : m_geometries)
                     {
-                        if (m_bounceGuard.Blocks(geom.localDisplay.displayKey, geom.localExitEdge, effectiveNowMs, minDwellMs))
+                        if (m_bounceGuard.Blocks(
+                                geom.localDisplay.displayKey,
+                                geom.localExitEdge,
+                                effectiveNowMs,
+                                minDwellMs,
+                                EntryBounceGuard::EdgeCoordinate(geom.localDisplay, geom.localExitEdge)))
                         {
                             continue;
                         }
@@ -6410,6 +6749,17 @@ namespace SoftKvm
                         if (m_calibrationFreeCross && !keepCalibrationDamping)
                         {
                             ResetCalibrationEdgeDamping();
+                        }
+                        if (!m_calibrationFreeCross && !keepDragHysteresis && !keepCalibrationDamping)
+                        {
+                            if (auto clamped = EvaluateBlockedBoundaryClamp(prevPt, cursorX, cursorY))
+                            {
+                                m_hasLastCursor = true;
+                                m_lastCursorX = clamped->first;
+                                m_lastCursorY = clamped->second;
+                                fx.clampLocalCursor = *clamped;
+                                return fx;
+                            }
                         }
                         m_hasLastCursor = true;
                         m_lastCursorX = cursorX;
@@ -8372,7 +8722,76 @@ namespace SoftKvm
         void ArmBounceGuard(std::string key, PeerLayout::AdjacencyEdge edge, uint64_t nowMs)
         {
             m_bounceGuardPreEscapePt.reset();
-            m_bounceGuard.Arm(std::move(key), edge, nowMs);
+            std::optional<double> edgeCoord;
+            if (auto const* d = FindExactActiveDisplayByKey(m_localTopology, key))
+            {
+                edgeCoord = EntryBounceGuard::EdgeCoordinate(*d, edge);
+            }
+            m_bounceGuard.Arm(std::move(key), edge, nowMs, edgeCoord);
+        }
+
+        std::optional<std::pair<double, double>> EvaluateBlockedBoundaryClamp(
+            std::optional<std::pair<double, double>> const& prevPt,
+            double cursorX,
+            double cursorY) const noexcept
+        {
+            if (!prevPt.has_value() || m_blockedLocalBoundaries.empty())
+            {
+                return std::nullopt;
+            }
+            double const px = prevPt->first;
+            double const py = prevPt->second;
+
+            for (auto const& b : m_blockedLocalBoundaries)
+            {
+                double const minX = b.sourceDisplay.boundsX;
+                double const maxX = minX + (std::max)(1.0, b.sourceDisplay.boundsW);
+                double const minY = b.sourceDisplay.boundsY;
+                double const maxY = minY + (std::max)(1.0, b.sourceDisplay.boundsH);
+                if (!(px >= minX && px < maxX && py >= minY && py < maxY))
+                {
+                    continue;
+                }
+                double const safeMaxX = (std::max)(minX, maxX - 1.0);
+                double const safeMaxY = (std::max)(minY, maxY - 1.0);
+
+                switch (b.sourceEdge)
+                {
+                case PeerLayout::AdjacencyEdge::Right:
+                    if (cursorX >= maxX
+                        && cursorY >= b.osOverlapStartLogical - 2.0
+                        && cursorY <= b.osOverlapEndLogical + 2.0)
+                    {
+                        return std::make_pair(safeMaxX, std::clamp(cursorY, minY, safeMaxY));
+                    }
+                    break;
+                case PeerLayout::AdjacencyEdge::Left:
+                    if (cursorX < minX
+                        && cursorY >= b.osOverlapStartLogical - 2.0
+                        && cursorY <= b.osOverlapEndLogical + 2.0)
+                    {
+                        return std::make_pair(minX, std::clamp(cursorY, minY, safeMaxY));
+                    }
+                    break;
+                case PeerLayout::AdjacencyEdge::Bottom:
+                    if (cursorY >= maxY
+                        && cursorX >= b.osOverlapStartLogical - 2.0
+                        && cursorX <= b.osOverlapEndLogical + 2.0)
+                    {
+                        return std::make_pair(std::clamp(cursorX, minX, safeMaxX), safeMaxY);
+                    }
+                    break;
+                case PeerLayout::AdjacencyEdge::Top:
+                    if (cursorY < minY
+                        && cursorX >= b.osOverlapStartLogical - 2.0
+                        && cursorX <= b.osOverlapEndLogical + 2.0)
+                    {
+                        return std::make_pair(std::clamp(cursorX, minX, safeMaxX), minY);
+                    }
+                    break;
+                }
+            }
+            return std::nullopt;
         }
 
         static bool IsPointInDisplayRect(
@@ -9111,6 +9530,7 @@ namespace SoftKvm
         DragSeamHysteresisState m_dragSeamHysteresis{};
         CalibrationEdgeDampingState m_calibrationEdgeDamping{};
         PendingSwitchFocusHandoff m_pendingSwitchHandoff{};
+        std::vector<BlockedLocalBoundary> m_blockedLocalBoundaries;
         PortalVisualState m_lastVisual{};
     };
 

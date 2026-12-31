@@ -9052,6 +9052,206 @@ func runSoftKvmTests() {
         try kvmExpect(sm.state.isCrossedToPeer && !reCross30.isEmpty, "normal mode must restore 28ms dwell (not 180ms)")
     }
 
+    // MARK: - 实机三屏夹心跨屏越过 Windows 屏幕 6 类现场回归测试（Scheme A 物理边框挡墙 + 内接缝免死区 + 共线零串扰 + 返回围栏）
+
+    test("三屏夹心越屏修复: 漏洞①异构PPI溢出物理挡墙、漏洞②内缝免12pt死区、漏洞③共线零串扰与0x30空间收敛围栏") {
+        // 1:1 复刻实机桌面布局: [左: Mac RedMi竖屏 (0,0,1440x2560, 340.2x599.3mm)] <-> [中: Win RedMi横屏 (3840x2160, 597x336mm)] <-> [右: Mac 内置 (1440,808,1512x982, 301.2x195.6mm)]
+        let macLeft = PeerDisplayDescriptor(
+            displayKey: "060B4AFF", name: "RedMi 竖屏", pnpId: "XMI27B3", serialNumber: 1,
+            boundsX: 0, boundsY: 0, boundsW: 1440, boundsH: 2560,
+            pixelWidth: 2880, pixelHeight: 5120, scaleFactor: 2.0,
+            rotationDegrees: 90, orientedWidthMm: 340.2, orientedHeightMm: 599.3,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 0x0F
+        )
+        let macRight = PeerDisplayDescriptor(
+            displayKey: "37D8832A", name: "内置显示器", pnpId: "APP0001", serialNumber: 2,
+            boundsX: 1440, boundsY: 808, boundsW: 1512, boundsH: 982,
+            pixelWidth: 3024, pixelHeight: 1964, scaleFactor: 2.0,
+            rotationDegrees: 0, orientedWidthMm: 301.2, orientedHeightMm: 195.6,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: false, anchoredVcp60: 0
+        )
+        let winMid = PeerDisplayDescriptor(
+            displayKey: "WIN-MID", name: "RedMi 横屏", pnpId: "XMI27B3", serialNumber: 3,
+            boundsX: 0, boundsY: 0, boundsW: 3840, boundsH: 2160,
+            pixelWidth: 3840, pixelHeight: 2160, scaleFactor: 1.5,
+            rotationDegrees: 0, orientedWidthMm: 597.0, orientedHeightMm: 336.0,
+            isActive: true, isSmartMonitor: false, supportsDdcInput: true, anchoredVcp60: 0x0F
+        )
+
+        let macTopo = PeerHostTopology(hostId: "MAC", hostName: "Mac", os: "macos", activeDisplayCount: 2, displays: [macLeft, macRight])
+        let winTopo = PeerHostTopology(hostId: "WIN", hostName: "mpc", os: "windows", activeDisplayCount: 1, displays: [winMid])
+        let unified = UnifiedWorkspaceLayout(
+            v: 2,
+            updatedAtMs: 1_000,
+            updatedByHostId: "MAC",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "MAC", hostOs: "macos", hostName: "Mac", displayKey: "060B4AFF",
+                    name: "RedMi 竖屏", isBuiltin: false, isPrimary: true, rotationDegrees: 90,
+                    widthMm: 340.2, heightMm: 599.3, logicalW: 1440, logicalH: 2560, xMm: 266.1, yMm: 547.7
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "WIN", hostOs: "windows", hostName: "mpc", displayKey: "WIN-MID",
+                    name: "RedMi 横屏", isBuiltin: false, isPrimary: true, rotationDegrees: 0,
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160, xMm: 604.3, yMm: 618.5
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "MAC", hostOs: "macos", hostName: "Mac", displayKey: "37D8832A",
+                    name: "内置显示器", isBuiltin: true, isPrimary: false, rotationDegrees: 0,
+                    widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982, xMm: 1202.4, yMm: 754.1
+                ),
+            ]
+        )
+        let ctx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "mpc",
+            localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified
+        )
+
+        let seams = SoftKvmStateMachine.resolveActiveSeams(context: ctx)
+        try kvmExpectEqual(seams.count, 2)
+        let leftSeam = seams.first { $0.localDisplay.displayKey == "060B4AFF" }!
+        let rightSeam = seams.first { $0.localDisplay.displayKey == "37D8832A" }!
+        try kvmExpect(leftSeam.isInternalLocalSeam && !leftSeam.startBackedByLocalDisplay && leftSeam.endBackedByLocalDisplay)
+        try kvmExpect(rightSeam.isInternalLocalSeam && rightSeam.startBackedByLocalDisplay && rightSeam.endBackedByLocalDisplay)
+
+        // (1) 漏洞 ① (#484 -> #485): 左屏底部 [1725.7, 1737.7] 正常跨入 Windows 左边；
+        //     低于 Windows 物理底边的异构 PPI 溢出段 (1737.7, 1790.0] 按物理边框挡在左屏 x=1439，绝不飞跃到右屏！
+        var sm1 = SoftKvmStateMachine()
+        _ = sm1.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1420, y: 1732), nowMs: 1000)
+        let hit1732 = sm1.handleLocalCursorMove(to: CGPoint(x: 1444, y: 1732), delta: CGVector(dx: 24, dy: 0), context: ctx, nowMs: 1010)
+        try kvmExpect(sm1.state.isCrossedToPeer, "Y=1732 (within physical Windows overlap) must enter Windows instead of leaking")
+        try kvmExpect(hit1732.contains {
+            if case .sendCrossEnter(let p) = $0 { return p.targetDisplayKey == "WIN-MID" && p.entryX < 20.0 }
+            return false
+        })
+
+        var smWall = SoftKvmStateMachine()
+        _ = smWall.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1428, y: 1760), nowMs: 1100)
+        let wallFx = smWall.handleLocalCursorMove(to: CGPoint(x: 1446, y: 1762), delta: CGVector(dx: 18, dy: 2), context: ctx, nowMs: 1110)
+        try kvmExpectEqual(smWall.state, .armedLocal, "Y=1762 below physical Windows bottom must NOT cross to Windows")
+        try kvmExpectEqual(wallFx, [.clampLocalCursorToBezel(to: CGPoint(x: 1439.0, y: 1762.0))], "Scheme A must clamp cursor at left screen right bezel x=1439")
+        // 沿挡墙向上滑进 Y=1735（钳位在 (1439, 1735)）再向右推至 Y=1730（交点 crossY=1734.2 <= 1737.7）-> 立即正常跨入 Windows 左边缘！
+        let slideWall1735 = smWall.handleLocalCursorMove(to: CGPoint(x: 1442, y: 1735), delta: CGVector(dx: 3, dy: -27), context: ctx, nowMs: 1118)
+        try kvmExpectEqual(slideWall1735, [.clampLocalCursorToBezel(to: CGPoint(x: 1439.0, y: 1735.0))])
+        let slideUpCross = smWall.handleLocalCursorMove(to: CGPoint(x: 1445, y: 1730), delta: CGVector(dx: 6, dy: -5), context: ctx, nowMs: 1125)
+        try kvmExpect(smWall.state.isCrossedToPeer && !slideUpCross.isEmpty, "sliding up along bezel wall into Windows overlap must cross cleanly")
+
+        // (2) 漏洞 ② (#488 -> #489, #536 -> #537): 右屏左上角 [808, 820) 与左下角 (1778, 1790] 0 死区，向左移 100% 跨入 Windows 右边缘！
+        for cornerY in [808.5, 817.6, 1785.0, 1789.5] {
+            var sm2 = SoftKvmStateMachine()
+            _ = sm2.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1446, y: cornerY), nowMs: 2000)
+            let fx = sm2.handleLocalCursorMove(to: CGPoint(x: 1438.5, y: cornerY), delta: CGVector(dx: -8, dy: 0), context: ctx, nowMs: 2040)
+            try kvmExpect(sm2.state.isCrossedToPeer, "right screen corner Y=\(cornerY) must enter Windows right edge instead of leaking to left Mac screen")
+            try kvmExpect(fx.contains {
+                if case .sendCrossEnter(let p) = $0 { return p.targetDisplayKey == "WIN-MID" && p.entryX > 3800.0 }
+                return false
+            })
+        }
+
+        // (3) 漏洞 ③A (#500 -> #501): 返回右屏 (1446.0, 939.4) 后防反弹驻留/浅推期间向左越过 x=1440，被物理挡墙钳位在右屏 x=1441，绝不漏进左屏！
+        var sm3 = SoftKvmStateMachine()
+        _ = sm3.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1450, y: 939.4), nowMs: 3000)
+        _ = sm3.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 500, fromHostId: "WIN", targetDisplayKey: "37D8832A", entryX: 1446.0, entryY: 939.4, swapCmdCtrl: true, tsMs: 3100, unifiedTsUs: 3_100_000, leaseOwnerHostId: "MAC"),
+            context: ctx,
+            nowMs: 3100
+        )
+        let shallowLeakFx = sm3.handleLocalCursorMove(to: CGPoint(x: 1439.2, y: 940.0), delta: CGVector(dx: -7, dy: 1), context: ctx, nowMs: 3115)
+        try kvmExpectEqual(sm3.state, .pooledLocalFocus)
+        try kvmExpectEqual(shallowLeakFx, [.clampLocalCursorToBezel(to: CGPoint(x: 1441.0, y: 940.0))], "bounce-guarded inner seam must clamp on right screen x=1441 instead of leaking to left screen")
+        // 驻留满 28ms 后连续向左外推 >= 10pt -> 顺利原路跨回 Windows 右边缘！
+        let pushBackFx = sm3.handleLocalCursorMove(to: CGPoint(x: 1431.0, y: 940.0), delta: CGVector(dx: -10, dy: 0), context: ctx, nowMs: 3135)
+        try kvmExpect(sm3.state.isCrossedToPeer && pushBackFx.contains {
+            if case .sendCrossEnter(let p) = $0 { return p.entryX > 3800.0 }
+            return false
+        }, "pushing >=10pt after 28ms dwell must cross back to Windows right edge")
+
+        // (4) 漏洞 ③B (#556 -> #557): 光标在左竖屏 x=1438.6 向左回拉 d=(-5,-2)，绝不误触发右屏 Seam 2！
+        var sm4 = SoftKvmStateMachine()
+        _ = sm4.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1439.2, y: 1563.0), nowMs: 4000)
+        let pullLeftOnLeftScreen = sm4.handleLocalCursorMove(to: CGPoint(x: 1438.6, y: 1562.2), delta: CGVector(dx: -5, dy: -2), context: ctx, nowMs: 4050)
+        try kvmExpect(pullLeftOnLeftScreen.isEmpty && sm4.state == .armedLocal, "pulling left on left screen at x=1438.6 must NEVER trigger right screen Seam 2")
+
+        // (5) 漏洞 ③C (#564 -> #565): 1000Hz 从 Windows 左边缘快速划回左竖屏 (1434.0, 1378.9)，
+        //     8ms 内右屏旧停泊点 (1441.0, 1279.8) 在途帧被 KvmReturnWarpSpatialFence 拦截，且 28ms 共线驻留护盾双重保护绝不反弹回 Windows 右边！
+        var fence = KvmReturnWarpSpatialFence()
+        let warpNs: UInt64 = 10_000_000_000
+        fence.arm(from: CGPoint(x: 1441.0, y: 1279.8), to: CGPoint(x: 1434.0, y: 1378.9), warpTimestampNs: warpNs)
+        // +8ms 到达但坐标仍停在旧停泊点附近的在途未收敛帧 -> 必须拦截！
+        try kvmExpectEqual(
+            fence.shouldIgnoreStaleFrame(location: CGPoint(x: 1432.9, y: 1279.7), eventTimestampNs: warpNs + 8_000_000, nowNs: warpNs + 8_100_000),
+            true,
+            "in-flight frame still near right-screen pre-warp anchor must be ignored"
+        )
+        // +9ms WindowServer Warp 生效后落到左竖屏目标点附近的真实帧 -> 立即放行并自动撤防！
+        try kvmExpectEqual(
+            fence.shouldIgnoreStaleFrame(location: CGPoint(x: 1426.0, y: 1378.9), eventTimestampNs: warpNs + 9_000_000, nowNs: warpNs + 9_100_000),
+            false,
+            "converged frame near left-screen return target must pass and disarm fence"
+        )
+        try kvmExpectEqual(fence.isArmed, false)
+
+        // 同时验证状态机层 28ms 共线反向接缝驻留护盾：刚跨入左屏 8ms 内即使喂入右屏越界帧也绝不触发右屏 Seam 2
+        var sm5 = SoftKvmStateMachine()
+        _ = sm5.toggleCrossingMode(context: ctx, cursor: CGPoint(x: 1400, y: 1378.9), nowMs: 5000)
+        _ = sm5.handleIncomingCrossEnter(
+            KvmCrossEnterPayload(sessionId: 564, fromHostId: "WIN", targetDisplayKey: "060B4AFF", entryX: 1434.0, entryY: 1378.9, swapCmdCtrl: true, tsMs: 5100, unifiedTsUs: 5_100_000, leaseOwnerHostId: "MAC"),
+            context: ctx,
+            nowMs: 5100
+        )
+        let race8ms = sm5.handleLocalCursorMove(
+            to: CGPoint(x: 1432.9, y: 1279.7),
+            from: CGPoint(x: 1441.0, y: 1279.8),
+            delta: CGVector(dx: -13, dy: 0),
+            context: ctx,
+            nowMs: 5108
+        )
+        let hasUnexpectedCrossEnter = race8ms.contains {
+            if case .sendCrossEnter = $0 { return true }
+            return false
+        }
+        try kvmExpect(!hasUnexpectedCrossEnter && sm5.state == .pooledLocalFocus, "8ms co-linear opposite seam dwell shield must block bounce back to Windows right edge")
+
+        // (6) 边界保护：物理上真正相邻的两块本机屏（MacLeft <-> MacRight <-> Win）绝不被挡墙拦截；对端断连时夹心屏自动恢复原生直通
+        let adjacentUnified = UnifiedWorkspaceLayout(
+            v: 2,
+            updatedAtMs: 2_000,
+            updatedByHostId: "MAC",
+            displays: [
+                UnifiedDisplayPlacement(
+                    hostId: "MAC", hostOs: "macos", hostName: "Mac", displayKey: "060B4AFF",
+                    name: "RedMi 竖屏", isBuiltin: false, isPrimary: true, rotationDegrees: 90,
+                    widthMm: 340.2, heightMm: 599.3, logicalW: 1440, logicalH: 2560, xMm: 0.0, yMm: 0.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "MAC", hostOs: "macos", hostName: "Mac", displayKey: "37D8832A",
+                    name: "内置显示器", isBuiltin: true, isPrimary: false, rotationDegrees: 0,
+                    widthMm: 301.2, heightMm: 195.6, logicalW: 1512, logicalH: 982, xMm: 340.2, yMm: 200.0
+                ),
+                UnifiedDisplayPlacement(
+                    hostId: "WIN", hostOs: "windows", hostName: "mpc", displayKey: "WIN-MID",
+                    name: "RedMi 横屏", isBuiltin: false, isPrimary: true, rotationDegrees: 0,
+                    widthMm: 597.0, heightMm: 336.0, logicalW: 3840, logicalH: 2160, xMm: 641.4, yMm: 130.0
+                ),
+            ]
+        )
+        let adjacentCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: true, role: .controller,
+            localHostId: "MAC", peerHostName: "mpc",
+            localTopology: macTopo, peerTopology: winTopo, unifiedLayout: adjacentUnified
+        )
+        let adjSeams = SoftKvmStateMachine.resolveActiveSeams(context: adjacentCtx)
+        try kvmExpect(SoftKvmStateMachine.resolveBlockedLocalBoundaries(context: adjacentCtx, activeSeams: adjSeams).isEmpty, "physically adjacent local displays must NEVER be blocked")
+
+        let offlineCtx = SoftKvmContext(
+            isEnabled: true, isPeerConnected: false, role: .controller,
+            localHostId: "MAC", peerHostName: "mpc",
+            localTopology: macTopo, peerTopology: winTopo, unifiedLayout: unified
+        )
+        try kvmExpect(SoftKvmStateMachine.resolveBlockedLocalBoundaries(context: offlineCtx, activeSeams: []).isEmpty, "offline peer must leave native local display traversal unobstructed")
+    }
+
     if failed > 0 {
         fputs("❌ Soft KVM 测试失败: \(failed)/\(passed + failed)\n", stderr)
         exit(1)
