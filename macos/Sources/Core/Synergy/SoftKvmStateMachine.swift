@@ -2412,6 +2412,77 @@ public struct KvmCursorDriftGuard: Equatable, Sendable {
     }
 }
 
+/// 跨屏返回或零跳变交接执行 `CGWarpMouseCursorPosition` 后的有界空间收敛围栏：
+/// - 不仅丢弃 `eventTimestampNs < warpTimestampNs` 的旧硬件帧，
+/// - 在有界 `45ms` 窗口内，若 `preWarpOrigin` 与 `targetPoint` 相距 `>= 24pt`（例如夹心跨屏从右屏锚点返回左屏落点），
+///   当 WindowServer 异步 Warp 尚未落位、上报 `event.location` 仍贴近 `preWarpOrigin` 时，将其判定为陈旧未收敛帧，
+///   严防 `1000Hz` 高速横扫返回瞬间旧屏幕坐标误触发对侧共线接缝反弹（#564 -> #565）。
+public struct KvmReturnWarpSpatialFence: Equatable, Sendable {
+    public static let defaultWindowNs: UInt64 = 45_000_000
+    public static let minOriginTargetSeparationPt: Double = 24.0
+    public static let convergenceRadiusPt: Double = 32.0
+
+    public private(set) var warpTimestampNs: UInt64 = 0
+    public private(set) var preWarpOrigin: CGPoint?
+    public private(set) var targetPoint: CGPoint = .zero
+    public private(set) var windowNs: UInt64 = Self.defaultWindowNs
+    public private(set) var isArmed: Bool = false
+
+    public init() {}
+
+    public mutating func reset() {
+        isArmed = false
+        warpTimestampNs = 0
+        preWarpOrigin = nil
+        targetPoint = .zero
+    }
+
+    public mutating func arm(
+        from preOrigin: CGPoint?,
+        to target: CGPoint,
+        warpTimestampNs: UInt64,
+        windowNs: UInt64 = Self.defaultWindowNs
+    ) {
+        self.warpTimestampNs = warpTimestampNs
+        self.preWarpOrigin = preOrigin
+        self.targetPoint = target
+        self.windowNs = windowNs
+        self.isArmed = warpTimestampNs > 0
+    }
+
+    public mutating func shouldIgnoreStaleFrame(
+        location: CGPoint,
+        eventTimestampNs: UInt64,
+        nowNs: UInt64
+    ) -> Bool {
+        guard isArmed else { return false }
+        if eventTimestampNs > 0 && eventTimestampNs < warpTimestampNs {
+            return true
+        }
+        let refNs = max(eventTimestampNs, nowNs)
+        if refNs > warpTimestampNs && (refNs - warpTimestampNs) > windowNs {
+            reset()
+            return false
+        }
+        if let origin = preWarpOrigin {
+            let sep = hypot(Double(targetPoint.x - origin.x), Double(targetPoint.y - origin.y))
+            if sep >= Self.minOriginTargetSeparationPt {
+                let distToTarget = hypot(Double(location.x - targetPoint.x), Double(location.y - targetPoint.y))
+                let distToOrigin = hypot(Double(location.x - origin.x), Double(location.y - origin.y))
+                if distToTarget <= Self.convergenceRadiusPt {
+                    reset()
+                    return false
+                }
+                if distToOrigin < distToTarget && distToOrigin <= Self.convergenceRadiusPt {
+                    return true
+                }
+            }
+        }
+        reset()
+        return false
+    }
+}
+
 /// 吸收 macOS `CGWarpMouseCursorPosition` 注入到紧随其后的首帧硬件 `CGEvent` 的虚假位移跳变 `(warpTarget - preWarpPos)`，
 /// 以及跨入远端焦点态（含非安全停泊原地隐藏）后首帧非零 HID 到达前的 OS 合成/解绑巨幅伪跳变（如 `d=(-282, -13)`、`(-921, +1051)`）：
 /// - 实测 macOS 26/27 WindowServer 在后台未真正解耦时调用 `CGWarpMouseCursorPosition(park)`，
@@ -3313,6 +3384,139 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
     let edgeOnAnchor: PeerScreenEdge
     let offsetMm: Double
     let overlapLengthMm: Double
+    /// 该边界在系统底层坐标中是否紧贴另一块本机活跃屏（夹心内接缝）
+    let isInternalLocalSeam: Bool
+    /// 重叠段起点侧（`min(localSeamStartPt, localSeamEndPt)`）边角在系统底层是否紧贴另一块本机屏（无系统屏幕墙阻挡）
+    let startBackedByLocalDisplay: Bool
+    /// 重叠段终点侧（`max(localSeamStartPt, localSeamEndPt)`）边角在系统底层是否紧贴另一块本机屏（无系统屏幕墙阻挡）
+    let endBackedByLocalDisplay: Bool
+
+    init(
+        localDisplay: PeerDisplayDescriptor,
+        peerDisplay: PeerDisplayDescriptor,
+        localEdge: PeerScreenEdge,
+        localSeamStartPt: Double,
+        localSeamEndPt: Double,
+        localIsAnchor: Bool,
+        edgeOnAnchor: PeerScreenEdge,
+        offsetMm: Double,
+        overlapLengthMm: Double,
+        isInternalLocalSeam: Bool = false,
+        startBackedByLocalDisplay: Bool = false,
+        endBackedByLocalDisplay: Bool = false
+    ) {
+        self.localDisplay = localDisplay
+        self.peerDisplay = peerDisplay
+        self.localEdge = localEdge
+        self.localSeamStartPt = localSeamStartPt
+        self.localSeamEndPt = localSeamEndPt
+        self.localIsAnchor = localIsAnchor
+        self.edgeOnAnchor = edgeOnAnchor
+        self.offsetMm = offsetMm
+        self.overlapLengthMm = overlapLengthMm
+        self.isInternalLocalSeam = isInternalLocalSeam
+        self.startBackedByLocalDisplay = startBackedByLocalDisplay
+        self.endBackedByLocalDisplay = endBackedByLocalDisplay
+    }
+
+    static func inspectAdjacentLocalDisplayBacking(
+        localDisplay: PeerDisplayDescriptor,
+        localEdge: PeerScreenEdge,
+        seamStartPt: Double,
+        seamEndPt: Double,
+        activeLocalDisplays: [PeerDisplayDescriptor]
+    ) -> (isInternal: Bool, startBacked: Bool, endBacked: Bool) {
+        let edgeGapTol = 4.0
+        let minX = localDisplay.boundsX
+        let maxX = minX + max(1.0, localDisplay.boundsW)
+        let minY = localDisplay.boundsY
+        let maxY = minY + max(1.0, localDisplay.boundsH)
+        let rawMin = min(seamStartPt, seamEndPt)
+        let rawMax = max(seamStartPt, seamEndPt)
+        let deadzone = SoftKvmWireConstants.cornerDeadzoneInsetPt
+        let startCornerEnd = min(rawMax, rawMin + deadzone)
+        let endCornerStart = max(rawMin, rawMax - deadzone)
+
+        var isInternal = false
+        var startBacked = false
+        var endBacked = false
+
+        for other in activeLocalDisplays where other.isActive && other.displayKey != localDisplay.displayKey {
+            let oMinX = other.boundsX
+            let oMaxX = oMinX + max(1.0, other.boundsW)
+            let oMinY = other.boundsY
+            let oMaxY = oMinY + max(1.0, other.boundsH)
+
+            let touchesEdge: Bool
+            let otherStart: Double
+            let otherEnd: Double
+            let selfStart: Double
+            let selfEnd: Double
+
+            switch localEdge {
+            case .right:
+                touchesEdge = abs(oMinX - maxX) <= edgeGapTol
+                otherStart = oMinY
+                otherEnd = oMaxY
+                selfStart = minY
+                selfEnd = maxY
+            case .left:
+                touchesEdge = abs(oMaxX - minX) <= edgeGapTol
+                otherStart = oMinY
+                otherEnd = oMaxY
+                selfStart = minY
+                selfEnd = maxY
+            case .bottom:
+                touchesEdge = abs(oMinY - maxY) <= edgeGapTol
+                otherStart = oMinX
+                otherEnd = oMaxX
+                selfStart = minX
+                selfEnd = maxX
+            case .top:
+                touchesEdge = abs(oMaxY - minY) <= edgeGapTol
+                otherStart = oMinX
+                otherEnd = oMaxX
+                selfStart = minX
+                selfEnd = maxX
+            }
+
+            guard touchesEdge, (min(otherEnd, selfEnd) - max(otherStart, selfStart)) > 0.5 else {
+                continue
+            }
+            isInternal = true
+            if otherEnd > rawMin + 0.5 && otherStart < startCornerEnd - 0.5 {
+                startBacked = true
+            }
+            if otherEnd > endCornerStart + 0.5 && otherStart < rawMax - 0.5 {
+                endBacked = true
+            }
+        }
+        return (isInternal, startBacked, endBacked)
+    }
+
+    func withLocalDisplayBacking(activeLocalDisplays: [PeerDisplayDescriptor]) -> SoftKvmResolvedSeam {
+        let backing = Self.inspectAdjacentLocalDisplayBacking(
+            localDisplay: localDisplay,
+            localEdge: localEdge,
+            seamStartPt: localSeamStartPt,
+            seamEndPt: localSeamEndPt,
+            activeLocalDisplays: activeLocalDisplays
+        )
+        return SoftKvmResolvedSeam(
+            localDisplay: localDisplay,
+            peerDisplay: peerDisplay,
+            localEdge: localEdge,
+            localSeamStartPt: localSeamStartPt,
+            localSeamEndPt: localSeamEndPt,
+            localIsAnchor: localIsAnchor,
+            edgeOnAnchor: edgeOnAnchor,
+            offsetMm: offsetMm,
+            overlapLengthMm: overlapLengthMm,
+            isInternalLocalSeam: backing.isInternal,
+            startBackedByLocalDisplay: backing.startBacked,
+            endBackedByLocalDisplay: backing.endBacked
+        )
+    }
 
     /// 计算 `boundsW/boundsH` 坐标系下的有效 DPI 缩放因子（钳位至 [1.0, 4.0]）：
     /// - macOS Retina 屏：`boundsW` 为逻辑 pt，`pixelWidth / boundsW ≈ 2.0 > 1.1`，不重复放大，返回 `1.0`；
@@ -3388,24 +3592,28 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
     }
 
     /// 计算本机重叠共享边的有效穿越平行范围：
-    /// 当 `applyCornerDeadzone == true` 且重叠段长度 `>= 60.0 pt` 时，两端各留 `12.0 pt` 边角防误触死区（`[min + 12, max - 12]`）；
-    /// 否则（短缝 `< 60.0 pt` 或校准模式）保留 `±2.0 pt` 端点容差。
+    /// 当 `applyCornerDeadzone == true` 且重叠段长度 `>= 60.0 pt` 时，仅在**真正存在系统外屏墙**的一端留 `12.0 pt` 边角防误触死区；
+    /// 若某端在系统底层紧贴另一块本机屏幕（`startBackedByLocalDisplay` / `endBackedByLocalDisplay`），绝不开 `12.0 pt` 漏缝豁口；
+    /// 短缝 `< 60.0 pt` 或校准模式保留 `±2.0 pt` 端点容差。
     func effectiveCrossingRangePt(applyCornerDeadzone: Bool = true) -> (min: Double, max: Double) {
         let rawMin = min(localSeamStartPt, localSeamEndPt)
         let rawMax = max(localSeamStartPt, localSeamEndPt)
         let length = rawMax - rawMin
         if applyCornerDeadzone && length >= SoftKvmWireConstants.cornerDeadzoneMinSeamLengthPt {
-            return (
-                min: rawMin + SoftKvmWireConstants.cornerDeadzoneInsetPt,
-                max: rawMax - SoftKvmWireConstants.cornerDeadzoneInsetPt
-            )
+            let startMin = startBackedByLocalDisplay
+                ? (rawMin - 0.5)
+                : (rawMin + SoftKvmWireConstants.cornerDeadzoneInsetPt)
+            let endMax = endBackedByLocalDisplay
+                ? (rawMax + 0.5)
+                : (rawMax - SoftKvmWireConstants.cornerDeadzoneInsetPt)
+            return (min: startMin, max: endMax)
         }
         return (min: rawMin - 2.0, max: rawMax + 2.0)
     }
 
     /// 检测移动 `(prev -> cur, delta)` 是否命中本机穿越边界的重叠接缝段，返回边界上的精确交点 `crossPt`：
-    /// 1. **跨内接缝线段穿越**：支持夹心布局（如 `[Mac 竖屏 (-1440..0)] | [Windows] | [Mac 内置 (0..1512)]`）单帧从 `-15` 直接跨到 `+20`；
-    /// 2. **外边缘顶墙命中**：`cur` 位于 `edge ± 3.0pt`、平行坐标位于有效重叠段（含 `>= 60pt` 两端 `12pt` 边角死区）且 `delta` 严格朝边界推挤。
+    /// 1. **跨内接缝线段穿越**：支持夹心布局单帧越过公共边；
+    /// 2. **边缘推挤命中**：外边缘支持 `edge ± 3.0pt`；夹心共线内接缝严格约束光标与 `prev` 归属本屏半开区间 `[min, max)`，彻底消除 `x = 1440 ± 3pt` 共线双缝串扰。
     func crossingHitPoint(
         from prev: CGPoint?,
         to cur: CGPoint,
@@ -3426,9 +3634,12 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
             let edgeX = maxX
             if let prev {
                 let dxSeg = Double(cur.x - prev.x)
-                if Double(prev.x) >= minX - 2.0 && Double(prev.x) <= edgeX + 1.5
+                let prevMaxX = isInternalLocalSeam ? edgeX : (edgeX + 1.5)
+                let prevInHalfPlane = isInternalLocalSeam ? (Double(prev.x) < prevMaxX) : (Double(prev.x) <= prevMaxX)
+                let curPastEdge = isInternalLocalSeam ? (Double(cur.x) >= edgeX) : (Double(cur.x) > edgeX)
+                if Double(prev.x) >= minX - 2.0 && prevInHalfPlane
                     && Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0
-                    && Double(cur.x) > edgeX && dxSeg > 0 {
+                    && curPastEdge && dxSeg > 0 && delta.dx >= 0 {
                     let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
                     let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
                     if crossY >= seamMin && crossY <= seamMax {
@@ -3436,8 +3647,16 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
                     }
                 }
             }
-            let atEdge = Double(cur.x) >= edgeX - tol && Double(cur.x) <= edgeX + tol
-            let prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+            let atEdge: Bool
+            let prevOk: Bool
+            if isInternalLocalSeam {
+                atEdge = Double(cur.x) >= edgeX - tol && Double(cur.x) < edgeX
+                    && Double(cur.y) >= minY && Double(cur.y) < maxY
+                prevOk = prev.map { Double($0.x) < edgeX } ?? true
+            } else {
+                atEdge = Double(cur.x) >= edgeX - tol && Double(cur.x) <= edgeX + tol
+                prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+            }
             let inSeam = Double(cur.y) >= seamMin && Double(cur.y) <= seamMax
             if atEdge && prevOk && inSeam && delta.dx > 0 {
                 return CGPoint(x: edgeX, y: Double(cur.y))
@@ -3448,9 +3667,10 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
             let edgeX = minX
             if let prev {
                 let dxSeg = Double(cur.x - prev.x)
-                if Double(prev.x) <= maxX + 2.0 && Double(prev.x) >= edgeX - 1.5
+                let prevMinX = isInternalLocalSeam ? edgeX : (edgeX - 1.5)
+                if Double(prev.x) <= maxX + 2.0 && Double(prev.x) >= prevMinX
                     && Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0
-                    && Double(cur.x) < edgeX && dxSeg < 0 {
+                    && Double(cur.x) < edgeX && dxSeg < 0 && delta.dx <= 0 {
                     let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
                     let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
                     if crossY >= seamMin && crossY <= seamMax {
@@ -3458,8 +3678,16 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
                     }
                 }
             }
-            let atEdge = Double(cur.x) <= edgeX + tol && Double(cur.x) >= edgeX - tol
-            let prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+            let atEdge: Bool
+            let prevOk: Bool
+            if isInternalLocalSeam {
+                atEdge = Double(cur.x) >= edgeX && Double(cur.x) <= edgeX + tol
+                    && Double(cur.y) >= minY && Double(cur.y) < maxY
+                prevOk = prev.map { Double($0.x) >= edgeX } ?? true
+            } else {
+                atEdge = Double(cur.x) <= edgeX + tol && Double(cur.x) >= edgeX - tol
+                prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+            }
             let inSeam = Double(cur.y) >= seamMin && Double(cur.y) <= seamMax
             if atEdge && prevOk && inSeam && delta.dx < 0 {
                 return CGPoint(x: edgeX, y: Double(cur.y))
@@ -3470,9 +3698,12 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
             let edgeY = maxY
             if let prev {
                 let dySeg = Double(cur.y - prev.y)
-                if Double(prev.y) >= minY - 2.0 && Double(prev.y) <= edgeY + 1.5
+                let prevMaxY = isInternalLocalSeam ? edgeY : (edgeY + 1.5)
+                let prevInHalfPlane = isInternalLocalSeam ? (Double(prev.y) < prevMaxY) : (Double(prev.y) <= prevMaxY)
+                let curPastEdge = isInternalLocalSeam ? (Double(cur.y) >= edgeY) : (Double(cur.y) > edgeY)
+                if Double(prev.y) >= minY - 2.0 && prevInHalfPlane
                     && Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0
-                    && Double(cur.y) > edgeY && dySeg > 0 {
+                    && curPastEdge && dySeg > 0 && delta.dy >= 0 {
                     let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
                     let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
                     if crossX >= seamMin && crossX <= seamMax {
@@ -3480,8 +3711,16 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
                     }
                 }
             }
-            let atEdge = Double(cur.y) >= edgeY - tol && Double(cur.y) <= edgeY + tol
-            let prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+            let atEdge: Bool
+            let prevOk: Bool
+            if isInternalLocalSeam {
+                atEdge = Double(cur.y) >= edgeY - tol && Double(cur.y) < edgeY
+                    && Double(cur.x) >= minX && Double(cur.x) < maxX
+                prevOk = prev.map { Double($0.y) < edgeY } ?? true
+            } else {
+                atEdge = Double(cur.y) >= edgeY - tol && Double(cur.y) <= edgeY + tol
+                prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+            }
             let inSeam = Double(cur.x) >= seamMin && Double(cur.x) <= seamMax
             if atEdge && prevOk && inSeam && delta.dy > 0 {
                 return CGPoint(x: Double(cur.x), y: edgeY)
@@ -3492,9 +3731,10 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
             let edgeY = minY
             if let prev {
                 let dySeg = Double(cur.y - prev.y)
-                if Double(prev.y) <= maxY + 2.0 && Double(prev.y) >= edgeY - 1.5
+                let prevMinY = isInternalLocalSeam ? edgeY : (edgeY - 1.5)
+                if Double(prev.y) <= maxY + 2.0 && Double(prev.y) >= prevMinY
                     && Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0
-                    && Double(cur.y) < edgeY && dySeg < 0 {
+                    && Double(cur.y) < edgeY && dySeg < 0 && delta.dy <= 0 {
                     let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
                     let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
                     if crossX >= seamMin && crossX <= seamMax {
@@ -3502,8 +3742,16 @@ struct SoftKvmResolvedSeam: Equatable, Sendable {
                     }
                 }
             }
-            let atEdge = Double(cur.y) <= edgeY + tol && Double(cur.y) >= edgeY - tol
-            let prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+            let atEdge: Bool
+            let prevOk: Bool
+            if isInternalLocalSeam {
+                atEdge = Double(cur.y) >= edgeY && Double(cur.y) <= edgeY + tol
+                    && Double(cur.x) >= minX && Double(cur.x) < maxX
+                prevOk = prev.map { Double($0.y) >= edgeY } ?? true
+            } else {
+                atEdge = Double(cur.y) <= edgeY + tol && Double(cur.y) >= edgeY - tol
+                prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+            }
             let inSeam = Double(cur.x) >= seamMin && Double(cur.x) <= seamMax
             if atEdge && prevOk && inSeam && delta.dy < 0 {
                 return CGPoint(x: Double(cur.x), y: edgeY)
@@ -3618,6 +3866,7 @@ struct SoftKvmEntryBounceGuard: Equatable, Sendable {
     let displayKey: String
     let enteredEdge: PeerScreenEdge
     let landedAtMs: Int64
+    let enteredEdgeCoord: Double?
     private(set) var spatialCleared: Bool = false
     private(set) var outwardAccumPt: Double = 0.0
 
@@ -3626,13 +3875,46 @@ struct SoftKvmEntryBounceGuard: Equatable, Sendable {
         enteredEdge: PeerScreenEdge,
         landedAtMs: Int64,
         spatialCleared: Bool = false,
-        outwardAccumPt: Double = 0.0
+        outwardAccumPt: Double = 0.0,
+        enteredEdgeCoord: Double? = nil
     ) {
         self.displayKey = displayKey
         self.enteredEdge = enteredEdge
         self.landedAtMs = landedAtMs
+        self.enteredEdgeCoord = enteredEdgeCoord
         self.spatialCleared = spatialCleared
         self.outwardAccumPt = outwardAccumPt
+    }
+
+    static func edgeCoordinate(display: PeerDisplayDescriptor, edge: PeerScreenEdge) -> Double {
+        switch edge {
+        case .left:
+            return display.boundsX
+        case .right:
+            return display.boundsX + display.boundsW
+        case .top:
+            return display.boundsY
+        case .bottom:
+            return display.boundsY + display.boundsH
+        }
+    }
+
+    /// 夹心共线对侧接缝 28ms 驻留期保护：
+    /// 刚跨回本机一侧屏幕后的 `minDwellMs` 窗口内，同轴共线的另一块本机屏反向接缝（如 `x = 1440` 两侧的 `.right` 与 `.left`）一并处于冷却保护，
+    /// 防止未收敛旧管道帧在数毫秒内误触发对侧接缝反弹。
+    func blocksColinearOppositeSeam(
+        _ seam: SoftKvmResolvedSeam,
+        nowMs: Int64,
+        minDwellMs: Int64 = SoftKvmWireConstants.reCrossMinDwellMs
+    ) -> Bool {
+        guard nowMs - landedAtMs < minDwellMs,
+              let enteredCoord = enteredEdgeCoord,
+              seam.localDisplay.displayKey != displayKey,
+              seam.localEdge == enteredEdge.opposite else {
+            return false
+        }
+        let otherCoord = Self.edgeCoordinate(display: seam.localDisplay, edge: seam.localEdge)
+        return abs(otherCoord - enteredCoord) <= 4.0
     }
 
     /// 计算光标相对目标屏幕指定边缘的向内法向距离（pt；越往屏幕内部越大，越界到外侧为负）。
@@ -3759,10 +4041,21 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
             let overshoot = -dPerp
             let outwardDelta = SoftKvmEntryBounceGuard.outwardDeltaComponent(delta: delta, edge: seam.localEdge)
 
-            // 1. 夹心内接缝：光标实际越过边界（overshoot > 0），要求越界 >= 6.0pt
+            // 1. 夹心内接缝：光标实际越过边界（overshoot > 0），要求单帧越界 >= 6.0pt 或 150ms 窗口累计外推 >= 14.0pt
             if overshoot > 0.0 {
                 if let segHit = Self.segmentCrossingPoint(seam: seam, from: prev, to: cur, seamMin: seamMin, seamMax: seamMax) {
-                    if overshoot >= innerThreshold {
+                    matchedOuterSeamKeyThisFrame = key
+                    if activeOuterSeamKey != key {
+                        activeOuterSeamKey = key
+                        pushSamples.removeAll()
+                    }
+                    let cutoff = nowMs - windowMs
+                    pushSamples.removeAll { $0.timestampMs < cutoff }
+                    if outwardDelta > 0.0 {
+                        pushSamples.append(PushSample(timestampMs: nowMs, outwardDeltaPt: outwardDelta))
+                    }
+                    let accum = pushSamples.reduce(0.0) { $0 + $1.outwardDeltaPt }
+                    if overshoot >= innerThreshold || accum >= outwardThreshold {
                         reset()
                         return (seam, segHit)
                     }
@@ -3772,7 +4065,14 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
                     continue
                 }
                 if pendingInnerSeamKey == key, let savedCross = pendingInnerCrossPoint {
-                    if overshoot >= innerThreshold {
+                    matchedOuterSeamKeyThisFrame = key
+                    let cutoff = nowMs - windowMs
+                    pushSamples.removeAll { $0.timestampMs < cutoff }
+                    if outwardDelta > 0.0 {
+                        pushSamples.append(PushSample(timestampMs: nowMs, outwardDeltaPt: outwardDelta))
+                    }
+                    let accum = pushSamples.reduce(0.0) { $0 + $1.outwardDeltaPt }
+                    if overshoot >= innerThreshold || accum >= outwardThreshold {
                         reset()
                         return (seam, savedCross)
                     }
@@ -3789,27 +4089,27 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
             case .right:
                 let edgeX = seam.localDisplay.boundsX + seam.localDisplay.boundsW
                 parallelCoord = Double(cur.y)
-                prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.x) < edgeX) : (Double($0.x) <= edgeX + 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
             case .left:
                 let edgeX = seam.localDisplay.boundsX
                 parallelCoord = Double(cur.y)
-                prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.x) >= edgeX) : (Double($0.x) >= edgeX - 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
             case .bottom:
                 let edgeY = seam.localDisplay.boundsY + seam.localDisplay.boundsH
                 parallelCoord = Double(cur.x)
-                prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.y) < edgeY) : (Double($0.y) <= edgeY + 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
             case .top:
                 let edgeY = seam.localDisplay.boundsY
                 parallelCoord = Double(cur.x)
-                prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.y) >= edgeY) : (Double($0.y) >= edgeY - 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
             }
 
             let inSeam = parallelCoord >= seamMin && parallelCoord <= seamMax
-            let tightlyAtEdge = abs(dPerp) <= outerTol
+            let tightlyAtEdge = seam.isInternalLocalSeam ? (dPerp >= 0.0 && dPerp <= outerTol) : (abs(dPerp) <= outerTol)
             if tightlyAtEdge && prevOk && inSeam {
                 matchedOuterSeamKeyThisFrame = key
                 if activeOuterSeamKey != key {
@@ -3859,9 +4159,11 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
         case .right:
             let edgeX = maxX
             let dxSeg = Double(cur.x - prev.x)
-            guard Double(prev.x) >= minX - 2.0 && Double(prev.x) <= edgeX + 1.5,
+            let prevInPlane = seam.isInternalLocalSeam ? (Double(prev.x) < edgeX) : (Double(prev.x) <= edgeX + 1.5)
+            let curPast = seam.isInternalLocalSeam ? (Double(cur.x) >= edgeX) : (Double(cur.x) > edgeX)
+            guard Double(prev.x) >= minX - 2.0 && prevInPlane,
                   Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0,
-                  Double(cur.x) > edgeX && dxSeg > 0 else { return nil }
+                  curPast && dxSeg > 0 else { return nil }
             let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
             let crossY = Double(prev.y) + t * Double(cur.y - prev.y)
             return (crossY >= seamMin && crossY <= seamMax) ? CGPoint(x: edgeX, y: crossY) : nil
@@ -3869,7 +4171,8 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
         case .left:
             let edgeX = minX
             let dxSeg = Double(cur.x - prev.x)
-            guard Double(prev.x) <= maxX + 2.0 && Double(prev.x) >= edgeX - 1.5,
+            let prevMin = seam.isInternalLocalSeam ? edgeX : (edgeX - 1.5)
+            guard Double(prev.x) <= maxX + 2.0 && Double(prev.x) >= prevMin,
                   Double(prev.y) >= minY - 2.0 && Double(prev.y) <= maxY + 2.0,
                   Double(cur.x) < edgeX && dxSeg < 0 else { return nil }
             let t = PeerLayoutEngine.clamp((edgeX - Double(prev.x)) / dxSeg, min: 0.0, max: 1.0)
@@ -3879,9 +4182,11 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
         case .bottom:
             let edgeY = maxY
             let dySeg = Double(cur.y - prev.y)
-            guard Double(prev.y) >= minY - 2.0 && Double(prev.y) <= edgeY + 1.5,
+            let prevInPlane = seam.isInternalLocalSeam ? (Double(prev.y) < edgeY) : (Double(prev.y) <= edgeY + 1.5)
+            let curPast = seam.isInternalLocalSeam ? (Double(cur.y) >= edgeY) : (Double(cur.y) > edgeY)
+            guard Double(prev.y) >= minY - 2.0 && prevInPlane,
                   Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0,
-                  Double(cur.y) > edgeY && dySeg > 0 else { return nil }
+                  curPast && dySeg > 0 else { return nil }
             let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
             let crossX = Double(prev.x) + t * Double(cur.x - prev.x)
             return (crossX >= seamMin && crossX <= seamMax) ? CGPoint(x: crossX, y: edgeY) : nil
@@ -3889,7 +4194,8 @@ struct SoftKvmDragSeamHysteresis: Equatable, Sendable {
         case .top:
             let edgeY = minY
             let dySeg = Double(cur.y - prev.y)
-            guard Double(prev.y) <= maxY + 2.0 && Double(prev.y) >= edgeY - 1.5,
+            let prevMin = seam.isInternalLocalSeam ? edgeY : (edgeY - 1.5)
+            guard Double(prev.y) <= maxY + 2.0 && Double(prev.y) >= prevMin,
                   Double(prev.x) >= minX - 2.0 && Double(prev.x) <= maxX + 2.0,
                   Double(cur.y) < edgeY && dySeg < 0 else { return nil }
             let t = PeerLayoutEngine.clamp((edgeY - Double(prev.y)) / dySeg, min: 0.0, max: 1.0)
@@ -4024,7 +4330,10 @@ struct SoftKvmCalibrationEdgeDamping: Equatable, Sendable {
             }
 
             // B. 外物理边缝（dPerp <= edgeTol && dPerp >= -edgeTol，严格取消 3.0pt 提前容差）
-            guard dPerp <= edgeTol && dPerp >= -edgeTol else {
+            let withinWallTol = seam.isInternalLocalSeam
+                ? (dPerp >= 0.0 && dPerp <= edgeTol)
+                : (dPerp <= edgeTol && dPerp >= -edgeTol)
+            guard withinWallTol else {
                 continue
             }
 
@@ -4035,22 +4344,22 @@ struct SoftKvmCalibrationEdgeDamping: Equatable, Sendable {
             case .right:
                 let edgeX = seam.localDisplay.boundsX + seam.localDisplay.boundsW
                 parallelCoord = Double(cur.y)
-                prevOk = prev.map { Double($0.x) <= edgeX + 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.x) < edgeX) : (Double($0.x) <= edgeX + 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
             case .left:
                 let edgeX = seam.localDisplay.boundsX
                 parallelCoord = Double(cur.y)
-                prevOk = prev.map { Double($0.x) >= edgeX - 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.x) >= edgeX) : (Double($0.x) >= edgeX - 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: edgeX, y: Double(cur.y))
             case .bottom:
                 let edgeY = seam.localDisplay.boundsY + seam.localDisplay.boundsH
                 parallelCoord = Double(cur.x)
-                prevOk = prev.map { Double($0.y) <= edgeY + 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.y) < edgeY) : (Double($0.y) <= edgeY + 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
             case .top:
                 let edgeY = seam.localDisplay.boundsY
                 parallelCoord = Double(cur.x)
-                prevOk = prev.map { Double($0.y) >= edgeY - 1.5 } ?? true
+                prevOk = prev.map { seam.isInternalLocalSeam ? (Double($0.y) >= edgeY) : (Double($0.y) >= edgeY - 1.5) } ?? true
                 edgeHitPoint = CGPoint(x: Double(cur.x), y: edgeY)
             }
 
@@ -4410,6 +4719,7 @@ enum SoftKvmEffect: Equatable, Sendable {
     case captureLocalInput(anchorCenter: CGPoint)
     case releaseLocalInput(warpTo: CGPoint?)
     case warpLocalCursor(to: CGPoint)
+    case clampLocalCursorToBezel(to: CGPoint)
     case sendCrossEnter(KvmCrossEnterPayload)
     case sendCrossLeave(KvmCrossLeavePayload)
     case sendInputBatch(KvmInputBatch)
@@ -4784,9 +5094,9 @@ struct SoftKvmStateMachine: Sendable {
                     }
                 }
 
-                // 严格保留 `PeerLayoutEngine.computeOverlapSeam` 算出的真实物理重叠区间（端点享有 `crossingHitPoint` 现有 ±2.0pt 容差），
+                // 严格保留 `PeerLayoutEngine.computeOverlapSeam` 算出的真实物理重叠区间（端点按底层相邻关系精确启用/豁免边角死区），
                 // 使常规跨屏边界与翡翠绿门户条 100% 忠于真实物理重叠区，彻底消灭高矮屏非重叠死区 `clamp(0, 1)` 垂直猛跳。
-                return rawSeams
+                return rawSeams.map { $0.withLocalDisplayBacking(activeLocalDisplays: activeLocals) }
             }
         }
 
@@ -4811,7 +5121,7 @@ struct SoftKvmStateMachine: Sendable {
                         edgeOnAnchor: adj.edgeOnAnchor,
                         offsetMm: adj.offsetMm,
                         overlapLengthMm: seam.overlapLengthMm
-                    )]
+                    ).withLocalDisplayBacking(activeLocalDisplays: activeLocals)]
                 }
             } else if adj.peerHostId == context.localHostId || adj.anchorHostId == peerTopo.hostId {
                 let localDisp = activeLocals.first(where: { $0.displayKey == adj.peerDisplayKey }) ?? activeLocals[0]
@@ -4832,7 +5142,7 @@ struct SoftKvmStateMachine: Sendable {
                         edgeOnAnchor: adj.edgeOnAnchor,
                         offsetMm: adj.offsetMm,
                         overlapLengthMm: seam.overlapLengthMm
-                    )]
+                    ).withLocalDisplayBacking(activeLocalDisplays: activeLocals)]
                 }
             }
         }
@@ -4864,11 +5174,162 @@ struct SoftKvmStateMachine: Sendable {
             edgeOnAnchor: defAdj.edgeOnAnchor,
             offsetMm: defAdj.offsetMm,
             overlapLengthMm: seam.overlapLengthMm
-        )]
+        ).withLocalDisplayBacking(activeLocalDisplays: activeLocals)]
     }
 
     static func resolveActiveSeam(context: SoftKvmContext) -> SoftKvmResolvedSeam? {
         resolveActiveSeams(context: context).first
+    }
+
+    /// 系统底层被 WindowServer 无缝贴合、但物理桌面上并不相邻的同机屏幕边界（例如被中间 Windows 屏隔开的两块 Mac 屏）：
+    /// 键鼠共享开启且对端在线时，超出跨机接缝的异构 PPI 溢出段或防反弹冷却期一律按真实物理边框挡住，禁止飞跃对端直穿另一块本机屏；
+    /// 键鼠共享关闭或对端离线时自动失效，恢复本机屏幕原生直通。
+    struct SoftKvmBlockedLocalBoundary: Equatable, Sendable {
+        let sourceDisplay: PeerDisplayDescriptor
+        let neighborDisplay: PeerDisplayDescriptor
+        let sourceEdge: PeerScreenEdge
+        let osOverlapStartPt: Double
+        let osOverlapEndPt: Double
+    }
+
+    static func resolveBlockedLocalBoundaries(
+        context: SoftKvmContext,
+        activeSeams: [SoftKvmResolvedSeam]
+    ) -> [SoftKvmBlockedLocalBoundary] {
+        guard !activeSeams.isEmpty,
+              let localTopo = context.localTopology else {
+            return []
+        }
+        let activeLocals = localTopo.displays.filter(\.isActive)
+        guard activeLocals.count >= 2 else {
+            return []
+        }
+
+        var physicalIntraHostPairs = Set<String>()
+        var hasAuthoritativePhysicalPositions = false
+        if let unified = context.unifiedLayout {
+            let localSeamDisplays = LocalSeamDisplay.buildLocalDisplays(
+                layout: unified,
+                localTopology: localTopo
+            )
+            if localSeamDisplays.count >= 2 {
+                hasAuthoritativePhysicalPositions = true
+                let intraSeams = LocalSeamWarpEngine.resolveIntraHostSeams(displays: localSeamDisplays)
+                for seam in intraSeams {
+                    physicalIntraHostPairs.insert("\(seam.displayAKey)|\(seam.edgeOnA.rawValue)|\(seam.displayBKey)")
+                    physicalIntraHostPairs.insert("\(seam.displayBKey)|\(seam.edgeOnB.rawValue)|\(seam.displayAKey)")
+                }
+            }
+        }
+
+        let edgeGapTol = 4.0
+        var blocked: [SoftKvmBlockedLocalBoundary] = []
+        for src in activeLocals {
+            let minX = src.boundsX
+            let maxX = minX + max(1.0, src.boundsW)
+            let minY = src.boundsY
+            let maxY = minY + max(1.0, src.boundsH)
+
+            for dst in activeLocals where dst.displayKey != src.displayKey {
+                let dMinX = dst.boundsX
+                let dMaxX = dMinX + max(1.0, dst.boundsW)
+                let dMinY = dst.boundsY
+                let dMaxY = dMinY + max(1.0, dst.boundsH)
+
+                let candidates: [(PeerScreenEdge, Bool, Double, Double)] = [
+                    (.right, abs(dMinX - maxX) <= edgeGapTol, max(minY, dMinY), min(maxY, dMaxY)),
+                    (.left, abs(dMaxX - minX) <= edgeGapTol, max(minY, dMinY), min(maxY, dMaxY)),
+                    (.bottom, abs(dMinY - maxY) <= edgeGapTol, max(minX, dMinX), min(maxX, dMaxX)),
+                    (.top, abs(dMaxY - minY) <= edgeGapTol, max(minX, dMinX), min(maxX, dMaxX)),
+                ]
+
+                for (edge, touches, ovStart, ovEnd) in candidates {
+                    guard touches, (ovEnd - ovStart) > 0.5 else { continue }
+                    let pairKey = "\(src.displayKey)|\(edge.rawValue)|\(dst.displayKey)"
+                    if hasAuthoritativePhysicalPositions {
+                        if physicalIntraHostPairs.contains(pairKey) {
+                            continue
+                        }
+                    } else {
+                        let edgeOccupiedByPeer = activeSeams.contains {
+                            ($0.localDisplay.displayKey == src.displayKey && $0.localEdge == edge)
+                                || ($0.localDisplay.displayKey == dst.displayKey && $0.localEdge == edge.opposite)
+                        }
+                        if !edgeOccupiedByPeer {
+                            continue
+                        }
+                    }
+                    blocked.append(SoftKvmBlockedLocalBoundary(
+                        sourceDisplay: src,
+                        neighborDisplay: dst,
+                        sourceEdge: edge,
+                        osOverlapStartPt: ovStart,
+                        osOverlapEndPt: ovEnd
+                    ))
+                }
+            }
+        }
+        return blocked
+    }
+
+    static func evaluateBlockedBoundaryClamp(
+        boundaries: [SoftKvmBlockedLocalBoundary],
+        from prev: CGPoint?,
+        to cur: CGPoint
+    ) -> CGPoint? {
+        guard let prev, !boundaries.isEmpty else {
+            return nil
+        }
+        let px = Double(prev.x)
+        let py = Double(prev.y)
+        let cx = Double(cur.x)
+        let cy = Double(cur.y)
+
+        for b in boundaries {
+            let minX = b.sourceDisplay.boundsX
+            let maxX = minX + max(1.0, b.sourceDisplay.boundsW)
+            let minY = b.sourceDisplay.boundsY
+            let maxY = minY + max(1.0, b.sourceDisplay.boundsH)
+            guard px >= minX && px < maxX && py >= minY && py < maxY else {
+                continue
+            }
+            let safeMaxX = max(minX, maxX - 1.0)
+            let safeMinX = min(safeMaxX, minX + 1.0)
+            let safeMaxY = max(minY, maxY - 1.0)
+            let safeMinY = min(safeMaxY, minY + 1.0)
+
+            switch b.sourceEdge {
+            case .right:
+                if cx >= maxX && cy >= b.osOverlapStartPt - 2.0 && cy <= b.osOverlapEndPt + 2.0 {
+                    return CGPoint(
+                        x: safeMaxX,
+                        y: PeerLayoutEngine.clamp(cy, min: minY, max: safeMaxY)
+                    )
+                }
+            case .left:
+                if cx < minX && cy >= b.osOverlapStartPt - 2.0 && cy <= b.osOverlapEndPt + 2.0 {
+                    return CGPoint(
+                        x: safeMinX,
+                        y: PeerLayoutEngine.clamp(cy, min: minY, max: safeMaxY)
+                    )
+                }
+            case .bottom:
+                if cy >= maxY && cx >= b.osOverlapStartPt - 2.0 && cx <= b.osOverlapEndPt + 2.0 {
+                    return CGPoint(
+                        x: PeerLayoutEngine.clamp(cx, min: minX, max: safeMaxX),
+                        y: safeMaxY
+                    )
+                }
+            case .top:
+                if cy < minY && cx >= b.osOverlapStartPt - 2.0 && cx <= b.osOverlapEndPt + 2.0 {
+                    return CGPoint(
+                        x: PeerLayoutEngine.clamp(cx, min: minX, max: safeMaxX),
+                        y: safeMinY
+                    )
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - 1. 对等无主从 Toggle 跨屏开关、对称 Cursor Lock 与免快捷键校准自由跨屏模式
@@ -5536,12 +5997,17 @@ struct SoftKvmStateMachine: Sendable {
             ) ?? false
         }
 
-        let blockedGuardSnapshot = blockGuardedSeam ? entryBounceGuard : nil
+        let activeGuardSnapshot = entryBounceGuard
         let isBlockedByBounceGuard: (SoftKvmResolvedSeam) -> Bool = { seam in
-            guard let guardState = blockedGuardSnapshot else {
+            guard let guardState = activeGuardSnapshot else {
                 return false
             }
-            return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
+            if blockGuardedSeam
+                && seam.localDisplay.displayKey == guardState.displayKey
+                && seam.localEdge == guardState.enteredEdge {
+                return true
+            }
+            return guardState.blocksColinearOppositeSeam(seam, nowMs: nowMs, minDwellMs: minDwellMs)
         }
 
         let applyCornerDeadzone = !calibrationMode
@@ -5590,6 +6056,20 @@ struct SoftKvmStateMachine: Sendable {
         }
 
         guard let (seam, crossPt) = matched else {
+            if !calibrationMode && dragSeamHysteresis.pendingInnerSeamKey == nil {
+                let blockedBoundaries = Self.resolveBlockedLocalBoundaries(
+                    context: context,
+                    activeSeams: seams
+                )
+                if let clamped = Self.evaluateBlockedBoundaryClamp(
+                    boundaries: blockedBoundaries,
+                    from: prev,
+                    to: cursor
+                ) {
+                    prevCursorPoint = clamped
+                    return [.clampLocalCursorToBezel(to: clamped)]
+                }
+            }
             prevCursorPoint = cursor
             return []
         }
@@ -6025,7 +6505,11 @@ struct SoftKvmStateMachine: Sendable {
                 displayKey: matchedSeam.localDisplay.displayKey,
                 enteredEdge: matchedSeam.localEdge,
                 landedAtMs: nowMs,
-                spatialCleared: dPerp >= SoftKvmWireConstants.rearmClearancePt
+                spatialCleared: dPerp >= SoftKvmWireConstants.rearmClearancePt,
+                enteredEdgeCoord: SoftKvmEntryBounceGuard.edgeCoordinate(
+                    display: matchedSeam.localDisplay,
+                    edge: matchedSeam.localEdge
+                )
             )
         } else {
             entryBounceGuard = nil
@@ -6284,12 +6768,17 @@ struct SoftKvmStateMachine: Sendable {
             return []
         }
 
-        let blockedGuardSnapshot = blockGuardedSeam ? entryBounceGuard : nil
+        let activeGuardSnapshot = entryBounceGuard
         let isBlockedByBounceGuard: (SoftKvmResolvedSeam) -> Bool = { seam in
-            guard let guardState = blockedGuardSnapshot else {
+            guard let guardState = activeGuardSnapshot else {
                 return false
             }
-            return seam.localDisplay.displayKey == guardState.displayKey && seam.localEdge == guardState.enteredEdge
+            if blockGuardedSeam
+                && seam.localDisplay.displayKey == guardState.displayKey
+                && seam.localEdge == guardState.enteredEdge {
+                return true
+            }
+            return guardState.blocksColinearOppositeSeam(seam, nowMs: nowMs, minDwellMs: minDwellMs)
         }
 
         let applyCornerDeadzone = !calibrationMode
@@ -6336,6 +6825,20 @@ struct SoftKvmStateMachine: Sendable {
             }
         }
         guard let (seam, crossPt) = matched else {
+            if !calibrationMode && dragSeamHysteresis.pendingInnerSeamKey == nil {
+                let blockedBoundaries = Self.resolveBlockedLocalBoundaries(
+                    context: context,
+                    activeSeams: seams
+                )
+                if let clamped = Self.evaluateBlockedBoundaryClamp(
+                    boundaries: blockedBoundaries,
+                    from: prev,
+                    to: cursor
+                ) {
+                    prevCursorPoint = clamped
+                    return [.clampLocalCursorToBezel(to: clamped)]
+                }
+            }
             prevCursorPoint = cursor
             return []
         }

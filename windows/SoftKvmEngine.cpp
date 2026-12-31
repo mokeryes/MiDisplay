@@ -4160,6 +4160,25 @@ namespace SoftKvm
                     QueueShieldClipUnlockLocked(!reverseSourceCursorParked);
                 }
             }
+            else if (fx.clampLocalCursor.has_value())
+            {
+                int32_t const tx = static_cast<int32_t>(std::lround(fx.clampLocalCursor->first));
+                int32_t const ty = static_cast<int32_t>(std::lround(fx.clampLocalCursor->second));
+                PendingInjectOp clampOp{};
+                clampOp.kind = PendingInjectKind::WarpAbsolute;
+                clampOp.sessionId = sm.ActiveSessionId();
+                clampOp.x = tx;
+                clampOp.y = ty;
+                clampOp.enqueueUs = MonotonicNowUs();
+                clampOp.returnWarpSeq = 0ULL;
+                EnqueueRemoteInject(clampOp);
+                if (workerHwnd && IsLocalFocusReceivableState(sm.State()))
+                {
+                    PostMessageW(workerHwnd, kMsgMoveHalo,
+                        static_cast<WPARAM>(static_cast<intptr_t>(tx)),
+                        static_cast<LPARAM>(ty));
+                }
+            }
             if (fx.updatePortalVisual.has_value())
             {
                 pendingVisual = *fx.updatePortalVisual;
