@@ -1134,6 +1134,12 @@ impl Kit {
             }
         };
         let has_detail = state.detail.is_some();
+        let mut surface = self.surface(Finish::Overlay);
+        if cfg!(windows) && hardware && self.liquid() {
+            // Without a window-wide blur, limit the contrast of desktop
+            // content behind the readout. Preserve the glass shader key.
+            surface.a = 0.94;
+        }
         row()
             .w(ui(HUD_WIDTH))
             .h(ui(HUD_HEIGHT))
@@ -1141,7 +1147,7 @@ impl Kit {
             .pr(ui(22.))
             .gap(ui(14.))
             .rounded_full()
-            .bg(self.surface(Finish::Overlay))
+            .bg(surface)
             .border_1()
             .border_color(self.popup_edge())
             .when(!cfg!(windows) || !hardware, |d| {

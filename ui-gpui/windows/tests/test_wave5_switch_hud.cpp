@@ -617,6 +617,10 @@ void TestHostCppStaticSourceContract()
     const size_t role4Pos = cfgBody.find("else if (role == 4)", role3Pos);
     assert(role4Pos != std::string_view::npos);
     const std::string_view role3Block = cfgBody.substr(role3Pos, role4Pos - role3Pos);
+    // SetWindowPos supplies the capsule size, so the frame must not consume it.
+    assert(role3Block.find("~(WS_CAPTION | WS_THICKFRAME)") != std::string_view::npos);
+    assert(role3Block.find("| WS_POPUP") != std::string_view::npos);
+    assert(role3Block.find("SWP_FRAMECHANGED") != std::string_view::npos);
     assert(role3Block.find("WS_EX_NOACTIVATE | WS_EX_TRANSPARENT") != std::string_view::npos);
     assert(role3Block.find("MonitorFromRect") != std::string_view::npos);
     assert(role3Block.find("GetCursorPos") != std::string_view::npos);
