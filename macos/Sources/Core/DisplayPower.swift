@@ -1649,6 +1649,112 @@ enum DisplayModeSelectionPolicy {
     }
 }
 
+/// Pure ObjC runtime lifecycle helper for short-lived `MonitorPanel.framework` (`MPDisplayMgr`) instances.
+/// Ensures `CGDisplayReconfiguration` observers are unregistered before release and probes orientation support
+/// strictly through class metadata without instantiating `MPDisplayMgr`.
+enum MonitorPanelLifecycleHelper {
+    private static let monitorPanelLock = NSLock()
+    private static var monitorPanelLoaded = false
+    private static var monitorPanelHandle: UnsafeMutableRawPointer?
+
+    static func loadMonitorPanelFramework() -> Bool {
+        monitorPanelLock.lock()
+        defer { monitorPanelLock.unlock() }
+        if !monitorPanelLoaded {
+            monitorPanelLoaded = true
+            monitorPanelHandle = dlopen(
+                "/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel",
+                RTLD_LAZY
+            )
+        }
+        return monitorPanelHandle != nil
+    }
+
+    @discardableResult
+    static func teardownMonitorPanelManager(_ manager: AnyObject) -> Bool {
+        guard let cls = object_getClass(manager) else { return false }
+        let sel = NSSelectorFromString("_removeNotifications")
+        guard let method = class_getInstanceMethod(cls, sel) else { return false }
+        typealias RemoveNotificationsFn = @convention(c) (AnyObject, Selector) -> Void
+        let imp = unsafeBitCast(method_getImplementation(method), to: RemoveNotificationsFn.self)
+        imp(manager, sel)
+        return true
+    }
+
+    static func supportsMonitorPanelOrientationSelector() -> Bool {
+        guard loadMonitorPanelFramework() else { return false }
+        guard NSClassFromString("MPDisplayMgr") != nil,
+              let mpDisplayClass = NSClassFromString("MPDisplay") else {
+            return false
+        }
+        let setOrientationSel = NSSelectorFromString("setOrientation:")
+        return class_getInstanceMethod(mpDisplayClass, setOrientationSel) != nil
+    }
+}
+
+/// Pure rotation capability decision policy (zero `MPDisplayMgr` instantiation).
+enum DisplayRotationCapabilityPolicy {
+    static func canRotate(
+        displayId: CGDirectDisplayID,
+        isBuiltin: Bool,
+        isOnline: Bool,
+        isActive: Bool,
+        isVirtualDisplay: Bool,
+        hasAvailableModes: Bool,
+        monitorPanelOrientationSupported: Bool
+    ) -> Bool {
+        displayId != 0
+            && !isBuiltin
+            && isOnline
+            && isActive
+            && !isVirtualDisplay
+            && hasAvailableModes
+            && monitorPanelOrientationSupported
+    }
+}
+
+/// Detailed result returned by `SystemDisplayManager.restoreDisplayModeDetailed(...)`
+/// so callers can detect refresh-rate degradation and schedule bounded retries.
+struct DisplayModeRestoreResult: Equatable, Sendable {
+    let succeeded: Bool
+    let refreshRateDegraded: Bool
+    let appliedConfigureOption: CGConfigureOption
+    let chosenRefreshRateHz: Double?
+    let targetRefreshRateHz: Int?
+}
+
+/// Pure refresh-rate degradation guard policy for `restoreDisplayModeDetailed`:
+/// when a high-refresh target (e.g. 144Hz) is temporarily unavailable after HPD reconnect,
+/// downgrades `.permanently` commits to `.forSession` so WindowServer's persistent config is never polluted.
+enum DisplayModeRestorePolicy {
+    static func isRefreshRateDegraded(
+        targetRefreshRateHz: Int?,
+        chosenRefreshRateHz: Double?
+    ) -> Bool {
+        guard let target = targetRefreshRateHz, target > 0 else {
+            return false
+        }
+        guard let chosen = chosenRefreshRateHz, chosen.isFinite, chosen > 0.5 else {
+            return true
+        }
+        return abs(chosen - Double(target)) > 1.0
+    }
+
+    static func effectiveConfigureOption(
+        requested: CGConfigureOption,
+        targetRefreshRateHz: Int?,
+        chosenRefreshRateHz: Double?
+    ) -> (option: CGConfigureOption, refreshRateDegraded: Bool) {
+        if isRefreshRateDegraded(
+            targetRefreshRateHz: targetRefreshRateHz,
+            chosenRefreshRateHz: chosenRefreshRateHz
+        ) {
+            return (.forSession, true)
+        }
+        return (requested, false)
+    }
+}
+
 /// Topology- and mode-signature-versioned cache key for display mode enumeration,
 /// custody hints, and VRR refresh-rate fallback queries.
 public struct DisplayModeCacheKey: Equatable, Hashable, Sendable {
@@ -2188,10 +2294,9 @@ final class SystemDisplayManager {
     private var cachedBounds: [CGDirectDisplayID: CGRect] = [:]
     private var cachedScreenSizesMm: [CGDirectDisplayID: CGSize] = [:]
     private var cachedNativePixelSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
-    /// Dedicated serial queue for all `MonitorPanel.framework` (`MPDisplayMgr`) lifecycle and queries.
-    /// `cachedMonitorPanelMgr` MUST ONLY be accessed on `monitorPanelQueue` (never instantiated on main thread).
+    /// Dedicated serial queue for short-lived on-demand `MonitorPanel.framework` (`MPDisplayMgr`) rotation
+    /// operations and background rotation-capability probing (zero persistent `MPDisplayMgr` caching).
     private let monitorPanelQueue = DispatchQueue(label: "com.midisplay.monitorpanel", qos: .utility)
-    private var cachedMonitorPanelMgr: NSObject?
     /// Thread-safe topology-versioned capability/mode cache & low-overhead perf telemetry coordinator.
     private let capabilityCache = DisplayCapabilityCacheStore()
     /// 缓存最近一次观测到的显示器 UUID / 视频链路族 / EDID 厂商型号（软关闭或临时离线时仍可保持智能屏身份）
@@ -3261,25 +3366,25 @@ final class SystemDisplayManager {
         return false
     }
 
-    private static let monitorPanelLock = NSLock()
-    private static var monitorPanelLoaded = false
-    private static var monitorPanelHandle: UnsafeMutableRawPointer?
-
     private static func monotonicNowNs() -> UInt64 {
         DispatchTime.now().uptimeNanoseconds
     }
 
     private static func loadMonitorPanelFramework() -> Bool {
-        monitorPanelLock.lock()
-        defer { monitorPanelLock.unlock() }
-        if !monitorPanelLoaded {
-            monitorPanelLoaded = true
-            monitorPanelHandle = dlopen(
-                "/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel",
-                RTLD_LAZY
-            )
-        }
-        return monitorPanelHandle != nil
+        MonitorPanelLifecycleHelper.loadMonitorPanelFramework()
+    }
+
+    /// Safely invokes `-[MPDisplayMgr _removeNotifications]` if present so short-lived instances
+    /// unregister their `CGDisplayReconfiguration` observers before deallocation.
+    @discardableResult
+    static func teardownMonitorPanelManager(_ manager: AnyObject) -> Bool {
+        MonitorPanelLifecycleHelper.teardownMonitorPanelManager(manager)
+    }
+
+    /// Pure ObjC class-metadata check for `MPDisplayMgr` and `-[MPDisplay setOrientation:]`
+    /// without instantiating `MPDisplayMgr`.
+    static func supportsMonitorPanelOrientationSelector() -> Bool {
+        MonitorPanelLifecycleHelper.supportsMonitorPanelOrientationSelector()
     }
 
     /// Current monotonically increasing topology cache epoch (thread-safe read).
@@ -3318,24 +3423,6 @@ final class SystemDisplayManager {
         case selectorUnsupported
     }
 
-    /// Lazily creates or recreates the reused `MPDisplayMgr` instance strictly on `monitorPanelQueue`.
-    private func acquireMonitorPanelManagerOnQueue(forceRecreate: Bool = false) -> NSObject? {
-        dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
-        if !forceRecreate, let existing = cachedMonitorPanelMgr {
-            return existing
-        }
-        guard Self.loadMonitorPanelFramework(),
-              let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
-            return nil
-        }
-        let startNs = Self.monotonicNowNs()
-        let mgr = mgrClass.init()
-        let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
-        cachedMonitorPanelMgr = mgr
-        capabilityCache.recordMpDisplayMgrInit(durationMs: elapsedMs)
-        return mgr
-    }
-
     private func invokeDisplayWithIDOnQueue(
         mgr: NSObject,
         displayId: CGDirectDisplayID
@@ -3357,73 +3444,60 @@ final class SystemDisplayManager {
         return .notFound
     }
 
-    /// Resolves `MPDisplay` for `displayId` on `monitorPanelQueue`, recreating `cachedMonitorPanelMgr` once if stale.
-    private func lookupMPDisplayOnQueue(
-        _ displayId: CGDirectDisplayID,
-        logContext: String? = nil
-    ) -> AnyObject? {
-        dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
-        guard let mgr = acquireMonitorPanelManagerOnQueue(forceRecreate: false) else {
-            if let logContext {
-                AppLogger.shared.warning("\(logContext): 未找到 MPDisplayMgr", category: .displayPower)
-            }
-            return nil
-        }
-        switch invokeDisplayWithIDOnQueue(mgr: mgr, displayId: displayId) {
-        case .found(let mpDisplay):
-            return mpDisplay
-        case .selectorUnsupported:
-            if let logContext {
-                AppLogger.shared.warning("\(logContext): MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
-            }
-            return nil
-        case .notFound:
-            guard let rebuiltMgr = acquireMonitorPanelManagerOnQueue(forceRecreate: true) else {
-                if let logContext {
-                    AppLogger.shared.warning("\(logContext): 重建 MPDisplayMgr 失败", category: .displayPower)
-                }
-                return nil
-            }
-            switch invokeDisplayWithIDOnQueue(mgr: rebuiltMgr, displayId: displayId) {
-            case .found(let mpDisplay):
-                return mpDisplay
-            case .selectorUnsupported:
-                if let logContext {
-                    AppLogger.shared.warning("\(logContext): MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
-                }
-                return nil
-            case .notFound:
-                if let logContext {
-                    AppLogger.shared.warning("\(logContext): displayWithID(\(displayId)) 返回 nil", category: .displayPower)
-                }
-                return nil
-            }
-        }
-    }
-
+    /// Pure CoreGraphics / IOKit + ObjC class-metadata rotation capability probe.
+    /// Never instantiates `MPDisplayMgr`, keeping `mpDisplayMgrInitCount == 0` across all `canRotateDisplay` calls.
     private func probeCanRotateOnQueue(_ displayId: CGDirectDisplayID) -> Bool {
         dispatchPrecondition(condition: .onQueue(monitorPanelQueue))
-        guard let mpDisplay = lookupMPDisplayOnQueue(displayId),
-              let dispCls = object_getClass(mpDisplay) else {
-            return false
-        }
-        let setOrientSel = NSSelectorFromString("setOrientation:")
-        guard class_getInstanceMethod(dispCls, setOrientSel) != nil else {
-            return false
-        }
-        let canChangeSel = NSSelectorFromString("canChangeOrientation")
-        if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
-            typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
-            let canChangeImp = unsafeBitCast(
-                method_getImplementation(canChangeMethod),
-                to: CanChangeFn.self
-            )
-            return canChangeImp(mpDisplay, canChangeSel)
-        }
-        return true
+        guard displayId != 0 else { return false }
+
+        let rawBuiltin = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsBuiltin(displayId))
+        let rawOnline = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsOnline(displayId))
+        let rawActive = DisplayPowerPolicy.signedCGBoolean(CGDisplayIsActive(displayId))
+        let isBuiltin = DisplayPowerPolicy.isCGBooleanTrue(rawBuiltin)
+        let isOnline = DisplayPowerPolicy.isCGBooleanTrue(rawOnline)
+        let isActive = DisplayPowerPolicy.isCGBooleanTrue(rawActive)
+
+        let sanitizedEdid = DisplayPowerPolicy.sanitizeVendorAndModel(
+            rawCGBuiltin: rawBuiltin,
+            rawCGActive: rawActive,
+            vendorId: CGDisplayVendorNumber(displayId),
+            modelId: CGDisplayModelNumber(displayId)
+        )
+        let infoDict = (rawBuiltin < 0 && rawActive < 0) ? nil : copyDisplayInfoDictionary(for: displayId)
+        let flags = DisplayPowerPolicy.classifyDisplayFlags(
+            isBuiltin: isBuiltin,
+            isVirtualDeviceFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsVirtualDevice"),
+            isAirPlayFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsAirPlay"),
+            isDfrFlag: Self.boolFlag(in: infoDict, key: "kCGDisplayIsDFR"),
+            hasIODisplayLocation: Self.hasIODisplayLocation(in: infoDict),
+            vendorId: sanitizedEdid.vendorId,
+            modelId: sanitizedEdid.modelId
+        )
+        let isVirtualDisplay = flags.isVirtual || flags.isAirPlay
+
+        let hasAvailableModes: Bool = {
+            guard !isBuiltin, isOnline, isActive, !isVirtualDisplay else { return false }
+            let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            guard let allModes = CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode] else {
+                return false
+            }
+            return allModes.contains { $0.isUsableForDesktopGUI() && $0.width > 0 && $0.height > 0 }
+        }()
+
+        let orientationSupported = Self.supportsMonitorPanelOrientationSelector()
+        return DisplayRotationCapabilityPolicy.canRotate(
+            displayId: displayId,
+            isBuiltin: isBuiltin,
+            isOnline: isOnline,
+            isActive: isActive,
+            isVirtualDisplay: isVirtualDisplay,
+            hasAvailableModes: hasAvailableModes,
+            monitorPanelOrientationSupported: orientationSupported
+        )
     }
 
     /// 通过动态加载 `MonitorPanel.framework` (`MPDisplayMgr` / `MPDisplay`) 安全恢复外接屏旋转角度（0/90/180/270）；
+    /// 采用短生命周期按需实例化 + `defer` 立即调用 `-_removeNotifications` 注销重配置通知，彻底杜绝常驻实例并发崩溃。
     /// 任意私有符号/类缺失时安全返回 `false`，绝不崩溃。
     @discardableResult
     func setDisplayRotation(_ displayId: CGDirectDisplayID, degrees: Int) -> Bool {
@@ -3437,34 +3511,59 @@ final class SystemDisplayManager {
             return false
         }
         let succeeded: Bool = monitorPanelQueue.sync {
-            guard let mpDisplay = self.lookupMPDisplayOnQueue(displayId, logContext: "setDisplayRotation"),
-                  let dispCls = object_getClass(mpDisplay) else {
-                return false
-            }
-            let canChangeSel = NSSelectorFromString("canChangeOrientation")
-            if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
-                typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
-                let canChangeImp = unsafeBitCast(
-                    method_getImplementation(canChangeMethod),
-                    to: CanChangeFn.self
-                )
-                if !canChangeImp(mpDisplay, canChangeSel) {
-                    AppLogger.shared.warning("setDisplayRotation: display=\(displayId) 不支持旋转 (canChangeOrientation=false)", category: .displayPower)
+            autoreleasepool {
+                guard let mgrClass = NSClassFromString("MPDisplayMgr") as? NSObject.Type else {
+                    AppLogger.shared.warning("setDisplayRotation: 未找到 MPDisplayMgr", category: .displayPower)
                     return false
                 }
+                let startNs = Self.monotonicNowNs()
+                let mgr = mgrClass.init()
+                let elapsedMs = Double(Self.monotonicNowNs() &- startNs) / 1_000_000.0
+                self.capabilityCache.recordMpDisplayMgrInit(durationMs: elapsedMs)
+                defer {
+                    _ = Self.teardownMonitorPanelManager(mgr)
+                }
+
+                let mpDisplay: AnyObject
+                switch self.invokeDisplayWithIDOnQueue(mgr: mgr, displayId: displayId) {
+                case .found(let found):
+                    mpDisplay = found
+                case .selectorUnsupported:
+                    AppLogger.shared.warning("setDisplayRotation: MPDisplayMgr 不支持 displayWithID:", category: .displayPower)
+                    return false
+                case .notFound:
+                    AppLogger.shared.warning("setDisplayRotation: displayWithID(\(displayId)) 返回 nil", category: .displayPower)
+                    return false
+                }
+
+                guard let dispCls = object_getClass(mpDisplay) else {
+                    return false
+                }
+                let canChangeSel = NSSelectorFromString("canChangeOrientation")
+                if let canChangeMethod = class_getInstanceMethod(dispCls, canChangeSel) {
+                    typealias CanChangeFn = @convention(c) (AnyObject, Selector) -> Bool
+                    let canChangeImp = unsafeBitCast(
+                        method_getImplementation(canChangeMethod),
+                        to: CanChangeFn.self
+                    )
+                    if !canChangeImp(mpDisplay, canChangeSel) {
+                        AppLogger.shared.warning("setDisplayRotation: display=\(displayId) 不支持旋转 (canChangeOrientation=false)", category: .displayPower)
+                        return false
+                    }
+                }
+                let setOrientationSel = NSSelectorFromString("setOrientation:")
+                guard let setOrientationMethod = class_getInstanceMethod(dispCls, setOrientationSel) else {
+                    AppLogger.shared.warning("setDisplayRotation: MPDisplay 不支持 setOrientation:", category: .displayPower)
+                    return false
+                }
+                typealias SetOrientationFn = @convention(c) (AnyObject, Selector, Int32) -> Void
+                let setOrientationImp = unsafeBitCast(
+                    method_getImplementation(setOrientationMethod),
+                    to: SetOrientationFn.self
+                )
+                setOrientationImp(mpDisplay, setOrientationSel, Int32(normalized))
+                return true
             }
-            let setOrientationSel = NSSelectorFromString("setOrientation:")
-            guard let setOrientationMethod = class_getInstanceMethod(dispCls, setOrientationSel) else {
-                AppLogger.shared.warning("setDisplayRotation: MPDisplay 不支持 setOrientation:", category: .displayPower)
-                return false
-            }
-            typealias SetOrientationFn = @convention(c) (AnyObject, Selector, Int32) -> Void
-            let setOrientationImp = unsafeBitCast(
-                method_getImplementation(setOrientationMethod),
-                to: SetOrientationFn.self
-            )
-            setOrientationImp(mpDisplay, setOrientationSel, Int32(normalized))
-            return true
         }
         if succeeded {
             invalidateDisplayCaches(for: displayId, bumpEpoch: true)
@@ -3474,8 +3573,8 @@ final class SystemDisplayManager {
     }
 
     /// O(1) non-blocking rotation capability check for an active online external display.
-    /// Never instantiates `MPDisplayMgr` on the main thread: on cache miss returns optimistic `true`
-    /// and dispatches a deduplicated background probe on `monitorPanelQueue`.
+    /// Never instantiates `MPDisplayMgr`: on cache miss returns optimistic `true` and dispatches
+    /// a deduplicated CoreGraphics/IOKit + ObjC metadata probe on `monitorPanelQueue`.
     func canRotateDisplay(_ displayId: CGDirectDisplayID) -> Bool {
         let onMain = Thread.isMainThread
         let startNs = onMain ? Self.monotonicNowNs() : 0
@@ -3501,7 +3600,7 @@ final class SystemDisplayManager {
             serialNumber: CGDisplaySerialNumber(displayId)
         )
         let lookup = capabilityCache.beginRotationLookup(identity: identity) {
-            Self.loadMonitorPanelFramework()
+            Self.supportsMonitorPanelOrientationSelector()
         }
         switch lookup {
         case .hit(let cached):
@@ -3742,10 +3841,11 @@ final class SystemDisplayManager {
         return (bestW, bestH)
     }
 
-    /// 按目标逻辑分辨率、HiDPI 偏好与刷新率恢复显示器模式（默认 `.permanently` 覆盖 WindowServer 陈旧组合记忆）；
-    /// 仅当当前模式的逻辑尺寸、HiDPI 状态与刷新率（`±1.0 Hz` 内）全部匹配最优候选时才跳过切换，避免刷新率或 HiDPI 退化漏切。
+    /// 按目标逻辑分辨率、HiDPI 偏好与刷新率恢复显示器模式，返回包含刷新率降级与实际提交级别的详细结果：
+    /// - 若期望刷新率（`targetRefreshRateHz`）在当前模式表中尚未就绪导致候选刷新率降级，自动由 `.permanently` 降级为 `.forSession` 避免污染 WindowServer 持久配置；
+    /// - 即使当前模式已与候选匹配而跳过切换，仍会如实返回 `refreshRateDegraded`，供上层安排有界高刷重试。
     @discardableResult
-    func restoreDisplayMode(
+    func restoreDisplayModeDetailed(
         _ displayId: CGDirectDisplayID,
         targetLogicalWidth: Int,
         targetLogicalHeight: Int,
@@ -3755,8 +3855,21 @@ final class SystemDisplayManager {
         targetRefreshRateHz: Int? = nil,
         effectiveRotationDegrees: Int? = nil,
         configureOption: CGConfigureOption = .permanently
-    ) -> Bool {
-        guard displayId != 0, targetLogicalWidth > 0, targetLogicalHeight > 0 else { return false }
+    ) -> DisplayModeRestoreResult {
+        let initialDecision = DisplayModeRestorePolicy.effectiveConfigureOption(
+            requested: configureOption,
+            targetRefreshRateHz: targetRefreshRateHz,
+            chosenRefreshRateHz: nil
+        )
+        guard displayId != 0, targetLogicalWidth > 0, targetLogicalHeight > 0 else {
+            return DisplayModeRestoreResult(
+                succeeded: false,
+                refreshRateDegraded: initialDecision.refreshRateDegraded,
+                appliedConfigureOption: initialDecision.option,
+                chosenRefreshRateHz: nil,
+                targetRefreshRateHz: targetRefreshRateHz
+            )
+        }
         let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         let allModes = (CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode]) ?? []
         let candidates: [DisplayModeCandidate] = allModes.enumerated().map { idx, mode in
@@ -3786,10 +3899,26 @@ final class SystemDisplayManager {
                 "restoreDisplayMode: display=\(displayId) 未找到可用模式 \(targetLogicalWidth)×\(targetLogicalHeight) (hidpi=\(String(describing: preferHiDPI)), hz=\(String(describing: targetRefreshRateHz)))",
                 category: .displayPower
             )
-            return false
+            return DisplayModeRestoreResult(
+                succeeded: false,
+                refreshRateDegraded: initialDecision.refreshRateDegraded,
+                appliedConfigureOption: initialDecision.option,
+                chosenRefreshRateHz: nil,
+                targetRefreshRateHz: targetRefreshRateHz
+            )
         }
 
         let chosenMode = allModes[bestIndex]
+        let chosenRate: Double = (chosenMode.refreshRate.isFinite && chosenMode.refreshRate > 0.5)
+            ? chosenMode.refreshRate
+            : 0.0
+        let chosenRateOpt: Double? = chosenRate > 0.5 ? chosenRate : nil
+        let (effectiveOption, degraded) = DisplayModeRestorePolicy.effectiveConfigureOption(
+            requested: configureOption,
+            targetRefreshRateHz: targetRefreshRateHz,
+            chosenRefreshRateHz: chosenRateOpt
+        )
+
         if let currentMode = CGDisplayCopyDisplayMode(displayId),
            currentMode.width == chosenMode.width,
            currentMode.height == chosenMode.height {
@@ -3822,15 +3951,24 @@ final class SystemDisplayManager {
                 }
                 return 0.0
             }()
-            let chosenRate = (chosenMode.refreshRate.isFinite && chosenMode.refreshRate > 0.5)
-                ? chosenMode.refreshRate
-                : 0.0
             let rateMatches: Bool = {
                 if chosenRate <= 0.5 { return true }
                 return currentRate > 0.5 && abs(currentRate - chosenRate) <= 1.0
             }()
             if pixelMatches && rateMatches {
-                return true
+                if degraded {
+                    AppLogger.shared.info(
+                        "restoreDisplayMode: display=\(displayId) 当前已匹配候选模式 \(chosenMode.width)×\(chosenMode.height) @ \(Int(chosenRate.rounded()))Hz，但刷新率降级(期望 \(targetRefreshRateHz ?? 0)Hz)，跳过切换并上报降级态",
+                        category: .displayPower
+                    )
+                }
+                return DisplayModeRestoreResult(
+                    succeeded: true,
+                    refreshRateDegraded: degraded,
+                    appliedConfigureOption: effectiveOption,
+                    chosenRefreshRateHz: chosenRateOpt,
+                    targetRefreshRateHz: targetRefreshRateHz
+                )
             }
         }
 
@@ -3841,7 +3979,13 @@ final class SystemDisplayManager {
                 "restoreDisplayMode: CGBeginDisplayConfiguration 失败: \(beginStatus.rawValue)",
                 category: .displayPower
             )
-            return false
+            return DisplayModeRestoreResult(
+                succeeded: false,
+                refreshRateDegraded: degraded,
+                appliedConfigureOption: effectiveOption,
+                chosenRefreshRateHz: chosenRateOpt,
+                targetRefreshRateHz: targetRefreshRateHz
+            )
         }
         let cfgStatus = CGConfigureDisplayWithDisplayMode(config, displayId, chosenMode, nil)
         guard cfgStatus == .success else {
@@ -3850,22 +3994,76 @@ final class SystemDisplayManager {
                 "restoreDisplayMode: CGConfigureDisplayWithDisplayMode 失败: \(cfgStatus.rawValue)",
                 category: .displayPower
             )
-            return false
+            return DisplayModeRestoreResult(
+                succeeded: false,
+                refreshRateDegraded: degraded,
+                appliedConfigureOption: effectiveOption,
+                chosenRefreshRateHz: chosenRateOpt,
+                targetRefreshRateHz: targetRefreshRateHz
+            )
         }
-        let commitStatus = CGCompleteDisplayConfiguration(config, configureOption)
+        let commitStatus = CGCompleteDisplayConfiguration(config, effectiveOption)
         if commitStatus == .success {
             invalidateDisplayCaches(for: displayId, bumpEpoch: true)
+            let optLabel: String
+            switch effectiveOption {
+            case .forSession: optLabel = "forSession"
+            case .forAppOnly: optLabel = "forAppOnly"
+            default: optLabel = "permanently"
+            }
+            let degradeReason = degraded
+                ? " [刷新率降级: 期望 \(targetRefreshRateHz ?? 0)Hz，候选 \(chosenRateOpt.map { "\(Int($0.rounded()))Hz" } ?? "未知")，已强制降级为 forSession 防止污染 WindowServer 持久配置]"
+                : ""
             AppLogger.shared.info(
-                "restoreDisplayMode: display=\(displayId) 已切换至 \(chosenMode.width)×\(chosenMode.height) (px \(chosenMode.pixelWidth)×\(chosenMode.pixelHeight) @ \(Int(chosenMode.refreshRate.rounded()))Hz, opt=\(configureOption == .permanently ? "permanently" : "forSession"))",
+                "restoreDisplayMode: display=\(displayId) 已切换至 \(chosenMode.width)×\(chosenMode.height) (px \(chosenMode.pixelWidth)×\(chosenMode.pixelHeight) @ \(Int(chosenRate.rounded()))Hz, opt=\(optLabel))\(degradeReason)",
                 category: .displayPower
             )
-            return true
+            return DisplayModeRestoreResult(
+                succeeded: true,
+                refreshRateDegraded: degraded,
+                appliedConfigureOption: effectiveOption,
+                chosenRefreshRateHz: chosenRateOpt,
+                targetRefreshRateHz: targetRefreshRateHz
+            )
         }
         AppLogger.shared.warning(
             "restoreDisplayMode: CGCompleteDisplayConfiguration 失败: \(commitStatus.rawValue)",
             category: .displayPower
         )
-        return false
+        return DisplayModeRestoreResult(
+            succeeded: false,
+            refreshRateDegraded: degraded,
+            appliedConfigureOption: effectiveOption,
+            chosenRefreshRateHz: chosenRateOpt,
+            targetRefreshRateHz: targetRefreshRateHz
+        )
+    }
+
+    /// 按目标逻辑分辨率、HiDPI 偏好与刷新率恢复显示器模式（默认 `.permanently` 覆盖 WindowServer 陈旧组合记忆）；
+    /// 仅当当前模式的逻辑尺寸、HiDPI 状态与刷新率（`±1.0 Hz` 内）全部匹配最优候选时才跳过切换，避免刷新率或 HiDPI 退化漏切。
+    @discardableResult
+    func restoreDisplayMode(
+        _ displayId: CGDirectDisplayID,
+        targetLogicalWidth: Int,
+        targetLogicalHeight: Int,
+        targetPixelWidth: Int? = nil,
+        targetPixelHeight: Int? = nil,
+        preferHiDPI: Bool? = nil,
+        targetRefreshRateHz: Int? = nil,
+        effectiveRotationDegrees: Int? = nil,
+        configureOption: CGConfigureOption = .permanently
+    ) -> Bool {
+        restoreDisplayModeDetailed(
+            displayId,
+            targetLogicalWidth: targetLogicalWidth,
+            targetLogicalHeight: targetLogicalHeight,
+            targetPixelWidth: targetPixelWidth,
+            targetPixelHeight: targetPixelHeight,
+            preferHiDPI: preferHiDPI,
+            targetRefreshRateHz: targetRefreshRateHz,
+            effectiveRotationDegrees: effectiveRotationDegrees,
+            configureOption: configureOption
+        ).succeeded
     }
 
     private func resolveName(
