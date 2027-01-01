@@ -139,6 +139,19 @@ enum OsProjectionReadiness: Equatable, Sendable {
     case readyToProject(isSandwiched: Bool)
 }
 
+enum LocalOriginProjectionGuardDecision: Equatable, Sendable {
+    case skipPartialSubset(missingPhysicalKeys: Set<String>)
+    case apply(usePermanentOption: Bool, downgradedReason: String?)
+}
+
+enum ColdStartCustodyDecision: Equatable, Sendable {
+    case skipNoCanonicalRecords
+    case skipAlreadyConverged
+    case deferWhileBusy(reason: String)
+    case deferPartialSubset(missingPhysicalKeys: Set<String>)
+    case project(isSandwiched: Bool, hasRotationOrModeDrift: Bool, hasOriginDrift: Bool)
+}
+
 /// 热插拔/唤醒后外接屏旋转角与显示模式（逻辑分辨率/像素/HiDPI/刷新率）自愈恢复动作（纯值类型，可单元测试）。
 struct DisplayRotationModeRecoveryAction: Equatable, Sendable {
     let displayId: CGDirectDisplayID
@@ -661,9 +674,189 @@ enum DisplayConvergenceEvaluator {
         return .readyToProject(isSandwiched: sandwich.isSandwiched)
     }
 
+    /// 提取当前真正归属本机且可参与跨机夹心检测/投影的活跃工作区屏 key 集合（剔除仍物理在线但已切至对端的 `offHostDisplayIds` 与非法键）。
+    static func effectiveActiveLocalDisplayKeys(
+        from displays: [SystemDisplayInfo],
+        offHostDisplayIds: Set<CGDirectDisplayID>
+    ) -> Set<String> {
+        Set(
+            displays.compactMap { disp in
+                guard disp.isWorkspaceCalibratable,
+                      disp.isActive,
+                      !offHostDisplayIds.contains(disp.id),
+                      !DisplayIdentityMapper.isInvalidDisplayKey(disp.stableSettingsKey) else {
+                    return nil
+                }
+                return disp.stableSettingsKey
+            }
+        )
+    }
+
+    /// 局部子集 `.permanently` 写破坏硬性安全护栏：
+    /// - 若准备写入 `CGConfigureDisplayOrigin` 的集合只是当前物理活跃工作区屏幕的真子集，绝对禁止 `usePermanentOption == true`；
+    /// - 未开启 `allowSessionFallbackOnPartialSubset` 时直接跳过，开启时降级为 `.forSession` 并标注 `"partial_subset"`；
+    /// - 全覆盖但存在跨机夹心时，将 `.permanently` 降级为 `.forSession` 并标注 `"cross_host_sandwich"`。
+    static func evaluateLocalOriginProjectionGuard(
+        projectedDisplayKeys: Set<String>,
+        activeWorkspaceDisplayKeys: Set<String>,
+        requestedPermanent: Bool,
+        isSandwiched: Bool,
+        allowSessionFallbackOnPartialSubset: Bool = false
+    ) -> LocalOriginProjectionGuardDecision {
+        let missingPhysical = activeWorkspaceDisplayKeys.subtracting(projectedDisplayKeys)
+        if !missingPhysical.isEmpty {
+            if allowSessionFallbackOnPartialSubset {
+                return .apply(usePermanentOption: false, downgradedReason: "partial_subset")
+            }
+            return .skipPartialSubset(missingPhysicalKeys: missingPhysical)
+        }
+        if requestedPermanent && isSandwiched {
+            return .apply(usePermanentOption: false, downgradedReason: "cross_host_sandwich")
+        }
+        return .apply(usePermanentOption: requestedPermanent, downgradedReason: nil)
+    }
+
+    /// 冷启动 / 更新重启 / 会话认证后的权威物理布局主动接管决策（纯函数，可单元测试）：
+    /// - 无本机有效权威记录 -> `.skipNoCanonicalRecords`；
+    /// - 校准 / 唤醒冻结 / Handoff 忙态 -> `.deferWhileBusy`；
+    /// - 存在仍物理在线的异机屏子集 -> `.deferPartialSubset`；
+    /// - 旋转/模式与多屏坐标投影均已对齐 -> `.skipAlreadyConverged`；
+    /// - 检测到偏差 -> `.project(isSandwiched:hasRotationOrModeDrift:hasOriginDrift:)`。
+    static func shouldScheduleColdStartCustodyProjection(
+        localHostId: String,
+        allActiveWorkspaceDisplays: [SystemDisplayInfo],
+        offHostDisplayIds: Set<CGDirectDisplayID>,
+        localTopology: PeerHostTopology,
+        peerTopology: PeerHostTopology?,
+        canonicalOrigins: [String: PeerRememberedOrigin],
+        currentLayout: UnifiedWorkspaceLayout?,
+        physicalTopology: PhysicalTopologyConfig?,
+        isCalibrationActive: Bool = false,
+        isWakeFrozen: Bool = false,
+        isHandoffInProgress: Bool = false
+    ) -> ColdStartCustodyDecision {
+        guard !localHostId.isEmpty else {
+            return .skipNoCanonicalRecords
+        }
+        let localPrefix = "\(localHostId)#"
+        let hasValidCanonicalRecord = canonicalOrigins.contains { entry in
+            guard entry.key.hasPrefix(localPrefix) else { return false }
+            let displayKey = String(entry.key.dropFirst(localPrefix.count))
+            return !DisplayIdentityMapper.isInvalidDisplayKey(displayKey)
+                && entry.value.xMm.isFinite
+                && entry.value.yMm.isFinite
+        }
+        guard hasValidCanonicalRecord else {
+            return .skipNoCanonicalRecords
+        }
+
+        if isCalibrationActive {
+            return .deferWhileBusy(reason: "calibration")
+        }
+        if isWakeFrozen {
+            return .deferWhileBusy(reason: "wake_freeze")
+        }
+        if isHandoffInProgress {
+            return .deferWhileBusy(reason: "handoff")
+        }
+
+        let allPhysicalDisplays = allActiveWorkspaceDisplays.filter {
+            $0.isWorkspaceCalibratable
+                && $0.isActive
+                && !DisplayIdentityMapper.isInvalidDisplayKey($0.stableSettingsKey)
+        }
+        let allPhysicalKeys = Set(allPhysicalDisplays.map(\.stableSettingsKey))
+        let activeLocalDisplays = allPhysicalDisplays.filter { !offHostDisplayIds.contains($0.id) }
+        if activeLocalDisplays.isEmpty {
+            return .skipAlreadyConverged
+        }
+        let activeLocalKeys = Set(activeLocalDisplays.map(\.stableSettingsKey))
+        let missingPhysical = allPhysicalKeys.subtracting(activeLocalKeys)
+        if !missingPhysical.isEmpty {
+            return .deferPartialSubset(missingPhysicalKeys: missingPhysical)
+        }
+
+        let recoveryActions = planRotationAndModeRecovery(
+            localHostId: localHostId,
+            activeDisplays: activeLocalDisplays,
+            canonicalOrigins: canonicalOrigins,
+            excludedDisplayIds: offHostDisplayIds
+        )
+        let hasRotationOrModeDrift = !recoveryActions.isEmpty
+
+        var hasOriginDrift = false
+        if activeLocalDisplays.count >= 2 {
+            let peerOnlyExisting: UnifiedWorkspaceLayout? = currentLayout.map { current in
+                UnifiedWorkspaceLayout(
+                    v: current.v,
+                    updatedAtMs: current.updatedAtMs,
+                    updatedByHostId: current.updatedByHostId,
+                    applyToSystem: false,
+                    displays: current.displays.filter { $0.hostId != localHostId },
+                    physicalTopology: current.physicalTopology
+                )
+            }
+            let deterministicLayout = PeerLayoutEngine.reconcileUnifiedLayout(
+                existingLayout: peerOnlyExisting,
+                localTopology: localTopology,
+                peerTopology: peerTopology,
+                updatedByHostId: localHostId,
+                updatedAtMs: currentLayout?.updatedAtMs ?? 0,
+                rememberedOriginRecords: canonicalOrigins,
+                physicalTopology: physicalTopology
+            )
+            var localDisplaySizes: [String: CGSize] = [:]
+            localDisplaySizes.reserveCapacity(activeLocalDisplays.count)
+            for disp in activeLocalDisplays {
+                let w = disp.bounds.width > 0 ? disp.bounds.width : CGFloat(disp.width)
+                let h = disp.bounds.height > 0 ? disp.bounds.height : CGFloat(disp.height)
+                localDisplaySizes[disp.stableSettingsKey] = CGSize(width: w, height: h)
+            }
+            let primaryKey = activeLocalDisplays.first(where: \.isMain)?.stableSettingsKey
+            let projected = PeerLayoutEngine.projectHostDisplaysToOsOrigins(
+                layout: deterministicLayout,
+                hostId: localHostId,
+                localDisplaySizes: localDisplaySizes,
+                primaryDisplayKey: primaryKey
+            )
+            if projected.count == activeLocalDisplays.count {
+                let projectedByKey = Dictionary(
+                    projected.map { ($0.displayKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for disp in activeLocalDisplays {
+                    guard let item = projectedByKey[disp.stableSettingsKey] else { continue }
+                    let curX = disp.bounds.origin.x.isFinite ? Int(disp.bounds.origin.x.rounded()) : 0
+                    let curY = disp.bounds.origin.y.isFinite ? Int(disp.bounds.origin.y.rounded()) : 0
+                    if abs(curX - item.osX) > 1 || abs(curY - item.osY) > 1 {
+                        hasOriginDrift = true
+                        break
+                    }
+                }
+            }
+        }
+
+        if !hasRotationOrModeDrift && !hasOriginDrift {
+            return .skipAlreadyConverged
+        }
+
+        let sandwich = detectCrossHostSandwich(
+            activeLocalKeys: activeLocalKeys,
+            localHostId: localHostId,
+            canonicalOrigins: canonicalOrigins,
+            currentLayout: currentLayout,
+            physicalTopology: physicalTopology
+        )
+        return .project(
+            isSandwiched: sandwich.isSandwiched,
+            hasRotationOrModeDrift: hasRotationOrModeDrift,
+            hasOriginDrift: hasOriginDrift
+        )
+    }
+
     /// 评估当前活跃外接物理屏（支持单屏及多屏 `activeDisplays.count >= 1`）是否发生旋转角丢失、分辨率塌缩、HiDPI 丢失或刷新率跌落，
     /// 并输出确定性 3-Stage 恢复计划（纯函数，可单元测试）：
-    /// - 严格忽略内置屏、非活跃屏、非物理屏与非法幽灵键；
+    /// - 严格忽略内置屏、非活跃屏、非物理屏、非法幽灵键以及 `excludedDisplayIds` 中的异机屏；
     /// - 旋转检查：对比 `canonicalOrigins["\(localHostId)#\(displayKey)"]?.rotationDegrees` 与当前 `normalizedRotation`；
     /// - 模式检查：
     ///   1) 权威记录含有效 `logicalWidth`/`logicalHeight` 时，自动按 `effectiveRotationDegrees` 转置宽高奇偶性；
@@ -673,13 +866,15 @@ enum DisplayConvergenceEvaluator {
     static func planRotationAndModeRecovery(
         localHostId: String,
         activeDisplays: [SystemDisplayInfo],
-        canonicalOrigins: [String: PeerRememberedOrigin]
+        canonicalOrigins: [String: PeerRememberedOrigin],
+        excludedDisplayIds: Set<CGDirectDisplayID> = []
     ) -> [DisplayRotationModeRecoveryAction] {
         guard !localHostId.isEmpty else { return [] }
         var actions: [DisplayRotationModeRecoveryAction] = []
         for disp in activeDisplays {
             let displayKey = disp.stableSettingsKey
-            guard !disp.isBuiltin,
+            guard !excludedDisplayIds.contains(disp.id),
+                  !disp.isBuiltin,
                   disp.isActive,
                   disp.isPhysical,
                   !DisplayIdentityMapper.isInvalidDisplayKey(displayKey) else {
