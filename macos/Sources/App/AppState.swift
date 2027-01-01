@@ -505,6 +505,7 @@ final class AppState: ObservableObject {
         }
         syncTrustedPeerSlotsFromPeerLink()
         syncPeerLinkTopology()
+        peerLink.scheduleColdStartCustodyProjectionIfNeeded(reason: "cold_start")
 
         // 冷启动零弹窗被动快照（仅读取类属性与非提示状态，严禁触发三连系统权限弹窗）
         permissionManager.refreshPassiveAuthorizationState()
@@ -1241,6 +1242,28 @@ final class AppState: ObservableObject {
                 configureOption: req.configureOption
             )
         }
+        peerLink.onRestoreLocalDisplayModeDetailed = { [weak self] req in
+            guard let self else {
+                return DisplayModeRestoreResult(
+                    succeeded: false,
+                    refreshRateDegraded: false,
+                    appliedConfigureOption: req.configureOption,
+                    chosenRefreshRateHz: nil,
+                    targetRefreshRateHz: req.targetRefreshRateHz
+                )
+            }
+            return self.displayManager.restoreDisplayModeDetailed(
+                req.displayId,
+                targetLogicalWidth: req.targetLogicalWidth,
+                targetLogicalHeight: req.targetLogicalHeight,
+                targetPixelWidth: req.targetPixelWidth,
+                targetPixelHeight: req.targetPixelHeight,
+                preferHiDPI: req.preferHiDPI,
+                targetRefreshRateHz: req.targetRefreshRateHz,
+                effectiveRotationDegrees: req.effectiveRotationDegrees,
+                configureOption: req.configureOption
+            )
+        }
         peerLink.onCheckDisplayOrientationModeReady = { [weak self] displayId, targetRot in
             guard let self else { return false }
             let liveRot = SystemDisplayInfo.normalizeRotation(CGDisplayRotation(displayId))
@@ -1536,27 +1559,67 @@ final class AppState: ObservableObject {
         return "(online=\(controller.online), ble=\(controller.bluetoothHealth.online), adb=\(controller.adbHealth.online), src=\(srcText), lockedPort=\(lockedText), peerConfirmed=\(peerConfirmed))"
     }
 
+    private func isDisplayActiveOnLocalInPhysicalTopology(displayId: CGDirectDisplayID?) -> Bool {
+        guard let displayId,
+              let disp = systemDisplays.first(where: { $0.id == displayId }) else {
+            return false
+        }
+        let displayKey = disp.stableSettingsKey
+        guard !PeerLayoutEngine.isInvalidDisplayKey(displayKey) else { return false }
+        let localHostId = peerLink.localHostId
+        guard !localHostId.isEmpty else { return false }
+        let expectedEndpoint = PhysicalTopologyConfig.endpointKey(hostId: localHostId, displayKey: displayKey)
+        for group in peerLink.physicalTopology.mergedGroups {
+            let matchesGroup = group.endpointKeys.contains { raw in
+                raw.caseInsensitiveCompare(expectedEndpoint) == .orderedSame
+            } || group.ports.contains { port in
+                port.endpointKey?.caseInsensitiveCompare(expectedEndpoint) == .orderedSame
+            }
+            guard matchesGroup else { continue }
+            guard let activePortId = group.activePortId,
+                  let activePort = group.ports.first(where: { $0.portId == activePortId }) else {
+                return false
+            }
+            return activePort.hostId == localHostId
+        }
+        return false
+    }
+
+    private func makeOffHostMonitorSnapshot(
+        for controller: MonitorController,
+        displayId: CGDirectDisplayID?
+    ) -> OffHostMonitorSnapshot {
+        let isLinkedPhysicallyActive = displayId.flatMap { did in
+            systemDisplays.first(where: { $0.id == did })?.isActive
+        } ?? false
+        return OffHostMonitorSnapshot(
+            monitorId: controller.id,
+            linkedDisplayId: displayId,
+            isOnline: controller.online,
+            currentSource: controller.currentSource,
+            switchingTargetSource: controller.switchingTargetSource,
+            lockedLocalPort: controller.lockedLocalPort,
+            pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
+            peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller),
+            isPhysicalTopologyActiveOnLocal: isDisplayActiveOnLocalInPhysicalTopology(displayId: displayId),
+            isLinkedDisplayPhysicallyActive: isLinkedPhysicallyActive
+        )
+    }
+
     private func buildPeerSmartMonitorBindings() -> [PeerSmartMonitorBinding] {
         let mapping = displayIdentityMapping.displayIdByMonitorId
+        let now = ProcessInfo.processInfo.systemUptime
         var bindings: [PeerSmartMonitorBinding] = []
         bindings.reserveCapacity(controllers.count)
         for controller in controllers {
             guard let displayId = mapping[controller.id] else { continue }
             let smartMonitorId = Config.normalizeDeviceId(controller.profile.bluetooth.deviceId)
-            let snapshot = OffHostMonitorSnapshot(
-                monitorId: controller.id,
-                linkedDisplayId: displayId,
-                isOnline: controller.online,
-                currentSource: controller.currentSource,
-                switchingTargetSource: controller.switchingTargetSource,
-                lockedLocalPort: controller.lockedLocalPort,
-                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
-                peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller)
-            )
+            let snapshot = makeOffHostMonitorSnapshot(for: controller, displayId: displayId)
             let isVisiblyOnOtherHost = rustAutoDisconnectedMonitorIds.contains(controller.id)
                 || OffHostDisconnectPolicy.isVisiblyOnOtherHost(
                     for: snapshot,
-                    in: offHostDisconnectState
+                    in: offHostDisconnectState,
+                    now: now
                 )
             bindings.append(PeerSmartMonitorBinding(
                 displayId: displayId,
@@ -1593,24 +1656,17 @@ final class AppState: ObservableObject {
 
     private func buildPeerVisibleOwnershipSignature() -> String {
         let mapping = displayIdentityMapping.displayIdByMonitorId
+        let now = ProcessInfo.processInfo.systemUptime
         let visibilitySig = controllers
             .sorted { $0.id.uuidString < $1.id.uuidString }
             .map { controller in
                 let displayId = mapping[controller.id]
-                let snapshot = OffHostMonitorSnapshot(
-                    monitorId: controller.id,
-                    linkedDisplayId: displayId,
-                    isOnline: controller.online,
-                    currentSource: controller.currentSource,
-                    switchingTargetSource: controller.switchingTargetSource,
-                    lockedLocalPort: controller.lockedLocalPort,
-                    pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
-                    peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller)
-                )
+                let snapshot = makeOffHostMonitorSnapshot(for: controller, displayId: displayId)
                 let isVisiblyOnOtherHost = rustAutoDisconnectedMonitorIds.contains(controller.id)
                     || OffHostDisconnectPolicy.isVisiblyOnOtherHost(
                         for: snapshot,
-                        in: offHostDisconnectState
+                        in: offHostDisconnectState,
+                        now: now
                     )
                 return "\(controller.id.uuidString):\(displayId ?? 0):\(isVisiblyOnOtherHost ? 1 : 0)"
             }
@@ -2934,6 +2990,7 @@ final class AppState: ObservableObject {
             displayLabel: String
         )] = [:]
         var hardwareSwitchedAny = false
+        let prevPeerReturnGrace = offHostDisconnectState.peerReturnToLocalByMonitorId
 
         if !effectiveManualMarkOnly {
             for group in changedGroups {
@@ -3115,8 +3172,13 @@ final class AppState: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeoutItem)
         }
 
+        let peerReturnGraceChanged = (offHostDisconnectState.peerReturnToLocalByMonitorId != prevPeerReturnGrace)
         if performedAny {
             refreshSystemDisplays()
+        } else if peerReturnGraceChanged {
+            lastPeerVisibleOwnershipSignature = buildPeerVisibleOwnershipSignature()
+            syncPeerLinkTopology(fromOsDisplayChange: false)
+            evaluateOffHostDisconnect()
         }
         return PhysicalTopologyEngine.evaluateActivationOutcome(
             hardwareSwitched: hardwareSwitchedAny,
@@ -3217,11 +3279,31 @@ final class AppState: ObservableObject {
                             && $0.displayKey.caseInsensitiveCompare(peerDesc.displayKey) == .orderedSame
                     })
                 if peerOwnsControl {
-                    AppLogger.shared.info(
-                        "PhysicalTopology Tier 1 收到对端 0x11，对端已持有智能屏直控通道，跳过重复硬件下发仅同步本机软断开/恢复: [\(smart.profile.displayName)]",
-                        category: .peer
-                    )
-                    return .switchedLocally
+                    if targetIsLocal {
+                        cancelLocalSwitchWakeTask(for: smart.id)
+                        ensureMonitorUnsoftDisconnectedForLocalSwitch(smart)
+                        let expectedLocalPort = smart.effectiveLocalPort ?? smart.lockedLocalPort
+                        let now = ProcessInfo.processInfo.systemUptime
+                        offHostDisconnectState.notePeerInitiatedReturnToLocal(
+                            monitorId: smart.id,
+                            expectedLocalPort: expectedLocalPort,
+                            staleSourceAtReturn: smart.currentSource,
+                            now: now
+                        )
+                        smart.refresh()
+                        AppLogger.shared.info(
+                            "PhysicalTopology Tier 1 收到对端 0x11 切回本机，对端已持有智能屏直控通道：解除软断开、登记回切宽限并主动刷新信号源 [\(smart.profile.displayName)] (expectedLocalPort=\(expectedLocalPort.map(String.init) ?? "-"), staleSource=\(smart.currentSource.map(String.init) ?? "-"))",
+                            category: .peer
+                        )
+                        return .switchedLocally
+                    } else {
+                        offHostDisconnectState.clearPeerInitiatedReturnToLocal(monitorId: smart.id)
+                        AppLogger.shared.info(
+                            "PhysicalTopology Tier 1 收到对端 0x11 切至对端，对端已持有智能屏直控通道：清除回切宽限并跳过重复硬件下发 [\(smart.profile.displayName)]",
+                            category: .peer
+                        )
+                        return .switchedLocally
+                    }
                 }
             }
             let peerPortIds = smart.portHosts.filter { $0.value == .win }.map(\.key)
@@ -3241,6 +3323,7 @@ final class AppState: ObservableObject {
                         self.scheduleLocalSwitchWakeMonitor(for: smart, sourceId: targetSource.sourceId)
                     }
                 } else {
+                    offHostDisconnectState.clearPeerInitiatedReturnToLocal(monitorId: smart.id)
                     smart.switchSource(targetSource.sourceId)
                 }
                 AppLogger.shared.info(
@@ -3447,16 +3530,29 @@ final class AppState: ObservableObject {
         let mapping = displayIdentityMapping.displayIdByMonitorId
         let displayById = Dictionary(systemDisplays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let monitorSnapshots: [OffHostMonitorSnapshot] = controllers.map { controller in
-            OffHostMonitorSnapshot(
-                monitorId: controller.id,
-                linkedDisplayId: mapping[controller.id],
-                isOnline: controller.online,
-                currentSource: controller.currentSource,
-                switchingTargetSource: controller.switchingTargetSource,
-                lockedLocalPort: controller.lockedLocalPort,
-                pinnedLocalPort: controller.autoSoftDisconnectPin?.localPort,
-                peerConfirmedActiveOnPeer: isMonitorConfirmedActiveOnPeer(controller)
+            makeOffHostMonitorSnapshot(for: controller, displayId: mapping[controller.id])
+        }
+
+        // 先行收敛对端切回本机宽限窗口：一旦硬件上报确认回到本机源（或切到新源/超时），立即退场宽限，绝不削弱后续物理 OSD 切走自动软断开
+        var minPeerReturnGraceDelay: TimeInterval?
+        for snapshot in monitorSnapshots {
+            let effectiveLocalPort = OffHostDisconnectPolicy.effectiveLocalPort(
+                for: snapshot,
+                in: offHostDisconnectState
             )
+            offHostDisconnectState.reconcilePeerReturnGrace(
+                for: snapshot,
+                effectiveLocalPort: effectiveLocalPort,
+                now: now
+            )
+            if offHostDisconnectState.hasActivePeerReturnToLocalGrace(
+                for: snapshot,
+                effectiveLocalPort: effectiveLocalPort,
+                now: now
+            ), let grace = offHostDisconnectState.peerReturnToLocalByMonitorId[snapshot.monitorId] {
+                let remaining = max(0.05, grace.deadline - now)
+                minPeerReturnGraceDelay = minPeerReturnGraceDelay.map { min($0, remaining) } ?? remaining
+            }
         }
 
         let input = OffHostDisconnectInput(
@@ -3478,16 +3574,33 @@ final class AppState: ObservableObject {
                     isBuiltin: $0.isBuiltin
                 )
             }
-            let rustMonitors = monitorSnapshots.map {
-                RustOffHostMonitorSnapshot(
-                    monitorId: $0.monitorId.uuidString,
-                    linkedDisplayId: $0.linkedDisplayId,
-                    isOnline: $0.isOnline,
-                    currentSource: $0.currentSource.map { UInt16(clamping: $0) },
-                    pendingLocalSwitchTarget: $0.switchingTargetSource.map { UInt16(clamping: $0) },
-                    lockedLocalPort: $0.lockedLocalPort.map { UInt16(clamping: $0) },
-                    pinnedLocalPort: $0.pinnedLocalPort.map { UInt16(clamping: $0) },
-                    peerConfirmedActiveOnPeer: $0.peerConfirmedActiveOnPeer
+            let rustMonitors = monitorSnapshots.map { snapshot -> RustOffHostMonitorSnapshot in
+                let effectiveLocalPort = OffHostDisconnectPolicy.effectiveLocalPort(
+                    for: snapshot,
+                    in: offHostDisconnectState
+                )
+                let pendingTarget: Int? = {
+                    if let explicit = snapshot.switchingTargetSource {
+                        return explicit
+                    }
+                    if offHostDisconnectState.hasActivePeerReturnToLocalGrace(
+                        for: snapshot,
+                        effectiveLocalPort: effectiveLocalPort,
+                        now: now
+                    ) {
+                        return effectiveLocalPort ?? offHostDisconnectState.peerReturnToLocalByMonitorId[snapshot.monitorId]?.expectedLocalPort
+                    }
+                    return nil
+                }()
+                return RustOffHostMonitorSnapshot(
+                    monitorId: snapshot.monitorId.uuidString,
+                    linkedDisplayId: snapshot.linkedDisplayId,
+                    isOnline: snapshot.isOnline,
+                    currentSource: snapshot.currentSource.map { UInt16(clamping: $0) },
+                    pendingLocalSwitchTarget: pendingTarget.map { UInt16(clamping: $0) },
+                    lockedLocalPort: snapshot.lockedLocalPort.map { UInt16(clamping: $0) },
+                    pinnedLocalPort: snapshot.pinnedLocalPort.map { UInt16(clamping: $0) },
+                    peerConfirmedActiveOnPeer: snapshot.peerConfirmedActiveOnPeer
                 )
             }
             let nowMs = Int64((now * 1000.0).rounded())
@@ -3570,7 +3683,15 @@ final class AppState: ObservableObject {
                 }
                 evaluationActions = executed
                 let baseDelay = rustEval.nextWakeupDelayMs.map { max(0.05, Double($0) / 1000.0) }
-                nextWakeupDelay = failedReconnect ? min(baseDelay ?? 0.25, 0.25) : baseDelay
+                let mergedBaseDelay: TimeInterval? = {
+                    switch (baseDelay, minPeerReturnGraceDelay) {
+                    case (let a?, let b?): return min(a, b)
+                    case (let a?, nil): return a
+                    case (nil, let b?): return b
+                    case (nil, nil): return nil
+                    }
+                }()
+                nextWakeupDelay = failedReconnect ? min(mergedBaseDelay ?? 0.25, 0.25) : mergedBaseDelay
             } else {
                 var nextState = offHostDisconnectState
                 let evaluation = OffHostDisconnectPolicy.evaluate(

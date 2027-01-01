@@ -32,6 +32,8 @@ struct OffHostMonitorSnapshot: Equatable, Sendable {
     let lockedLocalPort: Int?
     let pinnedLocalPort: Int?
     let peerConfirmedActiveOnPeer: Bool
+    let isPhysicalTopologyActiveOnLocal: Bool
+    let isLinkedDisplayPhysicallyActive: Bool
 
     init(
         monitorId: UUID,
@@ -41,7 +43,9 @@ struct OffHostMonitorSnapshot: Equatable, Sendable {
         switchingTargetSource: Int? = nil,
         lockedLocalPort: Int?,
         pinnedLocalPort: Int? = nil,
-        peerConfirmedActiveOnPeer: Bool = false
+        peerConfirmedActiveOnPeer: Bool = false,
+        isPhysicalTopologyActiveOnLocal: Bool = false,
+        isLinkedDisplayPhysicallyActive: Bool = false
     ) {
         self.monitorId = monitorId
         self.linkedDisplayId = linkedDisplayId
@@ -51,6 +55,8 @@ struct OffHostMonitorSnapshot: Equatable, Sendable {
         self.lockedLocalPort = lockedLocalPort
         self.pinnedLocalPort = pinnedLocalPort
         self.peerConfirmedActiveOnPeer = peerConfirmedActiveOnPeer
+        self.isPhysicalTopologyActiveOnLocal = isPhysicalTopologyActiveOnLocal
+        self.isLinkedDisplayPhysicallyActive = isLinkedDisplayPhysicallyActive
     }
 }
 
@@ -85,10 +91,17 @@ struct OffHostDisconnectState: Equatable, Sendable {
         let since: TimeInterval
     }
 
+    struct PeerReturnToLocalGrace: Equatable, Sendable {
+        let expectedLocalPort: Int?
+        let staleSourceAtReturn: Int?
+        let deadline: TimeInterval
+    }
+
     private(set) var autoDisconnectedByMonitorId: [UUID: AutoDisconnectedRecord] = [:]
     private(set) var pendingOffHostByMonitorId: [UUID: PendingOffHostWindow] = [:]
     private(set) var offlineSinceByMonitorId: [UUID: TimeInterval] = [:]
     private(set) var manualStayOnSourceByMonitorId: [UUID: Int] = [:]
+    private(set) var peerReturnToLocalByMonitorId: [UUID: PeerReturnToLocalGrace] = [:]
 
     init() {}
 
@@ -150,6 +163,77 @@ struct OffHostDisconnectState: Equatable, Sendable {
         autoDisconnectedByMonitorId.removeValue(forKey: monitorId)
         pendingOffHostByMonitorId.removeValue(forKey: monitorId)
         offlineSinceByMonitorId.removeValue(forKey: monitorId)
+        peerReturnToLocalByMonitorId.removeValue(forKey: monitorId)
+    }
+
+    /// 记录对端通过 `0x11` 发起将共享屏切回本机的短期宽限窗口，
+    /// 用于消除本机 BLE/ADB 同步 `currentSource` 滞后期间的误判与误断开。
+    mutating func notePeerInitiatedReturnToLocal(
+        monitorId: UUID,
+        expectedLocalPort: Int?,
+        staleSourceAtReturn: Int?,
+        now: TimeInterval,
+        ttl: TimeInterval = OffHostDisconnectPolicy.peerReturnToLocalGraceSeconds
+    ) {
+        peerReturnToLocalByMonitorId[monitorId] = PeerReturnToLocalGrace(
+            expectedLocalPort: expectedLocalPort,
+            staleSourceAtReturn: staleSourceAtReturn,
+            deadline: now + max(0.1, ttl)
+        )
+        pendingOffHostByMonitorId.removeValue(forKey: monitorId)
+    }
+
+    mutating func clearPeerInitiatedReturnToLocal(monitorId: UUID) {
+        peerReturnToLocalByMonitorId.removeValue(forKey: monitorId)
+    }
+
+    func hasActivePeerReturnToLocalGrace(
+        for monitor: OffHostMonitorSnapshot,
+        effectiveLocalPort: Int?,
+        now: TimeInterval
+    ) -> Bool {
+        guard let grace = peerReturnToLocalByMonitorId[monitor.monitorId],
+              now < grace.deadline else {
+            return false
+        }
+        let targetLocalPort: Int? = {
+            if let effectiveLocalPort,
+               OffHostDisconnectPolicy.validPhysicalSources.contains(effectiveLocalPort) {
+                return effectiveLocalPort
+            }
+            if let expectedLocalPort = grace.expectedLocalPort,
+               OffHostDisconnectPolicy.validPhysicalSources.contains(expectedLocalPort) {
+                return expectedLocalPort
+            }
+            return nil
+        }()
+        if let target = monitor.switchingTargetSource,
+           OffHostDisconnectPolicy.validPhysicalSources.contains(target),
+           target != targetLocalPort {
+            return false
+        }
+        if let current = monitor.currentSource,
+           OffHostDisconnectPolicy.validPhysicalSources.contains(current) {
+            if current == targetLocalPort {
+                return false
+            }
+            if let staleSource = grace.staleSourceAtReturn {
+                return current == staleSource
+            }
+            return true
+        }
+        return true
+    }
+
+    mutating func reconcilePeerReturnGrace(
+        for monitor: OffHostMonitorSnapshot,
+        effectiveLocalPort: Int?,
+        now: TimeInterval
+    ) {
+        guard peerReturnToLocalByMonitorId[monitor.monitorId] != nil else { return }
+        if !hasActivePeerReturnToLocalGrace(for: monitor, effectiveLocalPort: effectiveLocalPort, now: now) {
+            peerReturnToLocalByMonitorId.removeValue(forKey: monitor.monitorId)
+        }
     }
 
     fileprivate mutating func setAutoDisconnected(_ record: AutoDisconnectedRecord?, for monitorId: UUID) {
@@ -184,10 +268,19 @@ struct OffHostDisconnectState: Equatable, Sendable {
         }
     }
 
+    fileprivate mutating func setPeerReturnToLocal(_ grace: PeerReturnToLocalGrace?, for monitorId: UUID) {
+        if let grace {
+            peerReturnToLocalByMonitorId[monitorId] = grace
+        } else {
+            peerReturnToLocalByMonitorId.removeValue(forKey: monitorId)
+        }
+    }
+
     fileprivate mutating func resetTransientTimers() {
         pendingOffHostByMonitorId.removeAll()
         offlineSinceByMonitorId.removeAll()
         manualStayOnSourceByMonitorId.removeAll()
+        peerReturnToLocalByMonitorId.removeAll()
     }
 }
 
@@ -202,6 +295,7 @@ enum OffHostDisconnectPolicy {
     static let offlineSafetyReconnectSeconds: TimeInterval = 15.0
     static let reconnectRetryIntervalSeconds: TimeInterval = 0.25
     static let externalActiveGraceSeconds: TimeInterval = 1.5
+    static let peerReturnToLocalGraceSeconds: TimeInterval = 4.0
 
     static func effectiveLocalPort(
         for monitor: OffHostMonitorSnapshot,
@@ -229,12 +323,17 @@ enum OffHostDisconnectPolicy {
     /// - 控制通道暂离线但在线 PeerLink 明确确认对端正在活跃使用该智能屏（避免把离线保活屏误报为本机活跃屏）。
     static func isVisiblyOnOtherHost(
         for monitor: OffHostMonitorSnapshot,
-        in state: OffHostDisconnectState
+        in state: OffHostDisconnectState,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
+        let localPort = effectiveLocalPort(for: monitor, in: state)
+        if state.hasActivePeerReturnToLocalGrace(for: monitor, effectiveLocalPort: localPort, now: now) {
+            return false
+        }
         if !monitor.isOnline {
             return monitor.peerConfirmedActiveOnPeer
         }
-        guard let localPort = effectiveLocalPort(for: monitor, in: state),
+        guard let localPort,
               validPhysicalSources.contains(localPort),
               let source = effectiveSource(for: monitor),
               validPhysicalSources.contains(source) else {
@@ -323,6 +422,9 @@ enum OffHostDisconnectPolicy {
         for staleId in Set(state.manualStayOnSourceByMonitorId.keys).subtracting(activeMonitorIds) {
             state.setManualStayOnSource(nil, for: staleId)
         }
+        for staleId in Set(state.peerReturnToLocalByMonitorId.keys).subtracting(activeMonitorIds) {
+            state.setPeerReturnToLocal(nil, for: staleId)
+        }
 
         // MARK: Phase 1 — Reconnect 优先（0ms 立即恢复）+ 归属分类
 
@@ -359,6 +461,12 @@ enum OffHostDisconnectPolicy {
             let monitorId = monitor.monitorId
             let localPort = effectiveLocalPort(for: monitor, in: state)
             let src = effectiveSource(for: monitor)
+            state.reconcilePeerReturnGrace(for: monitor, effectiveLocalPort: localPort, now: now)
+            let hasPeerReturnGrace = state.hasActivePeerReturnToLocalGrace(
+                for: monitor,
+                effectiveLocalPort: localPort,
+                now: now
+            )
 
             // 维护手动保持开启覆盖：当有效输入源离开覆盖时的信号源（或回到本机端口）时自动解除覆盖
             if let manualSource = state.manualStayOnSourceByMonitorId[monitorId] {
@@ -381,9 +489,12 @@ enum OffHostDisconnectPolicy {
                 }
                 if let displayId = monitor.linkedDisplayId {
                     classificationByDisplayId[displayId] = .unknown
-                    if monitor.peerConfirmedActiveOnPeer {
+                    if monitor.peerConfirmedActiveOnPeer && !hasPeerReturnGrace {
                         onOtherHostDisplayIds.insert(displayId)
                     }
+                }
+                if hasPeerReturnGrace, let grace = state.peerReturnToLocalByMonitorId[monitorId] {
+                    scheduleMinDelay(grace.deadline - now)
                 }
                 continue
             }
@@ -399,6 +510,24 @@ enum OffHostDisconnectPolicy {
                 }
                 if let displayId = monitor.linkedDisplayId {
                     classificationByDisplayId[displayId] = .unknown
+                }
+                if hasPeerReturnGrace, let grace = state.peerReturnToLocalByMonitorId[monitorId] {
+                    scheduleMinDelay(grace.deadline - now)
+                }
+                continue
+            }
+
+            if hasPeerReturnGrace {
+                state.setPendingOffHost(nil, for: monitorId)
+                state.setManualStayOnSource(nil, for: monitorId)
+                if let displayId = monitor.linkedDisplayId {
+                    classificationByDisplayId[displayId] = .onLocalHost(localPort: localPort)
+                }
+                if let record = state.autoDisconnectedRecord(for: monitorId) {
+                    executeReconnect(monitorId: monitorId, record: record, reason: .returnedToLocalHost)
+                }
+                if let grace = state.peerReturnToLocalByMonitorId[monitorId] {
+                    scheduleMinDelay(grace.deadline - now)
                 }
                 continue
             }
