@@ -740,6 +740,10 @@ void configure(HWND win, unsigned role)
     else if (role == 3)
     {
         SetWindowTextW(win, L"MiDisplay HUD");
+        // GPUI creates an overlapped window. Its invisible caption frame
+        // otherwise takes space from the sides and bottom of the capsule.
+        auto const frame = GetWindowLongPtrW(win, GWL_STYLE);
+        SetWindowLongPtrW(win, GWL_STYLE, (frame & ~(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP);
         auto const style = GetWindowLongPtrW(win, GWL_EXSTYLE);
         SetWindowLongPtrW(win, GWL_EXSTYLE, (style & ~WS_EX_LAYERED) | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
         flags |= SWP_FRAMECHANGED;

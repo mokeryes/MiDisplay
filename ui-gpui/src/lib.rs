@@ -293,9 +293,9 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> (WindowOptions, Pixels) 
             _ => WindowBackgroundAppearance::Transparent,
         },
         focus: false,
-        // Windows only applies initial bounds on show. The native host uses
-        // SetWindowPos, which bypasses GPUI's deferred placement for hidden windows.
-        show: cfg!(windows),
+        // The Windows host shows the HUD at its final position after removing
+        // the overlapped frame. Avoid flashing the unconfigured window first.
+        show: cfg!(windows) && role != HUD,
         is_resizable: role == CENTER,
         is_movable: role == CENTER,
         is_minimizable: role == CENTER,
