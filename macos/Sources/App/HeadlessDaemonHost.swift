@@ -464,6 +464,18 @@ final class HeadlessDaemonHost: NSObject, NSApplicationDelegate {
         )
         self.controlRuntime = runtime
 
+        appState.onPrepareForAppUpdateSwap = { [weak runtime] in
+            let snap = AppUpdater.preparePreUpdateMode(bridge: runtime?.bridge)
+            AppLogger.shared.info(
+                "更新前运行态快照: uiConnected=\(snap.uiConnected), statePersisted=\(snap.statePersisted), uiQuitSent=\(snap.uiQuitSent), restoreHeadless=\(snap.restoreHeadless)",
+                category: .updater
+            )
+            return snap
+        }
+        appState.onCancelAppUpdateSwap = { [weak runtime] in
+            _ = AppUpdater.clearPreUpdateUiConnected(bridge: runtime?.bridge)
+        }
+
         // 将音量/亮度 HUD 与系统通知路由至引擎 transient 状态并按 ui-gpui 冻结事件契约推送 `hud.level` / `ui.notice`
         VolumeHUDController.shared.onPresentExternalHud = { [weak runtime] label, percent, isVolume, isMuted, _, detail in
             guard let runtime else { return }
@@ -529,10 +541,26 @@ final class HeadlessDaemonHost: NSObject, NSApplicationDelegate {
             category: .app
         )
 
-        // 根据启动模式决定是否按需拉起 Contents/Helpers/MiDisplayUI.app（--daemon 严格零 GUI）
+        let preUpdateUiConnected = AppUpdater.consumePreUpdateUiConnected(bridge: runtime.bridge)
+        if let preUpdateUiConnected {
+            AppLogger.shared.info(
+                "检测到更新前运行态标记 pre_update_ui_connected=\(preUpdateUiConnected)（已消费清除）",
+                category: .updater
+            )
+        }
+
+        // 根据启动模式（优先还原更新前运行态）决定是否按需拉起 Contents/Helpers/MiDisplayUI.app（--daemon 严格零 GUI）
         if !options.isDaemon {
             if options.launchUi {
                 openOrLaunchUiHelper(surface: options.guiMode == "--panel" ? "panel" : "center", trayOnly: false)
+            } else if preUpdateUiConnected == true {
+                let useTray = options.trayOnly || options.guiMode == "--menubar"
+                let surface: String? = (options.guiMode == "--panel")
+                    ? "panel"
+                    : ((options.guiMode == "--center") ? "center" : nil)
+                openOrLaunchUiHelper(surface: surface, trayOnly: useTray && surface == nil)
+            } else if preUpdateUiConnected == false {
+                AppLogger.shared.info("按更新前运行态（纯无头）保持零 GUI 启动", category: .updater)
             } else if autoLaunchUiOnStart {
                 let startupMode = runtime.readConfiguredStartupMode()
                 if startupMode != "headless" {

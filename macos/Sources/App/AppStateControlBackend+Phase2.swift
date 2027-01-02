@@ -3012,7 +3012,7 @@ extension AppStateControlBackend {
             sizeText: state.logSizeDescription,
             feedback: state.diagnosticLogNotice ?? "",
             progressPercent: progress,
-            certChangeDetected: false
+            certChangeDetected: state.updateCertChangeDetected
         )
     }
 
