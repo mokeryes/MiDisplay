@@ -1136,21 +1136,29 @@ pub fn translate_command(
         }
         "audio.route" | "audio.enable" => {
             let target = handles.lookup_audio_track(cmd.key).ok_or("stale")?;
-            let source = handles.lookup_audio_track(cmd.value).ok_or("stale")?;
-            if source.kind != AudioTrackKind::Host {
+            let host = handles.lookup_audio_track(cmd.value).ok_or("stale")?;
+            if host.kind != AudioTrackKind::Host {
                 return Err("denied");
             }
             let enabled = if op == "audio.enable" {
                 true
             } else {
-                let slot = source.host_index.map(|i| (i as u32).min(1)).unwrap_or(0);
+                let slot = host.host_index.map(|i| (i as u32).min(1)).unwrap_or(0);
                 (target.route_bits & (1u32 << slot)) == 0
+            };
+            // Canonical audio flow direction (§3.3):
+            // - Output: host -> output (`source_id = host, target_id = output`)
+            // - Input/mic: mic -> host (`source_id = mic, target_id = host`)
+            let (source_id, target_id) = match target.kind {
+                AudioTrackKind::Output => (host.id.as_str(), target.id.as_str()),
+                AudioTrackKind::Input => (target.id.as_str(), host.id.as_str()),
+                AudioTrackKind::Host => return Err("denied"),
             };
             call(
                 "audio.set_route",
                 json!({
-                    "source_id": source.id,
-                    "target_id": target.id,
+                    "source_id": source_id,
+                    "target_id": target_id,
                     "enabled": enabled,
                 }),
                 "ok",
@@ -1761,6 +1769,15 @@ mod tests {
                     muted: false,
                     ..Default::default()
                 }],
+                inputs: vec![AudioTrackSnapshot {
+                    id: "audio:mic:1".into(),
+                    name: "Mac Mic".into(),
+                    icon: "mic".into(),
+                    volume: 80,
+                    route_bits: 0,
+                    muted: false,
+                    ..Default::default()
+                }],
                 master: AudioTrackSnapshot {
                     id: "audio:master".into(),
                     name: "主音量".into(),
@@ -1799,6 +1816,7 @@ mod tests {
         let tile_id = h.layout_tiles.lookup_handle("disp:smart:1").unwrap();
         let host_audio_id = h.audio_tracks.lookup_handle("h:audio:host:mac").unwrap();
         let spk_audio_id = h.audio_tracks.lookup_handle("o:audio:spk:1").unwrap();
+        let mic_audio_id = h.audio_tracks.lookup_handle("i:audio:mic:1").unwrap();
         let clip_id = h.peer_entries.lookup_handle("clip:clip:42").unwrap();
         let xfer_id = h.peer_entries.lookup_handle("xfer:xfer:99").unwrap();
         let hw_panel_id = h.hardware_panels.lookup_handle("smart:panel-1").unwrap();
@@ -2025,17 +2043,49 @@ mod tests {
             }
         );
 
-        // Audio route toggle (bit 1 currently set -> toggles to false!) & volume
-        let res_route = translate_command(
+        // Audio route toggle:
+        // - Output (`host -> output`): bit 1 currently set -> toggles to false
+        // - Input/mic (`mic -> host`): bit 1 currently clear -> toggles to true
+        let res_route_out = translate_command(
             &IncomingUiCommand { op: "audio.route".into(), key: spk_audio_id, value: host_audio_id, ..Default::default() },
             c,
             h,
         ).unwrap();
         assert_eq!(
-            res_route,
+            res_route_out,
             TranslatedRpc::Call {
                 method: "audio.set_route",
                 params: json!({"source_id": "audio:host:mac", "target_id": "audio:spk:1", "enabled": false}),
+                ack_on_ok: "ok",
+                refresh_snapshot: true,
+            }
+        );
+
+        let res_route_mic = translate_command(
+            &IncomingUiCommand { op: "audio.route".into(), key: mic_audio_id, value: host_audio_id, ..Default::default() },
+            c,
+            h,
+        ).unwrap();
+        assert_eq!(
+            res_route_mic,
+            TranslatedRpc::Call {
+                method: "audio.set_route",
+                params: json!({"source_id": "audio:mic:1", "target_id": "audio:host:mac", "enabled": true}),
+                ack_on_ok: "ok",
+                refresh_snapshot: true,
+            }
+        );
+
+        let res_enable_mic = translate_command(
+            &IncomingUiCommand { op: "audio.enable".into(), key: mic_audio_id, value: host_audio_id, ..Default::default() },
+            c,
+            h,
+        ).unwrap();
+        assert_eq!(
+            res_enable_mic,
+            TranslatedRpc::Call {
+                method: "audio.set_route",
+                params: json!({"source_id": "audio:mic:1", "target_id": "audio:host:mac", "enabled": true}),
                 ack_on_ok: "ok",
                 refresh_snapshot: true,
             }

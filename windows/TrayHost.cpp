@@ -3599,35 +3599,49 @@ namespace
             {
                 using namespace MiDisplay::ControlRpc;
                 if (!m_host.state) return ActionOutcome::Fail(RpcError::Make(kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
-                std::string const srcHost(StripCanonicalEntityPrefix(sourceId, "host:"));
-                std::string const dstOut(StripCanonicalEntityPrefix(targetId, "audio:"));
-                if (srcHost.empty() || dstOut.empty())
+                std::string const srcEntity(StripAudioEntityPrefix(sourceId));
+                std::string const dstEntity(StripAudioEntityPrefix(targetId));
+                std::string const srcHost(StripAudioHostIdPrefix(sourceId));
+                std::string const dstHost(StripAudioHostIdPrefix(targetId));
+                if (srcEntity.empty() || dstEntity.empty())
                     return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "source_id and target_id required"));
                 auto const status = GetAudioStatus();
-                // Support mic -> host routing when sourceId matches a known mic
-                std::string const srcAudio(StripCanonicalEntityPrefix(sourceId, "audio:"));
+
+                auto toggleMicReceiver = [&](std::string const& micGlobalId, std::string const& hostId) -> ActionOutcome {
+                    for (auto const& h : status.hosts)
+                    {
+                        if (h.hostId == hostId)
+                        {
+                            if (h.receivesActiveMic != enabled)
+                            {
+                                m_host.state->HandleAudioMixerCommand(
+                                    MakeAudioPayload(AudioUiOp::ToggleMicReceiver, 0, micGlobalId, h.hostId));
+                            }
+                            return ActionOutcome::Ok();
+                        }
+                    }
+                    return ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Target audio host not found"));
+                };
+
+                // Case 1: canonical mic -> host routing
                 for (auto const& mic : status.mics)
                 {
-                    if (mic.globalId == srcAudio)
+                    if (mic.globalId == srcEntity)
                     {
-                        std::string const dstHost(StripCanonicalEntityPrefix(targetId, "host:"));
-                        for (auto const& h : status.hosts)
-                        {
-                            if (h.hostId == dstHost)
-                            {
-                                if (h.receivesActiveMic != enabled)
-                                {
-                                    m_host.state->HandleAudioMixerCommand(
-                                        MakeAudioPayload(AudioUiOp::ToggleMicReceiver, 0, mic.globalId, dstHost));
-                                }
-                                return ActionOutcome::Ok();
-                            }
-                        }
-                        return ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Target audio host not found"));
+                        return toggleMicReceiver(mic.globalId, dstHost);
                     }
                 }
+                // Case 2: reverse host -> mic routing (interop with callers ordering host first)
+                for (auto const& mic : status.mics)
+                {
+                    if (mic.globalId == dstEntity)
+                    {
+                        return toggleMicReceiver(mic.globalId, srcHost);
+                    }
+                }
+                // Case 3: canonical host -> output routing
                 m_host.state->HandleAudioMixerCommand(
-                    MakeAudioPayload(AudioUiOp::SetOutputHostRoute, enabled ? 1 : 0, dstOut, srcHost));
+                    MakeAudioPayload(AudioUiOp::SetOutputHostRoute, enabled ? 1 : 0, dstEntity, srcHost));
                 return ActionOutcome::Ok();
             }
 
@@ -3636,19 +3650,19 @@ namespace
                 using namespace MiDisplay::ControlRpc;
                 if (!m_host.state) return ActionOutcome::Fail(RpcError::Make(kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
                 int const clamped = std::clamp(volume, 0, 100);
-                if (targetId == "master")
+                if (IsAudioMasterTarget(targetId))
                 {
                     m_host.state->HandleAudioMixerCommand(MakeAudioPayload(AudioUiOp::SetMasterOutputVolume, clamped));
                     return ActionOutcome::Ok();
                 }
-                if (targetId.rfind("host:", 0) == 0)
+                if (HasAudioHostPrefix(targetId))
                 {
-                    std::string const hostRaw(StripCanonicalEntityPrefix(targetId, "host:"));
+                    std::string const hostRaw(StripAudioHostIdPrefix(targetId));
                     m_host.state->HandleAudioMixerCommand(
                         MakeAudioPayload(AudioUiOp::SetHostVolume, std::clamp(clamped, 1, 100), hostRaw));
                     return ActionOutcome::Ok();
                 }
-                std::string const rawAudio(StripCanonicalEntityPrefix(targetId, "audio:"));
+                std::string const rawAudio(StripAudioEntityPrefix(targetId));
                 auto const status = GetAudioStatus();
                 for (auto const& mic : status.mics)
                 {
@@ -3666,9 +3680,10 @@ namespace
                         return ActionOutcome::Ok();
                     }
                 }
+                std::string const hostRaw(StripAudioHostIdPrefix(targetId));
                 for (auto const& h : status.hosts)
                 {
-                    if (h.hostId == targetId)
+                    if (h.hostId == hostRaw)
                     {
                         m_host.state->HandleAudioMixerCommand(
                             MakeAudioPayload(AudioUiOp::SetHostVolume, std::clamp(clamped, 1, 100), h.hostId));
@@ -3683,7 +3698,7 @@ namespace
                 using namespace MiDisplay::ControlRpc;
                 if (!m_host.state) return ActionOutcome::Fail(RpcError::Make(kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
                 auto const status = GetAudioStatus();
-                if (targetId == "master")
+                if (IsAudioMasterTarget(targetId))
                 {
                     if (status.masterMuted != muted)
                     {
@@ -3691,9 +3706,9 @@ namespace
                     }
                     return ActionOutcome::Ok();
                 }
-                if (targetId.rfind("host:", 0) == 0)
+                if (HasAudioHostPrefix(targetId))
                 {
-                    std::string const hostRaw(StripCanonicalEntityPrefix(targetId, "host:"));
+                    std::string const hostRaw(StripAudioHostIdPrefix(targetId));
                     for (auto const& h : status.hosts)
                     {
                         if (h.hostId == hostRaw)
@@ -3707,7 +3722,7 @@ namespace
                     }
                     return ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Audio host not found"));
                 }
-                std::string const rawAudio(StripCanonicalEntityPrefix(targetId, "audio:"));
+                std::string const rawAudio(StripAudioEntityPrefix(targetId));
                 for (auto const& mic : status.mics)
                 {
                     if (mic.globalId == rawAudio)
@@ -3726,6 +3741,18 @@ namespace
                         if (out.muted != muted)
                         {
                             m_host.state->HandleAudioMixerCommand(MakeAudioPayload(AudioUiOp::ToggleOutputMute, 0, rawAudio));
+                        }
+                        return ActionOutcome::Ok();
+                    }
+                }
+                std::string const hostRaw(StripAudioHostIdPrefix(targetId));
+                for (auto const& h : status.hosts)
+                {
+                    if (h.hostId == hostRaw)
+                    {
+                        if (h.muted != muted)
+                        {
+                            m_host.state->HandleAudioMixerCommand(MakeAudioPayload(AudioUiOp::ToggleHostMute, 0, h.hostId));
                         }
                         return ActionOutcome::Ok();
                     }
@@ -4726,11 +4753,11 @@ namespace
             return hud != nullptr;
         }
 
-        void EmitUiStateEvent(std::string_view kind)
+        void EmitUiStateEvent(std::string_view kind, std::string_view payloadJson = "{}")
         {
             if (!controlHost_ || shuttingDown_.load(std::memory_order_acquire)) return;
             uint64_t seq = 0u;
-            if (controlHost_->BroadcastEvent("ui", kind, false, "{}", &seq) == MD_OK && controlRpc_)
+            if (controlHost_->BroadcastEvent("ui", kind, false, payloadJson, &seq) == MD_OK && controlRpc_)
             {
                 controlRpc_->SyncEventSeq(seq);
             }
@@ -4744,7 +4771,9 @@ namespace
             std::string detail,
             bool calibrationActive)
         {
-            if (daemonMode_ || !hudEnabled_ || sessionLocked_ || calibrationActive) return;
+            // Allow passive HUD delivery whenever desktop mode is active OR standalone MiDisplayUI.exe is connected
+            // (e.g. when MiDisplayUI.exe auto-started MiDisplay.exe --daemon). Never launch GPU UI on passive HUD ticks.
+            if ((daemonMode_ && !IsUiConnected()) || !hudEnabled_ || sessionLocked_ || calibrationActive) return;
             MiDisplay::ControlRpc::HudLevelInfo hud{};
             hud.label = std::move(label);
             hud.value = static_cast<uint32_t>(std::clamp(pct, 0, 100));
@@ -4753,19 +4782,16 @@ namespace
             hud.detail = std::move(detail);
             hudLevel_ = hud;
             if (HostWindow()) SetTimer(HostWindow(), HudAutoHideTimer, 1700, nullptr);
-            EmitUiStateEvent("ui.hud_changed");
-            // Push to already-connected MiDisplayUI without launching GPU UI on passive HUD ticks.
-            if (controlHost_ && IsUiConnected())
-            {
-                PeerProtocol::Json::Object p;
-                p["label"] = PeerProtocol::Json::Value(hud.label);
-                p["value"] = PeerProtocol::Json::Value(static_cast<int64_t>(hud.value));
-                p["is_volume"] = PeerProtocol::Json::Value(hud.isVolume);
-                p["muted"] = PeerProtocol::Json::Value(hud.muted);
-                if (!hud.detail.empty()) p["detail"] = PeerProtocol::Json::Value(hud.detail);
-                (void)controlHost_->SendUiDirective(
-                    "ui.preview_hud", PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(p))));
-            }
+
+            // Emit canonical `hud.level` event matching ui-gpui/src/ipc_adapter/{mod.rs,projector.rs}
+            // (in-place patch with zero `generation` bump -> triggers HUD overlay on connected MiDisplayUI.exe).
+            PeerProtocol::Json::Object p;
+            p["label"] = PeerProtocol::Json::Value(hud.label);
+            p["value"] = PeerProtocol::Json::Value(static_cast<int64_t>(hud.value));
+            p["is_volume"] = PeerProtocol::Json::Value(hud.isVolume);
+            p["muted"] = PeerProtocol::Json::Value(hud.muted);
+            if (!hud.detail.empty()) p["detail"] = PeerProtocol::Json::Value(hud.detail);
+            EmitUiStateEvent("hud.level", PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(p))));
         }
 
         void PresentTransientBanner(
@@ -4775,7 +4801,8 @@ namespace
             uint32_t page,
             bool calibrationActive)
         {
-            if (daemonMode_ || sessionLocked_ || title.empty()) return;
+            // Allow passive notice delivery whenever desktop mode is active OR standalone MiDisplayUI.exe is connected.
+            if ((daemonMode_ && !IsUiConnected()) || sessionLocked_ || title.empty()) return;
             if (kind == 0u && !filesNoticeEnabled_) return;
             if (kind != 0u && !devicesNoticeEnabled_) return;
 
@@ -4791,18 +4818,15 @@ namespace
             }
             banner_ = b;
             if (HostWindow()) SetTimer(HostWindow(), NoticeAutoHideTimer, 5000, nullptr);
-            EmitUiStateEvent("ui.banner_changed");
-            // Push to already-connected MiDisplayUI without launching GPU UI for background notices.
-            if (controlHost_ && IsUiConnected())
-            {
-                PeerProtocol::Json::Object p;
-                p["kind"] = PeerProtocol::Json::Value(static_cast<int64_t>(b.kind));
-                p["title"] = PeerProtocol::Json::Value(b.title);
-                p["detail"] = PeerProtocol::Json::Value(b.detail);
-                p["page"] = PeerProtocol::Json::Value(static_cast<int64_t>(b.page));
-                (void)controlHost_->SendUiDirective(
-                    "ui.test_notice", PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(p))));
-            }
+
+            // Emit canonical `ui.notice` event matching ui-gpui/src/ipc_adapter/{mod.rs,projector.rs}
+            // (in-place patch with zero `generation` bump -> triggers Notice overlay on connected MiDisplayUI.exe).
+            PeerProtocol::Json::Object p;
+            p["kind"] = PeerProtocol::Json::Value(static_cast<int64_t>(b.kind));
+            p["title"] = PeerProtocol::Json::Value(b.title);
+            p["detail"] = PeerProtocol::Json::Value(b.detail);
+            p["page"] = PeerProtocol::Json::Value(static_cast<int64_t>(b.page));
+            EmitUiStateEvent("ui.notice", PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(p))));
         }
 
         void HandleHudFeedback()
@@ -4906,7 +4930,7 @@ namespace
             std::wstring const& detailW,
             uint32_t page)
         {
-            if (!state || daemonMode_) return;
+            if (!state || (daemonMode_ && !IsUiConnected())) return;
             auto const snap = state->Snapshot();
             PresentTransientBanner(
                 kind,
@@ -4918,7 +4942,7 @@ namespace
 
         void UpdateBannersFromSnapshot(TrayProtocol::Snapshot const& snap)
         {
-            if (daemonMode_) return;
+            if (daemonMode_ && !IsUiConnected()) return;
             if (snap.peerControlConnected && !lastPeerControlConnected_)
             {
                 std::string peerName = Util::WideToUtf8(snap.peerHostName);
@@ -5630,10 +5654,13 @@ namespace
             if (!daemonMode_)
             {
                 UpdateTransferCapsule(snap);
+            }
+            if (!daemonMode_ || IsUiConnected())
+            {
                 UpdateBannersFromSnapshot(snap);
                 if (snap.hasPendingTrust && !lastSnapshotPendingTrust)
                 {
-                    RequestUiDirective("ui.open", R"({"surface":"synergy"})", true);
+                    RequestUiDirective("ui.open", R"({"surface":"synergy"})", !daemonMode_);
                 }
             }
             lastSnapshotPendingTrust = snap.hasPendingTrust;
@@ -5894,7 +5921,7 @@ namespace
 
         void RequestUiDirective(std::string action, std::string paramsJson, bool launchIfDisconnected)
         {
-            if (daemonMode_ || !controlHost_) return;
+            if (!controlHost_) return;
             if (auto st = controlHost_->GetUiStatus(); st && st->connected && st->pid != 0u)
             {
                 AllowSetForegroundWindow(st->pid);
