@@ -9,6 +9,7 @@ mod gesture;
 #[cfg(feature = "snapshots")]
 pub mod glass_check;
 mod icons;
+pub(crate) mod ipc_adapter;
 mod kit;
 mod layout;
 mod live;
@@ -152,6 +153,95 @@ pub unsafe extern "C" fn md_name(i: u32, data: *const u8, len: usize) {
     });
 }
 
+fn c_str_opt(ptr: *const std::ffi::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes a valid NUL-terminated UTF-8 string or NULL for the duration of the FFI call.
+    let s = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?;
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Starts the Phase 2 JSON-RPC 2.0 IPC client adapter (UDS on macOS, Named Pipe on Windows).
+/// Passing NULL or empty `config_dir_utf8` uses the default OS storage paths (or `MIDISPLAY_CONFIG_DIR`).
+///
+/// # Safety
+/// `config_dir_utf8` must be NULL or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn md_ipc_start(config_dir_utf8: *const std::ffi::c_char) -> bool {
+    ffi_guard(false, || {
+        let dir = c_str_opt(config_dir_utf8).map(std::path::PathBuf::from);
+        ipc_adapter::start_global(dir, None)
+    })
+}
+
+/// Starts the Phase 2 JSON-RPC 2.0 IPC client adapter with optional `config_dir` and explicit `endpoint` overrides.
+///
+/// # Safety
+/// Both pointers must be NULL or valid NUL-terminated UTF-8 C strings for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn md_ipc_start_with_endpoint(
+    config_dir_utf8: *const std::ffi::c_char,
+    endpoint_utf8: *const std::ffi::c_char,
+) -> bool {
+    ffi_guard(false, || {
+        let dir = c_str_opt(config_dir_utf8).map(std::path::PathBuf::from);
+        let endpoint = c_str_opt(endpoint_utf8);
+        ipc_adapter::start_global(dir, endpoint)
+    })
+}
+
+/// Submits a GPUI uplink command JSON payload (raw event 120 JSON or enriched by native interactive dialogs)
+/// to the active IPC adapter. Copies bytes synchronously before returning.
+///
+/// # Safety
+/// `json` must be readable for `len` bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn md_ipc_submit_command(json: *const u8, len: usize) -> bool {
+    ffi_guard(false, || {
+        if json.is_null() || len == 0 || len > 65_536 {
+            return false;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(json, len) };
+        ipc_adapter::submit_command_global(bytes)
+    })
+}
+
+/// Persists GPUI appearance preferences bitmask (from event 106 / `Model::prefs()`) via `config.set`.
+#[unsafe(no_mangle)]
+pub extern "C" fn md_ipc_save_prefs(prefs_bits: u32) -> bool {
+    ffi_guard(false, || ipc_adapter::save_prefs_global(prefs_bits))
+}
+
+/// Reports open GPUI window role bitmask (`1<<1` panel, `1<<2` center, `1<<3` hud, `1<<4` rulers, `1<<16` notice)
+/// and active control-center page (`0..=11`, or `UINT32_MAX` when closed) via `ui.report_state`.
+#[unsafe(no_mangle)]
+pub extern "C" fn md_ipc_report_ui_state(open_windows_mask: u32, active_page: u32) {
+    ffi_guard((), || {
+        let page = (active_page < 12).then_some(active_page);
+        ipc_adapter::report_ui_state_global(open_windows_mask, page);
+    });
+}
+
+/// Requests graceful shutdown of the headless service engine (`daemon.stop`) via IPC.
+#[unsafe(no_mangle)]
+pub extern "C" fn md_ipc_request_daemon_stop() -> bool {
+    ffi_guard(false, ipc_adapter::request_daemon_stop_global)
+}
+
+/// Returns `true` when the IPC adapter currently has a live connection to the service engine.
+#[unsafe(no_mangle)]
+pub extern "C" fn md_ipc_is_connected() -> bool {
+    ffi_guard(false, ipc_adapter::is_connected)
+}
+
+/// Stops the IPC adapter session and background worker threads cleanly.
+#[unsafe(no_mangle)]
+pub extern "C" fn md_ipc_stop() {
+    ffi_guard((), ipc_adapter::stop_global);
+}
+
 fn native(window: &Window) -> usize {
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
         Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr() as usize,
@@ -167,10 +257,17 @@ struct Opened {
 fn close_matching(windows: &mut Vec<Opened>, role: u32, cx: &mut App) {
     windows.retain(|w| {
         if role != 0 && w.role != role {
-            return true;
+            return w.handle.update(cx, |_, _, _| ()).is_ok();
         }
         let _ = w.handle.update(cx, |_, win, _| win.remove_window());
         false
+    })
+}
+
+fn live_open_windows_mask(windows: &mut Vec<Opened>, cx: &mut App) -> u32 {
+    windows.retain(|w| w.handle.update(cx, |_, _, _| ()).is_ok());
+    windows.iter().fold(0u32, |m, w| {
+        if w.role < 32 { m | (1u32 << w.role) } else { m }
     })
 }
 
@@ -615,9 +712,10 @@ fn md_run_inner(callback: Event) {
                         if old.prefs() != model.prefs() {
                             callback(106, 0, model.prefs());
                         }
-                        #[cfg(target_os = "macos")]
                         if old.page != model.page {
+                            #[cfg(target_os = "macos")]
                             callback(114, 0, model.page as u32);
+                            ipc_adapter::report_active_page_global(model.page as u32);
                         }
                         if old.tab != model.tab {
                             callback(108, 0, model.tab as u32);
@@ -739,7 +837,17 @@ fn md_run_inner(callback: Event) {
                 {
                     continue;
                 }
-                cx.update(|cx| close_matching(&mut windows, role, cx));
+                let mask = cx.update(|cx| {
+                    close_matching(&mut windows, role, cx);
+                    if ipc_adapter::is_active() {
+                        Some(live_open_windows_mask(&mut windows, cx))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(mask) = mask {
+                    ipc_adapter::report_open_windows_mask_global(mask);
+                }
                 if cmd >= CLEAR && cmd != NOTICE {
                     callback(102, 0, cmd);
                     continue;
@@ -789,7 +897,7 @@ fn md_run_inner(callback: Event) {
                     match result {
                         Ok(handle) => {
                             windows.push(Opened { role, handle });
-                            cx.update(|cx| {
+                            let mask = cx.update(|cx| {
                                 let _ = handle.update(cx, |_, w, _| {
                                     eprintln!(
                                         "draw role={role} index={index} scale={} cpu_us={}",
@@ -798,7 +906,15 @@ fn md_run_inner(callback: Event) {
                                     );
                                     callback(role, native(w), index as u32);
                                 });
+                                if ipc_adapter::is_active() {
+                                    Some(live_open_windows_mask(&mut windows, cx))
+                                } else {
+                                    None
+                                }
                             });
+                            if let Some(mask) = mask {
+                                ipc_adapter::report_ui_state_global(mask, Some(model.page as u32));
+                            }
                         }
                         Err(e) => {
                             eprintln!("open {role}: {e}");
@@ -810,6 +926,7 @@ fn md_run_inner(callback: Event) {
             }
         })
         .detach();
+        ipc_adapter::notify_gpui_ready();
         callback(100, 0, cx.displays().len() as u32);
     });
 }

@@ -78,6 +78,10 @@ pub(crate) struct Preferences {
     pub engine: Option<EngineDiagnostics>,
 }
 impl Preferences {
+    #[cfg(test)]
+    pub(crate) fn banner_title(&self) -> Option<&str> {
+        self.banner.as_ref().map(|b| b.title.as_str())
+    }
     fn permission_row<'a>(
         &'a self,
         windows: bool,

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Build the production GPUI UI executable (MiDisplayUI.exe) and run pure C++20 bridge tests.
+    Build the production Phase 2 IPC GPUI executable (MiDisplayUI.exe) and run ui-gpui Rust tests.
 #>
 param(
     [string]$OutputDir,
@@ -22,7 +22,6 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 }
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $objDir = Join-Path $repoRoot 'windows\obj\gpui-ui'
-$testObjDir = Join-Path $objDir 'tests'
 
 function Import-VcVars64 {
     if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
@@ -125,40 +124,7 @@ try {
     $targetDir = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
     $target = 'x86_64-pc-windows-msvc'
     $includeUi = "/I$uiGpuiRoot\windows"
-    $includeWin = "/I$repoRoot\windows"
-    $commonFlags = @('/nologo', '/std:c++20', '/EHsc', '/utf-8', '/MD', '/W4', '/O2', '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', $includeUi, $includeWin)
-
-    if (-not $SkipTests) {
-        New-Item -ItemType Directory -Force -Path $testObjDir | Out-Null
-        $bridgeTestsDir = Join-Path $uiGpuiRoot 'windows\tests'
-        $testFiles = @(
-            (Join-Path $uiGpuiRoot 'windows\test.cpp'),
-            (Join-Path $bridgeTestsDir 'bridge_protocol_tests.cpp')
-        )
-        $testFiles += @(
-            Get-ChildItem -LiteralPath $bridgeTestsDir -Filter 'test_wave*.cpp' -File |
-                Sort-Object Name |
-                ForEach-Object { $_.FullName }
-        )
-        foreach ($testFile in $testFiles) {
-            if (-not (Test-Path -LiteralPath $testFile -PathType Leaf)) {
-                throw "Missing GPUI bridge test source: $testFile"
-            }
-            $testName = [IO.Path]::GetFileNameWithoutExtension($testFile)
-            $testObj = Join-Path $testObjDir "$testName.obj"
-            $testExe = Join-Path $testObjDir "$testName.exe"
-            Write-Host "Compiling GPUI bridge test: $testName"
-            & cl.exe @commonFlags $testFile "/Fo$testObj" "/Fe$testExe"
-            if ($LASTEXITCODE -ne 0) {
-                throw "GPUI bridge test compilation failed: $testName (exit code $LASTEXITCODE)"
-            }
-            Write-Host "Running GPUI bridge test: $testName"
-            & $testExe
-            if ($LASTEXITCODE -ne 0) {
-                throw "GPUI bridge test failed: $testName (exit code $LASTEXITCODE)"
-            }
-        }
-    }
+    $commonFlags = @('/nologo', '/std:c++20', '/EHsc', '/utf-8', '/MD', '/W4', '/O2', '/DUNICODE', '/D_UNICODE', '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', $includeUi)
 
     # CRT /MD invariant: refuse static CRT (+crt-static) so midisplay_gpui.lib never
     # mixes /MT with MiDisplayUI.exe's /MD runtime libraries.
@@ -186,6 +152,19 @@ try {
         $toolchains = (& $rustupCmd.Source toolchain list 2>$null) -join "`n"
         if ($toolchains -match '(?m)^1\.100\.1(?:-|\s|$)') {
             $hasPinnedToolchain = $true
+        }
+    }
+
+    if (-not $SkipTests) {
+        Write-Host 'Running ui-gpui Rust unit & IPC adapter tests...'
+        if ($hasPinnedToolchain) {
+            & $rustupCmd.Source run 1.100.1 cargo test --locked
+        }
+        else {
+            & cargo.exe test --locked
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "ui-gpui Rust tests failed (exit code $LASTEXITCODE)"
         }
     }
 
@@ -285,20 +264,15 @@ try {
     $hostSource = Join-Path $uiGpuiRoot 'windows\host.cpp'
     $hostObj = Join-Path $objDir 'host.obj'
     $outputExe = Join-Path $OutputDir 'MiDisplayUI.exe'
-    $hostFlags = $commonFlags + @('/DMIDISPLAY_GPUI_G3')
-    $hostContent = Get-Content -LiteralPath $hostSource -Raw -Encoding UTF8
-    $entryArgs = @()
-    if ($hostContent -match '(?m)^\s*(?:int|INT)\s+wmain\s*\(' -and
-        $hostContent -notmatch '(?m)^\s*(?:int|INT)\s+(?:WINAPI|APIENTRY|__stdcall)?\s*w?WinMain\s*\(') {
-        $entryArgs += '/ENTRY:wmainCRTStartup'
-    }
+    $hostFlags = $commonFlags
     $sysLibs = @(
         'user32.lib', 'gdi32.lib', 'psapi.lib', 'shell32.lib', 'advapi32.lib',
-        'ole32.lib', 'comdlg32.lib', 'comctl32.lib', 'dwmapi.lib', 'uuid.lib', 'shlwapi.lib'
+        'crypt32.lib', 'ole32.lib', 'comdlg32.lib', 'comctl32.lib', 'dwmapi.lib',
+        'uuid.lib', 'shlwapi.lib'
     )
 
     Write-Host "Linking MiDisplayUI.exe -> $outputExe"
-    & cl.exe @hostFlags $hostSource "/Fo$hostObj" "/Fe$outputExe" /link /SUBSYSTEM:WINDOWS @entryArgs /MACHINE:X64 @linkOptions $lib @libs @sysLibs
+    & cl.exe @hostFlags $hostSource "/Fo$hostObj" "/Fe$outputExe" /link /SUBSYSTEM:WINDOWS /MACHINE:X64 @linkOptions $lib @libs @sysLibs
     if ($LASTEXITCODE -ne 0) {
         throw "MiDisplayUI.exe link failed ($LASTEXITCODE)"
     }
