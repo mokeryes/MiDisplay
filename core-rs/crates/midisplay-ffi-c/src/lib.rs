@@ -3448,3 +3448,5 @@ pub unsafe extern "C" fn md_kvm_decode_v2(
 
 mod native_state;
 pub use native_state::*;
+mod control;
+pub use control::*;

@@ -52,7 +52,8 @@ pub use midisplay_display_sync::{
 use midisplay_net::PeerSummary;
 use midisplay_proto::{
     AgentAuthLevel, CapabilityFlags, HostId, HostShortId, MdIntentKind, MdIntentOrigin,
-    MD_INTENT_FLAG_DRY_RUN, MD_INTENT_FLAG_USER_CONFIRMED, PORT_BULK_TCP, PORT_CONTROL_TCP,
+    MD_INTENT_FLAG_CLI_ORIGIN, MD_INTENT_FLAG_DRY_RUN, MD_INTENT_FLAG_USER_CONFIRMED,
+    PORT_BULK_TCP, PORT_CONTROL_TCP,
     PORT_DISCOVERY_UDP, PORT_MEDIA_UDP,
 };
 pub use midisplay_proto::AgentSessionState;
@@ -218,6 +219,11 @@ impl RuntimeIntent {
     #[inline]
     pub fn is_user_confirmed(&self) -> bool {
         (self.flags & MD_INTENT_FLAG_USER_CONFIRMED) != 0
+    }
+
+    #[inline]
+    pub fn is_cli_origin(&self) -> bool {
+        (self.flags & MD_INTENT_FLAG_CLI_ORIGIN) != 0
     }
 }
 

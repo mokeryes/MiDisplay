@@ -49,6 +49,32 @@
 #define MD_INTENT_FLAG_DRY_RUN (1u << 9)
 
 /**
+ * Flag bit indicating CLI origin on control-plane intents (does not alter `MD_INTENT_ORIGIN_MASK`).
+ */
+#define MD_INTENT_FLAG_CLI_ORIGIN (1u << 10)
+
+/**
+ * Main local control channel (`engine.sock` / `\\.\pipe\MiDisplayEngine_<SID>`).
+ */
+#define MD_CONTROL_CHANNEL_CONTROL 0
+
+/**
+ * Restricted AI Agent channel (`engine-agent.sock` / `\\.\pipe\MiDisplayAgent_<SID>`).
+ * Server unconditionally forces `MD_CONTROL_ACTOR_AGENT` and `MdIntentOriginAiAgent`.
+ */
+#define MD_CONTROL_CHANNEL_AGENT 1
+
+/**
+ * Effective caller actor: local human CLI / GUI.
+ */
+#define MD_CONTROL_ACTOR_HUMAN 0
+
+/**
+ * Effective caller actor: AI Agent / MCP.
+ */
+#define MD_CONTROL_ACTOR_AGENT 1
+
+/**
  * Actor identity class (`Human = 0` always preempts `AiAgent = 1`).
  */
 enum MdActorKind
@@ -196,6 +222,11 @@ typedef struct MdAudioCaptureRing MdAudioCaptureRing;
  * Opaque handle to a lock-free RT audio render context.
  */
 typedef struct MdAudioRenderContext MdAudioRenderContext;
+
+/**
+ * Opaque handle owning the three-tier `StorageManager` and dual-channel `ControlServer`.
+ */
+typedef struct MdControlHost MdControlHost;
 
 /**
  * Opaque runtime handle exposed over C ABI.
@@ -411,6 +442,52 @@ typedef struct {
   int32_t y;
   uint32_t offset_us;
 } MdV2Record;
+
+/**
+ * Host JSON-RPC 2.0 domain dispatch callback.
+ *
+ * Return value convention:
+ * - `0` (`MD_OK`): `out_response_json` (allocated via `md_control_alloc_slice`) contains the
+ *   JSON-RPC `result` value (or empty slice -> JSON `null`).
+ * - `1`: `out_response_json` contains a full JSON-RPC error object
+ *   `{"code": -32002, "message": "...", "data": {"code": "NOT_FOUND", ...}}`.
+ * - `< 0`: negative JSON-RPC error code (e.g. `-32601` MethodNotFound, `-32602` InvalidParams,
+ *   `-32001..-32008`). If `out_response_json` is non-empty UTF-8, it is used as error message.
+ */
+typedef int32_t (*MdControlRpcDispatchFn)(void *user_data,
+                                          uint8_t channel,
+                                          uint8_t effective_actor,
+                                          uint32_t intent_flags,
+                                          uint32_t peer_pid,
+                                          const char *method_utf8,
+                                          const uint8_t *params_json_ptr,
+                                          size_t params_json_len,
+                                          MdByteSlice *out_response_json);
+
+/**
+ * Callback invoked whenever `config.toml` reloads (`ok = 1`) or fails external validation (`ok = 0`).
+ */
+typedef void (*MdControlConfigReloadFn)(void *user_data,
+                                        uint8_t ok,
+                                        const uint8_t *payload_json_ptr,
+                                        size_t payload_json_len);
+
+/**
+ * Configuration passed to `md_control_create` (borrowed for the duration of the call).
+ */
+typedef struct {
+  uint32_t abi_version;
+  const char *config_dir_override_utf8;
+  const char *engine_version_utf8;
+  const char *host_id_utf8;
+  uint8_t headless_mode;
+  uint8_t enable_file_watcher;
+  uint8_t _reserved[6];
+  void *user_data;
+  MdControlRpcDispatchFn on_rpc_dispatch;
+  MdControlConfigReloadFn on_config_reload;
+  MdLogFn on_log;
+} MdControlHostConfig;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1411,6 +1488,224 @@ uint8_t md_transfer_validate_end(uint64_t done,
                                  uint8_t finalized);
 
 uint8_t md_transfer_accept_chunk(uint64_t done, uint64_t len, uint64_t size);
+
+/**
+ * Allocates a Rust-owned `MdByteSlice` copying `len` bytes from `data`.
+ * Used inside `MdControlRpcDispatchFn` to return response JSON safely across FFI boundaries.
+ *
+ * # Safety
+ * `data` must be readable for `len` bytes when `len > 0`, and `out_slice` must be writable.
+ */
+MdStatus md_control_alloc_slice(const uint8_t *data, size_t len, MdByteSlice *out_slice);
+
+/**
+ * Creates a new `MdControlHost` backed by 3-tier storage and dual-channel IPC server.
+ * Call `md_control_start_ipc` to begin listening and watching `config.toml`.
+ *
+ * # Safety
+ * `cfg` must point to a valid `MdControlHostConfig` and `out_host` must be writable.
+ */
+MdStatus md_control_create(const MdControlHostConfig *cfg, MdControlHost **out_host);
+
+/**
+ * Stops IPC/watcher if active and destroys the `MdControlHost`. Safe to call with `NULL`.
+ *
+ * # Safety
+ * `host` must be null or a pointer returned by `md_control_create` not previously destroyed.
+ */
+void md_control_destroy(MdControlHost *host);
+
+/**
+ * Starts both the primary control IPC listener and restricted Agent IPC listener,
+ * plus the parent-directory `config.toml` hot-reload watcher (if enabled).
+ *
+ * # Safety
+ * `host` must be a live handle returned by `md_control_create`.
+ */
+MdStatus md_control_start_ipc(MdControlHost *host);
+
+/**
+ * Gracefully stops both IPC channels and the file watcher, flushing pending config writes.
+ * Idempotent.
+ *
+ * # Safety
+ * `host` must be a live handle returned by `md_control_create`.
+ */
+MdStatus md_control_stop_ipc(MdControlHost *host);
+
+/**
+ * Returns resolved 3-tier storage & IPC endpoint paths as UTF-8 JSON.
+ *
+ * # Safety
+ * `host` must be a live handle and `out_json` must be writable.
+ */
+MdStatus md_control_get_paths_json(MdControlHost *host, MdByteSlice *out_json);
+
+/**
+ * Broadcasts a canonical JSON-RPC event notification to all matching subscribed clients.
+ *
+ * # Safety
+ * `host`, `topic_utf8`, and `kind_utf8` must be valid; `payload_json_ptr` must be readable
+ * for `payload_json_len` bytes when non-zero; `out_seq` may be null or writable.
+ */
+MdStatus md_control_broadcast_event(MdControlHost *host,
+                                    const char *topic_utf8,
+                                    const char *kind_utf8,
+                                    uint8_t structural,
+                                    const uint8_t *payload_json_ptr,
+                                    size_t payload_json_len,
+                                    uint64_t *out_seq);
+
+/**
+ * Reads full redacted `ConfigV1` (when `key_utf8` is NULL or empty) or a single dotted key.
+ *
+ * # Safety
+ * `host` must be live, `key_utf8` must be null or NUL-terminated UTF-8, and `out_json` writable.
+ */
+MdStatus md_control_config_get_json(MdControlHost *host,
+                                    const char *key_utf8,
+                                    MdByteSlice *out_json);
+
+/**
+ * Applies dotted key/value updates (`entries_json` object) transactionally via `toml_edit`,
+ * preserving user comments & key order, and schedules debounced atomic persistence.
+ *
+ * # Safety
+ * `host` must be live, `entries_json_ptr` readable for `entries_json_len` bytes, and
+ * `out_result_json` null or writable.
+ */
+MdStatus md_control_config_set_json(MdControlHost *host,
+                                    const uint8_t *entries_json_ptr,
+                                    size_t entries_json_len,
+                                    uint8_t dry_run,
+                                    MdByteSlice *out_result_json);
+
+/**
+ * Resets one or more dotted keys (`keys_json` string array) back to Schema v1 defaults.
+ *
+ * # Safety
+ * `host` must be live, `keys_json_ptr` readable for `keys_json_len` bytes, and
+ * `out_result_json` null or writable.
+ */
+MdStatus md_control_config_unset_json(MdControlHost *host,
+                                      const uint8_t *keys_json_ptr,
+                                      size_t keys_json_len,
+                                      MdByteSlice *out_result_json);
+
+/**
+ * Validates a TOML configuration buffer against Schema v1 without modifying disk state.
+ *
+ * # Safety
+ * `toml_ptr` must be readable for `toml_len` bytes when non-zero; `out_report_json` writable.
+ */
+MdStatus md_control_config_validate_toml(const uint8_t *toml_ptr,
+                                         size_t toml_len,
+                                         MdByteSlice *out_report_json);
+
+/**
+ * Forces synchronous reload of `config.toml` from disk (rejecting invalid TOML without overwriting).
+ *
+ * # Safety
+ * `host` must be live and `out_result_json` must be null or writable.
+ */
+MdStatus md_control_config_reload(MdControlHost *host,
+                                  MdByteSlice *out_result_json);
+
+/**
+ * Immediately flushes any pending debounced `config.toml` write to disk.
+ *
+ * # Safety
+ * `host` must be a live handle returned by `md_control_create`.
+ */
+MdStatus md_control_config_flush(MdControlHost *host);
+
+/**
+ * Runs idempotent §2.5 legacy migration from a macOS (`macos_defaults`) or Windows
+ * (`windows_registry`) JSON snapshot without ever deleting legacy storage.
+ *
+ * # Safety
+ * `host` must be live, `source_utf8` NUL-terminated UTF-8, `legacy_json_ptr` readable for
+ * `legacy_json_len` bytes, and `out_report_json` null or writable.
+ */
+MdStatus md_control_config_migrate_legacy_json(MdControlHost *host,
+                                               const char *source_utf8,
+                                               const uint8_t *legacy_json_ptr,
+                                               size_t legacy_json_len,
+                                               uint8_t check_only,
+                                               uint8_t force,
+                                               MdByteSlice *out_report_json);
+
+/**
+ * Reads current `state.json` snapshot as UTF-8 JSON.
+ *
+ * # Safety
+ * `host` must be live and `out_json` must be writable.
+ */
+MdStatus md_control_state_get_json(MdControlHost *host, MdByteSlice *out_json);
+
+/**
+ * Merges a top-level JSON object patch into `state.json` and writes atomically.
+ *
+ * # Safety
+ * `host` must be live and `patch_json_ptr` readable for `patch_json_len` bytes.
+ */
+MdStatus md_control_state_merge_json(MdControlHost *host,
+                                     const uint8_t *patch_json_ptr,
+                                     size_t patch_json_len);
+
+/**
+ * Reads a smart monitor's BLE token from `secrets.json` (empty slice if absent).
+ *
+ * # Safety
+ * `host` must be live, `monitor_id_utf8` NUL-terminated UTF-8, and `out_token` writable.
+ */
+MdStatus md_control_secrets_get_ble_token(MdControlHost *host,
+                                          const char *monitor_id_utf8,
+                                          MdByteSlice *out_token);
+
+/**
+ * Stores or removes (`token_utf8 == NULL` or empty) a BLE token in `secrets.json`
+ * (Unix `0o600` zero-TOCTOU atomic write; Windows DPAPI + protected user-SID DACL).
+ *
+ * # Safety
+ * `host` must be live, `monitor_id_utf8` NUL-terminated UTF-8, and `token_utf8` null or NUL-terminated.
+ */
+MdStatus md_control_secrets_set_ble_token(MdControlHost *host,
+                                          const char *monitor_id_utf8,
+                                          const char *token_utf8);
+
+/**
+ * Reads `peer_identity` keys from `secrets.json` as UTF-8 JSON (engine-internal use only).
+ *
+ * # Safety
+ * `host` must be live and `out_json` must be writable.
+ */
+MdStatus md_control_secrets_get_peer_identity_json(MdControlHost *host, MdByteSlice *out_json);
+
+/**
+ * Writes `peer_identity` keys to `secrets.json` atomically.
+ *
+ * # Safety
+ * `host` must be live and `identity_json_ptr` readable for `identity_json_len` bytes.
+ */
+MdStatus md_control_secrets_set_peer_identity_json(MdControlHost *host,
+                                                   const uint8_t *identity_json_ptr,
+                                                   size_t identity_json_len);
+
+/**
+ * Canonical §3.1 target selector resolver (`@cursor`/`@selected`/`@builtin`/`@all`,
+ * exact ID, unique alias/name, unique >=4-char prefix, `AMBIGUOUS_TARGET` with candidates).
+ *
+ * # Safety
+ * `selector_utf8` must be NUL-terminated UTF-8, `candidates_json_ptr` readable for
+ * `candidates_json_len` bytes, and `out_result_json` writable.
+ */
+MdStatus md_control_resolve_target_json(const char *selector_utf8,
+                                        const uint8_t *candidates_json_ptr,
+                                        size_t candidates_json_len,
+                                        uint8_t allow_all,
+                                        uint8_t cursor_available,
+                                        MdByteSlice *out_result_json);
 
 #ifdef __cplusplus
 }  // extern "C"

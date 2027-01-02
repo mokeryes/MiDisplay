@@ -1276,7 +1276,9 @@ impl AgentGate {
     /// Strictly requires:
     /// - `self.auth_level != AgentAuthLevel::Off` (and `Interactive` for mutating intents)
     /// - `!self.sensitive_boundary.is_sensitive()`
-    /// - `Some(lease)` with `lease.state == AgentSessionState::Active` and `now_mono_us < lease.expires_mono_us`
+    /// - `Some(lease)` with `now_mono_us < lease.expires_mono_us`, and:
+    ///   - when `is_read_only == true`: `lease.state` is `Active` or `ObserveOnly`
+    ///   - when `is_read_only == false`: `lease.state` is `Active`
     ///
     /// Appends a Keyed-BLAKE3 audit record on EVERY permitted and denied intent (except fast-path `Off`),
     /// failing closed if audit persistence fails.
@@ -1374,7 +1376,15 @@ impl AgentGate {
             ));
         }
 
-        if state != AgentSessionState::Active {
+        let lease_permitted = if is_read_only {
+            matches!(
+                state,
+                AgentSessionState::Active | AgentSessionState::ObserveOnly
+            )
+        } else {
+            state == AgentSessionState::Active
+        };
+        if !lease_permitted {
             let _ = self.record_audit(
                 &agent_id,
                 actor_id,
@@ -1385,7 +1395,7 @@ impl AgentGate {
                 "denied_lease_not_active",
             );
             return Err(RuntimeError::PermissionDenied(
-                "AI Agent lease is not in Active state",
+                "AI Agent lease is not in an active state permitted for this intent",
             ));
         }
 
@@ -2183,6 +2193,113 @@ mod tests {
         ));
         assert_eq!(gate.auth_level(), AgentAuthLevel::Off);
         assert_eq!(gate.audit_seq(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn observe_only_lease_permits_read_only_intents_and_blocks_mutating_and_sensitive() {
+        let host = test_host("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58");
+        let tmp = std::env::temp_dir().join(format!(
+            "midisplay_agent_gate_observe_ro_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut gate = AgentGate::new(host, AgentAuthLevel::Off, tmp.to_str().unwrap());
+
+        // Off mode blocks even read-only intents.
+        assert!(matches!(
+            gate.authorize_agent_intent(true, "display.list", 500),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Elevate to ObserveOnly with local human confirmation and grant ObserveOnly lease.
+        gate.set_auth_level(
+            MdIntentOrigin::LocalUi,
+            true,
+            AgentAuthLevel::ObserveOnly,
+            1_000,
+        )
+        .unwrap();
+        let (lease, _) = gate
+            .grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: None,
+                    actor_short_id: None,
+                    agent_id: "observer-cli".into(),
+                    agent_name: "Observer CLI".into(),
+                    source_host_id: None,
+                    target_host_id: None,
+                    target_display_key: String::new(),
+                    interactive: false,
+                },
+                1_100,
+            )
+            .unwrap();
+        assert_eq!(lease.state, AgentSessionState::ObserveOnly);
+
+        // Read-only intent MUST be permitted under ObserveOnly lease.
+        gate.authorize_agent_intent(true, "display.list", 1_200)
+            .expect("read-only intent should be allowed in ObserveOnly lease");
+
+        // Mutating intent MUST still be rejected under ObserveOnly.
+        assert!(matches!(
+            gate.authorize_agent_intent(false, "display.set_brightness", 1_300),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Sensitive boundary transitions ObserveOnly -> AwaitingConfirm, blocking even read-only intents.
+        let _ = gate.on_sensitive_boundary(
+            SensitiveBoundaryKind::PasswordField,
+            "secure-input",
+            1_400,
+        );
+        assert!(matches!(
+            gate.authorize_agent_intent(true, "display.list", 1_500),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Clearing boundary without re-granting/resuming still leaves lease in AwaitingConfirm -> denied.
+        let _ = gate.on_sensitive_boundary(SensitiveBoundaryKind::Cleared, "cleared", 1_600);
+        assert!(matches!(
+            gate.authorize_agent_intent(true, "display.list", 1_700),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Re-grant ObserveOnly lease -> read-only allowed again, paused -> denied, expired -> denied.
+        let (lease2, _) = gate
+            .grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: None,
+                    actor_short_id: None,
+                    agent_id: "observer-cli".into(),
+                    agent_name: "Observer CLI".into(),
+                    source_host_id: None,
+                    target_host_id: None,
+                    target_display_key: String::new(),
+                    interactive: false,
+                },
+                1_800,
+            )
+            .unwrap();
+        assert_eq!(lease2.state, AgentSessionState::ObserveOnly);
+        gate.authorize_agent_intent(true, "state.snapshot", 1_900)
+            .expect("fresh ObserveOnly lease allows read-only intent");
+
+        let _ = gate.pause_session(2_000);
+        assert!(matches!(
+            gate.authorize_agent_intent(true, "state.snapshot", 2_100),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        // Audit log must remain tamper-free and verifiable.
+        let jsonl = gate.export_audit_jsonl().unwrap();
+        assert!(gate.verify_audit_jsonl(&jsonl).unwrap() >= 5);
 
         let _ = fs::remove_dir_all(&tmp);
     }

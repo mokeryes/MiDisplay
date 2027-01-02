@@ -21,6 +21,8 @@ pub const MD_INTENT_ORIGIN_MASK: u32 = 0x0000_0003;
 pub const MD_INTENT_FLAG_USER_CONFIRMED: u32 = 1u32 << 8;
 /// Flag bit indicating dry-run validation without mutating state.
 pub const MD_INTENT_FLAG_DRY_RUN: u32 = 1u32 << 9;
+/// Flag bit indicating CLI origin on control-plane intents (does not alter `MD_INTENT_ORIGIN_MASK`).
+pub const MD_INTENT_FLAG_CLI_ORIGIN: u32 = 1u32 << 10;
 
 /// FFI status codes (`#[repr(i32)]` matching C `int` width).
 #[repr(i32)]

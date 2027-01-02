@@ -1,0 +1,237 @@
+//! Output formatting and canonical JSON envelope rendering (§5.1).
+
+use midisplay_control::{EventEnvelope, RpcError};
+use serde_json::{json, Value};
+use std::io::{self, Write};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Table,
+    Json,
+    Jsonl,
+    Plain,
+}
+
+impl OutputFormat {
+    pub fn from_flags(json_flag: bool, format_opt: Option<&str>, is_watch: bool) -> Result<Self, RpcError> {
+        if let Some(raw) = format_opt {
+            return match raw.trim().to_ascii_lowercase().as_str() {
+                "table" => Ok(Self::Table),
+                "json" => Ok(if is_watch { Self::Jsonl } else { Self::Json }),
+                "jsonl" | "ndjson" => Ok(Self::Jsonl),
+                "plain" => Ok(Self::Plain),
+                other => Err(RpcError::new(
+                    midisplay_control::ErrorCode::InvalidParams,
+                    format!("unsupported --format '{other}' (expected table|json|jsonl|plain)"),
+                )),
+            };
+        }
+        if json_flag {
+            Ok(if is_watch { Self::Jsonl } else { Self::Json })
+        } else {
+            Ok(Self::Table)
+        }
+    }
+}
+
+/// Prints a successful result in the selected format (§5.1 JSON envelope: `{"ok":true,"code":"OK","data":...}`).
+pub fn print_success(format: OutputFormat, quiet: bool, data: &Value) {
+    if quiet && !matches!(format, OutputFormat::Json | OutputFormat::Jsonl) {
+        return;
+    }
+    match format {
+        OutputFormat::Json => {
+            let envelope = json!({
+                "ok": true,
+                "code": "OK",
+                "data": data,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "{\"ok\":true}".into())
+            );
+        }
+        OutputFormat::Jsonl => {
+            let envelope = json!({
+                "ok": true,
+                "code": "OK",
+                "data": data,
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&envelope).unwrap_or_else(|_| "{\"ok\":true}".into())
+            );
+        }
+        OutputFormat::Plain => {
+            print_plain(data);
+        }
+        OutputFormat::Table => {
+            print_human(data);
+        }
+    }
+}
+
+/// Prints an error to `stderr` using the canonical JSON envelope when `--json` / `--format json|jsonl`.
+pub fn print_error(format: OutputFormat, err: &RpcError) {
+    match format {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            let details = err
+                .data
+                .as_ref()
+                .and_then(|d| d.details.clone())
+                .unwrap_or(Value::Null);
+            let envelope = json!({
+                "ok": false,
+                "code": err.error_code().as_str(),
+                "message": err.message,
+                "details": details,
+            });
+            eprintln!(
+                "{}",
+                serde_json::to_string(&envelope)
+                    .unwrap_or_else(|_| "{\"ok\":false,\"code\":\"INTERNAL_ERROR\"}".into())
+            );
+        }
+        OutputFormat::Table | OutputFormat::Plain => {
+            eprintln!("error [{}]: {}", err.error_code().as_str(), err.message);
+            if let Some(candidates) = err
+                .data
+                .as_ref()
+                .and_then(|d| d.details.as_ref())
+                .and_then(|v| v.get("candidates"))
+                .and_then(|v| v.as_array())
+            {
+                eprintln!("candidates:");
+                for c in candidates {
+                    eprintln!(
+                        "  - {} ({}, {})",
+                        c.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        c.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                        c.get("channel").and_then(|v| v.as_str()).unwrap_or("?"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Prints one streamed `watch` event and flushes stdout immediately.
+pub fn print_watch_event(format: OutputFormat, ev: &EventEnvelope) {
+    let mut out = io::stdout().lock();
+    match format {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            if let Ok(line) = serde_json::to_string(ev) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        OutputFormat::Table | OutputFormat::Plain => {
+            let tag = if ev.structural { "STRUCTURAL" } else { "delta" };
+            let _ = writeln!(
+                out,
+                "#{} [{}] {} ({}) {}",
+                ev.seq,
+                ev.topic,
+                ev.kind,
+                tag,
+                serde_json::to_string(&ev.payload).unwrap_or_default()
+            );
+        }
+    }
+    let _ = out.flush();
+}
+
+fn print_plain(val: &Value) {
+    match val {
+        Value::String(s) => println!("{s}"),
+        Value::Bool(b) => println!("{b}"),
+        Value::Number(n) => println!("{n}"),
+        Value::Null => {}
+        Value::Object(map) => {
+            if let Some(content) = map.get("content").and_then(|v| v.as_str()) {
+                print!("{content}");
+                if !content.ends_with('\n') {
+                    println!();
+                }
+                return;
+            }
+            if let Some(v) = map.get("value") {
+                print_plain(v);
+                return;
+            }
+            println!(
+                "{}",
+                serde_json::to_string(val).unwrap_or_else(|_| "{}".into())
+            );
+        }
+        _ => {
+            println!(
+                "{}",
+                serde_json::to_string(val).unwrap_or_else(|_| "[]".into())
+            );
+        }
+    }
+}
+
+fn print_human(val: &Value) {
+    if let Some(content) = val.get("content").and_then(|v| v.as_str()) {
+        print!("{content}");
+        if !content.ends_with('\n') {
+            println!();
+        }
+        return;
+    }
+
+    // Specialized compact display table for `display list`
+    if let Some(displays) = val.get("displays").and_then(|v| v.as_array()) {
+        if displays.is_empty() {
+            println!("No displays found.");
+            return;
+        }
+        println!("{:<40} {:<20} {:<10} {:<8}", "ID", "NAME", "BRIGHTNESS", "POWER");
+        for d in displays {
+            let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            let name = d
+                .get("alias")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| d.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("-");
+            let br = d
+                .get("brightness")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            let pwr = d
+                .get("power")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    d.get("powered_on")
+                        .and_then(|v| v.as_bool())
+                        .map(|b| if b { "on" } else { "off" })
+                })
+                .unwrap_or("-");
+            println!("{id:<40} {name:<20} {br:<10} {pwr:<8}");
+        }
+        return;
+    }
+
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            match v {
+                Value::String(s) => println!("{k}: {s}"),
+                Value::Bool(b) => println!("{k}: {b}"),
+                Value::Number(n) => println!("{k}: {n}"),
+                Value::Null => {}
+                other => println!(
+                    "{k}: {}",
+                    serde_json::to_string_pretty(other).unwrap_or_default()
+                ),
+            }
+        }
+        return;
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(val).unwrap_or_default()
+    );
+}
