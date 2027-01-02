@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the unified macOS umbrella staticlib (core-rs + ui-gpui -> build/rust-mac/libmidisplay_mac.a)
-# and enforce nm symbol verification across all 98 externally visible C ABI exports.
+# and enforce nm symbol verification across all 119 externally visible C ABI exports.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -126,7 +126,7 @@ fi
 mv -f "$TMP_LIB" "$OUT_LIB"
 trap - EXIT
 
-# Strong nm symbol verification: all 98 externally visible C ABI symbols must exist in every arch slice.
+# Strong nm symbol verification: all 119 externally visible C ABI symbols must exist in every arch slice.
 EXPECTED_SYMBOLS=(
   # midisplay-ffi-c: Lifecycle & snapshots (8)
   md_core_abi_version
@@ -221,6 +221,28 @@ EXPECTED_SYMBOLS=(
   md_agent_submit_input
   md_agent_export_audit_jsonl
   md_agent_verify_audit_jsonl
+  # midisplay-ffi-c: Control-plane IPC, 3-tier storage & migration (21)
+  md_control_alloc_slice
+  md_control_create
+  md_control_destroy
+  md_control_start_ipc
+  md_control_stop_ipc
+  md_control_get_paths_json
+  md_control_broadcast_event
+  md_control_config_get_json
+  md_control_config_set_json
+  md_control_config_unset_json
+  md_control_config_validate_toml
+  md_control_config_reload
+  md_control_config_flush
+  md_control_config_migrate_legacy_json
+  md_control_state_get_json
+  md_control_state_merge_json
+  md_control_secrets_get_ble_token
+  md_control_secrets_set_ble_token
+  md_control_secrets_get_peer_identity_json
+  md_control_secrets_set_peer_identity_json
+  md_control_resolve_target_json
   # bundled-aec3 (7)
   md_aec3_create
   md_aec3_destroy
@@ -236,8 +258,8 @@ EXPECTED_SYMBOLS=(
   md_name
 )
 
-if (( ${#EXPECTED_SYMBOLS[@]} != 98 )); then
-  echo "❌ 内部校验列表长度异常: ${#EXPECTED_SYMBOLS[@]} (预期 98)" >&2
+if (( ${#EXPECTED_SYMBOLS[@]} != 119 )); then
+  echo "❌ 内部校验列表长度异常: ${#EXPECTED_SYMBOLS[@]} (预期 119)" >&2
   exit 1
 fi
 

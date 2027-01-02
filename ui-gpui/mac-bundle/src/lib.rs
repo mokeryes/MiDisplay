@@ -43,9 +43,9 @@ unsafe extern "C" {
     );
 }
 
-/// Strong symbol retention table anchoring all 98 externally visible C ABI
-/// symbols (87 `midisplay-ffi-c` + 7 `bundled-aec3` + 4 `midisplay-gpui-probe`)
-/// against ThinLTO / `ar` / `-dead_strip` pruning.
+/// Strong symbol retention table anchoring all 119 externally visible C ABI
+/// symbols (87 core + 21 `md_control_*` in `midisplay-ffi-c` + 7 `bundled-aec3`
+/// + 4 `midisplay-gpui-probe`) against ThinLTO / `ar` / `-dead_strip` pruning.
 #[used]
 static KEEP_MAC_FFI_SYMBOLS: &[SymbolAnchor] = &[
     // --- midisplay-ffi-c: Lifecycle & snapshots (8) ---
@@ -141,6 +141,28 @@ static KEEP_MAC_FFI_SYMBOLS: &[SymbolAnchor] = &[
     SymbolAnchor(midisplay_core::md_agent_submit_input as *const ()),
     SymbolAnchor(midisplay_core::md_agent_export_audit_jsonl as *const ()),
     SymbolAnchor(midisplay_core::md_agent_verify_audit_jsonl as *const ()),
+    // --- midisplay-ffi-c: Control-plane IPC, 3-tier storage & migration (21) ---
+    SymbolAnchor(midisplay_core::md_control_alloc_slice as *const ()),
+    SymbolAnchor(midisplay_core::md_control_create as *const ()),
+    SymbolAnchor(midisplay_core::md_control_destroy as *const ()),
+    SymbolAnchor(midisplay_core::md_control_start_ipc as *const ()),
+    SymbolAnchor(midisplay_core::md_control_stop_ipc as *const ()),
+    SymbolAnchor(midisplay_core::md_control_get_paths_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_broadcast_event as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_get_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_set_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_unset_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_validate_toml as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_reload as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_flush as *const ()),
+    SymbolAnchor(midisplay_core::md_control_config_migrate_legacy_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_state_get_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_state_merge_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_secrets_get_ble_token as *const ()),
+    SymbolAnchor(midisplay_core::md_control_secrets_set_ble_token as *const ()),
+    SymbolAnchor(midisplay_core::md_control_secrets_get_peer_identity_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_secrets_set_peer_identity_json as *const ()),
+    SymbolAnchor(midisplay_core::md_control_resolve_target_json as *const ()),
     // --- bundled-aec3 (7) ---
     #[cfg(feature = "bundled-aec3")]
     SymbolAnchor(md_aec3_create as *const ()),
@@ -168,8 +190,8 @@ mod tests {
     use super::KEEP_MAC_FFI_SYMBOLS;
 
     #[test]
-    fn anchors_all_98_mac_ffi_symbols_non_null() {
-        let expected = if cfg!(feature = "bundled-aec3") { 98 } else { 91 };
+    fn anchors_all_119_mac_ffi_symbols_non_null() {
+        let expected = if cfg!(feature = "bundled-aec3") { 119 } else { 112 };
         assert_eq!(
             KEEP_MAC_FFI_SYMBOLS.len(),
             expected,
