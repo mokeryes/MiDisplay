@@ -1028,3 +1028,100 @@ pub unsafe extern "C" fn md_control_resolve_target_json(
     }))
     .unwrap_or(MdStatus::MdErrInternalPanic)
 }
+
+/// Returns current connected `MiDisplayUI` client sessions and reported window/page state
+/// (`UiStatusSnapshot`: `{connected, clients: [{pid, client_version, open_windows, active_page}], open_windows, active_page}`)
+/// as UTF-8 JSON.
+///
+/// # Safety
+/// `host` must be a live handle returned by `md_control_create` and `out_json` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_control_ui_status_json(
+    host: *mut MdControlHost,
+    out_json: *mut MdByteSlice,
+) -> MdStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller supplies a valid live `MdControlHost` handle (or null).
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let status = h.server.ui_status();
+        let Ok(val) = serde_json::to_value(&status) else {
+            return MdStatus::MdErrInternalPanic;
+        };
+        // SAFETY: `write_json_slice` checks `out_json` non-null before writing.
+        unsafe { write_json_slice(out_json, &val) }
+    }))
+    .unwrap_or(MdStatus::MdErrInternalPanic)
+}
+
+/// Pushes an engine-to-GUI `method: "ui.directive"` JSON-RPC notification to all connected
+/// `MiDisplayUI` client sessions (`ui.open`, `ui.close`, `ui.toggle`, `ui.quit`,
+/// `ui.preview_hud`, `ui.test_notice`).
+///
+/// Return values:
+/// - `MdOk`: delivered to at least one connected GUI client (`out_result_json` populated with `UiDirectiveDelivery` if non-null).
+/// - `MdErrNotInitialized`: no GUI client is connected (`out_result_json` populated with `-32006 GUI_NOT_CONNECTED` error JSON if non-null).
+/// - `MdErrInvalidArg`: invalid handle, action, or parameters.
+/// - `MdErrProto`: malformed `params_json`.
+///
+/// # Safety
+/// `host` must be live, `action_utf8` NUL-terminated UTF-8, `params_json_ptr` readable for
+/// `params_json_len` bytes when non-zero, and `out_result_json` null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_control_send_ui_directive(
+    host: *mut MdControlHost,
+    action_utf8: *const c_char,
+    params_json_ptr: *const u8,
+    params_json_len: usize,
+    out_result_json: *mut MdByteSlice,
+) -> MdStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller supplies a valid live `MdControlHost` handle (or null).
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: Caller supplies NUL-terminated UTF-8 directive action string.
+        let Some(action) = (unsafe { read_opt_cstr(action_utf8) }) else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        // SAFETY: Caller guarantees `params_json_ptr` is readable for `params_json_len` bytes.
+        let Ok(params_bytes) = (unsafe { read_byte_slice(params_json_ptr, params_json_len) })
+        else {
+            return MdStatus::MdErrInvalidArg;
+        };
+        let params = if params_bytes.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(params_bytes) {
+                Ok(v) => v,
+                Err(_) => return MdStatus::MdErrProto,
+            }
+        };
+
+        match h.server.send_ui_directive(action, &params) {
+            Ok(delivery) => {
+                if !out_result_json.is_null() {
+                    let val = serde_json::to_value(&delivery).unwrap_or(Value::Null);
+                    // SAFETY: `out_result_json` checked non-null.
+                    return unsafe { write_json_slice(out_result_json, &val) };
+                }
+                MdStatus::MdOk
+            }
+            Err(err) => {
+                let st = if err.error_code() == ErrorCode::GuiNotConnected {
+                    MdStatus::MdErrNotInitialized
+                } else {
+                    MdStatus::MdErrInvalidArg
+                };
+                if !out_result_json.is_null() {
+                    let val = serde_json::to_value(&err).unwrap_or(Value::Null);
+                    // SAFETY: `out_result_json` checked non-null.
+                    let _ = unsafe { write_json_slice(out_result_json, &val) };
+                }
+                st
+            }
+        }
+    }))
+    .unwrap_or(MdStatus::MdErrInternalPanic)
+}

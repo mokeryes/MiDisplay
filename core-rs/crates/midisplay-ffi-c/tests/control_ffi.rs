@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use core::ffi::{c_char, c_void, CStr};
-use midisplay_control::{ControlClient, ErrorCode};
+use midisplay_control::{ControlClient, ControlSession, ErrorCode, ServerPush};
 use midisplay_core::{
     md_control_alloc_slice, md_control_broadcast_event, md_control_config_flush,
     md_control_config_get_json, md_control_config_migrate_legacy_json, md_control_config_reload,
@@ -11,12 +11,12 @@ use midisplay_core::{
     md_control_create, md_control_destroy, md_control_get_paths_json,
     md_control_resolve_target_json, md_control_secrets_get_ble_token,
     md_control_secrets_get_peer_identity_json, md_control_secrets_set_ble_token,
-    md_control_secrets_set_peer_identity_json, md_control_start_ipc, md_control_state_get_json,
-    md_control_state_merge_json, md_control_stop_ipc, md_core_free_slice, MdByteSlice,
-    MdControlHost, MdControlHostConfig, MdIntentOrigin, MdStatus, MD_CONTROL_ACTOR_AGENT,
-    MD_CONTROL_ACTOR_HUMAN, MD_CONTROL_CHANNEL_AGENT, MD_CONTROL_CHANNEL_CONTROL,
-    MD_CORE_ABI_VERSION, MD_INTENT_FLAG_CLI_ORIGIN, MD_INTENT_FLAG_USER_CONFIRMED,
-    MD_INTENT_ORIGIN_MASK,
+    md_control_secrets_set_peer_identity_json, md_control_send_ui_directive, md_control_start_ipc,
+    md_control_state_get_json, md_control_state_merge_json, md_control_stop_ipc,
+    md_control_ui_status_json, md_core_free_slice, MdByteSlice, MdControlHost, MdControlHostConfig,
+    MdIntentOrigin, MdStatus, MD_CONTROL_ACTOR_AGENT, MD_CONTROL_ACTOR_HUMAN,
+    MD_CONTROL_CHANNEL_AGENT, MD_CONTROL_CHANNEL_CONTROL, MD_CORE_ABI_VERSION,
+    MD_INTENT_FLAG_CLI_ORIGIN, MD_INTENT_FLAG_USER_CONFIRMED, MD_INTENT_ORIGIN_MASK,
 };
 use serde_json::{json, Value};
 use std::ffi::CString;
@@ -373,6 +373,77 @@ fn md_control_c_abi_lifecycle_dual_channel_config_secrets_migration_and_events()
         assert_eq!(events[0].kind, "display.brightness_changed");
         assert!(!events[0].structural);
         assert_eq!(events[0].payload["brightness"], 90);
+
+        // Phase 2 additive C ABI: `md_control_ui_status_json` & `md_control_send_ui_directive`
+        let mut ui_st_slice = MdByteSlice::default();
+        assert_eq!(
+            md_control_ui_status_json(host, &mut ui_st_slice),
+            MdStatus::MdOk
+        );
+        let ui_st: Value = serde_json::from_str(&slice_to_string_and_free(ui_st_slice)).unwrap();
+        assert_eq!(ui_st["connected"], false);
+
+        // No GUI connected -> MdErrNotInitialized with -32006 GUI_NOT_CONNECTED JSON
+        let open_act = CString::new("ui.open").unwrap();
+        let open_params = br#"{"surface":"center"}"#;
+        let mut dir_err_slice = MdByteSlice::default();
+        assert_eq!(
+            md_control_send_ui_directive(
+                host,
+                open_act.as_ptr(),
+                open_params.as_ptr(),
+                open_params.len(),
+                &mut dir_err_slice,
+            ),
+            MdStatus::MdErrNotInitialized
+        );
+        let dir_err: Value =
+            serde_json::from_str(&slice_to_string_and_free(dir_err_slice)).unwrap();
+        assert_eq!(dir_err["code"], -32006);
+        assert_eq!(dir_err["data"]["code"], "GUI_NOT_CONNECTED");
+
+        // Connect a GUI client session, report window state, verify ui_status & directive delivery!
+        let gui = ControlSession::connect(&ctrl_ep, Duration::from_secs(3)).unwrap();
+        gui.hello("gui", "2.0.0-ffi", None).unwrap();
+        gui.report_ui_state(&["panel".into()], Some("displays"))
+            .unwrap();
+
+        let mut ui_st2_slice = MdByteSlice::default();
+        assert_eq!(
+            md_control_ui_status_json(host, &mut ui_st2_slice),
+            MdStatus::MdOk
+        );
+        let ui_st2: Value =
+            serde_json::from_str(&slice_to_string_and_free(ui_st2_slice)).unwrap();
+        assert_eq!(ui_st2["connected"], true);
+        assert_eq!(ui_st2["active_page"], "displays");
+        assert_eq!(ui_st2["open_windows"][0], "panel");
+        assert_eq!(ui_st2["clients"][0]["client_version"], "2.0.0-ffi");
+
+        let mut dir_ok_slice = MdByteSlice::default();
+        assert_eq!(
+            md_control_send_ui_directive(
+                host,
+                open_act.as_ptr(),
+                open_params.as_ptr(),
+                open_params.len(),
+                &mut dir_ok_slice,
+            ),
+            MdStatus::MdOk
+        );
+        let dir_ok: Value = serde_json::from_str(&slice_to_string_and_free(dir_ok_slice)).unwrap();
+        assert_eq!(dir_ok["delivered"], true);
+        assert_eq!(dir_ok["surface"], "center");
+
+        let push = gui.recv_push_timeout(Duration::from_secs(2)).unwrap();
+        match push {
+            ServerPush::UiDirective(d) => {
+                assert_eq!(d.action, "ui.open");
+                assert_eq!(d.surface.as_deref(), Some("center"));
+            }
+            other => panic!("expected UiDirective, got {other:?}"),
+        }
+        gui.close();
 
         // Idempotent stop and destroy
         assert_eq!(md_control_stop_ipc(host), MdStatus::MdOk);
