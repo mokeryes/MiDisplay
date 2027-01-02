@@ -452,3 +452,227 @@ fn md_control_c_abi_lifecycle_dual_channel_config_secrets_migration_and_events()
         md_control_destroy(core::ptr::null_mut());
     }
 }
+
+#[test]
+fn dual_channel_control_server_wired_to_real_runtime_agent_gate_and_keyed_blake3_audit() {
+    use midisplay_control::{
+        is_agent_readonly_method, ActorRole, ControlServer, EngineInfo, RpcError, StorageManager,
+        StoragePaths,
+    };
+    use midisplay_proto::{AgentAuthLevel, HostId, MdIntentOrigin as ProtoOrigin};
+    use midisplay_runtime::agent_gate::{AgentGate, GrantAgentLeaseRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+    let storage = Arc::new(StorageManager::open(paths).unwrap());
+
+    let local_host = HostId::parse("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58").unwrap();
+    let gate = Arc::new(Mutex::new(AgentGate::new(
+        local_host.clone(),
+        AgentAuthLevel::Off,
+        tmp.path().to_str().unwrap(),
+    )));
+    let gate_cb = Arc::clone(&gate);
+    let now_us = Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+    let now_cb = Arc::clone(&now_us);
+
+    let server = ControlServer::new(
+        EngineInfo {
+            engine_version: "3.0.0-real-gate".into(),
+            commit: "phase3".into(),
+            host_id: local_host.as_str().to_owned(),
+            platform: "macos".into(),
+            mode: "headless".into(),
+        },
+        Arc::clone(&storage),
+        Arc::new(move |caller, method, params| {
+            let t = now_cb.fetch_add(1_000, std::sync::atomic::Ordering::SeqCst);
+            let mut g = gate_cb.lock().unwrap();
+            let origin = ProtoOrigin::from_flags(caller.intent_flags);
+            let user_confirmed = (caller.intent_flags & MD_INTENT_FLAG_USER_CONFIRMED) != 0;
+
+            if caller.effective_actor == ActorRole::Agent {
+                assert_eq!(origin, ProtoOrigin::AiAgent);
+                assert!(!user_confirmed);
+                let is_ro = is_agent_readonly_method(method, params);
+                g.authorize_agent_intent(is_ro, method, t)
+                    .map_err(|e| RpcError::new(ErrorCode::AgentGateDenied, e.to_string()))?;
+            }
+
+            match method {
+                "display.list" => Ok(json!({ "displays": [{ "id": "disp:1", "brightness": 70 }] })),
+                "display.set_brightness" => Ok(json!({ "applied": true })),
+                "daemon.stop" => Ok(json!({ "stopping": true })),
+                "clipboard.history" => Ok(json!({ "history": [] })),
+                "agent.status" => {
+                    let snap = g.snapshot_section();
+                    Ok(json!({
+                        "auth_level": snap.auth_level,
+                        "session_state": snap.state,
+                        "audit_seq": g.audit_seq(),
+                    }))
+                }
+                "agent.request_elevation" => {
+                    let level = match params.get("target_level").and_then(|v| v.as_str()) {
+                        Some("observe_only") => AgentAuthLevel::ObserveOnly,
+                        _ => AgentAuthLevel::Interactive,
+                    };
+                    g.set_auth_level(origin, user_confirmed, level, t)
+                        .map_err(|e| RpcError::new(ErrorCode::HumanConfirmRequired, e.to_string()))?;
+                    Ok(json!({ "elevated": true }))
+                }
+                "agent.request_resume" => {
+                    g.resume_session(origin, user_confirmed, t)
+                        .map_err(|e| RpcError::new(ErrorCode::HumanConfirmRequired, e.to_string()))?;
+                    Ok(json!({ "resumed": true }))
+                }
+                "agent.pause" => {
+                    let _ = g.pause_session(t);
+                    Ok(json!({ "paused": true }))
+                }
+                "agent.revoke" => {
+                    let _ = g.revoke_session("rpc_revoke", t);
+                    Ok(json!({ "revoked": true }))
+                }
+                "agent.set_off" => {
+                    g.set_auth_level(origin, false, AgentAuthLevel::Off, t)
+                        .map_err(|e| RpcError::new(ErrorCode::AgentGateDenied, e.to_string()))?;
+                    Ok(json!({ "off": true }))
+                }
+                "agent.audit_export" => {
+                    let jsonl = g
+                        .export_audit_jsonl()
+                        .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+                    Ok(json!({ "content": jsonl, "tail_seq": g.audit_seq() }))
+                }
+                "agent.audit_verify" => {
+                    let content = params
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match g.verify_audit_jsonl(content) {
+                        Ok(n) => Ok(json!({ "valid": true, "entries": n })),
+                        Err(e) => Err(RpcError::new(ErrorCode::InvalidConfig, e.to_string())),
+                    }
+                }
+                _ => Err(RpcError::new(ErrorCode::MethodNotFound, method)),
+            }
+        }),
+    );
+    server.start().unwrap();
+
+    // Connect BOTH primary control channel and restricted agent channel simultaneously.
+    let mut ctrl =
+        ControlClient::connect(server.control_endpoint(), Duration::from_secs(3)).unwrap();
+    ctrl.hello("cli", "3.0.0", Some("human")).unwrap();
+
+    let mut agent =
+        ControlClient::connect(server.agent_endpoint(), Duration::from_secs(3)).unwrap();
+    let ah = agent.hello("gui", "3.0.0", Some("human")).unwrap();
+    assert_eq!(ah["channel"], "agent");
+    assert_eq!(ah["effective_actor"], "agent");
+    assert_eq!(ah["gui_registered"], false);
+
+    // 1. CLI elevation / resume over IPC NEVER carries USER_CONFIRMED -> real AgentGate rejects!
+    let elev_err = ctrl
+        .call(
+            "agent.request_elevation",
+            json!({ "target_level": "interactive" }),
+        )
+        .unwrap_err()
+        .to_rpc_error();
+    assert_eq!(elev_err.error_code(), ErrorCode::HumanConfirmRequired);
+    assert_eq!(elev_err.exit_code(), 5);
+
+    // 2. Grant out-of-band LocalUi + USER_CONFIRMED ObserveOnly lease directly on real AgentGate.
+    {
+        let mut g = gate.lock().unwrap();
+        g.set_auth_level(ProtoOrigin::LocalUi, true, AgentAuthLevel::ObserveOnly, 20_000)
+            .unwrap();
+        g.grant_lease(
+            ProtoOrigin::LocalUi,
+            true,
+            GrantAgentLeaseRequest {
+                lease_id: Some(1),
+                actor_short_id: None,
+                agent_id: "e2e-real-agent".into(),
+                agent_name: "E2E Real Agent".into(),
+                source_host_id: Some(local_host.as_str().into()),
+                target_host_id: Some(local_host.as_str().into()),
+                target_display_key: "disp:1".into(),
+                interactive: false,
+            },
+            20_500,
+        )
+        .unwrap();
+    }
+
+    // 3. Under ObserveOnly lease: read-only `display.list` works on `engine-agent.sock`,
+    //    while mutating & sensitive RPCs are blocked AND audited in the real Keyed-BLAKE3 chain!
+    let dl = agent.call("display.list", json!({})).unwrap();
+    assert_eq!(dl["displays"][0]["id"], "disp:1");
+
+    for (method, params) in [
+        ("display.set_brightness", json!({ "target": "disp:1", "value": 10 })),
+        ("daemon.stop", json!({})),
+        ("clipboard.history", json!({})),
+        ("agent.audit_export", json!({ "output_path": "/tmp/bad.jsonl" })),
+        ("config.set", json!({ "entries": { "ui.theme": "soft" } })),
+    ] {
+        let err = agent
+            .call(method, params)
+            .expect_err(&format!("{method} must be blocked in ObserveOnly"))
+            .to_rpc_error();
+        assert_eq!(err.error_code(), ErrorCode::AgentGateDenied, "method={method}");
+    }
+
+    // 4. Safe non-interactive controls over primary control channel succeed & audit cleanly.
+    ctrl.call("agent.pause", json!({})).unwrap();
+    // Paused lease blocks even read-only calls on agent channel.
+    assert_eq!(
+        agent
+            .call("display.list", json!({}))
+            .unwrap_err()
+            .to_rpc_error()
+            .error_code(),
+        ErrorCode::AgentGateDenied
+    );
+    // Resume without USER_CONFIRMED fails closed inside real AgentGate!
+    assert_eq!(
+        ctrl.call("agent.request_resume", json!({}))
+            .unwrap_err()
+            .to_rpc_error()
+            .error_code(),
+        ErrorCode::HumanConfirmRequired
+    );
+
+    ctrl.call("agent.revoke", json!({})).unwrap();
+    ctrl.call("agent.set_off", json!({})).unwrap();
+
+    // 5. Export real Keyed-BLAKE3 audit JSONL, verify 100%, and confirm 1-byte tamper fails closed!
+    let exported = ctrl.call("agent.audit_export", json!({})).unwrap();
+    let jsonl = exported["content"].as_str().unwrap().to_owned();
+    let ver = ctrl
+        .call("agent.audit_verify", json!({ "content": jsonl }))
+        .unwrap();
+    assert_eq!(ver["valid"], true);
+    assert!(ver["entries"].as_u64().unwrap() >= 8);
+
+    let mut tampered = jsonl.as_bytes().to_vec();
+    let pos = tampered
+        .windows(b"display.list".len())
+        .position(|w| w == b"display.list")
+        .unwrap();
+    tampered[pos] = b'D';
+    let tamper_err = ctrl
+        .call(
+            "agent.audit_verify",
+            json!({ "content": std::str::from_utf8(&tampered).unwrap() }),
+        )
+        .unwrap_err()
+        .to_rpc_error();
+    assert_eq!(tamper_err.error_code(), ErrorCode::InvalidConfig);
+    assert!(tamper_err.message.contains("MAC mismatch"));
+
+    server.stop();
+}

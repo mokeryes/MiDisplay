@@ -673,6 +673,7 @@ dependencies = [
 name = "midisplay-cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "midisplay-control",
  "midisplay-proto",

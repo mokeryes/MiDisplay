@@ -1592,4 +1592,110 @@ mod tests {
         observer.close();
         server.stop();
     }
+
+    #[test]
+    fn phase3_agent_channel_forces_ai_agent_and_readonly_classifier_blocks_sensitive_methods() {
+        use midisplay_proto::{
+            MdIntentOrigin, MD_INTENT_FLAG_CLI_ORIGIN, MD_INTENT_FLAG_USER_CONFIRMED,
+        };
+
+        // Verify canonical read-only classifier (§3.3 / §4.2):
+        assert!(!is_agent_readonly_method("daemon.stop", &json!({})));
+        assert!(!is_agent_readonly_method("config.set", &json!({})));
+        assert!(!is_agent_readonly_method("display.set_brightness", &json!({})));
+        assert!(!is_agent_readonly_method("clipboard.history", &json!({})));
+        assert!(!is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": "/tmp/out.jsonl" })
+        ));
+        assert!(!is_agent_readonly_method(
+            "config.migrate",
+            &json!({ "check_only": false })
+        ));
+        assert!(!is_agent_readonly_method("config.migrate", &json!({})));
+
+        assert!(is_agent_readonly_method("agent.status", &json!({})));
+        assert!(is_agent_readonly_method("agent.audit_verify", &json!({})));
+        assert!(is_agent_readonly_method("agent.audit_export", &json!({})));
+        assert!(is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": null })
+        ));
+        assert!(is_agent_readonly_method(
+            "config.migrate",
+            &json!({ "check_only": true })
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        let storage = Arc::new(StorageManager::open(paths).unwrap());
+
+        let captured = Arc::new(Mutex::new(Vec::<(IpcChannelKind, ActorRole, u32, String)>::new()));
+        let captured_cb = Arc::clone(&captured);
+
+        let server = ControlServer::new(
+            EngineInfo::default(),
+            storage,
+            Arc::new(move |caller, method, params| {
+                captured_cb.lock().unwrap().push((
+                    caller.channel,
+                    caller.effective_actor,
+                    caller.intent_flags,
+                    method.to_owned(),
+                ));
+                if caller.effective_actor == ActorRole::Agent
+                    && !is_agent_readonly_method(method, params)
+                {
+                    return Err(RpcError::new(
+                        ErrorCode::AgentGateDenied,
+                        format!("agent denied for {method}"),
+                    ));
+                }
+                Ok(json!({ "ok": true, "method": method }))
+            }),
+        );
+        server.start().unwrap();
+
+        let mut agent =
+            ControlClient::connect(server.agent_endpoint(), Duration::from_secs(3)).unwrap();
+        let hello = agent.hello("gui", "3.0.0", Some("human")).unwrap();
+        assert_eq!(hello["channel"], "agent");
+        assert_eq!(hello["effective_actor"], "agent");
+        assert_eq!(hello["gui_registered"], false);
+        assert!(!server.has_gui_client());
+
+        for (method, params) in [
+            ("ui.report_state", json!({ "open_windows": ["center"] })),
+            ("ui.open", json!({ "surface": "center" })),
+            ("daemon.stop", json!({ "graceful": true })),
+            ("config.set", json!({ "entries": { "ui.theme": "soft" } })),
+            ("display.set_brightness", json!({ "target": "@selected", "value": 40 })),
+            ("clipboard.history", json!({ "limit": 10 })),
+            ("agent.audit_export", json!({ "output_path": "/tmp/denied.jsonl" })),
+            ("config.migrate", json!({ "check_only": false, "legacy_snapshot": {} })),
+        ] {
+            let err = agent
+                .call(method, params)
+                .expect_err(&format!("{method} must be blocked on agent channel"))
+                .to_rpc_error();
+            assert_eq!(err.error_code(), ErrorCode::AgentGateDenied, "method={method}");
+        }
+
+        // Verify every host-dispatched call on agent channel carried forced AiAgent + CLI flag & NO USER_CONFIRMED.
+        let calls = captured.lock().unwrap();
+        assert!(!calls.is_empty());
+        for (ch, actor, flags, method) in calls.iter() {
+            assert_eq!(*ch, IpcChannelKind::Agent, "method={method}");
+            assert_eq!(*actor, ActorRole::Agent, "method={method}");
+            assert_eq!(
+                MdIntentOrigin::from_flags(*flags),
+                MdIntentOrigin::AiAgent,
+                "method={method}"
+            );
+            assert_ne!(*flags & MD_INTENT_FLAG_CLI_ORIGIN, 0, "method={method}");
+            assert_eq!(*flags & MD_INTENT_FLAG_USER_CONFIRMED, 0, "method={method}");
+        }
+
+        server.stop();
+    }
 }

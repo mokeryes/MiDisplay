@@ -1122,15 +1122,35 @@ pub fn run_agent(
         }
         Some(("audit", audit_sub)) => match audit_sub.subcommand() {
             Some(("export", args)) => {
-                let out = args
-                    .get_one::<PathBuf>("out")
-                    .map(|p| p.to_string_lossy().into_owned());
+                let out = match args.get_one::<PathBuf>("out") {
+                    Some(p) => {
+                        let s = p.to_string_lossy();
+                        if s.trim().is_empty() {
+                            return Err(RpcError::new(
+                                ErrorCode::InvalidParams,
+                                "agent audit export --out path cannot be empty",
+                            ));
+                        }
+                        Some(s.into_owned())
+                    }
+                    None => None,
+                };
                 ("agent.audit_export", json!({ "output_path": out }))
             }
             Some(("verify", args)) => {
-                let file = args
-                    .get_one::<PathBuf>("file")
-                    .map(|p| p.to_string_lossy().into_owned());
+                let file = match args.get_one::<PathBuf>("file") {
+                    Some(p) => {
+                        let s = p.to_string_lossy();
+                        if s.trim().is_empty() {
+                            return Err(RpcError::new(
+                                ErrorCode::InvalidParams,
+                                "agent audit verify file path cannot be empty",
+                            ));
+                        }
+                        Some(s.into_owned())
+                    }
+                    None => None,
+                };
                 ("agent.audit_verify", json!({ "path": file }))
             }
             _ => {
@@ -1148,4 +1168,34 @@ pub fn run_agent(
         }
     };
     send_rpc(opts, paths, true, method, params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::build_cli;
+
+    #[test]
+    fn agent_elevation_and_resume_param_builders_never_accept_or_emit_user_confirmed() {
+        for argv in [
+            &["midisplay", "--yes", "agent", "request-elevation", "observe"][..],
+            &["midisplay", "--yes", "agent", "request-elevation", "interactive"][..],
+            &["midisplay", "--yes", "agent", "request-resume"][..],
+        ] {
+            let matches = build_cli().try_get_matches_from(argv).unwrap();
+            assert!(matches.get_flag("yes"));
+            let (_, agent_sub) = matches.subcommand().unwrap();
+            match agent_sub.subcommand() {
+                Some(("request-elevation", args)) => {
+                    let level = required_str(args, "level").unwrap();
+                    assert!(matches!(level, "observe" | "interactive"));
+                    assert!(args.try_get_one::<bool>("user-confirmed").is_err());
+                }
+                Some(("request-resume", args)) => {
+                    assert!(args.try_get_one::<bool>("user-confirmed").is_err());
+                }
+                other => panic!("unexpected subcommand: {other:?}"),
+            }
+        }
+    }
 }

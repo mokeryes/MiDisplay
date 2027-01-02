@@ -2303,4 +2303,135 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn phase3_safe_non_interactive_downgrades_audit_0600_and_1byte_tamper_fail_closed() {
+        let host = test_host("3f2b8c1e-5a7d-4e90-9b3c-6d1f0a2e4b58");
+        let tmp = std::env::temp_dir().join(format!(
+            "midisplay_agent_gate_phase3_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut gate = AgentGate::new(host.clone(), AgentAuthLevel::Off, tmp.to_str().unwrap());
+
+        // Escalation WITHOUT user_confirmed MUST ALWAYS fail closed (even for LocalUi / System / AiAgent).
+        for origin in [
+            MdIntentOrigin::LocalUi,
+            MdIntentOrigin::System,
+            MdIntentOrigin::AiAgent,
+            MdIntentOrigin::RemotePeer,
+        ] {
+            assert!(matches!(
+                gate.set_auth_level(origin, false, AgentAuthLevel::ObserveOnly, 1_000),
+                Err(RuntimeError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                gate.set_auth_level(origin, false, AgentAuthLevel::Interactive, 1_000),
+                Err(RuntimeError::PermissionDenied(_))
+            ));
+        }
+
+        // Simulate out-of-band human confirmation (LocalUi + USER_CONFIRMED) to enter Interactive + Active lease.
+        gate.set_auth_level(
+            MdIntentOrigin::LocalUi,
+            true,
+            AgentAuthLevel::Interactive,
+            2_000,
+        )
+        .unwrap();
+        let (_lease, _) = gate
+            .grant_lease(
+                MdIntentOrigin::LocalUi,
+                true,
+                GrantAgentLeaseRequest {
+                    lease_id: Some(7),
+                    actor_short_id: Some(99),
+                    agent_id: "phase3-agent".into(),
+                    agent_name: "Phase3 Agent".into(),
+                    source_host_id: Some(host.as_str().into()),
+                    target_host_id: Some(host.as_str().into()),
+                    target_display_key: "DISP-1".into(),
+                    interactive: true,
+                },
+                2_100,
+            )
+            .unwrap();
+        gate.authorize_agent_intent(true, "display.list", 2_200)
+            .unwrap();
+
+        // Safe non-interactive CLI controls (pause, revoke, set_off without user_confirmed) succeed cleanly!
+        let _ = gate.pause_session(2_300);
+        assert_eq!(
+            gate.snapshot_section().state,
+            AgentSessionState::PausedByHuman as u8
+        );
+        // Resume WITHOUT user_confirmed fails closed!
+        assert!(matches!(
+            gate.resume_session(MdIntentOrigin::LocalUi, false, 2_400),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            gate.resume_session(MdIntentOrigin::AiAgent, true, 2_400),
+            Err(RuntimeError::PermissionDenied(_))
+        ));
+
+        let _ = gate.revoke_session("cli_revoke", 2_500);
+        assert!(gate.active_lease().is_none());
+
+        gate.set_auth_level(MdIntentOrigin::System, false, AgentAuthLevel::Off, 2_600)
+            .unwrap();
+        assert_eq!(gate.auth_level(), AgentAuthLevel::Off);
+
+        // Verify on-disk audit files have strict 0o600 Unix permissions (zero group/other bits).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [
+                gate.audit_key_path().unwrap(),
+                gate.audit_log_path().unwrap(),
+            ] {
+                let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "{} must have exact 0o600 mode",
+                    path.display()
+                );
+            }
+        }
+
+        // Export & 100% verification.
+        let jsonl = gate.export_audit_jsonl().unwrap();
+        let verified_count = gate.verify_audit_jsonl(&jsonl).unwrap();
+        assert!(verified_count >= 5);
+
+        // 1-byte mutation in payload field fails closed with MacMismatch!
+        let mut payload_mut = jsonl.as_bytes().to_vec();
+        let pos = payload_mut
+            .windows(b"display.list".len())
+            .position(|w| w == b"display.list")
+            .unwrap();
+        payload_mut[pos] = b'D';
+        assert!(matches!(
+            gate.verify_audit_jsonl(std::str::from_utf8(&payload_mut).unwrap()),
+            Err(AuditVerifyError::MacMismatch { .. })
+        ));
+
+        // 1-byte mutation in `entry_hash_blake3` hex digest fails closed with MacMismatch!
+        let mut mac_mut = jsonl.as_bytes().to_vec();
+        let marker = b"\"entry_hash_blake3\":\"";
+        let mpos = mac_mut
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap()
+            + marker.len();
+        mac_mut[mpos] = if mac_mut[mpos] == b'0' { b'1' } else { b'0' };
+        assert!(matches!(
+            gate.verify_audit_jsonl(std::str::from_utf8(&mac_mut).unwrap()),
+            Err(AuditVerifyError::MacMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

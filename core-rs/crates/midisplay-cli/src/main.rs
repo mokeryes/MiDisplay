@@ -375,8 +375,9 @@ fn run_daemon(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Resu
                 .map_err(|e| e.to_rpc_error())
         }
         Some(("install-cli", args)) => {
+            let target_dir = args.get_one::<PathBuf>("target-dir").map(PathBuf::as_path);
             let target = args.get_one::<PathBuf>("target").map(PathBuf::as_path);
-            install_cli_symlink(target)
+            install_cli_symlink(target_dir, target)
         }
         _ => Err(RpcError::new(
             ErrorCode::InvalidParams,
@@ -1058,6 +1059,9 @@ mod tests {
     fn cli_parses_all_16_domains_and_subcommands() {
         let cases: &[&[&str]] = &[
             &["midisplay", "daemon", "status"],
+            &["midisplay", "daemon", "install-cli"],
+            &["midisplay", "daemon", "install-cli", "--target-dir", "/tmp/midisplay-bin"],
+            &["midisplay", "daemon", "install-cli", "--target", "/tmp/midisplay-bin/midisplay"],
             &["midisplay", "daemon", "open-settings", "accessibility"],
             &["midisplay", "ui", "status"],
             &["midisplay", "--launch-ui", "ui", "open", "center"],

@@ -181,6 +181,61 @@ fn print_human(val: &Value) {
         return;
     }
 
+    // Structured output for `daemon install-cli` (§1.2.1) with clear PATH guidance.
+    if val.get("installed").and_then(|v| v.as_bool()).is_some()
+        && (val.get("symlink").is_some() || val.get("path_guidance").is_some())
+    {
+        if let (Some(symlink), Some(target)) = (
+            val.get("symlink").and_then(|v| v.as_str()),
+            val.get("target").and_then(|v| v.as_str()),
+        ) {
+            let status_verb = if val.get("unchanged").and_then(|v| v.as_bool()) == Some(true) {
+                "CLI symlink up to date"
+            } else if val.get("updated").and_then(|v| v.as_bool()) == Some(true) {
+                "Updated CLI symlink"
+            } else {
+                "Installed CLI symlink"
+            };
+            println!("{status_verb}: {symlink} -> {target}");
+            if let Some(tier) = val.get("tier").and_then(|v| v.as_str()) {
+                println!("Install tier: {tier}");
+            }
+        } else if let Some(binary) = val.get("binary").and_then(|v| v.as_str()) {
+            println!("CLI binary: {binary}");
+        }
+
+        let in_path = val.get("in_path").and_then(|v| v.as_bool()).unwrap_or(false);
+        let target_dir = val
+            .get("target_dir")
+            .or_else(|| val.get("directory"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if in_path {
+            println!("PATH status: '{target_dir}' is already on PATH.");
+        } else {
+            println!("PATH status: '{target_dir}' is NOT currently on PATH.");
+            if let Some(profiles) = val
+                .get("path_guidance")
+                .and_then(|g| g.get("shell_profiles"))
+                .and_then(|p| p.as_array())
+            {
+                let names: Vec<&str> = profiles.iter().filter_map(|v| v.as_str()).collect();
+                if !names.is_empty() {
+                    println!("Add to your shell profile ({}):", names.join(" or "));
+                }
+            }
+            if let Some(hint) = val
+                .get("path_guidance")
+                .and_then(|g| g.get("export_command"))
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("path_hint").and_then(|v| v.as_str()))
+            {
+                println!("  {hint}");
+            }
+        }
+        return;
+    }
+
     // Specialized compact display table for `display list`
     if let Some(displays) = val.get("displays").and_then(|v| v.as_array()) {
         if displays.is_empty() {

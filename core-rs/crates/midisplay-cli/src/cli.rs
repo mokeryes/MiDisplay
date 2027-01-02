@@ -203,11 +203,22 @@ fn cmd_daemon() -> Command {
         )
         .subcommand(
             Command::new("install-cli")
-                .about("Install `midisplay` CLI symlink into PATH")
+                .about("Install `midisplay` CLI symlink into PATH (§1.2.1)")
+                .arg(
+                    Arg::new("target-dir")
+                        .long("target-dir")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .value_name("DIR")
+                        .conflicts_with("target")
+                        .help("Install `midisplay` symlink inside an explicit target directory"),
+                )
                 .arg(
                     Arg::new("target")
                         .long("target")
-                        .value_parser(clap::value_parser!(PathBuf)),
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .value_name("PATH")
+                        .conflicts_with("target-dir")
+                        .help("Install CLI symlink at an explicit full file path"),
                 ),
         )
 }

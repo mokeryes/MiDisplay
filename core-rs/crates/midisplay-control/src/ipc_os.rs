@@ -29,6 +29,88 @@ pub fn random_hex_suffix() -> String {
     out
 }
 
+/// Parses `/bin/launchctl print gui/<uid>` stdout to verify an active Aqua console session (§5.3).
+///
+/// Explicitly rejects non-Aqua session kinds (e.g., `Background`, `LoginWindow`, `StandardIO`)
+/// so pure SSH / background domains without a graphical console session fail closed with
+/// `NO_GUI_SESSION` (CLI exit code `9`).
+pub fn parse_launchctl_gui_session_output(text: &str) -> bool {
+    let mut saw_session_line = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("session =") {
+            saw_session_line = true;
+            if rest.trim() == "Aqua" {
+                return true;
+            }
+        }
+    }
+    if saw_session_line {
+        return false;
+    }
+    text.contains("type = login") && text.contains("asid =")
+}
+
+/// Returns `true` if `path` points directly to a macOS `.app` bundle's main engine executable
+/// (`*.app/Contents/MacOS/MiDisplay`, case-insensitive on APFS).
+///
+/// Direct `posix_spawn` of `MiDisplay.app/Contents/MacOS/MiDisplay` is strictly forbidden (§5.3)
+/// because it inherits the calling terminal/SSH process's TCC responsibility attribution.
+pub fn is_macos_app_bundle_engine_binary(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !file_name.eq_ignore_ascii_case("midisplay") {
+        return false;
+    }
+    let Some(macos_dir) = path.parent() else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return false;
+    }
+    contents_dir
+        .parent()
+        .and_then(|bundle| bundle.extension())
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+/// Builds the canonical `/bin/launchctl` argument vector for macOS LaunchServices auto-start (§5.3):
+/// `launchctl asuser <uid> /usr/bin/open -g -j -n -a <app_bundle> [--args <extra_args...>]`
+///
+/// Always passes `-n` so isolated `--config-dir` launches spawn an independent engine instance
+/// even when a production `MiDisplay.app` is already running.
+pub fn build_mac_launch_services_args(
+    uid: u32,
+    app_bundle: &Path,
+    extra_args: &[String],
+) -> Vec<std::ffi::OsString> {
+    let mut argv: Vec<std::ffi::OsString> = vec![
+        "asuser".into(),
+        uid.to_string().into(),
+        "/usr/bin/open".into(),
+        "-g".into(),
+        "-j".into(),
+        "-n".into(),
+        "-a".into(),
+        app_bundle.as_os_str().to_os_string(),
+    ];
+    if !extra_args.is_empty() {
+        argv.push("--args".into());
+        for arg in extra_args {
+            argv.push(arg.into());
+        }
+    }
+    argv
+}
+
 /// Atomically writes `bytes` to `target` using a same-directory temp file + `sync_all` + `rename`.
 pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = target.parent().ok_or_else(|| {
@@ -665,44 +747,62 @@ mod imp {
         match output {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
-                // Active Aqua GUI domain prints `session = Aqua` (or `type = user` / `active count`).
-                text.contains("session = Aqua") || text.contains("asid =")
+                parse_launchctl_gui_session_output(&text)
             }
             _ => false,
         }
     }
 
     /// Launches `MiDisplay.app` via LaunchServices inside `gui/<uid>` (§5.3):
-    /// `launchctl asuser <uid> /usr/bin/open -g -j -n -a <app_bundle> --args ...`
+    /// `launchctl asuser <uid> /usr/bin/open -g -j -n -a <app_bundle> [--args ...]`
     /// NEVER `posix_spawn`s `Contents/MacOS/MiDisplay` directly (preserves macOS TCC attribution).
     #[cfg(target_os = "macos")]
     pub fn launch_mac_app_via_launch_services(
         app_bundle: &Path,
         extra_args: &[String],
     ) -> io::Result<()> {
-        let uid = current_uid().to_string();
-        let mut cmd = std::process::Command::new("/bin/launchctl");
-        cmd.arg("asuser")
-            .arg(&uid)
-            .arg("/usr/bin/open")
-            .arg("-g")
-            .arg("-j")
-            .arg("-n")
-            .arg("-a")
-            .arg(app_bundle)
-            .arg("--args");
-        for arg in extra_args {
-            cmd.arg(arg);
+        if is_macos_app_bundle_engine_binary(app_bundle) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to directly spawn '{}'; pass the enclosing .app bundle to LaunchServices",
+                    app_bundle.display()
+                ),
+            ));
         }
-        let status = cmd
+        let is_app_bundle = app_bundle.is_dir()
+            && app_bundle
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        if !is_app_bundle {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "LaunchServices target '{}' is not an existing .app bundle directory",
+                    app_bundle.display()
+                ),
+            ));
+        }
+
+        let argv = build_mac_launch_services_args(current_uid(), app_bundle, extra_args);
+        let output = std::process::Command::new("/bin/launchctl")
+            .args(&argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "launchctl open failed with status {status}"
-            )));
+            .output()?;
+        if !output.status.success() {
+            let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr_msg.is_empty() {
+                format!("launchctl open failed with status {}", output.status)
+            } else {
+                format!(
+                    "launchctl open failed with status {}: {stderr_msg}",
+                    output.status
+                )
+            };
+            return Err(io::Error::other(detail));
         }
         Ok(())
     }
@@ -1688,15 +1788,28 @@ mod imp {
     }
 
     /// Spawns detached Windows engine process with `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS` (§5.3).
+    ///
+    /// Falls back to `DETACHED_PROCESS` ONLY if the caller resides in a restricted Job Object
+    /// without `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (`ERROR_ACCESS_DENIED`).
     pub fn spawn_detached_windows_process(exe: &Path, args: &[String]) -> io::Result<u32> {
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS);
-        let child = cmd.spawn()?;
-        Ok(child.id())
+        let spawn_with_flags = |flags: u32| -> io::Result<u32> {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(flags);
+            let child = cmd.spawn()?;
+            Ok(child.id())
+        };
+
+        match spawn_with_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS) {
+            Ok(pid) => Ok(pid),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                spawn_with_flags(DETACHED_PROCESS)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -1745,5 +1858,87 @@ mod tests {
         let mut buf = [0u8; 5];
         server_stream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ping\n");
+    }
+
+    #[test]
+    fn parse_launchctl_gui_session_accepts_aqua_and_rejects_background_or_empty() {
+        let aqua = "gui/501 = {\n\ttype = login\n\tsession = Aqua\n\tsecurity context = {\n\t\tuid = 501\n\t\tasid = 100016\n\t}\n}";
+        assert!(parse_launchctl_gui_session_output(aqua));
+
+        let background = "user/501 = {\n\ttype = user\n\tsession = Background\n\tsecurity context = {\n\t\tuid = 501\n\t\tasid = 100001\n\t}\n}";
+        assert!(!parse_launchctl_gui_session_output(background));
+
+        let loginwindow = "gui/501 = {\n\tsession = LoginWindow\n\tasid = 100002\n}";
+        assert!(!parse_launchctl_gui_session_output(loginwindow));
+
+        assert!(!parse_launchctl_gui_session_output(""));
+    }
+
+    #[test]
+    fn mac_launch_services_args_include_n_flag_and_propagate_isolated_config_dir() {
+        let app = Path::new("/Applications/MiDisplay.app");
+        let extra = vec![
+            "--daemon".to_owned(),
+            "--no-lan-bind".to_owned(),
+            "--config-dir".to_owned(),
+            "/tmp/isolated-cfg".to_owned(),
+        ];
+        let argv = build_mac_launch_services_args(501, app, &extra);
+        let strings: Vec<String> = argv
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            strings,
+            vec![
+                "asuser",
+                "501",
+                "/usr/bin/open",
+                "-g",
+                "-j",
+                "-n",
+                "-a",
+                "/Applications/MiDisplay.app",
+                "--args",
+                "--daemon",
+                "--no-lan-bind",
+                "--config-dir",
+                "/tmp/isolated-cfg",
+            ]
+        );
+
+        let empty_argv = build_mac_launch_services_args(501, app, &[]);
+        assert!(
+            !empty_argv.iter().any(|a| a == "--args"),
+            "no trailing --args when extra_args is empty"
+        );
+    }
+
+    #[test]
+    fn macos_app_bundle_engine_binary_detector_blocks_direct_spawn() {
+        assert!(is_macos_app_bundle_engine_binary(Path::new(
+            "/Applications/MiDisplay.app/Contents/MacOS/MiDisplay"
+        )));
+        assert!(is_macos_app_bundle_engine_binary(Path::new(
+            "/Users/alice/Build/MiDisplay.app/Contents/MacOS/midisplay"
+        )));
+        assert!(!is_macos_app_bundle_engine_binary(Path::new(
+            "/Applications/MiDisplay.app/Contents/MacOS/midisplay-cli"
+        )));
+        assert!(!is_macos_app_bundle_engine_binary(Path::new(
+            "/Applications/MiDisplay.app"
+        )));
+        assert!(!is_macos_app_bundle_engine_binary(Path::new(
+            "/tmp/mock-engine-daemon"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_mac_app_via_launch_services_rejects_direct_binary_path() {
+        let direct = Path::new("/Applications/MiDisplay.app/Contents/MacOS/MiDisplay");
+        let err = launch_mac_app_via_launch_services(direct, &["--daemon".into()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("refusing to directly spawn"));
     }
 }
