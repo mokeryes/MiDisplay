@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import MiDisplayCoreFFI
 
 /// 应用原地更新的前置资格检查结果
 enum InstallEligibility: Equatable {
@@ -26,6 +27,7 @@ enum AppUpdateError: LocalizedError, Equatable {
     case ineligible(String)
     case cancelled
     case downloadFailed(String)
+    case checksumMissing(String)
     case checksumMismatch(expected: String, actual: String)
     case extractionFailed(String)
     case invalidAppBundle(String)
@@ -40,6 +42,8 @@ enum AppUpdateError: LocalizedError, Equatable {
             return "已取消更新下载"
         case .downloadFailed(let detail):
             return "下载更新包失败：\(detail)"
+        case .checksumMissing(let detail):
+            return "更新包校验清单不可用：\(detail)"
         case .checksumMismatch:
             return "更新包 SHA-256 校验不一致，已中止安装"
         case .extractionFailed(let detail):
@@ -54,6 +58,16 @@ enum AppUpdateError: LocalizedError, Equatable {
     }
 }
 
+/// 更新前运行态快照与优雅停机协同结果（§6.3）
+struct PreUpdateModeSnapshot: Equatable, Sendable {
+    let uiConnected: Bool
+    let statePersisted: Bool
+    let uiQuitSent: Bool
+
+    /// 纯无头引擎运行（无已连接 MiDisplayUI）时，更新后需按 `--daemon` 原样恢复
+    var restoreHeadless: Bool { !uiConnected }
+}
+
 /// 已下载并完成校验、随时可以触发原子替换与重启的就绪更新包
 struct PreparedAppUpdate: Equatable {
     let version: String
@@ -64,10 +78,15 @@ struct PreparedAppUpdate: Equatable {
     let signatureAssessment: SignatureTransitionAssessment
 }
 
-/// 无外部依赖的 macOS 应用内免卸载原地更新核心（下载、SHA-256 校验、签名检查、原子替换与失败回滚）
+/// 无外部依赖的 macOS 应用内免卸载原地更新核心（下载、fail-closed SHA-256 校验、多包签名检查、原子替换、SMAppService 清理与原态恢复）
 enum AppUpdater {
     static let expectedBundleIdentifier = "com.midisplay.app"
     static let expectedExecutableName = "MiDisplay"
+    static let expectedCliExecutableName = "midisplay-cli"
+    static let expectedUiHelperRelativePath = "Contents/Helpers/MiDisplayUI.app"
+    static let expectedUiBundleIdentifier = "com.midisplay.ui"
+    static let expectedUiExecutableName = "MiDisplayUI"
+    static let maxChecksumBodyBytes = 1_048_576
 
     // MARK: - 纯函数策略与解析（全单元测试覆盖）
 
@@ -155,8 +174,8 @@ enum AppUpdater {
             return .adHoc
         }
 
-        // 1. 优先从 DR 中提取 subject.OU = "<TEAM>"
-        if let ou = firstRegexMatch(in: dr, pattern: #"subject\.OU\]\s*=\s*"([A-Za-z0-9]+)""#) {
+        // 1. 优先从 DR 中提取 subject.OU = "<TEAM>" 或不带引号的 subject.OU = <TEAM>（macOS codesign -dr - 实测输出常不带引号）
+        if let ou = firstRegexMatch(in: dr, pattern: #"subject\.OU\]\s*=\s*"?([A-Za-z0-9]+)"?"#) {
             return .appleTeam(teamID: ou)
         }
 
@@ -197,18 +216,169 @@ enum AppUpdater {
         }
     }
 
+    /// Fail-closed 校验本地更新包与远端 `SHA256SUMS.txt` 的 SHA-256 摘要（对齐 Windows `Updater.cpp`）：
+    /// 缺失校验清单 URL、非 2xx HTTP 状态、空内容/编码无效、超长响应、缺少目标资产条目或摘要不一致均强制失败。
+    static func verifyArchiveChecksum(
+        archiveURL: URL,
+        checksumURL: URL?,
+        assetFileName: String? = nil,
+        fetchChecksum: ((URL) async throws -> (Data, Int))? = nil
+    ) async throws {
+        guard let checksumURL else {
+            throw AppUpdateError.checksumMissing("发布缺少 SHA256SUMS.txt 校验清单，已中止更新")
+        }
+
+        let data: Data
+        let statusCode: Int
+        if let fetchChecksum {
+            do {
+                (data, statusCode) = try await fetchChecksum(checksumURL)
+            } catch let err as AppUpdateError {
+                throw err
+            } catch {
+                throw AppUpdateError.checksumMissing("下载 SHA256SUMS.txt 失败：\(error.localizedDescription)")
+            }
+        } else {
+            var req = URLRequest(url: checksumURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            req.setValue("MiDisplay-macOS/\(UpdateChecker.currentAppVersion)", forHTTPHeaderField: "User-Agent")
+            do {
+                let (respData, resp) = try await URLSession.shared.data(for: req)
+                data = respData
+                if let http = resp as? HTTPURLResponse {
+                    statusCode = http.statusCode
+                } else if checksumURL.isFileURL {
+                    statusCode = 200
+                } else {
+                    throw AppUpdateError.checksumMissing("SHA256SUMS.txt 返回无效响应类型")
+                }
+            } catch let err as AppUpdateError {
+                throw err
+            } catch {
+                throw AppUpdateError.checksumMissing("下载 SHA256SUMS.txt 失败：\(error.localizedDescription)")
+            }
+        }
+
+        guard (200...299).contains(statusCode) else {
+            throw AppUpdateError.checksumMissing("下载 SHA256SUMS.txt 返回 HTTP \(statusCode)，已中止更新")
+        }
+        guard !data.isEmpty, data.count <= maxChecksumBodyBytes else {
+            throw AppUpdateError.checksumMissing("SHA256SUMS.txt 内容为空或超出大小限制，已中止更新")
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw AppUpdateError.checksumMissing("SHA256SUMS.txt 编码无效，已中止更新")
+        }
+
+        let resolvedTargetName: String
+        if let assetFileName, !assetFileName.isEmpty {
+            resolvedTargetName = assetFileName
+        } else {
+            resolvedTargetName = archiveURL.lastPathComponent
+        }
+        guard let expectedHash = parseSHA256Sums(text, matchingFileName: resolvedTargetName) else {
+            throw AppUpdateError.checksumMissing("SHA256SUMS.txt 中未找到 \(resolvedTargetName) 的有效 SHA-256 条目，已中止更新")
+        }
+
+        let actualHash: String
+        do {
+            actualHash = try sha256Hex(ofFile: archiveURL)
+        } catch {
+            throw AppUpdateError.checksumMissing("无法计算本地更新包 SHA-256：\(error.localizedDescription)")
+        }
+        guard actualHash == expectedHash else {
+            throw AppUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
+        }
+    }
+
+    /// 评估主包与内置 `MiDisplayUI.app` 联合的跨版本签名连续性
+    static func assessMultiBundleSignatureTransition(
+        currentApp: CodeSignIdentityKind,
+        incomingApp: CodeSignIdentityKind,
+        incomingUiHelper: CodeSignIdentityKind
+    ) -> SignatureTransitionAssessment {
+        let outerAssessment = assessSignatureTransition(current: currentApp, incoming: incomingApp)
+        if case .warning = outerAssessment {
+            return outerAssessment
+        }
+        let uiAssessment = assessSignatureTransition(current: currentApp, incoming: incomingUiHelper)
+        if case .warning(let reason) = uiAssessment {
+            return .warning(reason: "内置图形界面 MiDisplayUI.app 签名异常：\(reason)")
+        }
+        let internalConsistency = assessSignatureTransition(current: incomingApp, incoming: incomingUiHelper)
+        if case .warning(let reason) = internalConsistency {
+            return .warning(reason: "新版主包与内置 MiDisplayUI.app 签名身份不一致：\(reason)")
+        }
+        return .preserved
+    }
+
+    /// 从 `MacControlBridge.uiStatusJson()` 的 JSON 中解析当前是否存在已连接的 `MiDisplayUI` 客户端
+    static func parseUiConnected(from uiStatusData: Data?) -> Bool {
+        guard let data = uiStatusData,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let connected = obj["connected"] as? Bool {
+            return connected
+        }
+        if let clients = obj["clients"] as? [Any] {
+            return !clients.isEmpty
+        }
+        return false
+    }
+
+    /// 更新前准备（§6.3）：查询 `MacControlBridge.uiStatusJson()`，将 `pre_update_ui_connected` 原子写入 `state.json`，
+    /// 并在有已连接的 `MiDisplayUI` 时提前下发 `ui.quit` 优雅退出指令。
+    static func preparePreUpdateMode(bridge: MacControlBridge?) -> PreUpdateModeSnapshot {
+        guard let bridge else {
+            return PreUpdateModeSnapshot(uiConnected: false, statePersisted: false, uiQuitSent: false)
+        }
+        let uiConnected = parseUiConnected(from: bridge.uiStatusJson())
+        let patch = Data("{\"pre_update_ui_connected\":\(uiConnected ? "true" : "false")}".utf8)
+        let persisted = bridge.stateMergeJson(patch)
+
+        var quitSent = false
+        if uiConnected {
+            let outcome = bridge.sendUiDirective(action: "ui.quit", paramsJson: Data("{}".utf8))
+            quitSent = (outcome.status == Int32(MD_OK.rawValue))
+        }
+        return PreUpdateModeSnapshot(
+            uiConnected: uiConnected,
+            statePersisted: persisted,
+            uiQuitSent: quitSent
+        )
+    }
+
+    /// 清除 `state.json` 中尚未消费的 `pre_update_ui_connected` 标记
+    @discardableResult
+    static func clearPreUpdateUiConnected(bridge: MacControlBridge?) -> Bool {
+        guard let bridge else { return false }
+        return bridge.stateMergeJson(Data("{\"pre_update_ui_connected\":null}".utf8))
+    }
+
+    /// 新版启动时读取并一次性消费 `state.json` 中的 `pre_update_ui_connected` 标记
+    static func consumePreUpdateUiConnected(bridge: MacControlBridge?) -> Bool? {
+        guard let bridge,
+              let stateData = bridge.stateGetJson(),
+              let obj = try? JSONSerialization.jsonObject(with: stateData) as? [String: Any],
+              let value = obj["pre_update_ui_connected"] as? Bool else {
+            return nil
+        }
+        _ = clearPreUpdateUiConnected(bridge: bridge)
+        return value
+    }
+
     /// POSIX 安全单引号转义，防止路径含空格、引号或特殊符号导致脚本异常
     static func shellSingleQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// 生成脱离父进程执行的原子覆盖安装与自动重启脚本（含失败自动回滚）
+    /// 生成脱离父进程执行的原子覆盖安装与原态自动重启脚本（含双进程停机、失败回滚、SMAppService 抢跑清理与无头/桌面原态恢复）
     static func buildInstallScript(
         pid: Int32,
         stagedAppPath: String,
         targetAppPath: String,
         workDirPath: String,
-        requiresAdminPrivileges: Bool
+        requiresAdminPrivileges: Bool,
+        restoreHeadless: Bool = false
     ) -> String {
         let qStaged = shellSingleQuote(stagedAppPath)
         let qTarget = shellSingleQuote(targetAppPath)
@@ -222,6 +392,7 @@ enum AppUpdater {
         let removeLegacyCmd = targetAppPath == "/Applications/MiDisplay.app"
             ? "rm -rf '/Applications/MonitorSwitch.app' 2>/dev/null || true"
             : ":"
+        let restoreHeadlessValue = restoreHeadless ? "1" : "0"
 
         let replaceCore = """
         rm -rf \(qBackup)
@@ -243,12 +414,25 @@ enum AppUpdater {
 
         let replaceBlock: String
         if requiresAdminPrivileges {
-            let escapedForAppleScript = replaceCore
+            let oneLineSh = replaceCore
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .reduce(into: "") { acc, line in
+                    if acc.isEmpty {
+                        acc = line
+                    } else if acc.hasSuffix("then") || acc.hasSuffix("else") || acc.hasSuffix("do") {
+                        acc += " " + line
+                    } else {
+                        acc += "; " + line
+                    }
+                }
+            let escapedForAppleScript = oneLineSh
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "\n", with: "; ")
             replaceBlock = """
-            /usr/bin/osascript -e "do shell script \\"\(escapedForAppleScript)\\" with administrator privileges"
+            /usr/bin/osascript <<'MIDISPLAY_APPLESCRIPT_EOF'
+            do shell script "\(escapedForAppleScript)" with administrator privileges
+            MIDISPLAY_APPLESCRIPT_EOF
             """
         } else {
             replaceBlock = replaceCore
@@ -259,9 +443,13 @@ enum AppUpdater {
         set -euo pipefail
 
         OLD_PID=\(pid)
+        RESTORE_HEADLESS=\(restoreHeadlessValue)
+
+        # 1. 优雅停止 MiDisplayUI 与 MiDisplay（最长等待 10 秒，超时后 SIGTERM/SIGKILL 兜底）
+        sleep 0.2
         pkill -TERM -x MiDisplayUI 2>/dev/null || true
         for _ in {1..50}; do
-          if ! kill -0 "$OLD_PID" 2>/dev/null; then
+          if ! kill -0 "$OLD_PID" 2>/dev/null && ! pgrep -x MiDisplayUI >/dev/null 2>&1 && ! pgrep -x MiDisplay >/dev/null 2>&1; then
             break
           fi
           sleep 0.2
@@ -269,13 +457,60 @@ enum AppUpdater {
 
         if kill -0 "$OLD_PID" 2>/dev/null; then
           kill -TERM "$OLD_PID" 2>/dev/null || true
-          sleep 1
         fi
-        pkill -KILL -x MiDisplayUI 2>/dev/null || true
+        if pgrep -x MiDisplayUI >/dev/null 2>&1; then
+          pkill -TERM -x MiDisplayUI 2>/dev/null || true
+        fi
+        if pgrep -x MiDisplay >/dev/null 2>&1; then
+          pkill -TERM -x MiDisplay 2>/dev/null || true
+        fi
+        for _ in {1..10}; do
+          if ! kill -0 "$OLD_PID" 2>/dev/null && ! pgrep -x MiDisplayUI >/dev/null 2>&1 && ! pgrep -x MiDisplay >/dev/null 2>&1; then
+            break
+          fi
+          sleep 0.2
+        done
 
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          kill -KILL "$OLD_PID" 2>/dev/null || true
+        fi
+        if pgrep -x MiDisplayUI >/dev/null 2>&1; then
+          pkill -KILL -x MiDisplayUI 2>/dev/null || true
+        fi
+        if pgrep -x MiDisplay >/dev/null 2>&1; then
+          pkill -KILL -x MiDisplay 2>/dev/null || true
+        fi
+        sleep 0.2
+
+        # 2. 同卷原子替换、失败自动回滚并清理 com.apple.quarantine
         \(replaceBlock)
 
-        /usr/bin/open -n \(qTarget) || true
+        # 3. 若开启了开机自启（SMAppService），launchd 可能在 mv 窗口内从已删除的 .backup inode 抢跑拉起实例导致 TCC -67068；
+        # 替换落盘后清理任何抢跑进程，确保最终实例 100% 从新应用包启动。
+        if pgrep -x MiDisplayUI >/dev/null 2>&1 || pgrep -x MiDisplay >/dev/null 2>&1; then
+          pkill -TERM -x MiDisplayUI 2>/dev/null || true
+          pkill -TERM -x MiDisplay 2>/dev/null || true
+          for _ in {1..15}; do
+            if ! pgrep -x MiDisplayUI >/dev/null 2>&1 && ! pgrep -x MiDisplay >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+          done
+          if pgrep -x MiDisplayUI >/dev/null 2>&1; then
+            pkill -KILL -x MiDisplayUI 2>/dev/null || true
+          fi
+          if pgrep -x MiDisplay >/dev/null 2>&1; then
+            pkill -KILL -x MiDisplay 2>/dev/null || true
+          fi
+        fi
+
+        # 4. 按更新前模式原样重启（RESTORE_HEADLESS=1 仅拉起无头引擎 --daemon，否则正常拉起）
+        if [[ "$RESTORE_HEADLESS" == "1" ]]; then
+          /usr/bin/open -g -j -n -a \(qTarget) --args --daemon || true
+        else
+          /usr/bin/open -n \(qTarget) || true
+        fi
+
         rm -rf \(qWorkDir) 2>/dev/null || true
         rm -f "$0" 2>/dev/null || true
         """
@@ -293,6 +528,7 @@ enum AppUpdater {
     }
 
     static func verifyAppBundle(at appURL: URL) throws {
+        let fm = FileManager.default
         let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: infoPlistURL),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
@@ -305,8 +541,50 @@ enum AppUpdater {
         }
 
         let executableURL = appURL.appendingPathComponent("Contents/MacOS/\(expectedExecutableName)")
-        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+        guard fm.isExecutableFile(atPath: executableURL.path) else {
             throw AppUpdateError.invalidAppBundle("缺少可执行文件 Contents/MacOS/\(expectedExecutableName)")
+        }
+
+        let cliURL = appURL.appendingPathComponent("Contents/MacOS/\(expectedCliExecutableName)")
+        guard fm.isExecutableFile(atPath: cliURL.path) else {
+            throw AppUpdateError.invalidAppBundle("缺少 CLI 可执行文件 Contents/MacOS/\(expectedCliExecutableName)")
+        }
+
+        if let engineInode = (try? fm.attributesOfItem(atPath: executableURL.path))?[.systemFileNumber] as? NSNumber,
+           let cliInode = (try? fm.attributesOfItem(atPath: cliURL.path))?[.systemFileNumber] as? NSNumber,
+           engineInode == cliInode {
+            throw AppUpdateError.invalidAppBundle("Contents/MacOS/\(expectedExecutableName) 与 \(expectedCliExecutableName) 指向同一 inode（大小写冲突）")
+        }
+
+        let uiHelperURL = appURL.appendingPathComponent(expectedUiHelperRelativePath, isDirectory: true)
+        var isUiDir: ObjCBool = false
+        guard fm.fileExists(atPath: uiHelperURL.path, isDirectory: &isUiDir), isUiDir.boolValue else {
+            throw AppUpdateError.invalidAppBundle("缺少内置图形界面包 \(expectedUiHelperRelativePath)")
+        }
+
+        let uiInfoPlistURL = uiHelperURL.appendingPathComponent("Contents/Info.plist")
+        guard let uiData = try? Data(contentsOf: uiInfoPlistURL),
+              let uiPlist = try? PropertyListSerialization.propertyList(from: uiData, format: nil) as? [String: Any] else {
+            throw AppUpdateError.invalidAppBundle("缺少或无法读取 \(expectedUiHelperRelativePath)/Contents/Info.plist")
+        }
+
+        let uiBundleID = uiPlist["CFBundleIdentifier"] as? String ?? ""
+        guard uiBundleID == expectedUiBundleIdentifier else {
+            throw AppUpdateError.invalidAppBundle("MiDisplayUI 应用标识不匹配（期望 \(expectedUiBundleIdentifier)，实际 \(uiBundleID)）")
+        }
+
+        let uiExecutableURL = uiHelperURL.appendingPathComponent("Contents/MacOS/\(expectedUiExecutableName)")
+        guard fm.isExecutableFile(atPath: uiExecutableURL.path) else {
+            throw AppUpdateError.invalidAppBundle("缺少内置图形界面可执行文件 \(expectedUiHelperRelativePath)/Contents/MacOS/\(expectedUiExecutableName)")
+        }
+
+        // 先校验内置 MiDisplayUI.app，再校验外层 MiDisplay.app（均启用 --deep --strict）
+        let uiVerifyResult = runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", uiHelperURL.path])
+        guard uiVerifyResult.exitCode == 0 else {
+            let reason = uiVerifyResult.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw AppUpdateError.signatureVerificationFailed(
+                "MiDisplayUI.app 签名校验失败：\(reason.isEmpty ? "退出码 \(uiVerifyResult.exitCode)" : reason)"
+            )
         }
 
         let verifyResult = runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", appURL.path])
@@ -317,13 +595,17 @@ enum AppUpdater {
     }
 
     /// 写入并脱离启动更新脚本，供调用方随后立即执行 `NSApp.terminate(nil)`
-    static func launchInstallerHelper(for prepared: PreparedAppUpdate) throws {
+    static func launchInstallerHelper(
+        for prepared: PreparedAppUpdate,
+        restoreHeadless: Bool = false
+    ) throws {
         let scriptContent = buildInstallScript(
             pid: ProcessInfo.processInfo.processIdentifier,
             stagedAppPath: prepared.stagedAppURL.path,
             targetAppPath: prepared.targetAppURL.path,
             workDirPath: prepared.workDirURL.path,
-            requiresAdminPrivileges: prepared.requiresAdminPrivileges
+            requiresAdminPrivileges: prepared.requiresAdminPrivileges,
+            restoreHeadless: restoreHeadless
         )
 
         let scriptURL = FileManager.default.temporaryDirectory
@@ -337,6 +619,9 @@ enum AppUpdater {
 
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        var env = ProcessInfo.processInfo.environment
+        env["RESTORE_HEADLESS"] = restoreHeadless ? "1" : "0"
+        launcher.environment = env
         launcher.arguments = [
             "-c",
             "nohup /bin/zsh \(shellSingleQuote(scriptURL.path)) >/dev/null 2>&1 </dev/null &"
@@ -498,13 +783,14 @@ final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate {
         cb(result)
     }
 
-    /// 完整下载、SHA-256 校验、解压与签名验证流水线
+    /// 完整下载、fail-closed SHA-256 校验、解压与双包签名验证流水线
     func downloadAndPrepare(
         version: String,
         downloadURL: URL,
         checksumURL: URL?,
         assetName: String?,
         currentBundleURL: URL = Bundle.main.bundleURL,
+        fetchChecksum: ((URL) async throws -> (Data, Int))? = nil,
         onProgress: @escaping (Double) -> Void,
         onPhaseVerify: @escaping () -> Void
     ) async throws -> PreparedAppUpdate {
@@ -517,6 +803,11 @@ final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate {
             requiresAdmin = admin
         case .ineligible(let reason):
             throw AppUpdateError.ineligible(reason)
+        }
+
+        // Fail-closed：缺少 SHA256SUMS.txt URL 直接拒绝，避免白下载大体积压缩包
+        guard let checksumURL else {
+            throw AppUpdateError.checksumMissing("发布缺少 SHA256SUMS.txt 校验清单，已中止更新")
         }
 
         let fm = FileManager.default
@@ -537,20 +828,13 @@ final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate {
             _ = try await download(from: downloadURL, to: archiveURL, onProgress: onProgress)
             onPhaseVerify()
 
-            // 若提供了 SHA256SUMS.txt，强制校验完整性
-            if let checksumURL {
-                var req = URLRequest(url: checksumURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-                req.setValue("MiDisplay-macOS/\(UpdateChecker.currentAppVersion)", forHTTPHeaderField: "User-Agent")
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                   let text = String(data: data, encoding: .utf8),
-                   let expectedHash = AppUpdater.parseSHA256Sums(text, matchingFileName: archiveURL.lastPathComponent) {
-                    let actualHash = try AppUpdater.sha256Hex(ofFile: archiveURL)
-                    guard actualHash == expectedHash else {
-                        throw AppUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
-                    }
-                }
-            }
+            // Fail-closed SHA256SUMS.txt 完整性校验（任何网络/HTTP/格式/条目缺失/摘要不匹配均中止安装）
+            try await AppUpdater.verifyArchiveChecksum(
+                archiveURL: archiveURL,
+                checksumURL: checksumURL,
+                assetFileName: archiveURL.lastPathComponent,
+                fetchChecksum: fetchChecksum
+            )
 
             // 解压 .zip（ditto 完整保留符号链接与可执行位）
             let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
@@ -568,13 +852,20 @@ final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate {
             // 清除可能存在的 quarantine 属性
             _ = AppUpdater.runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
 
-            // 验证 Bundle ID、主可执行文件及代码签名完整性
+            // 验证外层 MiDisplay.app、midisplay-cli、内置 MiDisplayUI.app 及双包 codesign --verify --deep --strict
             try AppUpdater.verifyAppBundle(at: extractedApp)
 
-            // 对比当前安装版本与新版的签名身份（防止意外降级回 ad-hoc 丢权限）
+            // 对比当前安装版本与新版主包/内置 UI 包的签名身份连续性（防止意外降级回 ad-hoc 丢权限）
             let currentSign = AppUpdater.inspectCodeSignIdentity(at: targetAppURL)
             let incomingSign = AppUpdater.inspectCodeSignIdentity(at: extractedApp)
-            let assessment = AppUpdater.assessSignatureTransition(current: currentSign, incoming: incomingSign)
+            let incomingUiSign = AppUpdater.inspectCodeSignIdentity(
+                at: extractedApp.appendingPathComponent(AppUpdater.expectedUiHelperRelativePath, isDirectory: true)
+            )
+            let assessment = AppUpdater.assessMultiBundleSignatureTransition(
+                currentApp: currentSign,
+                incomingApp: incomingSign,
+                incomingUiHelper: incomingUiSign
+            )
 
             // 将解压出的 .app 移至同卷稳定暂存路径，确保后续原子 mv 必定同文件系统
             let stagedURL = workDir.appendingPathComponent("MiDisplay.app", isDirectory: true)

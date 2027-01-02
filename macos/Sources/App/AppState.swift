@@ -213,6 +213,7 @@ final class AppState: ObservableObject {
         case failed(message: String, fallbackURL: URL?)
     }
     @Published var updateState: UpdateUIState = .idle
+    @Published var updateCertChangeDetected: Bool = false
     private var activeUpdateDownloader: AppUpdateDownloader?
     private var lastAvailableUpdate: (
         version: String,
@@ -284,6 +285,8 @@ final class AppState: ObservableObject {
     var onOpenControlCenterPage: ((Int) -> Void)?
     var onDismissQuickPanel: (() -> Void)?
     var onRequestGracefulQuit: (() -> Void)?
+    var onPrepareForAppUpdateSwap: (() -> PreUpdateModeSnapshot)?
+    var onCancelAppUpdateSwap: (() -> Void)?
     var onNotifyUser: ((Int, String, String, Int) -> Void)?
     var gpuiPerfTelemetrySummaryProvider: (() -> String)?
     private(set) var isForwardingSubcontrollerChange: Bool = false
@@ -5023,6 +5026,7 @@ final class AppState: ObservableObject {
 
     func checkForUpdates() {
         guard !isUpdateBusy else { return }
+        updateCertChangeDetected = false
         updateState = .checking
         let currentVersion = currentAppVersion
         AppLogger.shared.info("开始检查软件更新（当前版本 v\(currentVersion)）", category: .updater)
@@ -5071,6 +5075,7 @@ final class AppState: ObservableObject {
 
         let downloader = AppUpdateDownloader()
         activeUpdateDownloader = downloader
+        updateCertChangeDetected = false
         updateState = .downloading(version: target.version, progress: 0)
         AppLogger.shared.info("开始下载更新包 v\(target.version)（asset=\(target.assetName ?? "unknown")）", category: .updater)
 
@@ -5120,6 +5125,7 @@ final class AppState: ObservableObject {
                     }
                     if !shouldContinue {
                         AppLogger.shared.info("用户在签名差异提示后取消更新 v\(target.version)", category: .updater)
+                        self.updateCertChangeDetected = true
                         try? FileManager.default.removeItem(at: prepared.workDirURL)
                         self.updateState = .available(
                             version: target.version,
@@ -5133,11 +5139,30 @@ final class AppState: ObservableObject {
                     AppLogger.shared.warning("用户确认忽略签名差异，继续安装 v\(target.version)", category: .updater)
                 }
 
-                self.updateState = .installing(version: target.version)
-                AppLogger.shared.info("校验通过，启动脱离进程的更新脚本覆盖安装 v\(target.version)", category: .updater)
-                try AppUpdater.launchInstallerHelper(for: prepared)
+                // 更新前持久化 pre_update_ui_connected 到 state.json，并先向已连接的 MiDisplayUI 下发 ui.quit
+                let preUpdate = self.onPrepareForAppUpdateSwap?() ?? PreUpdateModeSnapshot(
+                    uiConnected: !self.isHeadlessDaemon,
+                    statePersisted: false,
+                    uiQuitSent: false
+                )
 
-                // 给 UI 一帧刷新时间后优雅退出，确保退出流程正常恢复软关闭屏幕
+                self.updateState = .installing(version: target.version)
+                AppLogger.shared.info(
+                    "校验通过，启动脱离进程的更新脚本覆盖安装 v\(target.version)（restoreHeadless=\(preUpdate.restoreHeadless), uiConnected=\(preUpdate.uiConnected)）",
+                    category: .updater
+                )
+                do {
+                    try AppUpdater.launchInstallerHelper(
+                        for: prepared,
+                        restoreHeadless: preUpdate.restoreHeadless
+                    )
+                } catch {
+                    self.onCancelAppUpdateSwap?()
+                    try? FileManager.default.removeItem(at: prepared.workDirURL)
+                    throw error
+                }
+
+                // 给 UI 与 IPC 套接字短暂冲刷时间（让 ui.quit 到达 MiDisplayUI）后再优雅退出引擎，确保恢复软关闭屏幕
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     if let quit = self.onRequestGracefulQuit {
                         quit()

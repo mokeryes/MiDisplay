@@ -482,6 +482,7 @@ fi
 # Step 4: 单独签名通用 CLI 二进制 Contents/MacOS/midisplay-cli
 codesign --force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY" \
   "$APP/Contents/MacOS/midisplay-cli"
+codesign --verify --strict "$APP/Contents/MacOS/midisplay-cli"
 
 # Step 5: 签名主服务引擎包 MiDisplay.app（显式锚定 com.midisplay.app + subject.OU，零 cdhash）
 APP_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY")
@@ -502,8 +503,13 @@ else
   echo "🔐 代码签名: $SIGN_LABEL (${SIGN_IDENTITY})"
   [[ -n "$DR_LINE" ]] && echo "   App: ${DR_LINE#\# }"
   [[ -n "$UI_DR_LINE" ]] && echo "   UI:  ${UI_DR_LINE#\# }"
+  if grep -Fq 'cdhash' <<< "$DR_LINE" || grep -Fq 'cdhash' <<< "$UI_DR_LINE"; then
+    echo "❌ 稳定签名后的 Designated Requirement 意外包含 cdhash！App=${DR_LINE} | UI=${UI_DR_LINE}" >&2
+    exit 1
+  fi
 fi
 echo "✅ 构建完成: $PWD/$APP（版本: $VERSION，签名: $SIGN_LABEL）"
-echo "   - MiDisplay:     $(lipo -archs "$APP/Contents/MacOS/MiDisplay")"
-echo "   - midisplay-cli: $(lipo -archs "$APP/Contents/MacOS/midisplay-cli")"
-echo "   - MiDisplayUI:   $(lipo -archs "$UI_APP/Contents/MacOS/MiDisplayUI")"
+echo "   - MiDisplay:               $(lipo -archs "$APP/Contents/MacOS/MiDisplay")"
+echo "   - midisplay-cli:           $(lipo -archs "$APP/Contents/MacOS/midisplay-cli")"
+echo "   - MiDisplayUI:             $(lipo -archs "$UI_APP/Contents/MacOS/MiDisplayUI")"
+echo "   - libMiDisplayGallery.dylib: $(lipo -archs "$UI_APP/Contents/Frameworks/libMiDisplayGallery.dylib")"

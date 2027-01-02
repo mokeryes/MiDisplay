@@ -279,22 +279,46 @@ BUNDLED_ADB_PATH="$UNIVERSAL_ADB" ./build.sh
 
 echo "🔍 正在严格校验应用包结构、内置资产与稳定代码签名（防 cdhash 退化）..."
 APP_BUNDLE="$ROOT_DIR/build/MiDisplay.app"
+UI_BUNDLE="$APP_BUNDLE/Contents/Helpers/MiDisplayUI.app"
+GALLERY_DYLIB="$UI_BUNDLE/Contents/Frameworks/libMiDisplayGallery.dylib"
+
+codesign --verify --strict "$GALLERY_DYLIB"
+codesign --verify --deep --strict "$UI_BUNDLE"
+codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/midisplay-cli"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 CS_INFO="$(codesign -dvv "$APP_BUNDLE" 2>&1)"
 DR_OUT="$(codesign -dr - "$APP_BUNDLE" 2>&1)"
-echo "   $DR_OUT"
+UI_CS_INFO="$(codesign -dvv "$UI_BUNDLE" 2>&1)"
+UI_DR_OUT="$(codesign -dr - "$UI_BUNDLE" 2>&1)"
+echo "   App: $DR_OUT"
+echo "   UI:  $UI_DR_OUT"
 
 if [[ "$ALLOW_ADHOC" != "1" ]]; then
   if grep -Fq "Signature=adhoc" <<< "$CS_INFO"; then
-    echo "❌ 检测到当前签名为 ad-hoc (-)，正式发布包严禁退化为 ad-hoc（会导致用户升级后辅助功能权限失效）！" >&2
+    echo "❌ 检测到主包签名为 ad-hoc (-)，正式发布包严禁退化为 ad-hoc（会导致用户升级后辅助功能权限失效）！" >&2
     echo "   请先运行 ./scripts/setup-signing.sh local-cert 或确保钥匙串中存在有效 Apple Development 证书。" >&2
     exit 1
   fi
   if grep -Fq "cdhash" <<< "$DR_OUT"; then
-    echo "❌ Designated Requirement 含 cdhash，升级将导致 macOS 权限丢失，已拦截发版！" >&2
+    echo "❌ 主包 Designated Requirement 含 cdhash，升级将导致 macOS 权限丢失，已拦截发版！" >&2
     exit 1
   fi
+  if grep -Fq "Signature=adhoc" <<< "$UI_CS_INFO"; then
+    echo "❌ 检测到 MiDisplayUI.app 签名为 ad-hoc (-)，正式发布包严禁退化为 ad-hoc！" >&2
+    exit 1
+  fi
+  if grep -Fq "cdhash" <<< "$UI_DR_OUT"; then
+    echo "❌ MiDisplayUI.app Designated Requirement 含 cdhash，已拦截发版！" >&2
+    exit 1
+  fi
+fi
+
+ENGINE_INODE="$(stat -f '%i' "$APP_BUNDLE/Contents/MacOS/MiDisplay")"
+CLI_INODE="$(stat -f '%i' "$APP_BUNDLE/Contents/MacOS/midisplay-cli")"
+if [[ "$ENGINE_INODE" == "$CLI_INODE" ]]; then
+  echo "❌ MiDisplay 与 midisplay-cli 指向同一 inode（大小写冲突覆盖），已拦截发版！" >&2
+  exit 1
 fi
 
 APP_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/MiDisplay")"
@@ -309,9 +333,15 @@ CLI_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/midisplay-cli")"
   exit 1
 }
 
-UI_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/Helpers/MiDisplayUI.app/Contents/MacOS/MiDisplayUI")"
+UI_ARCHS="$(lipo -archs "$UI_BUNDLE/Contents/MacOS/MiDisplayUI")"
 [[ " $UI_ARCHS " == *" arm64 "* && " $UI_ARCHS " == *" x86_64 "* ]] || {
   echo "❌ 薄 UI 进程不是 arm64 + x86_64 通用二进制（实际: $UI_ARCHS）" >&2
+  exit 1
+}
+
+GALLERY_ARCHS="$(lipo -archs "$GALLERY_DYLIB")"
+[[ " $GALLERY_ARCHS " == *" arm64 "* && " $GALLERY_ARCHS " == *" x86_64 "* ]] || {
+  echo "❌ libMiDisplayGallery.dylib 不是 arm64 + x86_64 通用二进制（实际: $GALLERY_ARCHS）" >&2
   exit 1
 }
 
@@ -333,6 +363,10 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$APP_BUNDLE/Contents/I
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")" = "com.midisplay.app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")" = "$VERSION"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")" = "$VERSION"
+plutil -lint "$UI_BUNDLE/Contents/Info.plist" >/dev/null
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$UI_BUNDLE/Contents/Info.plist")" = "com.midisplay.ui"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$UI_BUNDLE/Contents/Info.plist")" = "$VERSION"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$UI_BUNDLE/Contents/Info.plist")" = "$VERSION"
 test -s "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 test -s "$APP_BUNDLE/Contents/Resources/MtkDirectTool.jar"
 test -s "$APP_BUNDLE/Contents/Resources/VolDirectTool.jar"
