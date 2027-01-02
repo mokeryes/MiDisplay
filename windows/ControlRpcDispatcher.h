@@ -968,6 +968,7 @@ namespace MiDisplay::ControlRpc
         virtual ActionOutcome DiscardArmedRemoteFiles() = 0;
         virtual ActionOutcome CopyClipboardHistoryItem(uint32_t entryId) = 0;
         virtual ActionOutcome ClearClipboardHistory() = 0;
+        virtual ActionOutcome OpenClipboardPasteDir(std::optional<std::string_view> path) = 0;
 
         // --- Phase 2: transfer.* domain (Spec §3.3) ---
         virtual std::vector<EngineHistory::TransferEntry> ListTransfers(bool includeFinished) const = 0;

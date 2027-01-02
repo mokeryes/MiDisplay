@@ -886,7 +886,7 @@ namespace
             MiDisplay::ControlRpc::ActionOutcome OpenPermissionSettings(std::string_view kind) override
             {
                 using namespace MiDisplay::ControlRpc;
-                if (m_host.daemonMode_)
+                if (m_host.daemonMode_ && !m_host.IsUiConnected())
                 {
                     return ActionOutcome::Fail(RpcError::Make(
                         kErrGuiNotConnected, "GUI_NOT_CONNECTED",
@@ -2414,7 +2414,7 @@ namespace
                 using namespace MiDisplay::ControlRpc;
                 // Spec §§1.3 & 5.3: explicit `--launch-ui` / `ui.launch` MUST launch MiDisplayUI.exe --ipc
                 // on demand even when the engine was auto-started in headless `--daemon` mode.
-                if (!m_host.LaunchUiOnDemand())
+                if (!m_host.LaunchUiOnDemand(surface))
                 {
                     return ActionOutcome::Fail(RpcError::Make(
                         kErrGuiNotConnected, "GUI_NOT_CONNECTED",
@@ -3338,6 +3338,23 @@ namespace
                 return MiDisplay::ControlRpc::ActionOutcome::Ok();
             }
 
+            MiDisplay::ControlRpc::ActionOutcome OpenClipboardPasteDir(std::optional<std::string_view> path) override
+            {
+                using namespace MiDisplay::ControlRpc;
+                if (m_host.daemonMode_ && !m_host.IsUiConnected())
+                    return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "Cannot open Explorer in headless --daemon mode"));
+                std::wstring dirW = (path && !TrimUtf8(*path).empty())
+                    ? Util::Utf8ToWide(TrimUtf8(*path))
+                    : Config::DefaultPasteDirectory();
+                if (dirW.empty()) dirW = ClipboardAndFileSync::DefaultPasteDirectoryPath();
+                std::error_code ec;
+                std::filesystem::create_directories(std::filesystem::path(dirW), ec);
+                ClipboardAndFileSync::OpenFolderAndSelectPath(L"", dirW);
+                PeerProtocol::Json::Object res;
+                res["path"] = PeerProtocol::Json::Value(Util::WideToUtf8(dirW));
+                return ActionOutcome::Ok(std::move(res));
+            }
+
             // --- Phase 2: transfer.* domain ---
             std::vector<MiDisplay::EngineHistory::TransferEntry> ListTransfers(bool includeFinished) const override
             {
@@ -3392,7 +3409,7 @@ namespace
             MiDisplay::ControlRpc::ActionOutcome RevealTransfer(std::string_view transferId) override
             {
                 using namespace MiDisplay::ControlRpc;
-                if (m_host.daemonMode_)
+                if (m_host.daemonMode_ && !m_host.IsUiConnected())
                     return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "Cannot open Explorer in headless --daemon mode"));
                 auto paths = m_host.engineHistory_.FindRevealPaths(transferId);
                 if (!paths) return ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Transfer path unavailable"));
@@ -4006,7 +4023,7 @@ namespace
             MiDisplay::ControlRpc::ActionOutcome OpenDiagLogs() override
             {
                 using namespace MiDisplay::ControlRpc;
-                if (m_host.daemonMode_)
+                if (m_host.daemonMode_ && !m_host.IsUiConnected())
                     return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "Cannot open Explorer in headless --daemon mode"));
                 auto const dir = MiDisplay::AppLogger::Shared().LogDirectory();
                 std::error_code ec;
@@ -5784,7 +5801,7 @@ namespace
             // Phase 2: Do NOT auto-respawn MiDisplayUI.exe after it exits; stay 0 GPU RAM until next demand.
         }
 
-        bool LaunchUiOnDemand()
+        bool LaunchUiOnDemand(std::optional<std::string_view> surface = std::nullopt)
         {
             CollectUi();
             if (child && WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT)
@@ -5802,11 +5819,18 @@ namespace
             childPath += L"MiDisplayUI.exe";
             if (wcscpy_s(path, std::size(path), childPath.c_str()) != 0) return false;
 
-            // Phase 2: Pure JSON-RPC 2.0 `--ipc` launch (zero `--gpui <pid> <hwnd>`, zero WM_COPYDATA).
+            // Phase 2: Pure JSON-RPC 2.0 `--ipc` launch matching ui-gpui/windows/host.cpp
+            // (`--ipc [--config-dir <dir>] [--surface <panel|center|synergy|audio|preferences>]`).
             std::wstring args = L"\"" + childPath + L"\" --ipc";
             if (options_.HasIsolatedConfigDir())
             {
                 args += L" --config-dir \"" + Util::Utf8ToWide(options_.configDirUtf8) + L"\"";
+            }
+            if (surface.has_value()
+                && (*surface == "panel" || *surface == "center" || *surface == "synergy"
+                    || *surface == "audio" || *surface == "preferences"))
+            {
+                args += L" --surface " + Util::Utf8ToWide(std::string(*surface));
             }
 
             STARTUPINFOW startup{ sizeof(startup) };
@@ -5882,7 +5906,15 @@ namespace
                 return;
             }
             if (!launchIfDisconnected) return;
-            if (!LaunchUiOnDemand()) return;
+            std::optional<std::string> launchSurface;
+            if (auto parsed = PeerProtocol::Json::Parse(paramsJson); parsed && parsed->IsObject())
+            {
+                if (auto const* s = parsed->Get("surface"); s && s->IsString() && !s->AsString().empty())
+                {
+                    launchSurface = s->AsString();
+                }
+            }
+            if (!LaunchUiOnDemand(launchSurface ? std::optional<std::string_view>(*launchSurface) : std::nullopt)) return;
             pendingUiDirectives_.push_back(PendingUiDirective{
                 std::move(action),
                 std::move(paramsJson),
@@ -5924,7 +5956,15 @@ namespace
                     res["already_closed"] = PeerProtocol::Json::Value(true);
                     return ActionOutcome::Ok(std::move(res));
                 }
-                if (launchUi && LaunchUiOnDemand())
+                std::optional<std::string> launchSurface;
+                if (auto parsed = PeerProtocol::Json::Parse(paramsJson); parsed && parsed->IsObject())
+                {
+                    if (auto const* s = parsed->Get("surface"); s && s->IsString() && !s->AsString().empty())
+                    {
+                        launchSurface = s->AsString();
+                    }
+                }
+                if (launchUi && LaunchUiOnDemand(launchSurface ? std::optional<std::string_view>(*launchSurface) : std::nullopt))
                 {
                     pendingUiDirectives_.push_back(PendingUiDirective{
                         std::string(action),

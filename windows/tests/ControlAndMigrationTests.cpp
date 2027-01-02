@@ -548,6 +548,13 @@ namespace
                 : ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Not copyable"));
         }
         ActionOutcome ClearClipboardHistory() override { (void)historyStore.ClearClipboardHistory(); return ActionOutcome::Ok(); }
+        ActionOutcome OpenClipboardPasteDir(std::optional<std::string_view> path) override
+        {
+            ++backendMutationCount;
+            Object res;
+            res["path"] = Value(path && !path->empty() ? std::string(*path) : clipboardStatus.defaultPasteDirectory);
+            return ActionOutcome::Ok(std::move(res));
+        }
 
         std::vector<EngineHistory::TransferEntry> ListTransfers(bool includeFinished) const override { return historyStore.ListTransfers(includeFinished); }
         ActionOutcome PauseTransfer(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
@@ -1696,6 +1703,12 @@ namespace
                 "edid:REDMI-27U-0001", "Desk Primary", 0.0, 0.0, 597.0, 336.0, 3840.0, 2160.0, 0, false, true, true
             });
             host.topologyState.hosts.push_back(TopologyHostItem{ "host:A1B2C3D4", "A1B2C3D4", "Workstation", "windows", true, true });
+            TopologyMonitorItem topoMon{};
+            topoMon.id = "topo:grp:1";
+            topoMon.rawMonitorKey = "grp:1";
+            topoMon.name = "Merged Primary";
+            topoMon.localDisplayId = "disp:edid:REDMI-27U-0001";
+            host.topologyState.monitors.push_back(std::move(topoMon));
             host.peerStatus.localHostId = "A1B2C3D4";
             host.peerStatus.localHostName = "Workstation";
             host.peerStatus.status = "connected";
@@ -1809,6 +1822,25 @@ namespace
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":211,"method":"topology.merge","params":{"ids":["topo:ep:win:1","topo:ep:mac:1"]}})"),
                 "topology.merge");
             t.Check(topoMerge.Get("result")->Get("merged")->AsBool(), "topology.merge accepts ids[]");
+
+            auto topoRename = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2111,"method":"display.rename","params":{"target":"topo:grp:1","name":"工作主屏"}})"),
+                "display.rename topology monitor");
+            t.Check(topoRename.Get("result")->Get("name")->AsString() == "工作主屏",
+                "display.rename resolves topo:... monitor IDs emitted by gpui-ipc");
+
+            auto openPasteDir = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2141,"method":"clipboard.open_paste_dir","params":{"path":"C:\\Downloads\\MiDisplay"}})"),
+                "clipboard.open_paste_dir");
+            t.Check(openPasteDir.Get("result")->Get("opened")->AsBool(),
+                "clipboard.open_paste_dir succeeds for Human caller");
+
+            auto agOpenPasteDir = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2221,"method":"clipboard.open_paste_dir","params":{}})",
+                    RequestContext{ ChannelKind::Agent, 9999u, ActorKind::Human }),
+                "Agent clipboard.open_paste_dir denied");
+            t.Check(agOpenPasteDir.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel denies clipboard.open_paste_dir fail-closed");
 
             auto peerResume = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":212,"method":"peer.resume_slot","params":{"slot":"host:E5F60718"}})"),

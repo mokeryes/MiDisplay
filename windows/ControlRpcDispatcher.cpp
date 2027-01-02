@@ -2592,11 +2592,50 @@ namespace MiDisplay::ControlRpc
                     "Display name must be 1..16 characters");
                 return Value(nullptr);
             }
-            auto resolved = ResolveDisplaySelector(displays, *targetStr, false, locked, selectedId);
-            if (!resolved.Ok()) { outErr = *resolved.error; return Value(nullptr); }
+            DisplayDescriptor renameTarget{};
+            std::string const trimmedTarget = TrimUtf8(*targetStr);
+            if (trimmedTarget.rfind("topo:", 0) == 0)
+            {
+                auto const topo = m_host.GetTopologyState();
+                bool found = false;
+                for (auto const& m : topo.monitors)
+                {
+                    if (m.id == trimmedTarget)
+                    {
+                        if (!m.localDisplayId.empty())
+                        {
+                            auto resolvedLocal = ResolveDisplaySelector(displays, m.localDisplayId, false, locked, selectedId);
+                            if (resolvedLocal.Ok())
+                            {
+                                renameTarget = resolvedLocal.targets.front();
+                                found = true;
+                                break;
+                            }
+                        }
+                        renameTarget.id = m.id;
+                        renameTarget.rawStableKey = m.rawMonitorKey.empty() ? m.id : m.rawMonitorKey;
+                        renameTarget.name = m.name;
+                        renameTarget.builtin = m.builtin;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    outErr = RpcError::Make(kErrTargetResolution, "NOT_FOUND",
+                        "Topology monitor not found: " + trimmedTarget);
+                    return Value(nullptr);
+                }
+            }
+            else
+            {
+                auto resolved = ResolveDisplaySelector(displays, trimmedTarget, false, locked, selectedId);
+                if (!resolved.Ok()) { outErr = *resolved.error; return Value(nullptr); }
+                renameTarget = resolved.targets.front();
+            }
             if (!dryRun)
             {
-                auto outcome = m_host.RenameDisplay(resolved.targets.front(), trimmed);
+                auto outcome = m_host.RenameDisplay(renameTarget, trimmed);
                 if (!outcome.ok)
                 {
                     outErr = outcome.error.value_or(RpcError::Make(kErrConflict, "CONFLICT", "display.rename failed"));
@@ -2604,7 +2643,7 @@ namespace MiDisplay::ControlRpc
                 }
             }
             Object ev;
-            ev["display_id"] = Value(resolved.targets.front().id);
+            ev["display_id"] = Value(renameTarget.id);
             ev["name"] = Value(trimmed);
             if (!dryRun) EmitEvent("display", "display.renamed", false, ev);
             ev["dry_run"] = Value(dryRun);
@@ -4397,6 +4436,31 @@ namespace MiDisplay::ControlRpc
             }
             Object res;
             res["cleared"] = Value(!dryRun);
+            res["dry_run"] = Value(dryRun);
+            return Value(std::move(res));
+        }
+        if (action == "open_paste_dir")
+        {
+            auto pathOpt = GetOptionalStringParam(params, "path");
+            if (!dryRun)
+            {
+                auto outcome = m_host.OpenClipboardPasteDir(
+                    pathOpt ? std::optional<std::string_view>(*pathOpt) : std::nullopt);
+                if (!outcome.ok)
+                {
+                    outErr = outcome.error.value_or(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "clipboard.open_paste_dir failed"));
+                    return Value(nullptr);
+                }
+                if (outcome.data.has_value())
+                {
+                    Object res = *outcome.data;
+                    res["opened"] = Value(true);
+                    return Value(std::move(res));
+                }
+            }
+            Object res;
+            res["opened"] = Value(!dryRun);
+            if (pathOpt) res["path"] = Value(*pathOpt);
             res["dry_run"] = Value(dryRun);
             return Value(std::move(res));
         }
