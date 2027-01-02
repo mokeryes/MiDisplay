@@ -132,8 +132,15 @@ pub fn is_agent_readonly_method(method: &str, params: &Value) -> bool {
         | "update.check"
         | "update.status"
         | "agent.status"
-        | "agent.audit_export"
         | "agent.audit_verify" => true,
+        "agent.audit_export" => params
+            .get("output_path")
+            .map(|v| match v {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                _ => false,
+            })
+            .unwrap_or(true),
         "config.migrate" => params
             .get("check_only")
             .and_then(|v| v.as_bool())
@@ -859,5 +866,40 @@ mod tests {
         assert_eq!(ErrorCode::NoGuiSession.exit_code(), 9);
         assert_eq!(ErrorCode::UnsupportedPlatform.exit_code(), 9);
         assert_eq!(ErrorCode::Cancelled.exit_code(), 10);
+    }
+
+    #[test]
+    fn agent_readonly_classifier_blocks_audit_export_file_writes_and_mutating_migrate() {
+        assert!(is_agent_readonly_method("agent.audit_export", &json!({})));
+        assert!(is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": null })
+        ));
+        assert!(is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": "   " })
+        ));
+        assert!(!is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": "/tmp/pwned.jsonl" })
+        ));
+        assert!(!is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": 123 })
+        ));
+
+        assert!(is_agent_readonly_method(
+            "config.migrate",
+            &json!({ "check_only": true })
+        ));
+        assert!(!is_agent_readonly_method(
+            "config.migrate",
+            &json!({ "check_only": false })
+        ));
+        assert!(!is_agent_readonly_method("config.migrate", &json!({})));
+
+        assert!(!is_agent_readonly_method("clipboard.history", &json!({})));
+        assert!(is_agent_readonly_method("ui.status", &json!({})));
+        assert!(!is_agent_readonly_method("ui.open", &json!({})));
     }
 }

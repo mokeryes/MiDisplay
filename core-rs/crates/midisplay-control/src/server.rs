@@ -4,8 +4,8 @@
 use crate::ipc_os::{IpcListener, IpcStream, PeerIdentity};
 use crate::migration::LegacySource;
 use crate::protocol::{
-    ActorRole, CallerContext, ErrorCode, EventEnvelope, IpcChannelKind, RpcError, RpcId,
-    RpcNotification, RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    is_agent_readonly_method, ActorRole, CallerContext, ErrorCode, EventEnvelope, IpcChannelKind,
+    RpcError, RpcId, RpcNotification, RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::snapshot::{
     is_valid_ui_directive_action, is_valid_ui_surface, UiClientInfo, UiDirective,
@@ -731,8 +731,35 @@ fn send_ui_directive_shared(
     }
 
     if !dead_ids.is_empty() {
-        let mut guis = shared.gui_clients.lock().unwrap();
-        guis.retain(|g| !dead_ids.contains(&g.id));
+        let removed_pids: Vec<u32> = {
+            let mut guis = shared.gui_clients.lock().unwrap();
+            let mut pids = Vec::new();
+            guis.retain(|g| {
+                if dead_ids.contains(&g.id) {
+                    pids.push(g.pid);
+                    false
+                } else {
+                    true
+                }
+            });
+            pids
+        };
+        if !removed_pids.is_empty() {
+            let status = build_ui_status(shared);
+            for dead_pid in removed_pids {
+                broadcast_event_shared(
+                    shared,
+                    "ui",
+                    "ui.disconnected",
+                    false,
+                    json!({
+                        "pid": dead_pid,
+                        "connected": status.connected,
+                        "clients": status.clients,
+                    }),
+                );
+            }
+        }
     }
 
     if delivered_count == 0 {
@@ -778,8 +805,12 @@ fn dispatch_request(
                     ),
                 ));
             }
-            // Register GUI clients ONLY on the primary control channel (never on Agent channel!).
-            if caller.channel == IpcChannelKind::Control && caller.client_kind == "gui" {
+            // Register GUI clients ONLY on the primary control channel with Human actor
+            // (never on restricted Agent channel or cooperative `--actor agent`!).
+            if caller.channel == IpcChannelKind::Control
+                && caller.effective_actor == ActorRole::Human
+                && caller.client_kind == "gui"
+            {
                 let client_version = params
                     .get("client_version")
                     .and_then(|v| v.as_str())
@@ -821,6 +852,27 @@ fn dispatch_request(
                         }),
                     );
                 }
+            } else if let Some(existing_id) = gui_session_id.take() {
+                let removed = {
+                    let mut guis = shared.gui_clients.lock().unwrap();
+                    let before = guis.len();
+                    guis.retain(|g| g.id != existing_id);
+                    guis.len() != before
+                };
+                if removed {
+                    let status = build_ui_status(shared);
+                    broadcast_event_shared(
+                        shared,
+                        "ui",
+                        "ui.disconnected",
+                        false,
+                        json!({
+                            "pid": caller.peer_pid,
+                            "connected": status.connected,
+                            "clients": status.clients,
+                        }),
+                    );
+                }
             }
             let host_id = if !shared.engine_info.host_id.is_empty() {
                 shared.engine_info.host_id.clone()
@@ -846,10 +898,12 @@ fn dispatch_request(
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))
         }
         "ui.report_state" => {
-            if caller.channel != IpcChannelKind::Control {
+            if caller.channel != IpcChannelKind::Control
+                || caller.effective_actor != ActorRole::Human
+            {
                 return Err(RpcError::new(
                     ErrorCode::AgentGateDenied,
-                    "ui.report_state is forbidden on the restricted Agent channel",
+                    "ui.report_state is forbidden for AI Agent callers",
                 ));
             }
             let Some(gid) = *gui_session_id else {
@@ -1123,10 +1177,7 @@ fn handle_builtin_config_rpc(
     method: &str,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    let is_mutating = matches!(
-        method,
-        "config.set" | "config.unset" | "config.reload" | "config.import" | "config.migrate"
-    );
+    let is_mutating = !is_agent_readonly_method(method, params);
 
     // Fail-closed security invariant (§4.2): on Agent channel or Agent actor, give host
     // `AgentGate` first refusal on mutating config RPCs; if host does not explicitly approve
@@ -1273,10 +1324,13 @@ fn handle_builtin_config_rpc(
         }
         "config.migrate" => {
             // If host implements native live export of UserDefaults / Registry, delegate first
-            // when `legacy_snapshot` wasn't passed explicitly by caller.
+            // when `legacy_snapshot` wasn't passed explicitly by caller. Propagate real host errors;
+            // only fall back to built-in migration on `MethodNotFound`.
             if params.get("legacy_snapshot").is_none() {
-                if let Ok(host_res) = (shared.dispatch)(caller, "config.migrate", params) {
-                    return Ok(host_res);
+                match (shared.dispatch)(caller, "config.migrate", params) {
+                    Ok(host_res) => return Ok(host_res),
+                    Err(e) if e.error_code() == ErrorCode::MethodNotFound => {}
+                    Err(e) => return Err(e),
                 }
             }
             let source_str = params
@@ -1320,4 +1374,222 @@ fn write_response(writer: &Arc<Mutex<IpcStream>>, resp: &RpcResponse) -> io::Res
     let mut guard = writer.lock().unwrap();
     guard.write_all(line.as_bytes())?;
     guard.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{ControlClient, ControlSession, ServerPush};
+    use crate::paths::StoragePaths;
+
+    #[test]
+    fn cooperative_agent_cannot_register_as_gui_or_call_report_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        let storage = Arc::new(StorageManager::open(paths).unwrap());
+        let server = ControlServer::new(
+            EngineInfo::default(),
+            storage,
+            Arc::new(|_, method, _| {
+                Err(RpcError::new(
+                    ErrorCode::MethodNotFound,
+                    format!("unknown {method}"),
+                ))
+            }),
+        );
+        server.start().unwrap();
+
+        // Cooperative `--actor agent` on the primary control channel MUST NOT register as GUI!
+        let mut coop_agent =
+            ControlClient::connect(server.control_endpoint(), Duration::from_secs(3)).unwrap();
+        let hello = coop_agent.hello("gui", "1.0.0", Some("agent")).unwrap();
+        assert_eq!(hello["effective_actor"], "agent");
+        assert_eq!(hello["gui_registered"], false);
+        assert!(!server.has_gui_client());
+
+        let rep_err = coop_agent
+            .call(
+                "ui.report_state",
+                json!({ "open_windows": ["center"], "active_page": "displays" }),
+            )
+            .unwrap_err()
+            .to_rpc_error();
+        assert_eq!(rep_err.error_code(), ErrorCode::AgentGateDenied);
+
+        // Even an already-registered Human GUI session sending `_actor: "agent"` on `ui.report_state` is denied,
+        // and re-helloing as `actor: "agent"` revokes its GUI registration.
+        let mut human_gui =
+            ControlClient::connect(server.control_endpoint(), Duration::from_secs(3)).unwrap();
+        let hh = human_gui.hello("gui", "1.0.0", Some("human")).unwrap();
+        assert_eq!(hh["gui_registered"], true);
+        assert!(server.has_gui_client());
+
+        let per_req_err = human_gui
+            .call(
+                "ui.report_state",
+                json!({ "open_windows": ["center"], "_actor": "agent" }),
+            )
+            .unwrap_err()
+            .to_rpc_error();
+        assert_eq!(per_req_err.error_code(), ErrorCode::AgentGateDenied);
+
+        let downgrade = human_gui.hello("gui", "1.0.0", Some("agent")).unwrap();
+        assert_eq!(downgrade["gui_registered"], false);
+        assert!(!server.has_gui_client());
+
+        server.stop();
+    }
+
+    #[test]
+    fn config_migrate_readonly_check_and_host_error_propagation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        let storage = Arc::new(StorageManager::open(paths).unwrap());
+
+        let fail_host = Arc::new(AtomicBool::new(false));
+        let fail_host_cb = Arc::clone(&fail_host);
+
+        let server = ControlServer::new(
+            EngineInfo::default(),
+            storage,
+            Arc::new(move |_caller, method, _params| {
+                if method == "config.migrate" && fail_host_cb.load(Ordering::Acquire) {
+                    return Err(RpcError::new(
+                        ErrorCode::PermissionDenied,
+                        "host denied legacy migration export",
+                    ));
+                }
+                Err(RpcError::new(
+                    ErrorCode::MethodNotFound,
+                    format!("unknown {method}"),
+                ))
+            }),
+        );
+        server.start().unwrap();
+
+        // 1. On Agent channel: `config.migrate` with `check_only: true` is read-only and succeeds,
+        //    whereas `check_only: false` (mutating) is fail-closed with `AGENT_GATE_DENIED`.
+        let mut agent =
+            ControlClient::connect(server.agent_endpoint(), Duration::from_secs(3)).unwrap();
+        agent.hello("agent", "1.0.0", None).unwrap();
+
+        let ro_res = agent
+            .call(
+                "config.migrate",
+                json!({
+                    "source": "macos_defaults",
+                    "check_only": true,
+                    "legacy_snapshot": {}
+                }),
+            )
+            .unwrap();
+        assert_eq!(ro_res["migrated"], false);
+        assert_eq!(ro_res["legacy_preserved"], true);
+
+        let mut_err = agent
+            .call(
+                "config.migrate",
+                json!({
+                    "source": "macos_defaults",
+                    "check_only": false,
+                    "legacy_snapshot": {}
+                }),
+            )
+            .unwrap_err()
+            .to_rpc_error();
+        assert_eq!(mut_err.error_code(), ErrorCode::AgentGateDenied);
+
+        // 2. When host returns a real error (not MethodNotFound) for `config.migrate` without
+        //    `legacy_snapshot`, the server propagates that error instead of swallowing it.
+        fail_host.store(true, Ordering::Release);
+        let mut ctrl =
+            ControlClient::connect(server.control_endpoint(), Duration::from_secs(3)).unwrap();
+        ctrl.hello("cli", "1.0.0", None).unwrap();
+        let prop_err = ctrl
+            .call("config.migrate", json!({ "check_only": true }))
+            .unwrap_err()
+            .to_rpc_error();
+        assert_eq!(prop_err.error_code(), ErrorCode::PermissionDenied);
+        assert!(prop_err.message.contains("host denied"));
+
+        server.stop();
+    }
+
+    #[test]
+    fn dead_gui_writer_pruned_by_send_ui_directive_emits_ui_disconnected_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        let storage = Arc::new(StorageManager::open(paths).unwrap());
+        let server = ControlServer::new(
+            EngineInfo::default(),
+            storage,
+            Arc::new(|_, method, _| {
+                Err(RpcError::new(
+                    ErrorCode::MethodNotFound,
+                    format!("unknown {method}"),
+                ))
+            }),
+        );
+        server.start().unwrap();
+
+        // Subscribe to `ui` events on a separate observer session.
+        let observer =
+            ControlSession::connect(server.control_endpoint(), Duration::from_secs(3)).unwrap();
+        observer.hello("cli", "1.0.0", None).unwrap();
+        observer.subscribe_events(&["ui".into()], false).unwrap();
+
+        // Create a real IpcStream whose peer end is immediately closed so writing fails deterministically.
+        let dummy_paths = StoragePaths::resolve_isolated(&tmp.path().join("dummy")).unwrap();
+        let dummy_listener = IpcListener::bind(&dummy_paths.control_endpoint).unwrap();
+        let dead_stream =
+            IpcStream::connect(&dummy_paths.control_endpoint, Duration::from_secs(2)).unwrap();
+        // Accept and immediately drop the peer stream + listener so `dead_stream` is broken.
+        let peer_stream = loop {
+            if let Some((s, _)) = dummy_listener.accept_nonblocking().unwrap() {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        peer_stream.shutdown_both();
+        drop(peer_stream);
+        drop(dummy_listener);
+        dead_stream.shutdown_both();
+
+        // Inject the dead GUI client entry directly into `shared.gui_clients` (simulating a
+        // dead writer discovered during `send_ui_directive` prior to connection-loop exit).
+        {
+            let mut guis = server.shared.gui_clients.lock().unwrap();
+            guis.push(GuiClientEntry {
+                id: 999,
+                pid: 42424,
+                client_version: "dead-gui".into(),
+                writer: Arc::new(Mutex::new(dead_stream)),
+                open_windows: vec!["center".into()],
+                active_page: Some("displays".into()),
+            });
+        }
+        assert!(server.has_gui_client());
+
+        let err = server
+            .send_ui_directive("ui.open", &json!({ "surface": "center" }))
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::GuiNotConnected);
+        assert!(!server.has_gui_client());
+
+        // Observer MUST receive `ui.disconnected` (`structural: false`) for pid 42424!
+        let push = observer.recv_push_timeout(Duration::from_secs(2)).unwrap();
+        match push {
+            ServerPush::Event(ev) => {
+                assert_eq!(ev.topic, "ui");
+                assert_eq!(ev.kind, "ui.disconnected");
+                assert!(!ev.structural);
+                assert_eq!(ev.payload["pid"], 42424);
+                assert_eq!(ev.payload["connected"], false);
+            }
+            other => panic!("expected ui.disconnected Event, got {other:?}"),
+        }
+
+        observer.close();
+        server.stop();
+    }
 }
