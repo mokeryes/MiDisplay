@@ -1234,10 +1234,8 @@ namespace Config
     bool SaveDisplayAliases(std::unordered_map<std::string, std::string> const& aliases);
 
     // =========================================================================
-    // Phase 1 三层配置路径、隔离目录覆写、只读注册表导出与 GpuiPreferences 短期镜像
+    // 三层配置路径、隔离目录覆写与只读注册表导出（§2.5 迁移）
     // =========================================================================
-
-    struct GpuiPreferencesBits;
 
     // 进程级配置目录覆写（对应 --config-dir <dir> / MIDISPLAY_CONFIG_DIR）
     void SetConfigDirOverride(std::wstring const& directory);
@@ -1253,11 +1251,7 @@ namespace Config
     std::string ExportLegacyRegistryJson(bool includeSecrets = true);
     bool HasLegacyRegistryData();
 
-    // Phase 1 短期镜像 GpuiPreferences（供现有 MiDisplayUI.exe 无缝读取；隔离模式下自动禁用）
-    std::optional<uint32_t> ReadRawGpuiPreferences();
-    bool MirrorGpuiPreferences(GpuiPreferencesBits const& bits);
-
-    // Phase 1 Step B: 绑定 / 解绑 Rust `MdControlHost*`（三层 config.toml / state.json / DPAPI secrets.json 单一真相源）
+    // 绑定 / 解绑 Rust `MdControlHost*`（三层 config.toml / state.json / DPAPI secrets.json 单一真相源）
     void AttachControlHost(MdControlHost* host) noexcept;
     MdControlHost* AttachedControlHost() noexcept;
     bool MigrateLegacyRegistryViaControlHost(

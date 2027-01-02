@@ -1,6 +1,7 @@
 #include "../ControlRpcDispatcher.h"
 #include "../LaunchOptions.h"
 #include "../LegacyRegistryExporter.h"
+#include "../TransferAndClipboardHistory.h"
 #ifdef MIDISPLAY_TEST_LINK_RUST_CORE
 #include "../RustControlBridge.h"
 #include <filesystem>
@@ -104,8 +105,7 @@ namespace
         bool reloaded{ false };
 
         std::map<std::string, Value> configStore;
-        Config::GpuiPreferencesBits currentUiPrefs{};
-        std::vector<Config::GpuiPreferencesBits> mirroredUiPrefs;
+        PreferencesInfo preferencesInfo{};
         std::vector<std::pair<std::string, int>> brightnessWrites;
         std::vector<std::pair<std::string, bool>> powerWrites;
         std::vector<std::tuple<std::string, uint32_t, uint32_t, bool>> inputWrites;
@@ -285,14 +285,9 @@ namespace
             info.exportedKeyCount = 44u;
             return info;
         }
-        Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const override
+        PreferencesInfo GetPreferencesInfo() const override
         {
-            return currentUiPrefs;
-        }
-        void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) override
-        {
-            currentUiPrefs = bits;
-            mirroredUiPrefs.push_back(bits);
+            return preferencesInfo;
         }
 
         std::vector<DisplayDescriptor> ListDisplays() const override { return displays; }
@@ -386,6 +381,251 @@ namespace
         {
             ++rebuildCalls;
             return ActionOutcome::Ok();
+        }
+
+        // --- Phase 2 domain mock state & implementations ---
+        EngineHistory::TransferAndClipboardHistoryStore historyStore;
+        DisplayHandoffStateInfo handoffState{};
+        UiStatusInfo uiStatus{};
+        LayoutStateInfo layoutState{};
+        TopologyStateInfo topologyState{};
+        PeerStatusInfo peerStatus{};
+        KvmStatusInfo kvmStatus{};
+        ClipboardStatusInfo clipboardStatus{};
+        AudioStatusInfo audioStatus{};
+        HotkeyListInfo hotkeyList{};
+        DiagReportInfo diagReport{};
+        UpdateStatusInfo updateStatus{};
+        AgentStatusInfo agentStatus{};
+        int backendMutationCount{ 0 };
+
+        DisplayHandoffStateInfo GetDisplayHandoffState() const override { return handoffState; }
+        ActionOutcome CancelDisplayHandoff(std::optional<uint32_t>) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ProbeDisplayDdc(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetDisplayBackend(DisplayDescriptor const&, std::string_view backend) override
+        {
+            if (backend != "auto" && backend != "gamma" && backend != "alpha")
+                return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "Invalid backend"));
+            ++backendMutationCount;
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome SetDisplayInches(DisplayDescriptor const&, std::optional<double> inches) override
+        {
+            if (inches && (*inches < 5.0 || *inches > 200.0))
+                return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "Out of range"));
+            ++backendMutationCount;
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome AddDisplayDdcPort(DisplayDescriptor const&, uint32_t, uint32_t, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome EditDisplayDdcPort(DisplayDescriptor const&, uint32_t, uint32_t, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome RemoveDisplayDdcPort(DisplayDescriptor const&, uint32_t, uint32_t) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ResetDisplayDdcPorts(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome LearnDisplayDdcPort(DisplayDescriptor const&, uint32_t, uint32_t) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SaveDisplayDdcPort(DisplayDescriptor const&, uint32_t, uint32_t, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome PullDisplayDdc(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome StartSmartMonitorScan() override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetSmartMonitorAdbAddress(DisplayDescriptor const&, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetSmartMonitorAdbEnabled(DisplayDescriptor const&, bool) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome TestSmartMonitorAdb(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome BindSmartMonitorAdb(DisplayDescriptor const&, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome MoveSmartMonitorAdb(DisplayDescriptor const&, DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome UnbindSmartMonitorAdb(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome RestartAdbServer() override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome StartBleDiscovery() override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome StopBleDiscovery() override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome PairSmartMonitorBle(
+            DisplayDescriptor const& target,
+            std::string_view,
+            std::string_view,
+            std::string_view tokenSecret) override
+        {
+            if (tokenSecret.empty())
+                return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "Token required"));
+            ++backendMutationCount;
+            Object res;
+            res["smart_id"] = Value(target.smartId.empty() ? target.id : target.smartId);
+            res["has_ble_token"] = Value(true); // NEVER echo raw BLE token
+            return ActionOutcome::Ok(std::move(res));
+        }
+        ActionOutcome DeploySmartMonitorBle(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome RepairSmartMonitorBle(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetSmartMonitorBleEnabled(DisplayDescriptor const&, bool) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ForgetSmartMonitor(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+
+        UiStatusInfo GetUiStatus() const override { return uiStatus; }
+        ActionOutcome LaunchUi(std::optional<std::string_view> surface) override
+        {
+            uiStatus.connected = true;
+            uiStatus.pid = 7777u;
+            if (surface && !surface->empty()) uiStatus.activePage = std::string(*surface);
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome OpenUiSurface(std::string_view surface, bool launchUi) override
+        {
+            if (!uiStatus.connected && !launchUi)
+                return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "GUI offline"));
+            uiStatus.connected = true;
+            uiStatus.activePage = std::string(surface);
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome CloseUiSurface(std::optional<std::string_view>) override
+        {
+            if (!uiStatus.connected)
+                return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "GUI offline"));
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome ToggleUiSurface(std::string_view surface, bool launchUi) override { return OpenUiSurface(surface, launchUi); }
+        ActionOutcome QuitUi() override { uiStatus.connected = false; return ActionOutcome::Ok(); }
+        ActionOutcome PreviewHud(bool launchUi) override { return OpenUiSurface("hud", launchUi); }
+        ActionOutcome TestNotice(
+            bool launchUi,
+            std::optional<std::string_view> = std::nullopt,
+            std::optional<std::string_view> = std::nullopt) override
+        {
+            return OpenUiSurface("notice", launchUi);
+        }
+
+        LayoutStateInfo GetLayoutState() const override { return layoutState; }
+        ActionOutcome ApplyLayoutMoves(std::vector<LayoutMoveSpec> const& moves, bool, bool) override
+        {
+            if (moves.empty()) return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "moves required"));
+            layoutState.canUndo = true;
+            ++backendMutationCount;
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome UndoLayout() override
+        {
+            if (!layoutState.canUndo) return ActionOutcome::Fail(RpcError::Make(kErrConflict, "CONFLICT", "Nothing to undo"));
+            layoutState.canUndo = false;
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome SetLocalSeamWarp(bool enabled) override { layoutState.localSeamWarpEnabled = enabled; return ActionOutcome::Ok(); }
+        ActionOutcome StartCalibration() override { layoutState.calibrationActive = true; return ActionOutcome::Ok(); }
+        ActionOutcome FinishCalibration() override { layoutState.calibrationActive = false; return ActionOutcome::Ok(); }
+        ActionOutcome CancelCalibration() override { layoutState.calibrationActive = false; return ActionOutcome::Ok(); }
+
+        TopologyStateInfo GetTopologyState() const override { return topologyState; }
+        ActionOutcome MergeTopologyMonitors(std::optional<uint32_t>, std::string_view, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SeparateTopologySuspect(uint32_t) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SplitTopologyMonitor(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome WireTopologyPort(std::string_view, std::string_view, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ActivateTopologyPort(std::string_view, std::string_view, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetTopologyMonitorBrightness(std::string_view, int) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome AddTopologyPort(std::string_view, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome LabelTopologyPort(std::string_view, std::string_view, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome RemoveTopologyPort(std::string_view, std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+
+        PeerStatusInfo GetPeerStatus() const override { return peerStatus; }
+        ActionOutcome ScanPeers() override { peerStatus.scanning = true; return ActionOutcome::Ok(); }
+        ActionOutcome ConnectPeer(std::optional<std::string_view>, std::optional<std::string_view>) override { peerStatus.status = "connecting"; return ActionOutcome::Ok(); }
+        ActionOutcome DisconnectPeer() override { peerStatus.status = "disconnected"; peerStatus.controlConnected = false; return ActionOutcome::Ok(); }
+        ActionOutcome ReconnectPeer() override { peerStatus.status = "connecting"; return ActionOutcome::Ok(); }
+        ActionOutcome ResumeTrustedPeerSlot(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ApprovePendingPeer(std::optional<std::string_view>) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome RejectPendingPeer(std::optional<std::string_view>) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ForgetTrustedPeer(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome PeerDdcPull(std::optional<std::string_view>) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome PeerDdcPush(std::optional<std::string_view>, std::optional<uint32_t>) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+
+        KvmStatusInfo GetKvmStatus() const override { return kvmStatus; }
+        ActionOutcome SetKvmCrossing(bool enabled) override { kvmStatus.crossingActive = enabled; return ActionOutcome::Ok(); }
+        ActionOutcome SetKvmLock(bool locked) override { kvmStatus.cursorLocked = locked; return ActionOutcome::Ok(); }
+        ActionOutcome ReclaimKvmCursor() override { kvmStatus.cursorLocked = false; return ActionOutcome::Ok(); }
+        ActionOutcome SetKvmFocusFollow(bool enabled) override { kvmStatus.switchFocusFollow = enabled; return ActionOutcome::Ok(); }
+        ActionOutcome SetKvmMouseSpeed(std::optional<std::string_view>, uint32_t pct) override { kvmStatus.mouseSpeedPercent = pct; return ActionOutcome::Ok(); }
+        ActionOutcome FocusKvmHost(std::string_view hostId) override { kvmStatus.activeFocusHostId = std::string(hostId); return ActionOutcome::Ok(); }
+
+        ClipboardStatusInfo GetClipboardStatus() const override { return clipboardStatus; }
+        std::vector<EngineHistory::ClipboardEntry> GetClipboardHistory(size_t limit) const override { return historyStore.GetClipboardEntries(limit); }
+        ActionOutcome SetClipboardEnabled(bool enabled) override { clipboardStatus.enabled = enabled; return ActionOutcome::Ok(); }
+        ActionOutcome SetClipboardPasteDir(std::string_view path) override { clipboardStatus.defaultPasteDirectory = std::string(path); return ActionOutcome::Ok(); }
+        ActionOutcome PasteArmedRemoteFiles(std::optional<std::string_view>) override { clipboardStatus.remoteFileArmed = false; return ActionOutcome::Ok(); }
+        ActionOutcome DiscardArmedRemoteFiles() override { clipboardStatus.remoteFileArmed = false; return ActionOutcome::Ok(); }
+        ActionOutcome CopyClipboardHistoryItem(uint32_t id) override
+        {
+            return historyStore.FindClipboardPayload(id).has_value()
+                ? ActionOutcome::Ok()
+                : ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Not copyable"));
+        }
+        ActionOutcome ClearClipboardHistory() override { (void)historyStore.ClearClipboardHistory(); return ActionOutcome::Ok(); }
+
+        std::vector<EngineHistory::TransferEntry> ListTransfers(bool includeFinished) const override { return historyStore.ListTransfers(includeFinished); }
+        ActionOutcome PauseTransfer(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ResumeTransfer(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome CancelTransfer(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome DismissTransfer(std::string_view id) override { (void)historyStore.DismissTransfer(id); return ActionOutcome::Ok(); }
+        ActionOutcome RevealTransfer(std::string_view id) override
+        {
+            return historyStore.FindRevealPaths(id).has_value()
+                ? ActionOutcome::Ok()
+                : ActionOutcome::Fail(RpcError::Make(kErrTargetResolution, "NOT_FOUND", "Reveal path unavailable"));
+        }
+
+        AudioStatusInfo GetAudioStatus() const override { return audioStatus; }
+        ActionOutcome RescanAudioDevices() override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome CalibrateAudioEndpoint(std::optional<std::string_view>) override { audioStatus.sync.calibrationStatus = "running"; return ActionOutcome::Ok(); }
+        ActionOutcome DisconnectAudioOutput(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetAudioRoute(std::string_view, std::string_view, bool) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome SetAudioVolume(std::string_view, int vol) override { audioStatus.masterVolume = static_cast<uint32_t>(vol); return ActionOutcome::Ok(); }
+        ActionOutcome SetAudioMute(std::string_view, bool muted) override { audioStatus.masterMuted = muted; return ActionOutcome::Ok(); }
+        ActionOutcome SetAudioFocus(std::string_view targetId) override { audioStatus.focusedOutputId = std::string(targetId); return ActionOutcome::Ok(); }
+        ActionOutcome SetAudioOptions(AudioOptionsUpdate const& opts) override
+        {
+            if (opts.aec) audioStatus.autoSpeakerAec = *opts.aec;
+            if (opts.viewMode) audioStatus.viewMode = *opts.viewMode;
+            return ActionOutcome::Ok();
+        }
+
+        HotkeyListInfo GetHotkeys() const override { return hotkeyList; }
+        ActionOutcome SetHotkey(std::string_view slot, std::optional<std::string_view> combo, std::optional<std::string_view>) override
+        {
+            if (combo && !ParseCanonicalHotkeyCombo(*combo).has_value())
+                return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "Invalid combo"));
+            hotkeyList.slots.push_back(HotkeySlotInfo{ std::string(slot), combo ? std::string(*combo) : "", true, "" });
+            return ActionOutcome::Ok();
+        }
+        ActionOutcome ClearHotkey(std::string_view) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ResetHotkeys(std::optional<std::string_view>) override { hotkeyList.slots.clear(); return ActionOutcome::Ok(); }
+
+        DiagReportInfo BuildDiagReport(bool) const override { return diagReport; }
+        ActionOutcome ExportDiagReport(std::optional<std::string_view>, bool) override { ++backendMutationCount; return ActionOutcome::Ok(); }
+        ActionOutcome ClearDiagLogs() override { diagReport.totalLogBytes = 0u; return ActionOutcome::Ok(); }
+        ActionOutcome OpenDiagLogs() override { ++backendMutationCount; return ActionOutcome::Ok(); }
+
+        UpdateStatusInfo GetUpdateStatus() const override { return updateStatus; }
+        ActionOutcome CheckForUpdates() override { updateStatus.phase = "checking"; return ActionOutcome::Ok(); }
+        ActionOutcome InstallUpdate(bool) override { updateStatus.phase = "downloading"; return ActionOutcome::Ok(); }
+        ActionOutcome CancelUpdate() override { updateStatus.phase = "idle"; return ActionOutcome::Ok(); }
+
+        AgentStatusInfo GetAgentStatus() const override { return agentStatus; }
+        ActionOutcome SetAgentOff(std::optional<std::string_view>) override { agentStatus.authLevel = "off"; agentStatus.sessionState = "idle"; return ActionOutcome::Ok(); }
+        ActionOutcome PauseAgent(std::optional<std::string_view>) override { agentStatus.sessionState = "paused_by_human"; return ActionOutcome::Ok(); }
+        ActionOutcome RevokeAgent(std::optional<std::string_view>) override { agentStatus.sessionState = "idle"; return ActionOutcome::Ok(); }
+        ActionOutcome RequestAgentElevation(std::string_view targetLevel, bool resumeOnly) override
+        {
+            if (!resumeOnly && targetLevel != "observe" && targetLevel != "observe_only" && targetLevel != "interactive")
+            {
+                return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "Invalid target_level"));
+            }
+            // Strict Spec §4.2: NEVER directly elevate from RPC/CLI
+            return ActionOutcome::Fail(RpcError::Make(
+                kErrPermissionDenied, "HUMAN_CONFIRM_REQUIRED",
+                "Out-of-band human confirmation required"));
+        }
+        ActionOutcome ExportAgentAudit(std::optional<std::string_view>) override
+        {
+            Object res;
+            res["jsonl"] = Value("{\"seq\":1}\n");
+            return ActionOutcome::Ok(std::move(res));
+        }
+        ActionOutcome VerifyAgentAudit(std::optional<std::string_view>, std::optional<std::string_view>) override
+        {
+            Object res;
+            res["valid"] = Value(true);
+            res["entries"] = Value(1);
+            res["tail_seq"] = Value(1);
+            res["tail_hash"] = Value("deadbeef");
+            return ActionOutcome::Ok(std::move(res));
         }
     };
 
@@ -608,7 +848,7 @@ namespace
                 "rpc.hello control");
             t.Check(helloCtrl.Get("result")->Get("platform")->AsString() == "windows", "Platform is windows");
             t.Check(helloCtrl.Get("result")->Get("channel")->AsString() == "control", "Control channel reported");
-            t.Check(helloCtrl.Get("result")->Get("actor")->AsString() == "human", "Control channel human actor");
+            t.Check(helloCtrl.Get("result")->Get("effective_actor")->AsString() == "human", "Control channel human actor");
 
             // Agent channel unconditionally forces AiAgent even if context claims Human
             RequestContext agentCtx{ ChannelKind::Agent, 999u, ActorKind::Human };
@@ -616,7 +856,7 @@ namespace
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":3,"method":"rpc.hello","params":{"protocol_version":1}})", agentCtx),
                 "rpc.hello agent");
             t.Check(helloAgent.Get("result")->Get("channel")->AsString() == "agent", "Agent channel reported");
-            t.Check(helloAgent.Get("result")->Get("actor")->AsString() == "agent", "Agent channel forces AiAgent");
+            t.Check(helloAgent.Get("result")->Get("effective_actor")->AsString() == "agent", "Agent channel forces AiAgent");
 
             // Agent channel denied daemon.stop and mutating display/config/daemon ops (fail-closed AgentGate)
             auto agentStop = ParseJsonOrThrow(
@@ -746,56 +986,45 @@ namespace
                 "DispatchMethod AMBIGUOUS_TARGET nests candidates[] under data.details");
         });
 
-        t.Case("Phase 1 daemon.*, config.* (with GpuiPreferences mirror), display.*, state.snapshot & events", [&] {
+        t.Case("Phase 1/2 daemon.*, config.* (pure config.toml), display.*, state.snapshot & events", [&] {
             MockControlEngineHost host;
             ControlRpcDispatcher rpc(host);
             std::vector<std::string> emittedEvents;
             rpc.SetEventSink([&](std::string const& ev) { emittedEvents.push_back(ev); });
 
-            // daemon.status & daemon.permissions
+            // daemon.status & daemon.permissions (canonical DaemonSnapshot + PermissionsSnapshot)
             auto st = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":10,"method":"daemon.status","params":{}})"),
                 "daemon.status");
             t.Check(st.Get("result")->Get("mode")->AsString() == "headless"
-                && st.Get("result")->Get("no_lan_bind")->AsBool()
+                && st.Get("result")->Get("uptime_s")->IsInt()
+                && st.Get("result")->Get("rust_core")->IsString()
+                && st.Get("result")->Get("host_id")->AsString() == "host:A1B2C3D4"
                 && !st.Get("result")->Get("ui_connected")->AsBool(),
-                "daemon.status reports headless mode");
+                "daemon.status matches frozen DaemonSnapshot schema");
 
             auto perms = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":11,"method":"daemon.permissions","params":{"refresh":true}})"),
                 "daemon.permissions");
-            t.Check(perms.Get("result")->Get("input_service")->AsString() == "installed", "permissions reported");
+            t.Check(perms.Get("result")->Get("input_service")->Get("state")->AsString() == "installed"
+                && perms.Get("result")->Get("bluetooth_authorized")->AsBool(),
+                "daemon.permissions matches frozen PermissionsSnapshot schema");
 
-            // config.set triggers GpuiPreferences mirroring & preserves untouched bits on partial update
-            host.currentUiPrefs.embossDepth = 77u;
-            host.currentUiPrefs.soft = true;
-            host.currentUiPrefs.dark = true;
-            host.currentUiPrefs.reducedMotion = true;
-            host.currentUiPrefs.showDisplayPower = false;
+            // config.set updates config.toml cleanly without Phase 1 Registry mirroring
             auto partialUiSet = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":119,"method":"config.set","params":{"entries":{"ui.panel.show_audio_mixer":false}}})"),
                 "config.set partial UI bit");
-            t.Check(partialUiSet.Get("result")->Get("updated")->AsArray()->size() == 1u, "1 UI key updated");
-            t.Check(host.mirroredUiPrefs.size() == 1u
-                && host.mirroredUiPrefs.back().soft
-                && host.mirroredUiPrefs.back().dark
-                && host.mirroredUiPrefs.back().embossDepth == 77u
-                && host.mirroredUiPrefs.back().reducedMotion
-                && !host.mirroredUiPrefs.back().showDisplayPower
-                && !host.mirroredUiPrefs.back().showAudioMixer
-                && host.mirroredUiPrefs.back().showPictureControls,
-                "Partial UI config.set seeds existing GpuiPreferences without clobbering untouched bits");
+            t.Check(partialUiSet.Get("result")->Get("updated")->AsArray()->size() == 1u
+                && host.configStore["ui.panel.show_audio_mixer"].AsBool(true) == false,
+                "config.set updates UI key directly in config store");
 
             auto cfgSet = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":12,"method":"config.set","params":{"entries":{"ui.theme":"soft","ui.appearance":"dark","ui.emboss_depth":65}}})"),
                 "config.set");
-            t.Check(cfgSet.Get("result")->Get("updated")->AsArray()->size() == 3u, "3 config keys updated");
-            t.Check(host.mirroredUiPrefs.size() == 2u
-                && host.mirroredUiPrefs.back().soft
-                && host.mirroredUiPrefs.back().dark
-                && host.mirroredUiPrefs.back().embossDepth == 65u
-                && !host.mirroredUiPrefs.back().showAudioMixer,
-                "Phase 1 GpuiPreferences mirror preserves earlier showAudioMixer=false while updating depth");
+            t.Check(cfgSet.Get("result")->Get("updated")->AsArray()->size() == 3u
+                && host.configStore["ui.theme"].AsString() == "soft"
+                && host.configStore["ui.emboss_depth"].AsInt64() == 65,
+                "3 config keys updated in pure config.toml store");
 
             // config.set rejects invalid enum/range with INVALID_CONFIG
             auto badCfg = ParseJsonOrThrow(
@@ -919,6 +1148,378 @@ namespace
         });
     }
 
+    void TestTransferAndClipboardHistoryStore(TestRunner& t)
+    {
+        using namespace MiDisplay::EngineHistory;
+
+        t.Case("EngineHistory: canonical ID parsing & 10-item clipboard ring + <=4 KiB thumbnails", [&] {
+            t.Check(FormatClipboardEntryId(7u) == "clip:7", "Canonical clipboard ID format");
+            t.Check(ParseClipboardEntryId("clip:42") == std::optional<uint32_t>(42u), "Parse clip:42");
+            t.Check(ParseClipboardEntryId("42") == std::optional<uint32_t>(42u), "Parse bare 42");
+            t.Check(!ParseClipboardEntryId("clip:0").has_value(), "Reject clip:0");
+            t.Check(!ParseClipboardEntryId("clip:abc").has_value(), "Reject non-numeric clip ID");
+            t.Check(FormatTransferEntryId(19u) == "xfer:19", "Canonical transfer ID format");
+            t.Check(ParseTransferSlotId("xfer:19") == std::optional<uint32_t>(19u), "Parse xfer:19");
+            t.Check(!ParseTransferSlotId("xfer:0").has_value(), "Reject xfer:0");
+
+            TransferAndClipboardHistoryStore store;
+            // Local copy before any peer owner must be ignored
+            t.Check(store.RecordClipboardText("orphan local", "LOCAL", "MyPC", 100u, /*local=*/true) == 0u,
+                "Local clipboard copy ignored when no peer session owner exists");
+
+            // Record 12 text items from peer A -> ring retains newest 10 items
+            uint32_t firstId = 0u;
+            uint32_t lastId = 0u;
+            for (int i = 1; i <= 12; ++i)
+            {
+                uint32_t const id = store.RecordClipboardText(
+                    "Line1\r\nItem #" + std::to_string(i), "PEER_A", "MacBook", 1000u + static_cast<uint64_t>(i), false);
+                t.Check(id != 0u, "Text item recorded");
+                if (i == 1) firstId = id;
+                lastId = id;
+            }
+            auto entries = store.GetClipboardEntries();
+            t.Check(entries.size() == kMaxClipboardHistory && entries.size() == 10u, "Ring strictly capped at 10 items");
+            t.Check(entries.front().id == lastId && entries.front().canonicalId == FormatClipboardEntryId(lastId),
+                "Newest entry is at front with canonical ID");
+            t.Check(entries.front().textPreview == "Line1 Item #12", "CRLF normalized to single space in preview");
+            t.Check(!store.FindClipboardPayload(firstId).has_value(), "Evicted item #1 payload removed");
+            auto newestPayload = store.FindClipboardPayload(lastId);
+            t.Check(newestPayload.has_value() && !newestPayload->isImage && newestPayload->utf8Text == "Line1\r\nItem #12",
+                "Newest text payload recoverable for copy_item");
+
+            // Image entry + bounded thumbnail enforcement (<= 4096 bytes)
+            uint32_t const imgId = store.RecordClipboardImage({ 0x89u, 'P', 'N', 'G' }, "PEER_A", "MacBook", 2000u, false);
+            t.Check(imgId != 0u, "Image entry recorded");
+            t.Check(!store.SetClipboardThumbnail(imgId, std::string(kMaxThumbnailBytes + 1u, 'A')),
+                "Thumbnails > 4096 bytes strictly rejected");
+            t.Check(!store.SetClipboardThumbnail(lastId, "ZmFrZS1qcGVn"),
+                "Thumbnails rejected for text entries");
+            t.Check(store.SetClipboardThumbnail(imgId, "ZmFrZS1qcGVn"),
+                "<= 4096-byte thumbnail attached to image entry");
+            auto withImg = store.GetClipboardEntries(3u);
+            t.Check(withImg.size() == 3u && withImg[0].id == imgId && withImg[0].isImage
+                && withImg[0].thumbnail == "ZmFrZS1qcGVn",
+                "Thumbnail metadata returned in summary without raw PNG bytes");
+
+            // Oversized > 2 MiB text stored as previewOnly (not copyable)
+            std::string huge(kMaxClipboardPayloadBytes + 64u, 'Z');
+            uint32_t const hugeId = store.RecordClipboardText(huge, "PEER_A", "MacBook", 2001u, false);
+            t.Check(hugeId != 0u && !store.FindClipboardPayload(hugeId).has_value(),
+                ">2 MiB item retained as previewOnly and not copyable");
+
+            // Armed remote file entry + DisarmClipboardTop
+            uint32_t const fileId = store.RecordClipboardFiles("video", "clip.mp4", "PEER_A", "MacBook", 2002u, false, true);
+            t.Check(fileId != 0u && store.GetClipboardEntries(1u)[0].armed, "Armed file entry marked armed");
+            t.Check(store.SetClipboardThumbnail(fileId, "dmlkZW8tdGh1bWI="), "Video file entry accepts thumbnail");
+            store.DisarmClipboardTop();
+            t.Check(!store.GetClipboardEntries(1u)[0].armed, "DisarmClipboardTop clears armed bit");
+
+            // Switching peer owner or disabling sync clears ring
+            t.Check(store.SyncClipboardOwner("PEER_B", true), "Peer switch clears previous peer's clipboard history");
+            t.Check(store.ClipboardHistoryCount() == 0u, "History empty after peer switch");
+            t.Check(store.RecordClipboardText("Peer B note", "PEER_B", "Studio", 3000u, false) != 0u, "Peer B item recorded");
+            t.Check(store.SyncClipboardOwner("PEER_B", false), "Disabling sync clears clipboard history");
+            t.Check(store.RecordClipboardText("Blocked", "PEER_B", "Studio", 3001u, false) == 0u, "Writes blocked when sync disabled");
+        });
+
+        t.Case("EngineHistory: 20-item transfer archive, peer scope isolation & guarded thumbnails", [&] {
+            TransferAndClipboardHistoryStore store;
+
+            // Active transfer starts at t=100, progresses at t=105, completes at t=110
+            TransferObservation rx1{};
+            rx1.slotId = 1u;
+            rx1.isSending = false;
+            rx1.phase = TransferPhaseKind::Active;
+            rx1.percent = 25;
+            rx1.filesDone = 0;
+            rx1.totalFiles = 1;
+            rx1.bytesDone = 2500u;
+            rx1.totalBytes = 10000u;
+            rx1.headline = "C:\\Downloads\\photo.png";
+            rx1.firstPathUtf8 = "C:\\Downloads\\photo.png";
+            rx1.destDirUtf8 = "C:\\Downloads";
+
+            auto r1 = store.ObserveTransfers("PEER_A", "MacBook", true, { rx1 }, 100u);
+            t.Check(r1.scopeChanged && r1.pendingThumbnails.empty(), "Initial peer scope initialized; active transfer requests no thumbnail");
+            t.Check(store.ActiveTransferCount() == 1u && store.FinishedTransferCount() == 0u, "1 active transfer tracked");
+
+            // Progress tick preserves original start timestamp (100)
+            rx1.percent = 60;
+            (void)store.ObserveTransfers("PEER_A", "MacBook", true, { rx1 }, 105u);
+            auto activeList = store.ListTransfers(/*includeFinished=*/false);
+            t.Check(activeList.size() == 1u && activeList[0].stampEpochSec == 100u && activeList[0].title == "photo.png",
+                "Active transfer preserves start stamp and basename");
+
+            // Complete rx1 -> archived + thumbnail request emitted
+            rx1.phase = TransferPhaseKind::Completed;
+            rx1.percent = 100;
+            rx1.filesDone = 1;
+            rx1.bytesDone = 10000u;
+            auto rDone = store.ObserveTransfers("PEER_A", "MacBook", true, { rx1 }, 110u);
+            t.Check(rDone.archiveChanged && rDone.pendingThumbnails.size() == 1u,
+                "Completed received image emits 1 thumbnail request");
+            auto const& req = rDone.pendingThumbnails[0];
+            t.Check(req.slotId == 1u && req.canonicalId == "xfer:1" && req.firstPathUtf8 == "C:\\Downloads\\photo.png",
+                "Thumbnail request carries exact guard tuple");
+
+            // Guarded thumbnail attachment: reject wrong generation/stamp/path/>4KiB, accept exact match
+            t.Check(!store.SetTransferThumbnail(req.generation + 1u, req.slotId, req.stampEpochSec, req.firstPathUtf8, "b2s="),
+                "Stale generation thumbnail rejected");
+            t.Check(!store.SetTransferThumbnail(req.generation, req.slotId, req.stampEpochSec + 1u, req.firstPathUtf8, "b2s="),
+                "Mismatched stamp thumbnail rejected");
+            t.Check(!store.SetTransferThumbnail(req.generation, req.slotId, req.stampEpochSec, "C:\\Other\\photo.png", "b2s="),
+                "Mismatched path thumbnail rejected");
+            t.Check(!store.SetTransferThumbnail(req.generation, req.slotId, req.stampEpochSec, req.firstPathUtf8, std::string(kMaxThumbnailBytes + 1u, 'X')),
+                "Oversized >4 KiB transfer thumbnail rejected");
+            t.Check(store.SetTransferThumbnail(req.generation, req.slotId, req.stampEpochSec, req.firstPathUtf8, "anBlZy1wcmV2aWV3"),
+                "Exact-match bounded transfer thumbnail accepted");
+
+            // Truncated POD path must NOT emit thumbnail request
+            TransferObservation truncRx = rx1;
+            truncRx.slotId = 2u;
+            truncRx.pathTruncated = true;
+            auto rTrunc = store.ObserveTransfers("PEER_A", "MacBook", true, { truncRx }, 111u);
+            t.Check(rTrunc.pendingThumbnails.empty(), "Truncated path never requests Shell thumbnail");
+
+            // Archive 22 more completed transfers -> strictly capped at 20 newest items
+            for (uint32_t s = 3u; s <= 24u; ++s)
+            {
+                TransferObservation done{};
+                done.slotId = s;
+                done.isSending = true;
+                done.phase = TransferPhaseKind::Completed;
+                done.percent = 100;
+                done.totalFiles = 1;
+                done.headline = "doc-" + std::to_string(s) + ".pdf";
+                done.destDirUtf8 = "C:\\Downloads";
+                auto r = store.ObserveTransfers("PEER_A", "MacBook", true, { done }, 200u + s);
+                t.Check(r.pendingThumbnails.empty(), "Sending PDF never requests thumbnail");
+            }
+            t.Check(store.FinishedTransferCount() == kMaxFinishedTransfers && store.FinishedTransferCount() == 20u,
+                "Completed transfer archive strictly capped at 20 items");
+            auto allArchived = store.ListTransfers(true);
+            t.Check(allArchived.front().slotId == 24u && allArchived.back().slotId == 5u,
+                "Archive retains newest 20 items in newest-first order");
+
+            // Simulating UI disconnect/reconnect: engine retains full archive + reveal paths
+            auto paths24 = store.FindRevealPaths("xfer:24");
+            t.Check(paths24.has_value() && paths24->second == "C:\\Downloads", "Reveal path preserved in engine");
+            t.Check(store.DismissTransfer("xfer:24") && store.FinishedTransferCount() == 19u,
+                "DismissTransfer removes entry from archive");
+
+            // Peer switch: old completed slot 23 must NEVER be re-archived under PEER_B,
+            // and surviving live slot 25 from PEER_A stays controllable with redacted metadata & NO reveal paths!
+            TransferObservation oldCompleted{};
+            oldCompleted.slotId = 23u;
+            oldCompleted.phase = TransferPhaseKind::Completed;
+            oldCompleted.headline = "secret-from-peer-a.png";
+            oldCompleted.firstPathUtf8 = "C:\\Secret\\a.png";
+
+            TransferObservation oldLive{};
+            oldLive.slotId = 25u;
+            oldLive.phase = TransferPhaseKind::Active;
+            oldLive.percent = 40;
+            oldLive.headline = "old-live.zip";
+            oldLive.firstPathUtf8 = "C:\\Secret\\old-live.zip";
+
+            auto rSwitch = store.ObserveTransfers("PEER_B", "Studio", true, { oldLive, oldCompleted }, 500u);
+            t.Check(rSwitch.scopeChanged && store.FinishedTransferCount() == 0u,
+                "Peer switch clears old archive and refuses to re-archive old terminal slot 23");
+            auto liveAfterSwitch = store.ListTransfers(true);
+            t.Check(liveAfterSwitch.size() == 1u
+                && liveAfterSwitch[0].slotId == 25u
+                && liveAfterSwitch[0].isPreviousScope
+                && liveAfterSwitch[0].peerName == "先前连接"
+                && !liveAfterSwitch[0].canReveal
+                && !store.FindRevealPaths("xfer:25").has_value(),
+                "Surviving live slot from prior peer stays controllable without leaking metadata or reveal paths");
+
+            // Fresh slot 26 started under PEER_B archives normally!
+            TransferObservation freshB{};
+            freshB.slotId = 26u;
+            freshB.phase = TransferPhaseKind::Completed;
+            freshB.percent = 100;
+            freshB.totalFiles = 1;
+            freshB.headline = "new-b.jpg";
+            freshB.firstPathUtf8 = "C:\\Downloads\\new-b.jpg";
+            freshB.destDirUtf8 = "C:\\Downloads";
+            auto rFresh = store.ObserveTransfers("PEER_B", "Studio", true, { freshB }, 510u);
+            t.Check(rFresh.archiveChanged && store.FinishedTransferCount() == 1u
+                && rFresh.pendingThumbnails.size() == 1u
+                && store.ListTransfers(true).front().peerName == "Studio",
+                "Fresh transfer slot under new peer archives cleanly with thumbnail request");
+        });
+    }
+
+    void TestCanonicalHotkeyParser(TestRunner& t)
+    {
+        t.Case("Hotkey parser: canonical combos, function keys, legacy <mods>:<vk> & invalid rejection", [&] {
+            auto k1 = ParseCanonicalHotkeyCombo("Ctrl+Alt+K");
+            t.Check(k1.has_value()
+                && k1->win32Modifiers == (Hotkeys::kModControl | Hotkeys::kModAlt)
+                && k1->vk == 'K',
+                "Parses Ctrl+Alt+K");
+            t.Check(FormatCanonicalHotkeyCombo(k1->win32Modifiers, k1->vk) == "Ctrl+Alt+K",
+                "Formats Ctrl+Alt+K canonically");
+
+            auto kSpaced = ParseCanonicalHotkeyCombo("Ctrl + Cmd + K");
+            t.Check(kSpaced.has_value()
+                && kSpaced->win32Modifiers == (Hotkeys::kModControl | Hotkeys::kModWin)
+                && kSpaced->vk == 'K',
+                "Parses spaced Ctrl + Cmd + K (Cmd -> Win)");
+
+            auto kFn = ParseCanonicalHotkeyCombo("F15");
+            t.Check(kFn.has_value() && kFn->win32Modifiers == 0u && kFn->vk == (Hotkeys::kVkF1 + 14u),
+                "Parses bare F15 function key");
+            t.Check(FormatCanonicalHotkeyCombo(kFn->win32Modifiers, kFn->vk) == "F15", "Formats F15");
+
+            auto kPg = ParseCanonicalHotkeyCombo("Ctrl+Shift+PageUp");
+            t.Check(kPg.has_value() && kPg->vk == Hotkeys::kVkPrior, "Parses Ctrl+Shift+PageUp");
+
+            auto kLegacy = ParseCanonicalHotkeyCombo("3:75"); // kModAlt(1)|kModControl(2) + 'K'(75)
+            t.Check(kLegacy.has_value()
+                && kLegacy->win32Modifiers == (Hotkeys::kModAlt | Hotkeys::kModControl)
+                && kLegacy->vk == 'K',
+                "Parses legacy Win32 <mods>:<vk>");
+
+            t.Check(!ParseCanonicalHotkeyCombo("").has_value(), "Reject empty combo");
+            t.Check(!ParseCanonicalHotkeyCombo("K").has_value(), "Reject bare non-F key");
+            t.Check(!ParseCanonicalHotkeyCombo("Shift+K").has_value(), "Reject Shift-only non-F key");
+            t.Check(!ParseCanonicalHotkeyCombo("Ctrl+Ctrl+K").has_value(), "Reject duplicate modifier");
+            t.Check(!ParseCanonicalHotkeyCombo("K+Ctrl").has_value(), "Reject modifier after key");
+            t.Check(!ParseCanonicalHotkeyCombo("Ctrl+A+B").has_value(), "Reject multiple keys");
+            t.Check(!ParseCanonicalHotkeyCombo("Ctrl+NotAKey").has_value(), "Reject unknown key token");
+        });
+    }
+
+    void TestPhase2DomainBackends(TestRunner& t)
+    {
+        t.Case("Phase 2 IControlEngineHost backing contracts across all 12 new domains + display tools", [&] {
+            MockControlEngineHost host;
+            auto const& disp0 = host.displays[0];
+            auto const& disp1 = host.displays[1];
+
+            // Display DDC / ADB / BLE / handoff tools
+            t.Check(host.CancelDisplayHandoff(std::nullopt).ok, "CancelDisplayHandoff ok");
+            t.Check(host.ProbeDisplayDdc(disp1).ok, "ProbeDisplayDdc ok");
+            t.Check(host.SetDisplayBackend(disp1, "gamma").ok, "SetDisplayBackend ok");
+            t.Check(!host.SetDisplayBackend(disp1, "bogus").ok, "SetDisplayBackend rejects invalid backend");
+            t.Check(host.SetDisplayInches(disp1, 27.0).ok, "SetDisplayInches ok");
+            t.Check(!host.SetDisplayInches(disp1, 2.0).ok, "SetDisplayInches rejects <5.0");
+            t.Check(host.AddDisplayDdcPort(disp1, 0x60u, 0x11u, "HDMI 1").ok, "AddDisplayDdcPort ok");
+            t.Check(host.EditDisplayDdcPort(disp1, 0x60u, 0x11u, "Work HDMI").ok, "EditDisplayDdcPort ok");
+            t.Check(host.LearnDisplayDdcPort(disp1, 0x60u, 0x12u).ok, "LearnDisplayDdcPort ok");
+            t.Check(host.SaveDisplayDdcPort(disp1, 0x60u, 0x12u, "HDMI 2").ok, "SaveDisplayDdcPort ok");
+            t.Check(host.RemoveDisplayDdcPort(disp1, 0x60u, 0x12u).ok, "RemoveDisplayDdcPort ok");
+            t.Check(host.ResetDisplayDdcPorts(disp1).ok, "ResetDisplayDdcPorts ok");
+            t.Check(host.PullDisplayDdc(disp1).ok, "PullDisplayDdc ok");
+            t.Check(host.StartSmartMonitorScan().ok, "StartSmartMonitorScan ok");
+            t.Check(host.SetSmartMonitorAdbAddress(disp0, "192.168.1.50:5555").ok, "SetSmartMonitorAdbAddress ok");
+            t.Check(host.SetSmartMonitorAdbEnabled(disp0, true).ok, "SetSmartMonitorAdbEnabled ok");
+            t.Check(host.TestSmartMonitorAdb(disp0).ok, "TestSmartMonitorAdb ok");
+            t.Check(host.BindSmartMonitorAdb(disp0, "192.168.1.50:5555").ok, "BindSmartMonitorAdb ok");
+            t.Check(host.MoveSmartMonitorAdb(disp0, disp1).ok, "MoveSmartMonitorAdb ok");
+            t.Check(host.UnbindSmartMonitorAdb(disp0).ok, "UnbindSmartMonitorAdb ok");
+            t.Check(host.RestartAdbServer().ok, "RestartAdbServer ok");
+            t.Check(host.StartBleDiscovery().ok && host.StopBleDiscovery().ok, "BLE discovery start/stop ok");
+            auto pairOut = host.PairSmartMonitorBle(disp0, "A3F91C02", "", "SUPER-SECRET-TOKEN");
+            t.Check(pairOut.ok && pairOut.data.has_value()
+                && pairOut.data->at("has_ble_token").AsBool()
+                && PeerProtocol::Json::Stringify(Value(*pairOut.data)).find("SUPER-SECRET-TOKEN") == std::string::npos,
+                "PairSmartMonitorBle NEVER echoes raw BLE token");
+            t.Check(host.DeploySmartMonitorBle(disp0).ok && host.RepairSmartMonitorBle(disp0).ok
+                && host.SetSmartMonitorBleEnabled(disp0, true).ok && host.ForgetSmartMonitor(disp0).ok,
+                "BLE deploy/repair/enable/forget ok");
+
+            // UI domain: fails closed with GUI_NOT_CONNECTED when disconnected and launchUi=false
+            auto uiDenied = host.OpenUiSurface("panel", /*launchUi=*/false);
+            t.Check(!uiDenied.ok && uiDenied.error->jsonRpcCode == kErrGuiNotConnected
+                && uiDenied.error->machineCode == "GUI_NOT_CONNECTED",
+                "OpenUiSurface returns GUI_NOT_CONNECTED when offline and launchUi=false");
+            t.Check(host.OpenUiSurface("panel", /*launchUi=*/true).ok && host.GetUiStatus().connected,
+                "OpenUiSurface with launchUi=true connects UI");
+            t.Check(host.PreviewHud(false).ok && host.TestNotice(false).ok && host.QuitUi().ok && !host.GetUiStatus().connected,
+                "UI preview/notice/quit lifecycle works");
+
+            // Layout & Topology
+            t.Check(host.ApplyLayoutMoves({ LayoutMoveSpec{ "H1|D1", 100.0, 0.0 } }, true, true).ok
+                && host.GetLayoutState().canUndo && host.UndoLayout().ok && !host.GetLayoutState().canUndo,
+                "Layout move + undo works");
+            t.Check(host.SetLocalSeamWarp(true).ok && host.StartCalibration().ok
+                && host.FinishCalibration().ok && host.CancelCalibration().ok,
+                "Layout seam warp + calibration ok");
+            t.Check(host.MergeTopologyMonitors(std::nullopt, "topo:ep:A", "topo:ep:B").ok
+                && host.SeparateTopologySuspect(1u).ok && host.SplitTopologyMonitor("topo:grp:1").ok
+                && host.WireTopologyPort("topo:grp:1", "p1", "mac").ok
+                && host.ActivateTopologyPort("topo:grp:1", "p1", "hardware").ok
+                && host.SetTopologyMonitorBrightness("topo:grp:1", 65).ok
+                && host.AddTopologyPort("topo:grp:1", "dp").ok
+                && host.LabelTopologyPort("topo:grp:1", "p1", "DP 1").ok
+                && host.RemoveTopologyPort("topo:grp:1", "p1").ok,
+                "All 9 topology mutators ok");
+
+            // Peer & KVM
+            t.Check(host.ScanPeers().ok && host.ConnectPeer(std::nullopt, "192.168.1.20").ok
+                && host.ApprovePendingPeer(std::nullopt).ok && host.RejectPendingPeer(std::nullopt).ok
+                && host.ResumeTrustedPeerSlot("host:E5F60718").ok && host.ForgetTrustedPeer("host:E5F60718").ok
+                && host.ReconnectPeer().ok && host.DisconnectPeer().ok
+                && host.PeerDdcPull(std::nullopt).ok && host.PeerDdcPush(std::nullopt, 15u).ok,
+                "All peer backing methods ok");
+            t.Check(host.SetKvmCrossing(true).ok && host.SetKvmLock(true).ok
+                && host.ReclaimKvmCursor().ok && host.SetKvmFocusFollow(true).ok
+                && host.SetKvmMouseSpeed(std::nullopt, 120u).ok && host.FocusKvmHost("host:E5F60718").ok
+                && host.GetKvmStatus().mouseSpeedPercent == std::optional<uint32_t>(120u),
+                "All KVM backing methods ok");
+
+            // Clipboard & Transfer backed by engine-owned historyStore
+            t.Check(host.historyStore.RecordClipboardText("hello world", "PEER_A", "Mac", 100u) == 1u,
+                "Seeded engine clipboard history");
+            t.Check(host.GetClipboardHistory(10u).size() == 1u && host.CopyClipboardHistoryItem(1u).ok
+                && host.SetClipboardEnabled(true).ok && host.SetClipboardPasteDir("C:\\Downloads").ok
+                && host.PasteArmedRemoteFiles("C:\\OneShotTemp").ok
+                && host.GetClipboardStatus().defaultPasteDirectory == "C:\\Downloads"
+                && host.DiscardArmedRemoteFiles().ok
+                && host.ClearClipboardHistory().ok && host.GetClipboardHistory(10u).empty(),
+                "All clipboard backing methods ok (one-shot paste preserves defaultPasteDirectory)");
+            t.Check(host.PauseTransfer("xfer:1").ok && host.ResumeTransfer("xfer:1").ok
+                && host.CancelTransfer("xfer:1").ok && host.DismissTransfer("xfer:1").ok
+                && !host.RevealTransfer("xfer:999").ok,
+                "All transfer backing methods ok");
+
+            // Audio, Hotkey, Diag, Update
+            AudioOptionsUpdate aOpts{};
+            aOpts.aec = true;
+            aOpts.viewMode = "matrix";
+            t.Check(host.RescanAudioDevices().ok && host.CalibrateAudioEndpoint(std::nullopt).ok
+                && host.DisconnectAudioOutput("audio:local:Spk").ok
+                && host.SetAudioRoute("host:A1", "audio:local:Spk", true).ok
+                && host.SetAudioVolume("master", 65).ok && host.SetAudioMute("master", true).ok
+                && host.SetAudioFocus("audio:local:Spk").ok && host.SetAudioOptions(aOpts).ok
+                && host.GetAudioStatus().masterVolume == 65u && host.GetAudioStatus().masterMuted,
+                "All audio backing methods ok");
+            t.Check(host.SetHotkey("kvm_toggle", "Ctrl+Alt+K", std::nullopt).ok
+                && !host.SetHotkey("kvm_toggle", "BareKey", std::nullopt).ok
+                && host.ClearHotkey("brightness_up").ok && host.ResetHotkeys(std::nullopt).ok,
+                "All hotkey backing methods ok");
+            t.Check(host.ExportDiagReport(std::nullopt, true).ok && host.ClearDiagLogs().ok && host.OpenDiagLogs().ok,
+                "All diag backing methods ok");
+            t.Check(host.CheckForUpdates().ok && host.InstallUpdate(false).ok && host.CancelUpdate().ok,
+                "All update backing methods ok");
+
+            // Agent: strict §4.2 non-escalation check (accepts both observe & observe_only)
+            auto elev = host.RequestAgentElevation("interactive", false);
+            auto elevObs = host.RequestAgentElevation("observe_only", false);
+            t.Check(!elev.ok && elev.error->jsonRpcCode == kErrPermissionDenied
+                && elev.error->machineCode == "HUMAN_CONFIRM_REQUIRED"
+                && !elevObs.ok && elevObs.error->machineCode == "HUMAN_CONFIRM_REQUIRED",
+                "RequestAgentElevation strictly refuses CLI/RPC elevation with HUMAN_CONFIRM_REQUIRED");
+            t.Check(host.SetAgentOff("safety").ok && host.PauseAgent("human").ok && host.RevokeAgent("done").ok
+                && host.ExportAgentAudit(std::nullopt).ok && host.VerifyAgentAudit(std::nullopt, std::nullopt).ok,
+                "Safe agent downgrade/pause/revoke/audit operations ok");
+        });
+    }
+
 #ifdef MIDISPLAY_TEST_LINK_RUST_CORE
     void TestRustControlBridgeLiveFfi(TestRunner& t)
     {
@@ -1006,15 +1607,26 @@ namespace
             t.Check(ctrl.SetBleToken(m.id, "") && !ctrl.GetBleToken(m.id).has_value(),
                 "Clearing BLE token deletes stale entry from secrets.json");
 
-            // Verify MergeGpuiPreferencesFromConfigJson preserves reducedMotion while applying migrated UI theme
+            // Verify migrated config.toml stored theme/appearance/depth/panel cleanly (no Registry mirroring)
             auto parsedCfg = PeerProtocol::Json::Parse(*cfgRaw);
-            t.Check(parsedCfg.has_value(), "Config JSON parses cleanly");
-            Config::GpuiPreferencesBits base{};
-            base.reducedMotion = true;
-            auto merged = MergeGpuiPreferencesFromConfigJson(*parsedCfg, base);
-            t.Check(merged.soft && merged.dark && merged.embossDepth == 68u
-                && !merged.showAudioMixer && merged.reducedMotion,
-                "MergeGpuiPreferencesFromConfigJson mirrors theme/appearance/depth/panel while preserving reducedMotion");
+            t.Check(parsedCfg.has_value()
+                && parsedCfg->Get("ui") != nullptr
+                && parsedCfg->Get("ui")->Get("theme")->AsString() == "soft"
+                && parsedCfg->Get("ui")->Get("appearance")->AsString() == "dark"
+                && parsedCfg->Get("ui")->Get("emboss_depth")->AsInt64() == 68
+                && parsedCfg->Get("ui")->Get("panel")->Get("show_audio_mixer")->AsBool(true) == false,
+                "Migrated UI theme/appearance/depth/panel reside cleanly in config.toml");
+
+            // Verify new Phase 2 C ABI: md_control_ui_status_json & md_control_send_ui_directive
+            auto uiSt = ctrl.GetUiStatus();
+            t.Check(uiSt.has_value() && !uiSt->connected && uiSt->clients.empty(),
+                "md_control_ui_status_json reports connected=false when no GUI client is attached");
+
+            std::string dirResult;
+            MdStatus const dirSt = ctrl.SendUiDirective("ui.open", R"({"surface":"panel"})", &dirResult);
+            t.Check(dirSt == MD_ERR_NOT_INITIALIZED
+                && dirResult.find("GUI_NOT_CONNECTED") != std::string::npos,
+                "md_control_send_ui_directive returns MD_ERR_NOT_INITIALIZED + GUI_NOT_CONNECTED when GUI offline");
 
             // Verify DispatchMethodToMdByteSlice roundtrip, AgentGate denial, AMBIGUOUS_TARGET details & invalid TOML
             MdByteSlice outSlice{};
@@ -1074,18 +1686,295 @@ namespace
         });
     }
 #endif
+    void TestPhase2All16DomainsAndCanonicalSnapshot(TestRunner& t)
+    {
+        t.Case("Phase 2: All 16 JSON-RPC domains, CLI param aliases, AgentGate parity & CanonicalStateSnapshot v1", [&] {
+            MockControlEngineHost host;
+            host.status.daemonMode = false;
+            host.layoutState.displays.push_back(LayoutDisplayItem{
+                "A1B2C3D4|edid:REDMI-27U-0001", "A1B2C3D4", "windows", "Workstation",
+                "edid:REDMI-27U-0001", "Desk Primary", 0.0, 0.0, 597.0, 336.0, 3840.0, 2160.0, 0, false, true, true
+            });
+            host.topologyState.hosts.push_back(TopologyHostItem{ "host:A1B2C3D4", "A1B2C3D4", "Workstation", "windows", true, true });
+            host.peerStatus.localHostId = "A1B2C3D4";
+            host.peerStatus.localHostName = "Workstation";
+            host.peerStatus.status = "connected";
+            host.peerStatus.controlConnected = true;
+            host.peerStatus.peerHostId = "E5F60718";
+            host.peerStatus.peerHostName = "MacBook Pro";
+            host.peerStatus.peerOs = "macos";
+            host.kvmStatus.crossingActive = true;
+            host.kvmStatus.pollingHz = 1000;
+            host.kvmStatus.toggleHotkey = "Ctrl+Alt+K";
+            host.clipboardStatus.enabled = true;
+            host.clipboardStatus.defaultPasteDirectory = "C:\\Downloads\\MiDisplay";
+            (void)host.historyStore.RecordClipboardText("Secret clipboard note", "E5F60718", "MacBook Pro", 1700000000u, false);
+            (void)host.historyStore.RecordClipboardFiles("file", "archive.zip", "E5F60718", "MacBook Pro", 1700000005u, false, true);
+            EngineHistory::TransferObservation xferObs{};
+            xferObs.slotId = 7u;
+            xferObs.isSending = false;
+            xferObs.phase = EngineHistory::TransferPhaseKind::Completed;
+            xferObs.percent = 100;
+            xferObs.bytesDone = 2048u;
+            xferObs.totalBytes = 2048u;
+            xferObs.headline = "photo.jpg";
+            xferObs.firstPathUtf8 = "C:\\Downloads\\MiDisplay\\photo.jpg";
+            (void)host.historyStore.ObserveTransfers("E5F60718", "MacBook Pro", true, { xferObs }, 1700000010u);
+            host.audioStatus.hosts.push_back(AudioHostItem{
+                "host:A1B2C3D4", "A1B2C3D4", "Workstation", "Win", "windows", 100, false, false, false, true, true
+            });
+            host.audioStatus.hosts.push_back(AudioHostItem{
+                "host:E5F60718", "E5F60718", "MacBook Pro", "Mac", "macos", 100, false, false, false, false, true
+            });
+            host.audioStatus.outputs.push_back(AudioOutputItem{
+                "audio:out1", "out1", "A1B2C3D4", "Desk Speakers", "Win", "speaker", 75, false, true, true, false, true, true,
+                { "host:A1B2C3D4", "host:E5F60718" }, 12.5
+            });
+            host.audioStatus.viewMode = "tape";
+            host.audioStatus.routingMode = "follow_active_output";
+            host.audioStatus.activeMicLevelPermille = 500u;
+            host.hotkeyList.slots.push_back(HotkeySlotInfo{ "kvm_toggle", "Ctrl+Alt+K", true, "" });
+            host.updateStatus.currentVersion = "2.5.0-test";
+            host.updateStatus.phase = "idle";
+            host.agentStatus.authLevel = "observe";
+            host.agentStatus.sessionState = "observe_only";
+
+            ControlRpcDispatcher rpc(host);
+
+            // 1. Extended display.* DDC/ADB/BLE/Handoff/Forget + CLI param aliases
+            auto ph = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":201,"method":"display.set_port_host","params":{"target":"@selected","port":"dp","host":"mac"}})"),
+                "display.set_port_host string port");
+            t.Check(ph.Get("result")->Get("port")->AsInt64() == 29, "set_port_host parses string 'dp' -> 29");
+
+            auto hzFloat = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":202,"method":"display.set_refresh_rate","params":{"target":"@selected","hz":144.0}})"),
+                "display.set_refresh_rate float hz");
+            t.Check(hzFloat.Get("result")->Get("refresh_hz")->AsInt64() == 144, "set_refresh_rate accepts float hz");
+
+            auto ddcAdd = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":203,"method":"display.ddc_port_add","params":{"target":"Side","opcode":96,"code":17,"label":"HDMI 1"}})"),
+                "display.ddc_port_add");
+            t.Check(ddcAdd.Get("result")->Get("code")->AsInt64() == 17, "ddc_port_add succeeded");
+
+            auto ddcEdit = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":204,"method":"display.ddc_port_edit","params":{"target":"Side","port":"0x60:17","label":"Console"}})"),
+                "display.ddc_port_edit string port");
+            t.Check(ddcEdit.Get("result")->Get("code")->AsInt64() == 17, "ddc_port_edit accepts '0x60:17' port spec");
+
+            auto bleDry = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":205,"method":"display.ble_pair","params":{"target":"@selected","device_id":"A3F91C02","has_token":true,"dry_run":true}})"),
+                "display.ble_pair dry_run");
+            t.Check(bleDry.Get("result")->Get("dry_run")->AsBool()
+                && bleDry.Get("result")->Get("has_token")->AsBool(),
+                "display.ble_pair dry_run succeeds with has_token without plaintext secret");
+
+            auto blePair = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":206,"method":"display.ble_pair","params":{"target":"@selected","device_id":"A3F91C02","token_secret":"TOP-SECRET-BLE-TOKEN"}})"),
+                "display.ble_pair");
+            std::string const blePairStr = PeerProtocol::Json::Stringify(blePair);
+            t.Check(blePair.Get("result")->Get("paired")->AsBool()
+                && blePairStr.find("TOP-SECRET-BLE-TOKEN") == std::string::npos,
+                "display.ble_pair succeeds and NEVER echoes plaintext BLE token");
+
+            // 2. ui.* including ui.launch and GUI_NOT_CONNECTED
+            auto uiOpenFail = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":207,"method":"ui.open","params":{"surface":"panel"}})"),
+                "ui.open offline");
+            t.Check(uiOpenFail.Get("error")->Get("code")->AsInt64() == kErrGuiNotConnected
+                && uiOpenFail.Get("error")->Get("data")->Get("code")->AsString() == "GUI_NOT_CONNECTED",
+                "ui.open returns GUI_NOT_CONNECTED when GUI offline and launch_ui=false");
+
+            // ui.launch MUST succeed even when engine is in headless --daemon mode (Spec §§1.3, 5.3)
+            host.status.daemonMode = true;
+            auto uiLaunch = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":208,"method":"ui.launch","params":{"surface":"center"}})"),
+                "ui.launch in daemon mode");
+            t.Check(uiLaunch.Get("result")->Get("launched")->AsBool() && host.uiStatus.connected,
+                "ui.launch spawns MiDisplayUI on demand even in --daemon mode");
+            host.status.daemonMode = false;
+
+            auto uiSt = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":209,"method":"ui.status","params":{}})"),
+                "ui.status");
+            t.Check(uiSt.Get("result")->Get("connected")->AsBool(), "ui.status reports connected=true");
+
+            // 3. layout.*, topology.*, peer.*, kvm.*, clipboard.*, transfer.*, audio.*, hotkey.*, diag.*, update.*, agent.*
+            auto layMove = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":210,"method":"layout.move","params":{"moves":[{"id":"Desk Primary","dx_mm":50,"dy_mm":-20}]}})"),
+                "layout.move relative");
+            t.Check(layMove.Get("result")->Get("applied")->AsBool(), "layout.move accepts relative dx_mm/dy_mm");
+
+            auto topoMerge = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":211,"method":"topology.merge","params":{"ids":["topo:ep:win:1","topo:ep:mac:1"]}})"),
+                "topology.merge");
+            t.Check(topoMerge.Get("result")->Get("merged")->AsBool(), "topology.merge accepts ids[]");
+
+            auto peerResume = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":212,"method":"peer.resume_slot","params":{"slot":"host:E5F60718"}})"),
+                "peer.resume_slot");
+            t.Check(peerResume.Get("result")->Get("resumed")->AsBool(), "peer.resume_slot accepts CLI 'slot' param");
+
+            auto kvmSpeed = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":213,"method":"kvm.set_mouse_speed","params":{"peer_id":"host:E5F60718","percent":125}})"),
+                "kvm.set_mouse_speed");
+            t.Check(kvmSpeed.Get("result")->Get("percent")->AsInt64() == 125, "kvm.set_mouse_speed updates speed");
+
+            auto clipHist = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":214,"method":"clipboard.history","params":{"limit":5}})"),
+                "clipboard.history");
+            auto const* clipArr = clipHist.Get("result")->Get("history")->AsArray();
+            t.Check(clipArr != nullptr && clipArr->size() == 2u,
+                "Human caller reads clipboard.history (text + preview-only file offer)");
+            // Most recent entry is preview-only file offer -> must NOT advertise "copy" action;
+            // older text entry IS copyable -> advertises ["copy"].
+            t.Check(clipArr->at(0).Get("actions")->AsArray()->empty()
+                && clipArr->at(1).Get("actions")->AsArray()->size() == 1u
+                && clipArr->at(1).Get("actions")->AsArray()->front().AsString() == "copy",
+                "Clipboard history advertises 'copy' ONLY for copyable text/image items (never previewOnly file offers)");
+
+            auto xferList = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":215,"method":"transfer.list","params":{"include_finished":true}})"),
+                "transfer.list all");
+            t.Check(xferList.Get("result")->Get("finished")->AsArray()->size() == 1u
+                && xferList.Get("result")->Get("finished")->AsArray()->front().Get("id")->AsString() == "xfer:7",
+                "transfer.list returns archived finished transfer with canonical xfer:7 ID");
+
+            auto audVol = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":216,"method":"audio.set_volume","params":{"target_id":"audio:out1","volume":60}})"),
+                "audio.set_volume");
+            t.Check(audVol.Get("result")->Get("volume")->AsInt64() == 60, "audio.set_volume succeeded");
+
+            auto audSt = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2161,"method":"audio.status","params":{}})"),
+                "audio.status route_bits normalization");
+            auto const* audOuts = audSt.Get("result")->Get("outputs")->AsArray();
+            t.Check(audOuts != nullptr && audOuts->size() == 1u
+                && audOuts->front().Get("route_bits")->AsInt64() == 3
+                && audOuts->front().Get("effective_host_indices")->AsArray()->size() == 2u,
+                "audio.status matches host:-prefixed routedHostIds against bare hostId (route_bits=3, 2 effective_host_indices)");
+
+            auto hkList = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":217,"method":"hotkey.list","params":{}})"),
+                "hotkey.list");
+            t.Check(hkList.Get("result")->Get("slots")->AsArray()->size() == 1u, "hotkey.list returned slots");
+
+            auto diagRep = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":218,"method":"diag.report","params":{"include_display_compat":true}})"),
+                "diag.report");
+            t.Check(diagRep.Get("result")->Get("engine")->Get("audio_backend")->AsString() == "rustSyncV3",
+                "diag.report returns canonical engine diagnostics");
+
+            auto updSt = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":219,"method":"update.status","params":{}})"),
+                "update.status");
+            t.Check(updSt.Get("result")->Get("state")->AsString() == "idle", "update.status returned canonical state");
+
+            // 4. STRICT §4.2: agent.request_elevation / request_resume ALWAYS fail with HUMAN_CONFIRM_REQUIRED
+            auto elevObs = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":220,"method":"agent.request_elevation","params":{"target_level":"observe_only"}})"),
+                "agent.request_elevation observe_only");
+            t.Check(elevObs.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && elevObs.Get("error")->Get("data")->Get("code")->AsString() == "HUMAN_CONFIRM_REQUIRED",
+                "agent.request_elevation(observe_only) strictly fails with HUMAN_CONFIRM_REQUIRED");
+
+            auto elevRes = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":221,"method":"agent.request_resume","params":{}})"),
+                "agent.request_resume");
+            t.Check(elevRes.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && elevRes.Get("error")->Get("data")->Get("code")->AsString() == "HUMAN_CONFIRM_REQUIRED",
+                "agent.request_resume strictly fails with HUMAN_CONFIRM_REQUIRED");
+
+            // 5. Fail-closed AgentGate parity across all 16 domains (matches protocol.rs:106-143)
+            RequestContext agentCtx{ ChannelKind::Agent, 9999u, ActorKind::Human }; // channel forces AiAgent
+            auto agClipHist = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":222,"method":"clipboard.history","params":{}})", agentCtx),
+                "Agent clipboard.history denied");
+            t.Check(agClipHist.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel strictly denies sensitive clipboard.history");
+
+            auto agUiLaunch = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":223,"method":"ui.launch","params":{}})", agentCtx),
+                "Agent ui.launch denied");
+            t.Check(agUiLaunch.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel strictly denies ui.launch");
+
+            auto agAuditWrite = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":224,"method":"agent.audit_export","params":{"output_path":"/tmp/out.jsonl"}})", agentCtx),
+                "Agent audit_export with output_path denied");
+            t.Check(agAuditWrite.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel denies agent.audit_export when output_path is non-empty");
+
+            auto agAuditStdout = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":225,"method":"agent.audit_export","params":{"output_path":null}})", agentCtx),
+                "Agent audit_export without output_path allowed");
+            t.Check(agAuditStdout.Get("result") != nullptr,
+                "Agent channel allows read-only agent.audit_export when output_path is null/empty");
+
+            auto agLayoutRead = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":226,"method":"layout.get","params":{}})", agentCtx),
+                "Agent layout.get allowed");
+            t.Check(agLayoutRead.Get("result") != nullptr, "Agent channel allows read-only layout.get");
+
+            auto agSnap = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":227,"method":"state.snapshot","params":{}})", agentCtx),
+                "Agent state.snapshot redacts clipboard history");
+            t.Check(agSnap.Get("result")->Get("clipboard")->Get("history")->AsArray()->empty(),
+                "Agent state.snapshot redacts sensitive clipboard.history items");
+
+            // 6. Full 16-domain CanonicalStateSnapshot v1 schema verification (Human)
+            auto fullSnap = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":228,"method":"state.snapshot","params":{}})"),
+                "Full CanonicalStateSnapshot v1");
+            auto const* r = fullSnap.Get("result");
+            t.Check(r != nullptr
+                && r->Get("schema_version")->AsInt64() == 1
+                && r->Get("host_id")->AsString() == "host:A1B2C3D4"
+                && r->Get("platform")->AsString() == "windows"
+                && r->Get("displays")->IsArray()
+                && r->Get("displays")->AsArray()->size() == 3u
+                && r->Get("daemon")->Get("uptime_s")->IsInt()
+                && r->Get("daemon")->Get("rust_core")->IsString()
+                && r->Get("ui")->Get("connected")->AsBool()
+                && r->Get("hardware")->Get("panels")->IsArray()
+                && r->Get("layout")->Get("tiles")->AsArray()->size() == 1u
+                && r->Get("topology")->Get("hosts")->AsArray()->size() == 1u
+                && r->Get("peer")->Get("local_host_id")->AsString() == "host:A1B2C3D4"
+                && r->Get("kvm")->Get("polling_hz")->AsInt64() == 1000
+                && r->Get("clipboard")->Get("history")->AsArray()->size() == 2u
+                && r->Get("transfer")->Get("finished")->AsArray()->size() == 1u
+                && r->Get("audio")->Get("mic_level")->IsNumber()
+                && r->Get("audio")->Get("outputs")->AsArray()->front().Get("route_bits")->AsInt64() == 3
+                && r->Get("hotkeys")->Get("slots")->AsArray()->size() == 1u
+                && r->Get("preferences")->Get("panel")->Get("show_audio_mixer")->IsBool()
+                && r->Get("permissions")->Get("input_service")->Get("state")->AsString() == "installed"
+                && r->Get("updater")->Get("state")->AsString() == "idle"
+                && r->Get("diag")->Get("engine")->Get("audio_backend")->AsString() == "rustSyncV3"
+                && r->Get("agent")->Get("auth_level")->AsString() == "observe_only",
+                "CanonicalStateSnapshot v1 emits all 16 frozen domains with exact wire types");
+        });
+    }
+
+    void RunControlAndMigrationTestsInternal(TestRunner& runner)
+    {
+        TestLaunchOptionsParsing(runner);
+        TestLegacyRegistryExporter(runner);
+        TestControlRpcDispatcher(runner);
+        TestTransferAndClipboardHistoryStore(runner);
+        TestCanonicalHotkeyParser(runner);
+        TestPhase2DomainBackends(runner);
+        TestPhase2All16DomainsAndCanonicalSnapshot(runner);
+#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
+        TestRustControlBridgeLiveFfi(runner);
+#endif
+    }
 }
 
 int RunControlAndMigrationTests(bool verbose = true)
 {
     TestRunner runner;
     runner.verbose = verbose;
-    TestLaunchOptionsParsing(runner);
-    TestLegacyRegistryExporter(runner);
-    TestControlRpcDispatcher(runner);
-#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
-    TestRustControlBridgeLiveFfi(runner);
-#endif
+    RunControlAndMigrationTestsInternal(runner);
     return runner.passed;
 }
 

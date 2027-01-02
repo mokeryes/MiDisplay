@@ -1339,6 +1339,7 @@ namespace ClipboardAndFileSync
 
         // 用户主动面板/胶囊交互指令（托盘线程调用）
         void TriggerPasteToDefaultFolder();
+        void TriggerPasteToDirectory(std::wstring const& overrideDestDir);
         void DismissPendingRemoteIndex();
         void CancelActiveTransfer();
         void DismissTransferCapsule();
