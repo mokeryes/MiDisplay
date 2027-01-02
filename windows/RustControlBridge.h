@@ -274,7 +274,14 @@ namespace MiDisplay
             if (auto const* v = parsed->Get("secrets_file")) info.secretsFile = v->AsString();
             if (auto const* v = parsed->Get("control_endpoint")) info.controlEndpoint = v->AsString();
             if (auto const* v = parsed->Get("agent_endpoint")) info.agentEndpoint = v->AsString();
-            if (auto const* v = parsed->Get("config_dir_hash8")) info.configDirHash8 = v->AsString();
+            if (auto const* v = parsed->Get("hash8"); v && v->IsString())
+            {
+                info.configDirHash8 = v->AsString();
+            }
+            else if (auto const* v2 = parsed->Get("config_dir_hash8"); v2 && v2->IsString())
+            {
+                info.configDirHash8 = v2->AsString();
+            }
             if (auto const* v = parsed->Get("isolated")) info.isolated = v->AsBool();
             return info;
         }

@@ -881,8 +881,10 @@ namespace
             auto& ctrl = *hostOpt;
 
             auto paths = ctrl.GetPaths();
-            t.Check(paths.has_value() && paths->isolated && !paths->controlEndpoint.empty() && !paths->agentEndpoint.empty(),
-                "md_control_get_paths_json returned isolated endpoints");
+            t.Check(paths.has_value() && paths->isolated
+                && paths->configDirHash8.size() == 8u
+                && !paths->controlEndpoint.empty() && !paths->agentEndpoint.empty(),
+                "md_control_get_paths_json returned isolated endpoints and 8-char hash8");
 
             // Export full §2.5 Windows Registry snapshot via LegacyRegistryExporter and migrate via Rust C ABI
             CountingLegacySource src;
@@ -923,6 +925,8 @@ namespace
             auto tok = ctrl.GetBleToken(m.id);
             t.Check(tok.has_value() && *tok == "BRIDGE-SECRET-TOKEN-42",
                 "Migrated BLE token round-tripped cleanly via secrets.json");
+            t.Check(ctrl.SetBleToken(m.id, "") && !ctrl.GetBleToken(m.id).has_value(),
+                "Clearing BLE token deletes stale entry from secrets.json");
 
             // Verify MergeGpuiPreferencesFromConfigJson preserves reducedMotion while applying migrated UI theme
             auto parsedCfg = PeerProtocol::Json::Parse(*cfgRaw);

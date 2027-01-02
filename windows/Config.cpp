@@ -8,6 +8,7 @@
 #include "Util.h"
 #include "midisplay_core.h"
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -704,11 +705,27 @@ bool Config::SaveMonitors(std::vector<MonitorProfile> const& monitors)
 {
     if (MdControlHost* const host = g_controlHost.load(std::memory_order_acquire))
     {
+        std::vector<std::string> previousIds;
+        if (auto prevArr = ControlGetConfigValue("displays.smart_monitors"); prevArr && prevArr->IsArray())
+        {
+            for (auto const& prevItem : prevArr->AsArray())
+            {
+                if (!prevItem.IsObject()) continue;
+                if (auto const* idVal = prevItem.Get("id"); idVal && idVal->IsString() && !idVal->AsString().empty())
+                {
+                    previousIds.push_back(idVal->AsString());
+                }
+            }
+        }
+
         PeerProtocol::Json::Array arr;
         PeerProtocol::Json::Object lastPorts;
+        std::vector<std::string> currentIds;
+        currentIds.reserve(monitors.size());
         for (auto const& item : monitors)
         {
             auto const data = item.ToData();
+            if (!data.id.empty()) currentIds.push_back(data.id);
             PeerProtocol::Json::Object mo;
             mo["id"] = PeerProtocol::Json::Value(data.id);
             mo["name"] = PeerProtocol::Json::Value(data.name);
@@ -727,14 +744,26 @@ bool Config::SaveMonitors(std::vector<MonitorProfile> const& monitors)
             mo["ble"] = PeerProtocol::Json::Value(std::move(bleObj));
             arr.push_back(PeerProtocol::Json::Value(std::move(mo)));
 
-            // Persist BLE token strictly into DPAPI-encrypted secrets.json (never config.toml)
-            if (!data.bleToken.empty())
+            // Persist BLE token strictly into DPAPI-encrypted secrets.json (never config.toml).
+            // Always invoke set_ble_token (passing nullptr when empty) so unbind/clear deletes stale tokens.
+            if (!data.id.empty())
             {
-                (void)md_control_secrets_set_ble_token(host, data.id.c_str(), data.bleToken.c_str());
+                (void)md_control_secrets_set_ble_token(
+                    host,
+                    data.id.c_str(),
+                    data.bleToken.empty() ? nullptr : data.bleToken.c_str());
             }
             if (data.lastKnownLocalPort.has_value() && BleProtocol::IsValidSourceId(*data.lastKnownLocalPort))
             {
                 lastPorts[data.id] = PeerProtocol::Json::Value(*data.lastKnownLocalPort);
+            }
+        }
+        // Also prune orphaned BLE tokens for any monitor IDs removed from the profile list.
+        for (auto const& prevId : previousIds)
+        {
+            if (std::find(currentIds.begin(), currentIds.end(), prevId) == currentIds.end())
+            {
+                (void)md_control_secrets_set_ble_token(host, prevId.c_str(), nullptr);
             }
         }
         bool const ok = ControlSetConfigEntry("displays.smart_monitors", PeerProtocol::Json::Value(std::move(arr)), true);

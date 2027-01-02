@@ -692,6 +692,9 @@ namespace
             Log::Line(daemonMode_ ? L"headless daemon exiting" : L"tray exiting");
 
             shuttingDown_.store(true, std::memory_order_release);
+            // Close callback queue BEFORE stopping/destroying controlHost_ so any in-flight
+            // OnControlRpcDispatchStatic worker waiting on PendingRpcCall is immediately unblocked.
+            callbacks->Close();
             if (controlHost_)
             {
                 (void)controlHost_->StopIpc();
@@ -724,7 +727,6 @@ namespace
             }
             identifyHud_.reset();
 
-            callbacks->Close();
             if (HWND const wnd = HostWindow())
             {
                 if (wtsRegistered_)
