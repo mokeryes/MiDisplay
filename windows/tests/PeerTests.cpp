@@ -1942,6 +1942,14 @@ namespace
         EXPECT_TRUE(tinyCoreHit.has_value());
         auto tinyOuterMiss = Calibration::HitTestBlueSeamHotzone(tinyScene, layout, 2399 - 45, 600, Calibration::ScreenRectPx{});
         EXPECT_TRUE(!tinyOuterMiss.has_value());
+
+        // A captured handle stays visible as the overlap shrinks. The
+        // shorter seam does not gain a larger idle hit target on release.
+        EXPECT_NEAR(Calibration::VernierHandleScale(120.0, true), 1.0, 1e-6);
+        EXPECT_NEAR(Calibration::VernierHandleScale(48.0, true), 0.5, 1e-6);
+        EXPECT_NEAR(Calibration::VernierHandleScale(30.0, true), 36.0 / 96.0, 1e-6);
+        EXPECT_NEAR(Calibration::VernierHandleScale(30.0, false), 0.0, 1e-6);
+        EXPECT_NEAR(Calibration::VernierHandleScale(0.0, true), 0.0, 1e-6);
     }
 
     // 20. smartMonitorId JSON 编解码（含归一化与旧版无该字段向后兼容）& rememberedDisplayOrigins 持久化

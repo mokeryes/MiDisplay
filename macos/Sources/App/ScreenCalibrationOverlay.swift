@@ -89,7 +89,8 @@ private final class CalibrationEdgeStripView: NSView {
     func updateSpotlight(seamId: String?, position: CGFloat, intensity: Double, dragging: Bool) {
         guard let seamId, intensity > 0,
               let segment = renderState.segments.first(where: { $0.isBlueSeam && $0.seamId == seamId }) else {
-            if remoteDragSeamId != nil { remoteDragSeamId = nil }
+            // 拖动时准线可暂时越出重叠段，手柄仍属于当前接缝。
+            if remoteDragSeamId != nil, !dragging || seamId != nil { remoteDragSeamId = nil }
             spotlight?.hide()
             return
         }
@@ -363,6 +364,7 @@ private final class CalibrationEdgeStripView: NSView {
         ctx.setShouldAntialias(true)
 
         let edge = renderState.edge
+        let draggingSeamId = renderState.draggingSeamId ?? remoteDragSeamId
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
 
         // Pass 1：45° 斜接梯形裁剪内绘制全部赤陶丝 / 冰川青主轨与指数内晕（彻底杜绝四角叠加混色）
@@ -378,7 +380,7 @@ private final class CalibrationEdgeStripView: NSView {
             guard length > 0.5 else { continue }
 
             let isSeam = seg.isBlueSeam
-            let isDragging = isSeam && seg.seamId != nil && seg.seamId == renderState.draggingSeamId
+            let isDragging = isSeam && seg.seamId != nil && seg.seamId == draggingSeamId
             let isActive = isSeam && seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
 
             if isSeam {
@@ -459,9 +461,9 @@ private final class CalibrationEdgeStripView: NSView {
             let start = CGFloat(seg.startLogical)
             let end = CGFloat(seg.endLogical)
             let length = end - start
-            guard length > 2.0 else { continue }
+            let isDragging = seg.seamId != nil && seg.seamId == draggingSeamId
+            guard length > (isDragging ? 0 : 2.0) else { continue }
 
-            let isDragging = seg.seamId != nil && seg.seamId == renderState.draggingSeamId
             let isActive = seg.seamId != nil && (seg.seamId == renderState.hoveredSeamId || isDragging)
             let railDepth = isActive ? Self.tealActiveRailThickness : Self.tealRailThickness
 
@@ -485,9 +487,9 @@ private final class CalibrationEdgeStripView: NSView {
                 active: isActive
             )
 
-            // 熏黑曜石游标滑块手柄
-            if !isDragging, remoteDragSeamId == nil || remoteDragSeamId != seg.seamId, length >= Self.badgeMinSegmentPt {
-                let scale: CGFloat = length >= Self.badgeFullSegmentMinPt ? 1.0 : (length / Self.badgeFullSegmentMinPt)
+            // 始终按当前重叠段居中，拖动时即使接缝缩短也继续显示高亮手柄。
+            if isDragging || length >= Self.badgeMinSegmentPt {
+                let scale = min(1, max(length, Self.badgeMinSegmentPt) / Self.badgeFullSegmentMinPt)
                 drawVernierDragHandle(
                     in: ctx,
                     edge: edge,

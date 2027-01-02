@@ -213,7 +213,7 @@ namespace Calibration
             }
         }
 
-        // 方案 C 熏黑曜石游标滑块手柄（常态 94×36 DIP，悬停/拖动 102×40 DIP，短缝等比缩放）
+        // 熏黑曜石游标滑块手柄（常态 64×29 DIP，悬停/拖动 70×32 DIP，短缝等比缩放）
         void DrawVernierHandle(
             ID2D1RenderTarget* rt,
             ID2D1Factory* factory,
@@ -1230,6 +1230,7 @@ namespace Calibration
         // 逐边增量脏检查：仅关心本边段上出现的 hover / drag 缝，未变化且窗口已可见时直接跳过 memset、D2D 重绘与 UpdateLayeredWindow
         std::string edgeHoveredSeamId;
         std::string edgeDraggingSeamId;
+        auto const& dragId = scene.draggingSeamId.empty() ? m_spotlightDragId : scene.draggingSeamId;
         for (auto const& seg : segments)
         {
             if (!seg.isBlueSeam || !seg.seamId.has_value()) continue;
@@ -1237,9 +1238,9 @@ namespace Calibration
             {
                 edgeHoveredSeamId = scene.hoveredSeamId;
             }
-            if (!m_spotlightDragId.empty() && *seg.seamId == m_spotlightDragId)
+            if (!dragId.empty() && *seg.seamId == dragId)
             {
-                edgeDraggingSeamId = m_spotlightDragId;
+                edgeDraggingSeamId = dragId;
             }
         }
         EdgeStripRenderSnapshot nextSnap{};
@@ -1416,7 +1417,7 @@ namespace Calibration
                 if (eDip - sDip < 2.0f) continue;
 
                 bool const highlighted = seg.seamId &&
-                    (*seg.seamId == scene.hoveredSeamId || *seg.seamId == m_spotlightDragId);
+                    (*seg.seamId == scene.hoveredSeamId || *seg.seamId == dragId);
                 float const railW = kSeamRailDip;
 
                 // 物理世界单向对齐毫米刻度（worldMm = worldOriginMm + localDip * mmPerDip）
@@ -1597,17 +1598,17 @@ namespace Calibration
                 }
             }
 
-            // 视觉尺寸收窄，保留原来的 64 × 104 DIP 复合热区。拖动期间隐藏当前手柄，避免遮挡准线。
+            // 手柄跟随预览布局中的接缝中点，拖动期间保持高亮。热区与准线独立计算。
             for (auto const& seg : segments)
             {
-                if (!seg.isBlueSeam || (seg.seamId && *seg.seamId == m_spotlightDragId)) continue;
+                if (!seg.isBlueSeam) continue;
                 float const sDip = std::clamp(static_cast<float>(seg.startLogical / scale), 0.0f, spanDip);
                 float const eDip = std::clamp(static_cast<float>(seg.endLogical / scale), 0.0f, spanDip);
-                float const segLenDip = eDip - sDip;
-                if (segLenDip < static_cast<float>(kBlueHandleVisibleMinDip)) continue;
+                bool const dragging = seg.seamId && !dragId.empty() && *seg.seamId == dragId;
+                float const capScale = static_cast<float>(VernierHandleScale(eDip - sDip, dragging));
+                if (capScale <= 0.0f) continue;
 
-                bool const highlighted = seg.seamId && *seg.seamId == scene.hoveredSeamId;
-                float const capScale = (std::min)(1.0f, segLenDip / static_cast<float>(kBlueHandleFullSeamMinDip));
+                bool const highlighted = dragging || (seg.seamId && *seg.seamId == scene.hoveredSeamId);
                 float const tangentLen = (highlighted ? 70.0f : 64.0f) * capScale;
                 float const centerFromEdge = 26.0f * capScale;
                 float const minMid = (std::min)(spanDip * 0.5f, tangentLen * 0.5f + 2.0f);
@@ -1906,7 +1907,8 @@ namespace Calibration
         if (dragging && visible)
         {
             nextDragId = m_activeScene.draggingSeamId;
-            if (nextDragId.empty() && focus.seam) nextDragId = focus.seam->seamId;
+            // 对端拖动时准线可能暂时越出重叠段，仍保留该手柄的高亮。
+            if (nextDragId.empty()) nextDragId = focus.seam ? focus.seam->seamId : m_spotlightDragId;
             focus.strength = 1.0;
         }
 

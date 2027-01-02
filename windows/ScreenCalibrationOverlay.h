@@ -48,11 +48,20 @@ namespace Calibration
     inline constexpr double kBlueHandleDepthDip = 64.0;      // 蓝段中点双向手柄胶囊热区深度（DIP）
     inline constexpr double kBlueHandleLengthDip = 104.0;    // 蓝段中点双向手柄胶囊热区切向长度（DIP）
     inline constexpr double kBlueHandleFullSeamMinDip = 96.0;// >= 96 DIP 全尺寸胶囊；[36, 96) 按 len/96 等比缩放
-    inline constexpr double kBlueHandleVisibleMinDip = 36.0; // < 36 DIP 短蓝缝不绘胶囊
+    inline constexpr double kBlueHandleVisibleMinDip = 36.0; // 非拖动时，短于 36 DIP 的接缝只绘制轨道
     inline constexpr double kGuideLineThicknessDip = 4.0;    // 跨屏平行光学准线厚度（双衬底暗边 + 1.2 DIP 冰白核心）
     inline constexpr double kDonePillTopMarginDip = 84.0;    // 顶部「完成」轻浮层距屏幕物理顶边最小距离（DIP）
     inline constexpr double kDonePillWorkAreaMinTopMarginDip = 24.0;
     inline constexpr double kDragBadgeEdgeInsetDip = 86.0;   // 拖动毫米读数胶囊距边内缩（DIP）
+
+    // Only the visual shrinks with the overlap. Keep the captured handle
+    // legible when the seam passes below its normal visibility threshold.
+    inline double VernierHandleScale(double lengthDip, bool dragging) noexcept
+    {
+        if (!(lengthDip > 0.0) || (!dragging && lengthDip < kBlueHandleVisibleMinDip)) return 0.0;
+        return std::clamp(lengthDip, kBlueHandleVisibleMinDip, kBlueHandleFullSeamMinDip)
+            / kBlueHandleFullSeamMinDip;
+    }
 
     struct ScreenRectPx
     {
