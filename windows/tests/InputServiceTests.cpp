@@ -538,79 +538,104 @@ namespace
     {
         std::string norm;
 
-        // 正常路径与前缀/斜杠/大小写规范化
+        // 正常路径与前缀/斜杠/大小写规范化（Phase 3 P0-1：严格仅接受 midisplayd.exe）
         EXPECT_TRUE(NormalizeTrustedClientPath(
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe)", norm));
-        EXPECT_EQ(norm, R"(C:\Program Files\MiDisplay\MiDisplay.exe)");
+            R"(C:\Program Files\MiDisplay\midisplayd.exe)", norm));
+        EXPECT_EQ(norm, R"(C:\Program Files\MiDisplay\midisplayd.exe)");
 
         EXPECT_TRUE(NormalizeTrustedClientPath(
-            R"(\\?\c:\Program Files\MiDisplay\MiDisplay.exe)", norm));
-        EXPECT_EQ(norm, R"(C:\Program Files\MiDisplay\MiDisplay.exe)");
+            R"(\\?\c:\Program Files\MiDisplay\midisplayd.exe)", norm));
+        EXPECT_EQ(norm, R"(C:\Program Files\MiDisplay\midisplayd.exe)");
 
         EXPECT_TRUE(NormalizeTrustedClientPath(
-            "d:/Apps//MiDisplay///midisplay.EXE", norm));
-        EXPECT_EQ(norm, R"(D:\Apps\MiDisplay\midisplay.EXE)");
+            "d:/Apps//MiDisplay///MIDISPLAYD.EXE", norm));
+        EXPECT_EQ(norm, R"(D:\Apps\MiDisplay\MIDISPLAYD.EXE)");
 
-        EXPECT_TRUE(NormalizeTrustedClientPath(R"(C:\MiDisplay.exe)", norm));
-        EXPECT_EQ(norm, R"(C:\MiDisplay.exe)");
+        EXPECT_TRUE(NormalizeTrustedClientPath(R"(C:\midisplayd.exe)", norm));
+        EXPECT_EQ(norm, R"(C:\midisplayd.exe)");
 
         // UTF-8 中文目录名允许
         EXPECT_TRUE(NormalizeTrustedClientPath(
-            "C:\\\xE7\x94\xA8\xE6\x88\xB7\\MiDisplay\\MiDisplay.exe", norm));
+            "C:\\\xE7\x94\xA8\xE6\x88\xB7\\MiDisplay\\midisplayd.exe", norm));
 
         // 匹配测试（忽略 ASCII 大小写、统一前缀与分隔符）
         EXPECT_TRUE(NormalizeAndMatchTrustedClientPath(
-            R"(\\?\C:\Program Files\MiDisplay\MIDISPLAY.EXE)",
-            "c:/program files//midisplay/MiDisplay.exe"));
+            R"(\\?\C:\Program Files\MiDisplay\MIDISPLAYD.EXE)",
+            "c:/program files//midisplay/midisplayd.exe"));
+        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
+            R"(C:\Program Files\MiDisplay\midisplayd.exe)",
+            R"(D:\Program Files\MiDisplay\midisplayd.exe)"));
+        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
+            R"(C:\Temp\midisplayd.exe)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe)"));
+
+        // Phase 3 P0-1 安全收口显式断言：严格拒绝控制台 CLI (midisplay.exe) 与旧版 (MiDisplay.exe)
+        EXPECT_FALSE(NormalizeTrustedClientPath(
+            R"(C:\Users\Demo\AppData\Local\Programs\MiDisplay\midisplay.exe)", norm));
+        EXPECT_TRUE(norm.empty());
+        EXPECT_FALSE(NormalizeTrustedClientPath(
+            R"(C:\Users\Demo\AppData\Local\Programs\MiDisplay\MiDisplay.exe)", norm));
+        EXPECT_TRUE(norm.empty());
+        EXPECT_FALSE(NormalizeTrustedClientPath(
+            R"(C:\Program Files\MiDisplay\MIDISPLAY.EXE)", norm));
+        EXPECT_TRUE(norm.empty());
+        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
+            R"(C:\Program Files\MiDisplay\midisplay.exe)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe)"));
         EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
             R"(C:\Program Files\MiDisplay\MiDisplay.exe)",
-            R"(D:\Program Files\MiDisplay\MiDisplay.exe)"));
-        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
-            R"(C:\Temp\MiDisplay.exe)",
             R"(C:\Program Files\MiDisplay\MiDisplay.exe)"));
+        EXPECT_FALSE(NormalizeAndMatchTrustedClientPath(
+            R"(C:\Program Files\MiDisplay\midisplay.exe)",
+            R"(C:\Program Files\MiDisplay\midisplay.exe)"));
 
         // 攻击与绕过样本全部必须拒绝
         char const* const kRejectedPaths[] = {
             "",
-            "MiDisplay.exe",
-            R"(.\MiDisplay.exe)",
-            R"(\Program Files\MiDisplay\MiDisplay.exe)",
-            R"(C:Program Files\MiDisplay\MiDisplay.exe)",
+            "midisplayd.exe",
+            R"(.\midisplayd.exe)",
+            R"(\Program Files\MiDisplay\midisplayd.exe)",
+            R"(C:Program Files\MiDisplay\midisplayd.exe)",
             R"(C:\)",
             R"(\\?\C:)",
             R"(\\?\C:\)",
+            // CLI 与旧版引擎名称（NTFS 大小写不敏感冒充向量）
+            R"(C:\Program Files\MiDisplay\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\midisplay.exe)",
+            R"(C:\Program Files\MiDisplay\MIDISPLAY.EXE)",
+            R"(C:\Program Files\MiDisplay\MiDisplayUI.exe)",
             // 普通 UNC 与扩展 UNC
-            R"(\\attacker\share\MiDisplay.exe)",
-            "//attacker/share/MiDisplay.exe",
-            R"(\\?\UNC\attacker\share\MiDisplay.exe)",
-            R"(\\?\unc\attacker\share\MiDisplay.exe)",
+            R"(\\attacker\share\midisplayd.exe)",
+            "//attacker/share/midisplayd.exe",
+            R"(\\?\UNC\attacker\share\midisplayd.exe)",
+            R"(\\?\unc\attacker\share\midisplayd.exe)",
             // 设备命名空间与 Volume GUID
-            R"(\\.\C:\Program Files\MiDisplay\MiDisplay.exe)",
-            R"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\MiDisplay.exe)",
+            R"(\\.\C:\Program Files\MiDisplay\midisplayd.exe)",
+            R"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\midisplayd.exe)",
             // 目录穿越 "." / ".."
-            R"(C:\Program Files\.\MiDisplay\MiDisplay.exe)",
-            R"(C:\Program Files\MiDisplay\..\Evil\MiDisplay.exe)",
-            R"(C:\Program Files\MiDisplay\..\MiDisplay\MiDisplay.exe)",
+            R"(C:\Program Files\.\MiDisplay\midisplayd.exe)",
+            R"(C:\Program Files\MiDisplay\..\Evil\midisplayd.exe)",
+            R"(C:\Program Files\MiDisplay\..\MiDisplay\midisplayd.exe)",
             // Windows 尾随点与尾随空格绕过
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe.)",
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe )",
-            R"(C:\Program Files.\MiDisplay\MiDisplay.exe)",
-            R"(C:\Program Files \MiDisplay\MiDisplay.exe)",
-            R"(C:\Program Files\MiDisplay.\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe.)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe )",
+            R"(C:\Program Files.\MiDisplay\midisplayd.exe)",
+            R"(C:\Program Files \MiDisplay\midisplayd.exe)",
+            R"(C:\Program Files\MiDisplay.\midisplayd.exe)",
             // NTFS ADS（备用数据流）
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe:stream)",
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe::$DATA)",
-            R"(C:\Program Files\MiDisplay:ads\MiDisplay.exe)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe:stream)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe::$DATA)",
+            R"(C:\Program Files\MiDisplay:ads\midisplayd.exe)",
             // 尾随分隔符与非法文件名
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe\)",
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe/)",
-            R"(C:\Program Files\MiDisplay\NotMiDisplay.exe)",
-            R"(C:\Program Files\MiDisplay\MiDisplay.exe.bat)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe\)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe/)",
+            R"(C:\Program Files\MiDisplay\Notmidisplayd.exe)",
+            R"(C:\Program Files\MiDisplay\midisplayd.exe.bat)",
             // 控制字符
-            "C:\\Program Files\\MiDisplay\n\\MiDisplay.exe",
-            "C:\\Program Files\\MiDisplay\t\\MiDisplay.exe",
-            "C:\\Program Files\\MiDisplay\r\\MiDisplay.exe",
-            "C:\\Program Files\\MiDisplay\x7F\\MiDisplay.exe",
+            "C:\\Program Files\\MiDisplay\n\\midisplayd.exe",
+            "C:\\Program Files\\MiDisplay\t\\midisplayd.exe",
+            "C:\\Program Files\\MiDisplay\r\\midisplayd.exe",
+            "C:\\Program Files\\MiDisplay\x7F\\midisplayd.exe",
         };
 
         for (char const* bad : kRejectedPaths)
@@ -622,7 +647,7 @@ namespace
         }
 
         // 内嵌 NUL 字节拒绝
-        std::string embeddedNul = R"(C:\Program Files\MiDisplay\MiDisplay.exe)";
+        std::string embeddedNul = R"(C:\Program Files\MiDisplay\midisplayd.exe)";
         embeddedNul.push_back('\0');
         embeddedNul += "extra";
         EXPECT_FALSE(NormalizeTrustedClientPath(embeddedNul, norm));

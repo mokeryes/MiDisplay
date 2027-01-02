@@ -937,7 +937,7 @@ namespace MiDisplay::InputService
             }
         }
 
-        // 4. 从 HKLM\SOFTWARE\MiDisplay\InputService\TrustedClientExe 读取白名单并严格比对
+        // 4. 从 HKLM\SOFTWARE\MiDisplay\InputService\TrustedClientExe 读取白名单并严格比对（仅信任 midisplayd.exe，拒绝 MiDisplay.exe 与 midisplay.exe）
         std::wstring trustedPathW;
         if (!ReadRegistryStringValue(kRegValTrustedClientExe, trustedPathW))
         {

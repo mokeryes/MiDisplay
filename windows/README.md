@@ -24,9 +24,9 @@
 
 要求 `Windows 10 1809+` / `Windows 11`（`x64`），开箱零外部依赖：
 
-- **安装程序**：从 [Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe`，双击安装或覆盖升级（无需管理员权限，自动保留原有配置）。
-- **便携版**：下载 `MiDisplay-*-Windows-x64.zip` 解压运行 `MiDisplay.exe` 即可。
-- **应用内更新**：在 **设置 → 通用与快捷键 → 软件更新** 一键原地升级。
+- **安装程序**：从 [Releases](https://github.com/mokeryes/MiDisplay/releases) 下载 `MiDisplay-*-Windows-x64-Setup.exe`，双击安装或覆盖升级（无需管理员权限，自动保留原有配置，并将 `midisplay` CLI 加入当前用户 `PATH`）。
+- **便携版**：下载 `MiDisplay-*-Windows-x64.zip` 解压运行 `midisplayd.exe`（无头服务引擎 + 轻量托盘）或 `midisplay.exe`（命令行工具）即可。
+- **应用内更新**：在 **设置 → 通用与快捷键 → 软件更新** 或终端执行 `midisplay update install --yes` 一键原地升级。
 
 > 多机协同请保持局域网互通并放行专用网络防火墙；如需跨屏操作管理员权限窗口，请在设置中开启「以管理员权限自启」。
 

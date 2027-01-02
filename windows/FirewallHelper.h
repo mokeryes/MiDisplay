@@ -22,6 +22,7 @@
 
 namespace MiDisplay::Firewall
 {
+    inline constexpr wchar_t kEngineExeBasename[] = L"midisplayd.exe";
     inline constexpr wchar_t kDiscoveryRuleName[] = L"MiDisplay Discovery (UDP 49527)";
     inline constexpr wchar_t kAudioRuleName[] = L"MiDisplay Audio (UDP 49530)";
     inline constexpr wchar_t kSynergyRuleName[] = L"MiDisplay Synergy (TCP 49528-49529)";
@@ -117,6 +118,37 @@ namespace MiDisplay::Firewall
                 pos = comma + 1u;
             }
             return false;
+        }
+
+        // 校验规则的 ApplicationName 是否适用于当前服务引擎 midisplayd.exe：
+        // - 空（未绑定特定程序的端口级规则）-> 适用；
+        // - 明确绑定至 midisplayd.exe（忽略路径与大小写）-> 适用；
+        // - 明确绑定至旧版 MiDisplay.exe 或其他无关可执行文件 -> 不适用，防止改名后误判放行。
+        inline bool IsRuleApplicationCompatibleWithEngine(std::wstring_view appName) noexcept
+        {
+            appName = TrimAsciiWhitespace(appName);
+            if (appName.empty())
+            {
+                return true;
+            }
+            size_t const slash = appName.find_last_of(L"\\/");
+            std::wstring_view const base = (slash == std::wstring_view::npos) ? appName : appName.substr(slash + 1u);
+            constexpr std::wstring_view kExpected(kEngineExeBasename);
+            if (base.size() != kExpected.size())
+            {
+                return false;
+            }
+            for (size_t i = 0u; i < base.size(); ++i)
+            {
+                wchar_t const a = (base[i] >= L'A' && base[i] <= L'Z')
+                    ? static_cast<wchar_t>(base[i] - L'A' + L'a')
+                    : base[i];
+                if (a != kExpected[i])
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         struct RuleMatchState
@@ -290,6 +322,15 @@ namespace MiDisplay::Firewall
             if (!IsRuleEnabledInboundAllow(rule))
             {
                 return;
+            }
+
+            ScopedBstr appName;
+            if (SUCCEEDED(rule->get_ApplicationName(&appName.value)) && appName.value != nullptr)
+            {
+                if (!IsRuleApplicationCompatibleWithEngine(appName.View()))
+                {
+                    return;
+                }
             }
 
             LONG protocol = 0;

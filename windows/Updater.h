@@ -23,6 +23,8 @@ namespace MiDisplay::Updater
     inline constexpr std::string_view kFallbackReleasePage = "https://github.com/mokeryes/MiDisplay/releases";
     inline constexpr std::string_view kSilentInstallArgs =
         "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LAUNCHAFTERINSTALL";
+    inline constexpr std::string_view kSilentHeadlessInstallArgs =
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /HEADLESSAFTERINSTALL";
 
     // ------------------------------------------------------------------ SemVer
 
@@ -136,21 +138,23 @@ namespace MiDisplay::Updater
     // `MiDisplay-<ver>-Setup.exe`
     std::string LocalInstallerFileName(SemVer const& version);
 
-    // Inno Setup 静默覆盖安装基础参数（含 /SP- 与 /LAUNCHAFTERINSTALL）
-    std::wstring BuildSilentInstallArgs();
+    // Inno Setup 静默覆盖安装基础参数（默认 /LAUNCHAFTERINSTALL；无头引擎模式使用 /HEADLESSAFTERINSTALL）
+    std::wstring BuildSilentInstallArgs(bool headlessAfterInstall = false);
 
     // 拼装传给 Setup.exe 的参数串（自动剥离目录末尾斜杠，防止 Win32 CommandLineToArgvW 将 \" 误解析为转义引号）
     std::wstring BuildInstallerParameters(
         std::wstring const& targetInstallDir = {},
-        std::wstring const& logFilePath = {});
+        std::wstring const& logFilePath = {},
+        bool headlessAfterInstall = false);
 
     // 原生直拉 GUI 安装包命令行（零 PowerShell / 零控制台闪烁）：
-    //   "<installerPath>" /VERYSILENT ... [/DIR="<targetDir>"] [/LOG="<logFilePath>"]
+    //   "<installerPath>" /VERYSILENT ... [/LAUNCHAFTERINSTALL | /HEADLESSAFTERINSTALL] [/DIR="<targetDir>"] [/LOG="<logFilePath>"]
     // 若传入的 targetPath 以 .exe 结尾（兼容旧调用签名传入 appExePath），自动取其父目录作为 /DIR。
     std::wstring BuildUpgradeCommandLine(
         std::wstring const& installerPath,
         std::wstring const& targetInstallDirOrAppExe = {},
-        std::wstring const& logFilePath = {});
+        std::wstring const& logFilePath = {},
+        bool headlessAfterInstall = false);
 
     // ------------------------------------------------------------------ 错误 / 回调
 
@@ -203,9 +207,10 @@ namespace MiDisplay::Updater
     DownloadOutcome DownloadAndVerifyUpdate(ReleaseAssetInfo const& info, std::atomic<bool>& cancelFlag,
         ProgressCallback onProgress);
 
-    // 先执行 onBeforeTerminate()（还原 Gamma 等状态），再拉起脱离进程树的静默安装守护，
-    // 最后 PostQuitMessage(0) 通知本进程优雅退出（须在 UI 线程调用）。
+    // 先拉起脱离进程树的静默安装程序（headlessAfterInstall=true 时传 /HEADLESSAFTERINSTALL 令新版以 --daemon 重启），
+    // 再执行 onBeforeTerminate()（发送 ui.quit、还原 Gamma/背光、释放互斥体并退出消息循环；须在 UI 线程调用）。
     UpdateError LaunchSilentUpgradeAndExit(std::filesystem::path const& verifiedInstallerPath,
-        std::function<void()> onBeforeTerminate);
+        std::function<void()> onBeforeTerminate,
+        bool headlessAfterInstall = false);
 #endif
 }

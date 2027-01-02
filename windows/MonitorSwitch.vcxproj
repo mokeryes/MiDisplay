@@ -56,7 +56,7 @@
   <PropertyGroup>
     <OutDir>$(ProjectDir)build\$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)obj\$(Configuration)\</IntDir>
-    <TargetName>MiDisplay</TargetName>
+    <TargetName>midisplayd</TargetName>
     <GenerateProjectSpecificOutputFolder>false</GenerateProjectSpecificOutputFolder>
   </PropertyGroup>
 
@@ -283,8 +283,11 @@
 
   <Target Name="CopyDeviceAssets" AfterTargets="Build">
     <ItemGroup>
-      <DeviceJarFiles Include="$(ProjectDir)..\Assets\*.jar;$(ProjectDir)Assets\*.apk" />
+      <DeviceJarFiles Include="$(ProjectDir)..\Assets\*.jar" />
+      <DeviceApkFiles Include="$(ProjectDir)Assets\*.apk" />
     </ItemGroup>
-    <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <MakeDir Directories="$(OutDir)tools" />
+    <Copy SourceFiles="@(DeviceJarFiles)" DestinationFolder="$(OutDir)tools" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(DeviceApkFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 </Project>

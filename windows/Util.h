@@ -138,6 +138,14 @@ namespace Util
     inline std::wstring FindAsset(std::wstring const& name)
     {
         auto exeDirectory = ExeDirectory();
+        // §1.2.2: bundled tools & device JARs live under <exeDir>\tools\ first
+        // so {app} on User PATH never shadows system tools.
+        auto inTools = JoinPath(JoinPath(exeDirectory, L"tools"), name);
+        if (FileExists(inTools))
+        {
+            return inTools;
+        }
+        // Safe fallback to <exeDir> (root assets like MiDisplayBLE.apk & dev build dirs).
         auto direct = JoinPath(exeDirectory, name);
         if (FileExists(direct))
         {

@@ -1209,10 +1209,10 @@ namespace AudioMixer
     // MiDisplay 渲染音频会话专用 GUID（与默认空会话隔离，严防多进程同 exe 误静音）
     inline constexpr wchar_t kMiDisplayRenderAudioSessionGuidLowerW[] = L"9b3a1e44-7f2c-4e18-b862-6d4e5f9a21c0";
 
-    // 判断 WASAPI SessionIdentifier / SessionInstanceIdentifier 是否属于 MiDisplay 自身渲染会话或同可执行文件子进程（如 --ui）
+    // 判断 WASAPI SessionIdentifier / SessionInstanceIdentifier 是否属于 MiDisplay 自身渲染会话或同可执行文件子进程
     inline bool IsOwnMiDisplaySessionIdentifier(
         std::wstring_view sessionId,
-        std::wstring_view selfExeBasename = L"MiDisplay.exe") noexcept
+        std::wstring_view selfExeBasename = L"midisplayd.exe") noexcept
     {
         if (sessionId.empty())
         {
@@ -1263,7 +1263,9 @@ namespace AudioMixer
         {
             return true;
         }
-        return matchesExeBasename(L"midisplay.exe") || matchesExeBasename(L"monitorswitch.exe");
+        return matchesExeBasename(L"midisplayd.exe")
+            || matchesExeBasename(L"midisplay.exe")
+            || matchesExeBasename(L"monitorswitch.exe");
     }
 
     // RC-4 / M5-1.2: 彻底废除对物理麦克风写 OS 级硬件静音（统一返回 false，闭麦仅走纯软件零帧门控）

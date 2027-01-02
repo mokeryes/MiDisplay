@@ -530,6 +530,14 @@ namespace
             auto weakSelf = weak_from_this();
             std::wstring const hostTitle = MiDisplay::LaunchOptions::BuildHostWindowTitleW(options_);
 
+            // Initialize 3-tier config.toml / state.json BEFORE deciding tray vs headless mode so
+            // `--login` honors `daemon.startup_mode` ("headless" vs "engine_and_tray") per Spec §5.3.
+            InitializeControlHostAndMigrate();
+            if (!Config::IsIsolatedConfigDir())
+            {
+                (void)Startup::MigrateLegacyRunEntryIfNeeded();
+            }
+
             if (daemonMode_)
             {
                 // Headless --daemon mode: create minimal hidden Win32 message window only.
@@ -567,7 +575,6 @@ namespace
             wtsRegistered_ = WTSRegisterSessionNotification(hostHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
 
             callbacks->window = hostHwnd;
-            InitializeControlHostAndMigrate();
 
             state = std::make_shared<AppState>([queue = callbacks](auto callback) { (void)queue->Post(std::move(callback)); });
             state->AddChangeHandler([weakSelf] {
@@ -667,15 +674,38 @@ namespace
             StartControlHostIpc();
             Changed();
 
+            // §6.3 post-update restoration: consume `pre_update_ui_connected` from state.json once.
+            bool restoreUiAfterUpdate = false;
+            if (controlHost_)
+            {
+                if (auto stateJson = controlHost_->StateGetJson())
+                {
+                    if (auto parsed = PeerProtocol::Json::Parse(*stateJson); parsed && parsed->IsObject())
+                    {
+                        if (auto const* preUi = parsed->Get("pre_update_ui_connected"); preUi && preUi->IsBool())
+                        {
+                            restoreUiAfterUpdate = preUi->AsBool();
+                            (void)controlHost_->StateMergeJson(R"({"pre_update_ui_connected":null})");
+                        }
+                    }
+                }
+            }
+
             SetTimer(hostHwnd, PollTimer, 10000, nullptr);
-            if (!daemonMode_ && !state->Configured()) SetTimer(hostHwnd, FirstRunTimer, 800, nullptr);
+            if (!daemonMode_ && !restoreUiAfterUpdate && !state->Configured()) SetTimer(hostHwnd, FirstRunTimer, 800, nullptr);
             state->Refresh();
             Log::Line(daemonMode_ ? L"headless daemon installed" : L"tray installed");
 
+            if (restoreUiAfterUpdate)
+            {
+                // Pre-update session had MiDisplayUI.exe connected -> restore it cleanly after upgrade.
+                RequestUiDirective("ui.open", R"({"surface":"center"})", true);
+            }
+
             if (!daemonMode_)
             {
-                // Phase 2: ZERO forced hidden pre-start of MiDisplayUI.exe!
-                // MiDisplayUI.exe --ipc launches strictly on demand (tray click, preview env var, or ui.* --launch-ui).
+                // Phase 2/3: ZERO forced hidden pre-start of MiDisplayUI.exe!
+                // MiDisplayUI.exe --ipc launches strictly on demand (tray click, preview env var, pre-update restore, or ui.* --launch-ui).
                 if (PreviewEnabled(L"MIDISPLAY_NO_AUTO_HIDE") || PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE"))
                     RequestUiDirective("ui.open", R"({"surface":"panel"})", true);
                 if (PreviewEnabled(L"MIDISPLAY_PREVIEW_SETTINGS") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS"))
@@ -4521,6 +4551,37 @@ namespace
             // Ensure host_id is populated in state.json (either from migration or freshly generated)
             (void)Config::HostId();
             SyncUiStateFromControlHost();
+
+            // Spec §5.3: when started via HKCU\...\Run\MiDisplay (`--login`), honor `daemon.startup_mode`.
+            if (options_.loginLaunch && !daemonMode_)
+            {
+                bool wantHeadless = false;
+                if (auto smRaw = controlHost_->ConfigGetJson("daemon.startup_mode"))
+                {
+                    if (auto smVal = PeerProtocol::Json::Parse(*smRaw); smVal && smVal->IsString())
+                    {
+                        wantHeadless = (smVal->AsString() == "headless");
+                    }
+                }
+                if (wantHeadless)
+                {
+                    daemonMode_ = true;
+                    opt.headlessMode = true;
+                    Config::AttachControlHost(nullptr);
+                    controlHost_.reset();
+                    MdStatus reSt = MD_OK;
+                    if (auto recreated = MiDisplay::RustControlHost::Create(opt, &reSt))
+                    {
+                        controlHost_ = std::make_unique<MiDisplay::RustControlHost>(std::move(*recreated));
+                        Config::AttachControlHost(controlHost_->Raw());
+                        SyncUiStateFromControlHost();
+                    }
+                    else
+                    {
+                        Log::Line(L"md_control_create (headless login) failed status=" + std::to_wstring(static_cast<int>(reSt)));
+                    }
+                }
+            }
         }
 
         void InitializeControlRpcDispatcher()
@@ -4772,7 +4833,7 @@ namespace
             bool calibrationActive)
         {
             // Allow passive HUD delivery whenever desktop mode is active OR standalone MiDisplayUI.exe is connected
-            // (e.g. when MiDisplayUI.exe auto-started MiDisplay.exe --daemon). Never launch GPU UI on passive HUD ticks.
+            // (e.g. when MiDisplayUI.exe auto-started midisplayd.exe --daemon). Never launch GPU UI on passive HUD ticks.
             if ((daemonMode_ && !IsUiConnected()) || !hudEnabled_ || sessionLocked_ || calibrationActive) return;
             MiDisplay::ControlRpc::HudLevelInfo hud{};
             hud.label = std::move(label);
@@ -5494,13 +5555,52 @@ namespace
                     }
                     self->updateState_.phase = UpdatePhase::Installing;
                     self->QueuePublish();
+
+                    // §6.3 Headless Auto-Update: persist pre_update_ui_connected in state.json before launching
+                    // Setup.exe, and pass /HEADLESSAFTERINSTALL when running pure headless (daemonMode_ && !uiConnected).
+                    bool const uiConnectedNow = self->IsUiConnected();
+                    bool const relaunchHeadless = self->daemonMode_ && !uiConnectedNow;
+                    if (self->controlHost_)
+                    {
+                        std::string const patch = uiConnectedNow
+                            ? R"({"pre_update_ui_connected":true})"
+                            : R"({"pre_update_ui_connected":false})";
+                        (void)self->controlHost_->StateMergeJson(patch);
+                    }
+
                     auto err = MiDisplay::Updater::LaunchSilentUpgradeAndExit(
                         dl.installerPath,
                         [weak]() {
-                            if (auto s = weak.lock(); s && s->state) s->state->PrepareForShutdown();
-                        });
+                            auto s = weak.lock();
+                            if (!s) return;
+                            // 1. Gracefully ask connected MiDisplayUI.exe to quit before upgrade replacement.
+                            if (s->controlHost_ && s->IsUiConnected())
+                            {
+                                (void)s->controlHost_->SendUiDirective("ui.quit", "{}");
+                            }
+                            // 2. Restore soft-disabled displays, Gamma ramp, and backlight cleanly.
+                            if (s->state)
+                            {
+                                s->state->PrepareForShutdown();
+                            }
+                            // 3. Exit message loop cleanly so TrayHost::Run() tears down IPC/tray/window
+                            //    and RunTray() releases the single-instance mutex cleanly.
+                            if (HWND const wnd = s->HostWindow())
+                            {
+                                PostMessageW(wnd, WM_CLOSE, 0, 0);
+                            }
+                            else
+                            {
+                                PostQuitMessage(0);
+                            }
+                        },
+                        relaunchHeadless);
                     if (!err.ok())
                     {
+                        if (self->controlHost_)
+                        {
+                            (void)self->controlHost_->StateMergeJson(R"({"pre_update_ui_connected":null})");
+                        }
                         self->updateState_.phase = UpdatePhase::Failed;
                         self->updateState_.errorMessage = err.message.empty() ? "启动安装程序失败" : err.message;
                         self->QueuePublish();
