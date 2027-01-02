@@ -985,6 +985,189 @@ enum LegacyMacConfigExporter {
         return try encoder.encode(snapshot)
     }
 
+    /// 生成严格对齐 Rust `midisplay-control::migration::migrate_macos` 契约的 JSON 字节
+    /// （结构：`{"defaults": {...}, "peer_identity": {...}, "display_workspace": {...}}`），
+    /// 供 `md_control_config_migrate_legacy_json("macos_defaults", ...)` 直接消费；绝不修改或删除旧存储。
+    static func exportRustMigrationPayloadJSONData(
+        defaults: UserDefaults = .standard,
+        peerIdentityURL: URL = PeerIdentityStore.defaultStorageURL,
+        displayWorkspaceURL: URL = DisplayWorkspaceStore.defaultStorageURL,
+        launchAtLoginProvider: () -> Bool = { LaunchAtLogin.currentStatus().isEnabled },
+        includeSecrets: Bool = true
+    ) throws -> Data {
+        let snapshot = exportSnapshot(
+            defaults: defaults,
+            peerIdentityURL: peerIdentityURL,
+            displayWorkspaceURL: displayWorkspaceURL,
+            launchAtLoginProvider: launchAtLoginProvider,
+            includeSecrets: includeSecrets
+        )
+
+        var defs: [String: AnyCodableValue] = [:]
+
+        // 1. Smart monitors (`MonitorSwitch.monitors.v2`)
+        if !snapshot.config.displays.smartMonitors.isEmpty {
+            let monitorsArr: [AnyCodableValue] = snapshot.config.displays.smartMonitors.map { mon in
+                var bleObj: [String: AnyCodableValue] = [
+                    "enabled": .bool(mon.ble.enabled),
+                    "deviceId": .string(mon.ble.deviceId),
+                    "peripheralUUID": .string(mon.ble.peripheralId),
+                ]
+                if includeSecrets, let tok = snapshot.secrets?.bleTokens[mon.id], !tok.isEmpty {
+                    bleObj["token"] = .string(tok)
+                }
+                return .object([
+                    "id": .string(mon.id),
+                    "name": .string(mon.name),
+                    "linkedDisplayId": .string(mon.linkedDisplayId),
+                    "manualDisplayOverride": .bool(mon.manualDisplayOverride),
+                    "adb": .object([
+                        "enabled": .bool(mon.adb.enabled),
+                        "address": .string(mon.adb.address),
+                    ]),
+                    "bluetooth": .object(bleObj),
+                ])
+            }
+            defs[monitorsKey] = .array(monitorsArr)
+        }
+
+        if !snapshot.config.displays.selectedId.isEmpty {
+            defs[selectedMonitorKey] = .string(snapshot.config.displays.selectedId)
+        }
+        if !snapshot.state.hostId.isEmpty {
+            defs[Config.hostIdKey] = .string(snapshot.state.hostId)
+        }
+        if !snapshot.state.peerRuntime.trustedPeerSlots.isEmpty,
+           let slotsVal = try? AnyCodableValue.fromEncodable(snapshot.state.peerRuntime.trustedPeerSlots) {
+            defs[trustedPeerSlotsKey] = slotsVal
+        }
+
+        // 6. DDC external displays
+        if !snapshot.config.displays.external.isEmpty,
+           let extVal = try? AnyCodableValue.fromEncodable(snapshot.config.displays.external) {
+            defs[DdcSettingsStore.storageKey] = extVal
+        }
+
+        // 7. Hidden GPUI/display keys
+        if !snapshot.config.displays.aliases.isEmpty {
+            defs[displayAliasesKey] = .object(snapshot.config.displays.aliases.mapValues { .string($0) })
+        }
+        if !snapshot.config.displays.portHostOverrides.isEmpty {
+            var mapsObj: [String: AnyCodableValue] = [:]
+            for (dispKey, inner) in snapshot.config.displays.portHostOverrides {
+                mapsObj[dispKey] = .object(inner.mapValues { .string($0) })
+            }
+            defs[displayPortMapsKey] = .object(mapsObj)
+        }
+
+        // 8. Display & layout & peer flags
+        defs[Config.offHostAutoDisconnectEnabledKey] = .bool(snapshot.config.displays.offHostAutoDisconnect)
+        defs[InputHotkeyStore.syncPanelKey] = .bool(snapshot.config.displays.syncInputSwitch)
+        defs[localSeamWarpEnabledKey] = .bool(snapshot.config.layout.localSeamWarp)
+        defs[lanDiscoveryAuthorizedKey] = .bool(snapshot.config.peer.lanDiscoveryAuthorized)
+
+        // 9. KVM
+        defs[Config.softKvmEnabledKey] = .bool(snapshot.config.kvm.enabled)
+        defs[Config.softKvmToggleHotkeyKey] = .string(snapshot.config.kvm.toggleHotkey)
+        defs[Config.softKvmSwitchFocusFollowKey] = .bool(snapshot.config.kvm.switchFocusFollow)
+        for (pairKey, scale) in snapshot.config.kvm.crossMouseSpeed {
+            defs["\(Config.softKvmCrossMouseSpeedKeyPrefix)\(pairKey)"] = .double(scale)
+        }
+
+        // 10. Clipboard
+        defs[Config.clipboardSyncEnabledKey] = .bool(snapshot.config.clipboard.enabled)
+        if !snapshot.config.clipboard.defaultPasteDirectory.isEmpty {
+            defs[Config.defaultPasteDirectoryKey] = .string(snapshot.config.clipboard.defaultPasteDirectory)
+        }
+
+        // 11. Audio
+        defs[captureVolumeKeysKey] = .bool(snapshot.config.audio.captureVolumeKeys)
+        defs[volumeKeyTargetKey] = .string(snapshot.config.audio.volumeKeyTarget)
+        defs[audioVolumeRoutingModeKey] = .string(snapshot.config.audio.volumeRoutingMode)
+        defs[Config.autoSpeakerAecKey] = .bool(snapshot.config.audio.autoSpeakerAec)
+        defs[Config.audioRouterViewModeKey] = .string(snapshot.config.audio.routerViewMode)
+        defs[Config.audioRouterExpandedKey] = .bool(snapshot.config.audio.routerExpanded)
+        defs[Config.audioMicExpandedKey] = .bool(snapshot.config.audio.micExpanded)
+        defs[Config.audioExpandedColumnKey] = .string(snapshot.config.audio.expandedColumn)
+        if !snapshot.config.audio.focusedOutputId.isEmpty {
+            defs[Config.audioFocusedOutputIdKey] = .string(snapshot.config.audio.focusedOutputId)
+        }
+        for (endpointId, ms) in snapshot.config.audio.endpointAcousticOffsetsMs {
+            defs["\(acousticOffsetPrefixPrimary)\(endpointId)"] = .double(ms)
+        }
+
+        // 12. Hotkeys
+        defs[captureBrightnessKeysKey] = .bool(snapshot.config.hotkeys.captureBrightnessKeys)
+        defs[Config.brightnessKeyTargetKey] = .string(snapshot.config.hotkeys.brightnessKeyTarget)
+        defs[InputHotkeyStore.targetKey] = .string(snapshot.config.hotkeys.inputSwitchTarget)
+        defs[InputHotkeyStore.bindingsKey] = .object([
+            "dp": .string(snapshot.config.hotkeys.inputs.dp),
+            "hdmi1": .string(snapshot.config.hotkeys.inputs.hdmi1),
+            "hdmi2": .string(snapshot.config.hotkeys.inputs.hdmi2),
+            "usbc": .string(snapshot.config.hotkeys.inputs.usbc),
+        ])
+
+        // 13. UI & appearance (`migrate_macos` expects decoded JSON object for `appearance-v1`)
+        defs[appearanceV1Key] = .object([
+            "theme": .string(snapshot.config.ui.theme),
+            "appearance": .string(snapshot.config.ui.appearance),
+            "emboss_depth": .int(Int64(snapshot.config.ui.embossDepth)),
+            "show_picture_controls": .bool(snapshot.config.ui.panel.showPictureControls),
+            "show_audio_mixer": .bool(snapshot.config.ui.panel.showAudioMixer),
+            "show_display_power": .bool(snapshot.config.ui.panel.showDisplayPower),
+            "show_topology_rebuild": .bool(snapshot.config.ui.panel.showTopologyRebuild),
+        ])
+        defs[showDockIconKey] = .bool(snapshot.config.ui.showDockIcon)
+        defs[gpuiHudKey] = .bool(snapshot.config.ui.showHud)
+        defs[gpuiFilesKey] = .bool(snapshot.config.ui.notifyFiles)
+        defs[gpuiDevicesKey] = .bool(snapshot.config.ui.notifyDevices)
+        defs["showMonitorVolumeOsd"] = .bool(snapshot.config.ui.showMonitorVolumeOsd)
+        defs["panel.showDisplayCard"] = .bool(snapshot.config.ui.panel.showDisplayCard)
+        defs["panel.showPictureControls"] = .bool(snapshot.config.ui.panel.showPictureControls)
+        defs["panel.showDisplayPower"] = .bool(snapshot.config.ui.panel.showDisplayPower)
+        defs["panel.showTopologyRebuild"] = .bool(snapshot.config.ui.panel.showTopologyRebuild)
+        defs["showAudioMixerInPanel"] = .bool(snapshot.config.ui.panel.showAudioMixer)
+
+        // 14. Daemon & diagnostics
+        defs[Config.debugLoggingEnabledKey] = .bool(snapshot.config.daemon.debugLogging)
+        defs["SMAppService.mainApp"] = .bool(snapshot.config.daemon.launchAtLogin)
+
+        // 15. Engine overrides
+        defs[AudioOpusFallbackConfig.userDefaultsKey] = .bool(snapshot.config.engineOverrides.audioOpusFallback)
+        defs["kvmEngineV3Enabled"] = .bool(snapshot.config.engineOverrides.kvmV3)
+        defs["transferEngineV3Enabled"] = .bool(snapshot.config.engineOverrides.transferV3)
+
+        // 16. State flags & WAL
+        defs[hasLaunchedBeforeKey] = .bool(snapshot.state.hasLaunchedBefore)
+        defs["onboardingCompleted"] = .bool(snapshot.state.onboardingCompleted)
+        if !snapshot.state.recoveryWal.softDisabledDisplays.isEmpty {
+            defs["softDisabledDisplays"] = .array(snapshot.state.recoveryWal.softDisabledDisplays.map { .int(Int64($0)) })
+        }
+
+        var root: [String: AnyCodableValue] = ["defaults": .object(defs)]
+
+        // 4. `peer_identity`
+        if let rawPeerData = try? Data(contentsOf: peerIdentityURL),
+           var peerObj = (try? JSONDecoder().decode([String: AnyCodableValue].self, from: rawPeerData)) {
+            if !includeSecrets {
+                peerObj.removeValue(forKey: "identityPrivateKeyRawHex")
+                peerObj.removeValue(forKey: "ed25519PrivateKeyHex")
+                peerObj.removeValue(forKey: "x25519PrivateKeyHex")
+            }
+            root["peer_identity"] = .object(peerObj)
+        }
+
+        // 5. `display_workspace`
+        if let ws = snapshot.state.workspace,
+           let wsVal = try? AnyCodableValue.fromEncodable(ws) {
+            root["display_workspace"] = wsVal
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(AnyCodableValue.object(root))
+    }
+
     // MARK: - 内部只读解析辅助
 
     private static func readBool(

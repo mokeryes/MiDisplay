@@ -1,6 +1,7 @@
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import MiDisplayCoreFFI
 
 private struct MacControlPhase1Failure: Error, CustomStringConvertible {
     let description: String
@@ -816,6 +817,157 @@ func runMacControlPhase1Tests() {
             try mcExpectEqual(stopResp["result"]?.objectValue?["stopping"]?.boolValue, true)
             try mcExpectEqual(backend.stopCalls.count, 1)
         }
+    }
+
+    // MARK: 5. Step B: 实链 `md_control_*` C ABI 端到端集成测试
+
+    check("MacControlBridge (md_control_* live FFI): 隔离短哈希路径、macOS 旧配置迁移、密钥隔离与删除、IPC 与事件广播") {
+        let suiteName = "com.midisplay.test.stepb.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midisplay-stepb-ffi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        // 准备包含隐藏 UI 键与敏感密钥的 macOS 旧配置源（测试只读迁移契约）
+        let monitorId = UUID()
+        let bleSecret = "StepB_SecretToken_7788"
+        let mon = MonitorProfile(
+            id: monitorId,
+            name: "测试主屏",
+            bluetooth: BluetoothConfig(enabled: true, token: bleSecret, deviceId: "A3F9-1C02"),
+            adb: AdbConfig(enabled: true, address: "192.168.10.22"),
+            linkedDisplayUUID: "11223344-5566-7788-99AA-BBCCDDEEFF00"
+        )
+        Config.saveMonitors([mon], to: defaults)
+        defaults.set(["disp:edid:1234": "书房主屏"], forKey: LegacyMacConfigExporter.displayAliasesKey)
+        defaults.set(["disp:edid:1234": ["29": 1, "23": 0]], forKey: LegacyMacConfigExporter.displayPortMapsKey)
+        let bits = LegacyAppearanceBits(embossDepth: 68, softTheme: true, darkAppearance: true)
+        defaults.set(Int(bits.encodedRawValue), forKey: LegacyMacConfigExporter.appearanceV1Key)
+        defaults.set(14.5, forKey: "com.midisplay.audio.userAcousticOffsetMs.local:Spk")
+        let hotkeyStore = InputHotkeyStore(defaults: defaults)
+        hotkeyStore.setBinding(
+            HotkeyBinding(keyCode: UInt32(kVK_ANSI_2), carbonModifiers: HotkeyBinding.controlMask | HotkeyBinding.commandMask),
+            for: .hdmi1
+        )
+
+        let peerURL = tempDir.appendingPathComponent("legacy_peer_identity.json")
+        let wsURL = tempDir.appendingPathComponent("legacy_display_workspace.json")
+        let peerCfg = PeerPersistedConfig(
+            hostId: "CAFEBABE",
+            identityPrivateKeyRawHex: "aabbccddeeff00112233445566778899",
+            pairedPeer: TrustedPeerRecord(
+                peerHostId: "12345678",
+                peerHostName: "WinPeer",
+                peerOs: "windows",
+                peerIdPubHex: "9988776655443322",
+                pairedAtMs: 5000
+            ),
+            lastClockBiasMs: 2
+        )
+        try JSONEncoder().encode(peerCfg).write(to: peerURL)
+
+        let migrationPayload = try LegacyMacConfigExporter.exportRustMigrationPayloadJSONData(
+            defaults: defaults,
+            peerIdentityURL: peerURL,
+            displayWorkspaceURL: wsURL,
+            launchAtLoginProvider: { false },
+            includeSecrets: true
+        )
+
+        let isoConfigDir = tempDir.appendingPathComponent("iso_cfg", isDirectory: true)
+        try FileManager.default.createDirectory(at: isoConfigDir, withIntermediateDirectories: true)
+
+        let bridge = try MacControlBridge(
+            configDirOverride: isoConfigDir.path,
+            engineVersion: "2.8.0-test",
+            hostId: "CAFEBABE",
+            headlessMode: true,
+            enableFileWatcher: false,
+            onRpcDispatch: { _, method, _ in
+                if method == "daemon.status" {
+                    return .result(Data("{\"pid\":1,\"mode\":\"headless\"}".utf8))
+                }
+                return .code(-32601, "Unknown method \(method)")
+            },
+            onConfigReload: nil
+        )
+        defer { bridge.destroy() }
+
+        // 1. 验证隔离路径与 SUN_LEN < 104B 短哈希 UDS 路径
+        guard let paths = bridge.getPaths() else {
+            throw MacControlPhase1Failure(description: "getPaths returned nil")
+        }
+        try mcExpectEqual(paths.isolated, true)
+        try mcExpectEqual(paths.hash8?.count, 8, "hash8 must be 8 hex chars")
+        try mcExpect(paths.controlEndpoint.utf8.count < 104, "control UDS path must stay < 104 bytes")
+        try mcExpect(paths.agentEndpoint.utf8.count < 104, "agent UDS path must stay < 104 bytes")
+
+        // 2. 迁移 macOS 旧配置并校验 config.toml 脱敏 + secrets.json 准确写入
+        let migOut = bridge.migrateLegacyJson(
+            source: "macos_defaults",
+            legacyJson: migrationPayload,
+            checkOnly: false,
+            force: false
+        )
+        try mcExpectEqual(migOut.status, Int32(MD_OK.rawValue), "migrateLegacyJson should succeed")
+
+        guard let fullCfgData = bridge.configGetJson(key: nil),
+              let fullCfgText = String(data: fullCfgData, encoding: .utf8),
+              let fullCfgObj = try? decodeJsonObject(fullCfgData) else {
+            throw MacControlPhase1Failure(description: "configGetJson returned invalid JSON")
+        }
+        try mcExpect(!fullCfgText.contains(bleSecret), "config.toml / config_get must NEVER contain BLE token")
+        try mcExpect(!fullCfgText.contains("aabbccddeeff00112233445566778899"), "config_get must NEVER contain Ed25519 private key")
+        try mcExpectEqual(fullCfgObj["ui"]?.objectValue?["theme"]?.stringValue, "soft")
+        try mcExpectEqual(fullCfgObj["ui"]?.objectValue?["appearance"]?.stringValue, "dark")
+        try mcExpectEqual(fullCfgObj["ui"]?.objectValue?["emboss_depth"]?.intValue, 68)
+        try mcExpectEqual(fullCfgObj["displays"]?.objectValue?["aliases"]?.objectValue?["disp:edid:1234"]?.stringValue, "书房主屏")
+        try mcExpectEqual(fullCfgObj["displays"]?.objectValue?["port_host_overrides"]?.objectValue?["disp:edid:1234"]?.objectValue?["29"]?.stringValue, "mac")
+        try mcExpectEqual(fullCfgObj["hotkeys"]?.objectValue?["inputs"]?.objectValue?["hdmi1"]?.stringValue, "Ctrl+Cmd+2")
+
+        // 3. 验证 secrets.json 读取与删除语义
+        try mcExpectEqual(bridge.getBleToken(monitorId: monitorId.uuidString), bleSecret)
+        try mcExpectEqual(bridge.setBleToken(monitorId: monitorId.uuidString, token: nil), true)
+        try mcExpectEqual(bridge.getBleToken(monitorId: monitorId.uuidString), nil, "setting nil token must remove it from secrets.json")
+
+        // 4. 启动双通道 IPC、设置配置、校验 TOML、广播事件、冲刷并优雅关闭
+        try bridge.startIpc()
+        let setRes = bridge.configSetJson(entriesJson: Data("{\"ui.emboss_depth\":33}".utf8), dryRun: false)
+        try mcExpectEqual(setRes.status, Int32(MD_OK.rawValue))
+        try mcExpectEqual(bridge.configFlush(), true)
+        if let depthData = bridge.configGetJson(key: "ui.emboss_depth"),
+           let depthVal = try? JSONDecoder().decode(AnyCodableValue.self, from: depthData) {
+            try mcExpectEqual(depthVal.intValue, 33)
+        } else {
+            throw MacControlPhase1Failure(description: "failed to read updated ui.emboss_depth")
+        }
+
+        let validateData = MacControlBridge.configValidateToml("schema_version = 1\n[ui]\ntheme = \"glass\"\n")
+        try mcExpect(validateData != nil, "configValidateToml should return JSON report")
+
+        let seq = bridge.broadcastEvent(
+            topic: "display",
+            kind: "display.brightness_changed",
+            structural: false,
+            payloadJson: Data("{\"display_id\":\"disp:uuid:1\",\"brightness\":55}".utf8)
+        )
+        try mcExpect((seq ?? 0) > 0, "broadcastEvent should return monotonic seq > 0")
+
+        // 5. 验证 md_control_resolve_target_json 规范解析
+        let candidatesJson = Data("[{\"id\":\"disp:uuid:1111\",\"name\":\"Main\",\"alias\":\"主屏\",\"channel\":\"smart\",\"is_builtin\":false,\"is_cursor\":false,\"is_selected\":true}]".utf8)
+        let resolved = MacControlBridge.resolveTargetJson(
+            selector: "@selected",
+            candidatesJson: candidatesJson,
+            allowAll: false,
+            cursorAvailable: false
+        )
+        try mcExpectEqual(resolved.status, Int32(MD_OK.rawValue))
+
+        bridge.stopIpc()
     }
 
     print("MacControlPhase1 summary: \(total - failed) passed, \(failed) failed")

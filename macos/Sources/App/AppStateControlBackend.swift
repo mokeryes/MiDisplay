@@ -12,6 +12,8 @@ final class AppStateControlBackend: MacControlBackend {
     private let startedAtUptime: TimeInterval
     private let defaults: UserDefaults
     private let isolatedSuiteName: String?
+    private weak var controlBridge: MacControlBridge?
+    private var syncedBleMonitorIds: Set<String> = []
     private let onStopRequested: ((Bool, Bool) -> Void)?
     private let onRestartRequested: ((Bool, Bool) -> Void)?
     private let uiConnectedProvider: () -> Bool
@@ -46,9 +48,170 @@ final class AppStateControlBackend: MacControlBackend {
         self.onRestartRequested = onRestartRequested
     }
 
+    func attachControlBridge(_ bridge: MacControlBridge?) {
+        self.controlBridge = bridge
+    }
+
     func cleanupIsolatedDefaultsIfNeeded() {
         if let suite = isolatedSuiteName {
             defaults.removePersistentDomain(forName: suite)
+        }
+    }
+
+    /// 同步智能显示器 BLE Token 至 Rust `secrets.json`（含空 Token 删除与已删除显示器孤儿密钥清理）。
+    func syncSmartMonitorSecretsToControlBridge() {
+        guard let bridge = controlBridge else { return }
+        var currentIds = Set<String>()
+        for controller in state.controllers {
+            let id = controller.id.uuidString
+            currentIds.insert(id)
+            let token: String? = controller.profile.bluetooth.hasPairedCredentials
+                ? controller.profile.bluetooth.token
+                : nil
+            _ = bridge.setBleToken(monitorId: id, token: token)
+        }
+        for staleId in syncedBleMonitorIds.subtracting(currentIds) {
+            _ = bridge.setBleToken(monitorId: staleId, token: nil)
+        }
+        syncedBleMonitorIds = currentIds
+    }
+
+    /// 处理 Rust `on_config_reload` 回调（磁盘热重载或 CLI `config.set`/`config.unset` 后同步内存 `AppState` 与 Phase 1 UI 镜像）。
+    func applyConfigReloadPayload(_ payloadData: Data) {
+        guard let root = try? JSONDecoder().decode([String: AnyCodableValue].self, from: payloadData),
+              let cfg = root["config"]?.objectValue else {
+            return
+        }
+        let isolated = launchOptions.isIsolatedConfigDir
+
+        if let daemon = cfg["daemon"]?.objectValue {
+            if let dbg = daemon["debug_logging"]?.boolValue {
+                if isolated { defaults.set(dbg, forKey: Config.debugLoggingEnabledKey) }
+                else if state.debugLoggingEnabled != dbg { state.debugLoggingEnabled = dbg }
+            }
+            if !isolated, let login = daemon["launch_at_login"]?.boolValue,
+               state.launchAtLoginEnabled != login {
+                state.setLaunchAtLogin(login)
+            }
+        }
+
+        if let ui = cfg["ui"]?.objectValue {
+            if let dock = ui["show_dock_icon"]?.boolValue {
+                if isolated { defaults.set(dock, forKey: LegacyMacConfigExporter.showDockIconKey) }
+                else if state.showDockIcon != dock { state.showDockIcon = dock }
+            }
+            if let theme = ui["theme"]?.stringValue {
+                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.theme", value: theme, to: defaults)
+            }
+            if let appearance = ui["appearance"]?.stringValue {
+                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.appearance", value: appearance, to: defaults)
+            }
+            if let depth = ui["emboss_depth"]?.intValue {
+                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.emboss_depth", value: depth, to: defaults)
+            }
+            if let hud = ui["show_hud"]?.boolValue {
+                if !isolated && state.showScreenHudOverlay != hud { state.showScreenHudOverlay = hud }
+                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.show_hud", value: hud, to: defaults)
+            }
+            if let osd = ui["show_monitor_volume_osd"]?.boolValue {
+                if isolated { defaults.set(osd, forKey: Config.showMonitorVolumeOsdKey) }
+                else if state.showMonitorVolumeOsd != osd { state.showMonitorVolumeOsd = osd }
+            }
+            if let nf = ui["notify_files"]?.boolValue {
+                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.notify_files", value: nf, to: defaults)
+            }
+            if let nd = ui["notify_devices"]?.boolValue {
+                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.notify_devices", value: nd, to: defaults)
+            }
+            if let panel = ui["panel"]?.objectValue {
+                if let pic = panel["show_picture_controls"]?.boolValue {
+                    if !isolated && state.showPictureControlsInPanel != pic { state.showPictureControlsInPanel = pic }
+                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_picture_controls", value: pic, to: defaults)
+                }
+                if let pwr = panel["show_display_power"]?.boolValue {
+                    if !isolated && state.showDisplayPowerInPanel != pwr { state.showDisplayPowerInPanel = pwr }
+                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_display_power", value: pwr, to: defaults)
+                }
+                if let topo = panel["show_topology_rebuild"]?.boolValue {
+                    if !isolated && state.showTopologyRebuildInPanel != topo { state.showTopologyRebuildInPanel = topo }
+                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_topology_rebuild", value: topo, to: defaults)
+                }
+                if let mix = panel["show_audio_mixer"]?.boolValue {
+                    if !isolated && state.showAudioMixerInPanel != mix { state.showAudioMixerInPanel = mix }
+                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_audio_mixer", value: mix, to: defaults)
+                }
+            }
+        }
+
+        if let displays = cfg["displays"]?.objectValue {
+            if let sync = displays["sync_input_switch"]?.boolValue {
+                if isolated { defaults.set(sync, forKey: InputHotkeyStore.syncPanelKey) }
+                else if state.syncInputSwitchInPanel != sync { state.syncInputSwitchInPanel = sync }
+            }
+            if let aliasesObj = displays["aliases"]?.objectValue {
+                var aliasMap: [String: String] = [:]
+                for (k, v) in aliasesObj {
+                    if let s = v.stringValue, !s.isEmpty { aliasMap[k] = s }
+                }
+                defaults.set(aliasMap, forKey: LegacyMacConfigExporter.displayAliasesKey)
+            }
+            if let overridesObj = displays["port_host_overrides"]?.objectValue {
+                var portMap: [String: [String: Int]] = [:]
+                for (dispKey, innerVal) in overridesObj {
+                    guard let innerObj = innerVal.objectValue else { continue }
+                    var encoded: [String: Int] = [:]
+                    for (portCode, hostVal) in innerObj {
+                        switch hostVal.stringValue?.lowercased() {
+                        case "mac": encoded[portCode] = 1
+                        case "win": encoded[portCode] = 0
+                        default: break
+                        }
+                    }
+                    if !encoded.isEmpty { portMap[dispKey] = encoded }
+                }
+                defaults.set(portMap, forKey: LegacyMacConfigExporter.displayPortMapsKey)
+            }
+        }
+
+        if let layout = cfg["layout"]?.objectValue,
+           let warp = layout["local_seam_warp"]?.boolValue {
+            if isolated { defaults.set(warp, forKey: LegacyMacConfigExporter.localSeamWarpEnabledKey) }
+            else if state.localSeamWarpEnabled != warp { state.localSeamWarpEnabled = warp }
+        }
+
+        if let clip = cfg["clipboard"]?.objectValue {
+            if let en = clip["enabled"]?.boolValue {
+                if isolated { defaults.set(en, forKey: Config.clipboardSyncEnabledKey) }
+                else if state.clipboardSync.isEnabled != en { state.clipboardSync.isEnabled = en }
+            }
+            if let dir = clip["default_paste_directory"]?.stringValue {
+                if isolated { defaults.set(dir, forKey: Config.defaultPasteDirectoryKey) }
+                else { state.clipboardSync.setDefaultPasteDirectory(path: dir) }
+            }
+        }
+
+        if let audio = cfg["audio"]?.objectValue {
+            if let cap = audio["capture_volume_keys"]?.boolValue {
+                if isolated { defaults.set(cap, forKey: LegacyMacConfigExporter.captureVolumeKeysKey) }
+                else if state.captureVolumeKeys != cap { state.captureVolumeKeys = cap }
+            }
+            if let aec = audio["auto_speaker_aec"]?.boolValue {
+                if isolated { defaults.set(aec, forKey: Config.autoSpeakerAecKey) }
+                else if state.audioMixer.autoSpeakerAec != aec { state.audioMixer.autoSpeakerAec = aec }
+            }
+            if let modeStr = audio["volume_routing_mode"]?.stringValue {
+                let mode: AudioVolumeRoutingMode = (modeStr == "always_cursor_monitor")
+                    ? .alwaysControlCursorMonitor
+                    : .followActiveOutputDevice
+                if isolated { defaults.set(mode.rawValue, forKey: LegacyMacConfigExporter.audioVolumeRoutingModeKey) }
+                else if state.audioVolumeRoutingMode != mode { state.audioVolumeRoutingMode = mode }
+            }
+        }
+
+        if let hotkeys = cfg["hotkeys"]?.objectValue,
+           let capBright = hotkeys["capture_brightness_keys"]?.boolValue {
+            if isolated { defaults.set(capBright, forKey: LegacyMacConfigExporter.captureBrightnessKeysKey) }
+            else if state.captureBrightnessKeys != capBright { state.captureBrightnessKeys = capBright }
         }
     }
 
@@ -70,6 +233,9 @@ final class AppStateControlBackend: MacControlBackend {
         let uptime = max(0, Int64((ProcessInfo.processInfo.systemUptime - startedAtUptime).rounded()))
         let abi = md_core_abi_version()
         let abiText = String(format: "%u.%u", abi >> 16, abi & 0xFFFF)
+        let paths = controlBridge?.getPaths()
+        let resolvedConfigPath = paths?.configFile ?? launchOptions.effectiveConfigFileURL().path
+        let resolvedIpcPath = paths?.controlEndpoint ?? ipcPathProvider()
         return MacDaemonStatusPayload(
             pid: getpid(),
             version: engineVersion,
@@ -77,8 +243,8 @@ final class AppStateControlBackend: MacControlBackend {
             uptimeSeconds: uptime,
             mode: launchOptions.isDaemon ? "headless" : "engine_and_gui",
             uiConnected: uiConnectedProvider(),
-            configPath: launchOptions.effectiveConfigFileURL().path,
-            ipcPath: ipcPathProvider(),
+            configPath: resolvedConfigPath,
+            ipcPath: resolvedIpcPath,
             memoryRssBytes: Self.currentResidentMemoryBytes(),
             rustCoreAbi: abiText
         )
@@ -163,6 +329,19 @@ final class AppStateControlBackend: MacControlBackend {
     // MARK: - Config（脱敏只读 + Phase 1 短期 UI 键镜像）
 
     func configGet(key: String?) -> Result<AnyCodableValue, MacControlRpcError> {
+        if let bridge = controlBridge {
+            guard let data = bridge.configGetJson(key: key),
+                  let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: data) else {
+                if let key, !key.isEmpty {
+                    return .failure(.notFound("Config key '\(key)' not found"))
+                }
+                return .failure(.internalError("Failed to read config from md_control"))
+            }
+            if let key, !key.isEmpty {
+                return .success(.object(["key": .string(key), "value": decoded]))
+            }
+            return .success(decoded)
+        }
         let export = exportRedactedLegacySnapshot()
         guard let root = try? AnyCodableValue.fromEncodable(export.config) else {
             return .failure(.internalError("Failed to serialize config snapshot"))
@@ -188,6 +367,27 @@ final class AppStateControlBackend: MacControlBackend {
         entries: [String: AnyCodableValue],
         dryRun: Bool
     ) -> Result<AnyCodableValue, MacControlRpcError> {
+        if let bridge = controlBridge,
+           let entriesData = try? JSONEncoder().encode(AnyCodableValue.object(entries)) {
+            let outcome = bridge.configSetJson(entriesJson: entriesData, dryRun: dryRun)
+            if outcome.status != Int32(MD_OK.rawValue) {
+                let msg = outcome.data.flatMap { String(data: $0, encoding: .utf8) } ?? "Invalid config update"
+                return .failure(.invalidConfig(msg))
+            }
+            if !dryRun {
+                for (key, value) in entries.sorted(by: { $0.key < $1.key }) {
+                    applyConfigEntry(key: key, value: value)
+                }
+            }
+            if let data = outcome.data,
+               let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: data) {
+                return .success(decoded)
+            }
+            return .success(.object([
+                "dry_run": .bool(dryRun),
+                "updated": .array(entries.keys.sorted().map { .string($0) }),
+            ]))
+        }
         // 先校验所有键值类型，确保原子拒绝非法输入
         for (key, value) in entries {
             if let validationError = validateConfigEntry(key: key, value: value) {
@@ -211,6 +411,19 @@ final class AppStateControlBackend: MacControlBackend {
     }
 
     func configUnset(keys: [String]) -> Result<AnyCodableValue, MacControlRpcError> {
+        if let bridge = controlBridge,
+           let keysData = try? JSONEncoder().encode(keys) {
+            let outcome = bridge.configUnsetJson(keysJson: keysData)
+            if outcome.status != Int32(MD_OK.rawValue) {
+                let msg = outcome.data.flatMap { String(data: $0, encoding: .utf8) } ?? "Invalid config unset"
+                return .failure(.invalidParams(msg))
+            }
+            if let data = outcome.data,
+               let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: data) {
+                return .success(decoded)
+            }
+            return .success(.object(["unset": .array(keys.map { .string($0) })]))
+        }
         let isolated = launchOptions.isIsolatedConfigDir
         var unsetKeys: [String] = []
         for key in keys {
@@ -269,11 +482,17 @@ final class AppStateControlBackend: MacControlBackend {
     }
 
     func configValidate(tomlText: String?) -> Result<AnyCodableValue, MacControlRpcError> {
-        if let tomlText, tomlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .success(.object([
-                "valid": .bool(false),
-                "errors": .array([.string("TOML content is empty")]),
-            ]))
+        if let tomlText {
+            if let reportData = MacControlBridge.configValidateToml(tomlText),
+               let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: reportData) {
+                return .success(decoded)
+            }
+            if tomlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .success(.object([
+                    "valid": .bool(false),
+                    "errors": .array([.string("TOML content is empty")]),
+                ]))
+            }
         }
         return .success(.object([
             "valid": .bool(true),
@@ -282,12 +501,32 @@ final class AppStateControlBackend: MacControlBackend {
     }
 
     func configReload() -> Result<AnyCodableValue, MacControlRpcError> {
+        if let bridge = controlBridge {
+            let outcome = bridge.configReload()
+            guard outcome.status == Int32(MD_OK.rawValue) else {
+                let msg = outcome.data.flatMap { String(data: $0, encoding: .utf8) } ?? "Config reload failed"
+                return .failure(.invalidConfig(msg))
+            }
+            if let data = outcome.data,
+               let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: data) {
+                return .success(decoded)
+            }
+        }
         state.refreshSystemDisplays()
         state.refreshLaunchAtLoginStatus()
         return .success(.object(["reloaded": .bool(true)]))
     }
 
     func configExport(format: String) -> Result<AnyCodableValue, MacControlRpcError> {
+        if let bridge = controlBridge,
+           let data = bridge.configGetJson(key: nil),
+           let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: data) {
+            return .success(.object([
+                "format": .string(format),
+                "redacted": .bool(true),
+                "config": decoded,
+            ]))
+        }
         let export = exportRedactedLegacySnapshot()
         guard let configVal = try? AnyCodableValue.fromEncodable(export.config) else {
             return .failure(.internalError("Failed to serialize config export"))
@@ -300,6 +539,41 @@ final class AppStateControlBackend: MacControlBackend {
     }
 
     func configMigrate(checkOnly: Bool, force: Bool) -> Result<AnyCodableValue, MacControlRpcError> {
+        if let bridge = controlBridge {
+            let payloadData: Data
+            if launchOptions.isIsolatedConfigDir {
+                payloadData = Data("{\"defaults\":{}}".utf8)
+            } else {
+                let baseDir = launchOptions.effectiveDataDirectoryURL()
+                let peerURL = baseDir.appendingPathComponent("peer_identity.json", isDirectory: false)
+                let wsURL = baseDir.appendingPathComponent(DisplayWorkspaceStore.defaultFilename, isDirectory: false)
+                do {
+                    payloadData = try LegacyMacConfigExporter.exportRustMigrationPayloadJSONData(
+                        defaults: defaults,
+                        peerIdentityURL: peerURL,
+                        displayWorkspaceURL: wsURL,
+                        launchAtLoginProvider: { [weak self] in self?.state.launchAtLoginEnabled ?? false },
+                        includeSecrets: !checkOnly
+                    )
+                } catch {
+                    return .failure(.internalError("Failed to export macOS legacy snapshot: \(error.localizedDescription)"))
+                }
+            }
+            let outcome = bridge.migrateLegacyJson(
+                source: "macos_defaults",
+                legacyJson: payloadData,
+                checkOnly: checkOnly,
+                force: force
+            )
+            if outcome.status != Int32(MD_OK.rawValue) {
+                let msg = outcome.data.flatMap { String(data: $0, encoding: .utf8) } ?? "Legacy migration failed"
+                return .failure(.invalidConfig(msg))
+            }
+            if let data = outcome.data,
+               let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: data) {
+                return .success(decoded)
+            }
+        }
         let export = exportRedactedLegacySnapshot()
         return .success(.object([
             "source": .string(export.source),

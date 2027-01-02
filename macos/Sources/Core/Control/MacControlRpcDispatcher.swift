@@ -543,6 +543,8 @@ final class MacControlRpcDispatcher {
     private var nextEventSeq: UInt64 = 1
     private var subscriptionsByClient: [String: Set<String>] = [:]
     var onEventNotification: ((String, Data) -> Void)?
+    /// 供 Step B 接驳 `md_control_broadcast_event(topic, kind, structural, payloadJson)` 的结构化事件汇。
+    var onStructuredEvent: ((String, String, Bool, Data) -> Void)?
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -581,6 +583,9 @@ final class MacControlRpcDispatcher {
             structural: structural,
             payload: payload
         )
+        if let payloadData = try? encoder.encode(payload) {
+            onStructuredEvent?(topic, kind, structural, payloadData)
+        }
         let notification: [String: AnyCodableValue] = [
             "jsonrpc": .string("2.0"),
             "method": .string("event"),
@@ -638,6 +643,42 @@ final class MacControlRpcDispatcher {
             return encodeSuccessResponse(id: requestId, result: result)
         case .failure(let error):
             return encodeErrorResponse(id: requestId, error: error)
+        }
+    }
+
+    /// 供 Rust `MdControlRpcDispatchFn` 回调直接调用：接收已拆封的 `method` 与 `params` JSON，
+    /// 返回 `.result(Data)`（`rc = 0`）或 `.rpcError(Data)`（`rc = 1`，完整 `RpcError` JSON）。
+    func dispatchMethod(
+        method: String,
+        paramsData: Data,
+        channel: MacControlChannel = .control,
+        subscriberId: String = "ipc"
+    ) -> MacControlRpcCallResult {
+        if paramsData.count > Self.maxFrameBytes {
+            return .rpcError(encodeErrorObject(.invalidRequest("Params exceed 4 MiB limit")))
+        }
+        let params: [String: AnyCodableValue]
+        if paramsData.isEmpty {
+            params = [:]
+        } else if let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: paramsData) {
+            switch decoded {
+            case .null:
+                params = [:]
+            case .object(let obj):
+                params = obj
+            default:
+                return .rpcError(encodeErrorObject(.invalidParams("RPC params must be a JSON object")))
+            }
+        } else {
+            return .rpcError(encodeErrorObject(.invalidParams("Malformed JSON params")))
+        }
+
+        switch execute(method: method, params: params, channel: channel, subscriberId: subscriberId) {
+        case .success(let result):
+            let bytes = (try? encoder.encode(result)) ?? Data("null".utf8)
+            return .result(bytes)
+        case .failure(let error):
+            return .rpcError(encodeErrorObject(error))
         }
     }
 
@@ -1151,6 +1192,24 @@ final class MacControlRpcDispatcher {
             "result": result,
         ]
         return (try? encoder.encode(obj)) ?? Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}".utf8)
+    }
+
+    private func encodeErrorObject(_ error: MacControlRpcError) -> Data {
+        var dataObj: [String: AnyCodableValue] = [
+            "code": .string(error.machineCode),
+        ]
+        if let details = error.details {
+            for (k, v) in details {
+                dataObj[k] = v
+            }
+        }
+        let errObj: [String: AnyCodableValue] = [
+            "code": .int(Int64(error.jsonRpcCode)),
+            "message": .string(error.message),
+            "data": .object(dataObj),
+        ]
+        return (try? encoder.encode(errObj))
+            ?? Data("{\"code\":-32603,\"message\":\"Internal error\"}".utf8)
     }
 
     private func encodeErrorResponse(id: AnyCodableValue, error: MacControlRpcError) -> Data {

@@ -193,6 +193,7 @@ import Combine
   private var lastMenuBarSignature: (MenuBarVisualState, Int, Bool, Bool)?
   var cachedMacMouseSpeedScale: Double = 1.0
   var lastMacMouseSpeedReadUptime: TimeInterval = -10.0
+  private var controlRuntime: MacControlServiceRuntime?
 
   func setOpenWindowRoles(_ roles: UInt32) {
     let wasHidden = openWindowRoles == 0
@@ -309,6 +310,15 @@ import Combine
       channel.setEventHandler { send(6) }
       channel.resume()
       signals.append(channel)
+    }
+    // Phase 1 默认 GUI 进程同步开放双通道控制面 UDS（自动基准模式除外，避免与常驻引擎争抢默认 socket）
+    if !launchOptions.isAutomaticGuiMode || launchOptions.isIsolatedConfigDir {
+      controlRuntime = MacControlServiceRuntime(
+        state: state,
+        options: launchOptions,
+        uiConnectedProvider: { true },
+        onStopRequested: { _, _ in send(6) }
+      )
     }
     state.refreshBuiltinDisplayBrightness()
     perfTelemetry.recordTrigger(source: .force)
@@ -821,6 +831,8 @@ import Combine
   }
   func stop() {
     stopped = true
+    controlRuntime?.stop()
+    controlRuntime = nil
     lockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
     endRecording()
     state.stopBleDiscovery()
