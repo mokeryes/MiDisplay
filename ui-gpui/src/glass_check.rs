@@ -112,6 +112,7 @@ fn fixture() -> Vec<u8> {
         "collaboration": collaboration,
         "preferences":{"login":false,"dock":false,"brightness":true,"debug":false,"hud":true,"files":true,"devices":true,"approval":true,"loginError":"","access":true,"bluetooth":true,"network":"已连接","tap":true,
         "version":"Test","update":"","action":"","size":"","feedback":"","targets":[],"selected":0,
+        "wheelSmooth":false,
         "level":{"label":"内置显示器","value":79,"volume":false,"muted":false},
         "banner":{"kind":1,"title":"设备已连接","detail":"Windows","page":3}}
     }).to_string().into_bytes()
@@ -438,6 +439,15 @@ fn check_controls(
             actions(),
             [Action::Device(live::Op::Setting(0, "peer.cross", 19))]
         );
+    } else if page == 10 {
+        let op = "pref.wheelSmooth";
+        if cfg!(target_os = "macos") {
+            let p = bounds(op).center();
+            drag(win, cx, p, p);
+            assert_eq!(actions(), [Action::Device(live::Op::Setting(0, op, 1))]);
+        } else {
+            assert!(gestures.test_target(op).is_none());
+        }
     } else if page == 0 {
         check_speed_drag(gestures, win, cx, rx);
         let t = bounds("desk-cross").center();
@@ -1000,7 +1010,9 @@ pub fn run() {
                                 );
                             }
                         }
-                        if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
+                        if tab == 0
+                            && ((role == CENTER && matches!(page, 0 | 1 | 10)) || role == PANEL)
+                        {
                             check_controls(&gestures, role, page, w, cx, &rx);
                         }
                         if source_menu {

@@ -31,6 +31,7 @@ extension DisplaySession {
       tap: Bool
     let version: String, update: String, action: String, size: String, feedback: String
     let targets: [Choice], selected: UInt32
+    let wheelSmooth: Bool
     let level: Level?, banner: Banner?
     let engine: EngineDiagnosticsDTO?
   }
@@ -196,7 +197,8 @@ extension DisplaySession {
         ? "已授权" : permission.localNetwork == .checking ? "检测中" : "需要授权", tap: state.volumeTapActive,
       version: state.currentAppVersion, update: update, action: action,
       size: state.logSizeDescription, feedback: state.diagnosticLogNotice ?? "", targets: targets,
-      selected: selected, level: level, banner: banner, engine: engine)
+      selected: selected, wheelSmooth: state.softKvm.wheelSmoothEnabled,
+      level: level, banner: banner, engine: engine)
   }
   func configure(_ cmd: Command) -> Bool {
     let on = cmd.value == 1
@@ -209,6 +211,7 @@ extension DisplaySession {
     case "pref.login": state.setLaunchAtLogin(on)
     case "pref.approval": state.openLoginItemsSettings()
     case "pref.dock": state.showDockIcon = on
+    case "pref.wheelSmooth": state.softKvm.setWheelSmoothEnabled(on)
     case "pref.brightness": state.captureBrightnessKeys = on
     case "pref.target":
       if cmd.value == choice("target/cursor", "").id {

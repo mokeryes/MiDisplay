@@ -165,6 +165,22 @@ namespace SoftKvm
             };
         }
 
+        // Windows 两路钩子都只合并相邻、同轴、同向的离散滚轮。反向滚动在内容边界处不能相抵。
+        bool TryMergeDiscreteWheel(int32_t horizontalUnits, int32_t verticalUnits) noexcept
+        {
+            if (eventKind != InputEventKind::MouseWheel || argU8 != 0) return false;
+            auto add = [](int32_t& current, int32_t delta) {
+                if (current == 0 || delta == 0 || (current < 0) != (delta < 0)) return false;
+                int64_t const sum = static_cast<int64_t>(current) + delta;
+                if (sum < INT32_MIN || sum > INT32_MAX) return false;
+                current = static_cast<int32_t>(sum);
+                return true;
+            };
+            if (valX == 0 && horizontalUnits == 0) return add(valY, verticalUnits);
+            if (valY == 0 && verticalUnits == 0) return add(valX, horizontalUnits);
+            return false;
+        }
+
         static KvmInputRecord MakeKeyEvent(uint16_t hidUsage, bool down, bool repeat = false) noexcept
         {
             uint8_t arg = static_cast<uint8_t>((down ? kKeyArgDownBit : 0u) | (repeat ? kKeyArgRepeatBit : 0u));

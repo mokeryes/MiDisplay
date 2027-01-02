@@ -3098,9 +3098,7 @@ struct KvmScrollWheelAccumulator: Equatable, Sendable {
         return (wireX: intX, wireY: intY)
     }
 
-    /// 接收端（Wire -> macOS）：统一转换为 `.pixel`（`isContinuous = 1`）像素级平滑注入（120 线单位 = 30px）：
-    /// 1. 小幅度增量（如 `±4..±30`）通过小数余数累加永不吞零；
-    /// 2. 注入事件自带 `scrollWheelEventIsContinuous = 1`，使本机安装 `Mos`（开启「反转滚轮方向」）与未安装 `Mos` 的 Mac 方向 100% 一致，杜绝被 `Mos` 二次反转。
+    /// 接收端按像素累加（120 线单位 = 30px），保留不足一像素的余量。
     mutating func decodeIncoming(
         wireX: Int32,
         wireY: Int32,

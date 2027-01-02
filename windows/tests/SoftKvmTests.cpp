@@ -5,6 +5,7 @@
 #include "LocalSeamWarp.h"
 #include "PeerLayout.h"
 #include "PeerProtocol.h"
+#include "RustKvmBatch.h"
 #include "SoftKvmEngine.h"
 #include "SoftKvmProtocol.h"
 #include "SystemDisplay.h"
@@ -213,6 +214,74 @@ namespace
         sync.sessionId = 42; sync.action = "emergency_reclaim";
         auto syncDec = SoftKvm::ParseKvmControlSync(SoftKvm::SerializeKvmControlSync(sync));
         EXPECT_TRUE(syncDec.has_value() && *syncDec == sync);
+    }
+
+    void TestCrossedWheelRelayAndNativeBatch()
+    {
+        namespace IS = MiDisplay::InputService;
+        using SoftKvm::KvmInputRecord;
+        IS::ControllerHookPolicyEngine hook;
+        IS::UpdateCapturePolicyPayload policy{};
+        policy.mode = IS::CaptureMode::CrossedToPeer;
+        policy.hookRelayEnabled = true;
+        hook.ApplyPolicy(policy);
+
+        IS::HookEventBatchPayload captured{};
+        for (auto [dx, dy] : { std::pair{0, 30}, {0, 90}, {0, -120}, {30, 0} })
+        {
+            IS::RawMouseInput in{};
+            in.kind = IS::HookEventKind::MouseWheel;
+            in.dx = dx;
+            in.dy = dy;
+            in.timestampMs = 1000 + captured.eventCount * 100; // service microsecond timestamps
+            auto const decision = hook.OnMouse(in);
+            EXPECT_TRUE(decision.consume && decision.emitEvent);
+            EXPECT_EQ(decision.event.kind, IS::HookEventKind::MouseWheel);
+            EXPECT_EQ(decision.event.dx, dx);
+            EXPECT_EQ(decision.event.dy, dy);
+            captured.events[captured.eventCount++] = decision.event;
+        }
+        std::vector<uint8_t> bytes;
+        IS::HookEventBatchPayload relayed{};
+        EXPECT_TRUE(IS::EncodeHookEventBatch(captured, bytes));
+        EXPECT_TRUE(IS::DecodeHookEventBatch(bytes, relayed));
+        EXPECT_EQ(relayed, captured);
+
+        SoftKvm::KvmInputBatch batch{};
+        batch.sessionId = 42;
+        batch.batchFlags = SoftKvm::kBatchFlagHasTimingTrailer | SoftKvm::kBatchFlagMotionLeaseClaim
+            | SoftKvm::kBatchFlagSenderClockSynced;
+        batch.timingTrailer = SoftKvm::KvmInputBatchTimingTrailer{ 1000, 1000, 7, {} };
+        for (uint32_t i = 0; i < relayed.eventCount; ++i)
+        {
+            auto const& ev = relayed.events[i];
+            if (!batch.events.empty() && batch.events.back().TryMergeDiscreteWheel(ev.dx, ev.dy)) continue;
+            batch.events.push_back(KvmInputRecord::MakeMouseWheel(ev.dx, ev.dy, false));
+            batch.timingTrailer->relOffsetUs.push_back(static_cast<uint32_t>(ev.timestampMs - 1000));
+        }
+
+        // 与 macOS 的原生 v2 解码样本配对。Y+120、Y-120、X+30 应分别保留首个事件时间。
+        std::vector<uint8_t> const expected{
+            0,0,0,42, 0,3,0,0x38,
+            3,0,0,0, 0,0,0,0, 0,0,0,120,
+            3,0,0,0, 0,0,0,0, 0xff,0xff,0xff,0x88,
+            3,0,0,0, 0,0,0,30, 0,0,0,0,
+            0,0,0,0,0,0,3,0xe8, 0,0,0,0,0,0,3,0xe8, 0,0,0,7,
+            0,0,0,0, 0,0,0,200, 0,0,1,44
+        };
+        auto const encoded = SoftKvm::EncodeKvmInputBatch(batch);
+        EXPECT_EQ(encoded, expected);
+        EXPECT_EQ(SoftKvm::DecodeNativeBatchWithRust(encoded->data(), encoded->size()), batch);
+
+        auto left = KvmInputRecord::MakeMouseWheel(-60, 0, false);
+        EXPECT_TRUE(left.TryMergeDiscreteWheel(-60, 0));
+        EXPECT_TRUE(!left.TryMergeDiscreteWheel(120, 0));
+        EXPECT_TRUE(!left.TryMergeDiscreteWheel(0, -30));
+        EXPECT_EQ(left.valX, -120);
+        EXPECT_TRUE(!KvmInputRecord::MakeMouseMove(0, 10).TryMergeDiscreteWheel(0, 10));
+        EXPECT_TRUE(!KvmInputRecord::MakeMouseWheel(0, 10, true).TryMergeDiscreteWheel(0, 10));
+        EXPECT_TRUE(!KvmInputRecord::MakeMouseWheel(0, INT32_MAX, false).TryMergeDiscreteWheel(0, 1));
+        EXPECT_TRUE(!KvmInputRecord::MakeMouseWheel(INT32_MIN, 0, false).TryMergeDiscreteWheel(-1, 0));
     }
 
     // 4. Hold-to-Cross 确定性状态机（横屏 Mac 597×336mm <-> 竖屏 Win 336×597mm）
@@ -9951,6 +10020,7 @@ int main()
     RunTest("PeerMessageType 0x30..0x34 byte alignment", TestPeerMessageTypesAligned);
     RunTest("HidKeyMap full bidirectional round-trip & swapCmdCtrl", TestHidKeyMapFullBidirectionalRoundTrip);
     RunTest("KvmInputBatch 8B+12B big-endian & JSON codecs", TestBinaryBatchAndJsonCodecs);
+    RunTest("Crossed wheel relay, direction and axis boundaries, timed native v2 packet", TestCrossedWheelRelayAndNativeBatch);
     RunTest("Toggle state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
     RunTest("3x Esc, toggle hotkey, coalescer, wheel accumulator, 1500ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
     RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);

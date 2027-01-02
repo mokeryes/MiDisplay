@@ -2711,6 +2711,17 @@ namespace SoftKvm
             }
         }
 
+        void QueueWheelLocked(int32_t hUnits, int32_t vUnits, uint64_t nowUs, int64_t unifiedTsUs)
+        {
+            if (hUnits == 0 && vUnits == 0) return;
+            FlushCoalescerToOutboundLocked(nowUs, unifiedTsUs);
+            if (outboundQueue.empty() || !outboundQueue.back().rec.TryMergeDiscreteWheel(hUnits, vUnits))
+            {
+                PushOutboundInputLocked(KvmInputRecord::MakeMouseWheel(hUnits, vUnits, false), unifiedTsUs);
+            }
+            ScheduleAsyncFlushLocked(false);
+        }
+
         void EmitMergedKeyEventLocked(
             MergedKeyEvent const& ev,
             uint32_t sessionId,
@@ -7474,20 +7485,7 @@ namespace SoftKvm
                                 int16_t raw = static_cast<int16_t>(HIWORD(ms.mouseData));
                                 int32_t hUnits = (wParam == WM_MOUSEHWHEEL) ? static_cast<int32_t>(raw) : 0;
                                 int32_t vUnits = (wParam == WM_MOUSEWHEEL) ? static_cast<int32_t>(raw) : 0;
-                                self->FlushCoalescerToOutboundLocked(nowUs, remoteUnifiedTsUs);
-                                if (!self->outboundQueue.empty()
-                                    && self->outboundQueue.back().rec.eventKind == InputEventKind::MouseWheel)
-                                {
-                                    self->outboundQueue.back().rec.valX += hUnits;
-                                    self->outboundQueue.back().rec.valY += vUnits;
-                                }
-                                else
-                                {
-                                    self->PushOutboundInputLocked(
-                                        KvmInputRecord::MakeMouseWheel(hUnits, vUnits, false),
-                                        remoteUnifiedTsUs);
-                                }
-                                self->ScheduleAsyncFlushLocked(false);
+                                self->QueueWheelLocked(hUnits, vUnits, nowUs, remoteUnifiedTsUs);
                                 break;
                             }
                             default:
@@ -8536,20 +8534,7 @@ namespace SoftKvm
                                         pendingOutboundLeaseStartTsUs = motionLease.LeaseStartUnifiedTsUs();
                                         SyncEffectivePollingHzLocked(/*forceBroadcast=*/false, /*enqueueBroadcast=*/true);
                                     }
-                                    FlushCoalescerToOutboundLocked(nowUs, unifiedTsUs);
-                                    if (!outboundQueue.empty()
-                                        && outboundQueue.back().rec.eventKind == InputEventKind::MouseWheel)
-                                    {
-                                        outboundQueue.back().rec.valX += hUnits;
-                                        outboundQueue.back().rec.valY += vUnits;
-                                    }
-                                    else
-                                    {
-                                        PushOutboundInputLocked(
-                                            KvmInputRecord::MakeMouseWheel(hUnits, vUnits, false),
-                                            unifiedTsUs);
-                                    }
-                                    ScheduleAsyncFlushLocked(false);
+                                    QueueWheelLocked(hUnits, vUnits, nowUs, unifiedTsUs);
                                 }
                             }
                         }

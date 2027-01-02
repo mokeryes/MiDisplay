@@ -585,7 +585,7 @@ func runSoftKvmTests() {
         let dampedBurst = wheel.encodeOutgoing(deltaX: 0, deltaY: -24.0, isContinuous: false, isNaturalScrolling: true)
         try kvmExpectEqual(dampedBurst?.wireY, 360)
 
-        // Incoming Windows discrete wheel (-120) decodes as pixel units (-30px, isContinuous=1) so Mos never double-inverts direction
+        // Incoming Windows discrete wheel (-120) decodes as pixel units (-30px).
         wheel.reset()
         let winNotch = wheel.decodeIncoming(wireX: 0, wireY: -120, isContinuous: false)
         try kvmExpectEqual(winNotch?.usePixelUnits, true)
@@ -7518,6 +7518,104 @@ func runSoftKvmTests() {
     }
 
     // MARK: - Mission 2 (W / R / D) 全链路回归测试
+
+    test("Mac 滚轮顺滑保留原方向，不影响触控板或系统设置") {
+        let suite = "MiDisplay.WheelTests." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw SoftKvmTestError(description: "cannot create wheel test defaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "com.apple.swipescrolldirection")
+        var options = MacWheelOptions(defaults: defaults)
+        try kvmExpect(!options.smooth)
+        var playback = MacWheelPlayback()
+        let local = KvmWheelFrame(localX: 0, localY: -30, location: .zero, flags: [])!
+        var accumulator = KvmScrollWheelAccumulator()
+        let remote = KvmWheelFrame(
+            event: .mouseWheel(dx: 0, dy: 120, isContinuous: false),
+            accumulator: &accumulator, location: .zero, flags: []
+        )!
+        let pad = KvmWheelFrame(
+            event: .mouseWheel(dx: 0, dy: -40, isContinuous: true),
+            accumulator: &accumulator, location: .zero, flags: []
+        )!
+        try kvmExpectEqual(playback.push(local, options: options, nowUs: 0)?.deltaY, -30)
+        try kvmExpectEqual(playback.push(remote, options: options, nowUs: 1)?.deltaY, 30)
+        options.smooth = true
+        options.save(to: defaults)
+        try kvmExpectEqual(MacWheelOptions(defaults: defaults), options)
+        try kvmExpect(defaults.bool(forKey: "com.apple.swipescrolldirection"))
+        let first = playback.push(remote, options: options, nowUs: 4)!
+        try kvmExpect(first.deltaY > 0 && first.deltaY < 30 && playback.hasPending)
+        // 接管时不能把上一只鼠标的余量带到新目标。
+        let handoff = playback.push(local, options: options, nowUs: 5)!
+        let end = playback.tick(nowUs: 150_000)!
+        try kvmExpectEqual(handoff.deltaY + end.deltaY, -30)
+        try kvmExpect(!playback.hasPending)
+        _ = playback.push(remote, options: options, nowUs: 160_000)
+        try kvmExpectEqual(playback.push(pad, options: options, nowUs: 161_000)?.deltaY, -10)
+        try kvmExpect(!playback.hasPending)
+        let zoom = KvmWheelFrame(localX: 0, localY: 30, location: .zero, flags: .maskControl)!
+        try kvmExpectEqual(playback.push(zoom, options: options, nowUs: 162_000)?.deltaY, 30)
+        try kvmExpect(!playback.hasPending)
+        let smoothOnly = playback.push(local, options: options, nowUs: 163_000)!
+        try kvmExpect(smoothOnly.deltaY < 0 && smoothOnly.deltaY > -30)
+        playback.reset()
+        try kvmExpect(playback.tick(nowUs: 300_000) == nil)
+    }
+
+    test("Windows 0x32 v2 滚轮经两套解码器生成带滚动计数的像素事件") {
+        // 与 Windows TestCrossedWheelRelayAndNativeBatch 的实际编码逐字节配对。
+        let packet = Data([
+            0,0,0,42, 0,3,0,0x38,
+            3,0,0,0, 0,0,0,0, 0,0,0,120,
+            3,0,0,0, 0,0,0,0, 0xff,0xff,0xff,0x88,
+            3,0,0,0, 0,0,0,30, 0,0,0,0,
+            0,0,0,0,0,0,3,0xe8, 0,0,0,0,0,0,3,0xe8, 0,0,0,7,
+            0,0,0,0, 0,0,0,200, 0,0,1,44
+        ])
+        let batch = try KvmInputBatchCodec.decode(packet)
+        try kvmExpectEqual(RustNativeKvmBatch.decode(packet), batch)
+        try kvmExpectEqual(batch.timingTrailer?.relOffsetUs, [0, 200, 300])
+        let source = CGEventSource(stateID: .privateState)
+        let cursor = CGPoint(x: 165, y: 300)
+        let expected: [(x: Int64, y: Int64)] = [(0, 30), (0, -30), (7, 0)]
+        try kvmExpectEqual(batch.events.count, expected.count)
+        var accumulator = KvmScrollWheelAccumulator()
+        for (event, delta) in zip(batch.events, expected) {
+            let scroll = KvmWheelFrame(
+                event: event,
+                accumulator: &accumulator, location: cursor, flags: .maskControl
+            )
+            guard let cg = scroll?.makeEvent(source: source) else {
+                throw SoftKvmTestError(description: "missing remote wheel CGEvent")
+            }
+            try kvmExpectEqual(cg.type, .scrollWheel)
+            try kvmExpectEqual(cg.location, cursor)
+            try kvmExpect(cg.flags.contains(.maskControl))
+            try kvmExpectEqual(cg.getIntegerValueField(.eventSourceUserData), SoftKvmWireConstants.selfInjectedMagicTag)
+            try kvmExpect(KvmWheelFrame(physical: cg) == nil, "must not process our own wheel again")
+            try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), delta.y)
+            try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), delta.x)
+            try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventIsContinuous), 1)
+            // 与 Mos 4.4.1 的 ScrollEvent.isTrackpad 使用同一读取方式。
+            try kvmExpectEqual(cg.getDoubleValueField(.scrollWheelEventScrollCount), 1.0)
+            try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventScrollPhase), 0)
+            try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventMomentumPhase), 0)
+        }
+        // 水平的剩余半像素保留到下一帧，同平台发送的水平增量不翻转。
+        let tail = KvmWheelFrame(
+            event: .mouseWheel(dx: 2, dy: 0, isContinuous: false),
+            accumulator: &accumulator, location: cursor, flags: []
+        )
+        try kvmExpectEqual(tail?.deltaX, 1)
+        accumulator.reset()
+        let mac = KvmWheelFrame(
+            event: .mouseWheel(dx: 120, dy: 0, isContinuous: true),
+            accumulator: &accumulator, location: cursor, flags: []
+        )
+        try kvmExpectEqual(mac?.deltaX, 30)
+    }
 
     test("Module W: SoftKvmScrollWheelLeasePolicy 区分远端回声/触控板惯性与真实本机物理滚轮，零误伤本机获锁") {
         let tInject: Int64 = 10_000_000 // 10s in µs

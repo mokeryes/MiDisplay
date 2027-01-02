@@ -437,7 +437,25 @@ final class SoftKvmController: ObservableObject {
     private nonisolated(unsafe) var mouseCoalescer = KvmMouseDeltaCoalescer(windowMs: SoftKvmWireConstants.mouseCoalesceWindowMs)
     private nonisolated(unsafe) var wheelCoalescer = KvmWheelDeltaCoalescer(windowMs: SoftKvmWireConstants.wheelCoalesceWindowMs)
     private nonisolated(unsafe) var wheelAccumulator = KvmScrollWheelAccumulator()
+    private nonisolated(unsafe) var wheelOptions = MacWheelOptions()
+    private nonisolated(unsafe) var wheelPlayback = MacWheelPlayback()
+    private nonisolated(unsafe) var wheelPlaybackTimer: DispatchSourceTimer?
     private nonisolated(unsafe) var pendingMouseIsRawUnscaled: Bool? = nil
+
+    var wheelSmoothEnabled: Bool { withTapStateLock { wheelOptions.smooth } }
+
+    func setWheelSmoothEnabled(_ enabled: Bool) {
+        var next = withTapStateLock { wheelOptions }
+        guard next.smooth != enabled else { return }
+        next.smooth = enabled
+        objectWillChange.send()
+        withTapStateLock {
+            cancelWheelPlaybackLocked()
+            wheelOptions = next
+        }
+        next.save()
+        reconcileEventTap()
+    }
 
     // 窄带近边辉光缓存与量化去重状态（步长 0.02，杜绝高频无谓重绘）
     private nonisolated(unsafe) var cachedActiveSeams: [SoftKvmResolvedSeam] = []
@@ -595,8 +613,8 @@ final class SoftKvmController: ObservableObject {
 
     private enum TapMode: Equatable {
         case none
-        /// 独立 `Locked` 态：仅监听键盘热键（0 鼠标/滚轮钩子开销），响应本机 Toggle 快捷键与悬停反向拖拽 3×Esc
-        case lockedHotkeyOnly
+        /// 未配对时不订阅热键，仅在平滑开启时订阅用来停止滚动的点击。
+        case local(hotkeys: Bool, smooth: Bool)
         /// 合体激活态（`PooledLocalFocus` / `PooledRemoteFocus`）与校准态：全量 `.cghidEventTap`
         case pooledFull
     }
@@ -1120,12 +1138,73 @@ final class SoftKvmController: ObservableObject {
     /// 本应用顶层直接短路放行），确保 WindowServer 完整执行 HID 阶段目标窗口命中标注，并自然兼容 Mos 4.4.1 等挂在
     /// `.cgAnnotatedSessionEventTap` 后回投 `.cghidEventTap` 的平滑滚轮工具（其 `sourceUnixPid != 0` 重投帧由策略免租约放行）。
     private func postSyntheticScrollWheelEvent(_ event: CGEvent) {
-        let nowMs = currentStateMachineNowMs()
-        if nowMs > lastSyntheticHidPostNowMs {
-            lastSyntheticHidPostNowMs = nowMs
+        withTapStateLock { lastRemoteWheelInjectMonoUs = PeerClockSync.monotonicNowUs() }
+        postSyntheticHidEvent(event)
+    }
+
+    // 本机鼠标在 HID 阶段已经带有系统方向，跨屏滚轮也已完成线协议换算。
+    // 仅在本机为焦点且通过双鼠仲裁后执行，避免对发往 Windows 的事件重复处理。
+    nonisolated private func handleLocalWheelLocked(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard wheelOptions.shouldSmooth(flags: event.flags), !isCalibrationSessionActive, !cachedIsRecordingCustomTrigger,
+              let frame = KvmWheelFrame(physical: event) else {
+            if event.getIntegerValueField(.eventSourceUnixProcessID) == 0 {
+                cancelWheelPlaybackLocked()
+            }
+            return Unmanaged.passUnretained(event)
         }
-        lastRemoteWheelInjectMonoUs = PeerClockSync.monotonicNowUs()
-        event.post(tap: .cghidEventTap)
+        guard let first = prepareWheelFrameLocked(frame),
+              let replacement = first.makeEvent(source: injectedEventSource) else {
+            cancelWheelPlaybackLocked()
+            return Unmanaged.passUnretained(event)
+        }
+        // 直接替换当前事件，保留它与相邻点击的顺序。系统负责释放替换事件。
+        return Unmanaged.passRetained(replacement)
+    }
+
+    nonisolated private func prepareWheelFrameLocked(_ frame: KvmWheelFrame) -> KvmWheelFrame? {
+        guard !isCalibrationSessionActive, !cachedIsRecordingCustomTrigger, eventTap != nil else {
+            cancelWheelPlaybackLocked()
+            return frame
+        }
+        let first = wheelPlayback.push(frame, options: wheelOptions, nowUs: PeerClockSync.monotonicNowUs())
+        if !wheelPlayback.hasPending {
+            cancelWheelPlaybackLocked()
+        } else if wheelPlaybackTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.tickWheelPlayback() }
+            }
+            let period = DispatchTimeInterval.microseconds(8_333)
+            timer.schedule(deadline: .now() + period, repeating: period, leeway: .microseconds(500))
+            wheelPlaybackTimer = timer
+            timer.resume()
+        }
+        return first
+    }
+
+    private func tickWheelPlayback() {
+        let frame: KvmWheelFrame? = withTapStateLock {
+            guard wheelPlaybackTimer != nil, eventTap != nil, !stateMachine.state.isPooledRemoteFocus,
+                  !isCalibrationSessionActive, !cachedIsRecordingCustomTrigger else {
+                cancelWheelPlaybackLocked()
+                return nil
+            }
+            let step = wheelPlayback.tick(nowUs: PeerClockSync.monotonicNowUs())
+            if !wheelPlayback.hasPending { cancelWheelPlaybackLocked() }
+            return step
+        }
+        guard let frame, let cg = frame.makeEvent(source: injectedEventSource) else { return }
+        if frame.remote {
+            postSyntheticScrollWheelEvent(cg)
+        } else {
+            postSyntheticHidEvent(cg)
+        }
+    }
+
+    nonisolated private func cancelWheelPlaybackLocked() {
+        wheelPlaybackTimer?.cancel()
+        wheelPlaybackTimer = nil
+        wheelPlayback.reset()
     }
 
     private func drainRustInjectBatch() {
@@ -1467,6 +1546,7 @@ final class SoftKvmController: ObservableObject {
         calibrationAbortReevalWorkItem?.cancel()
         statusNoticeClearWorkItem?.cancel()
         let threadToStop: EventTapRunLoopThread? = withTapStateLock {
+            cancelWheelPlaybackLocked()
             if let source = runLoopSource {
                 eventTapThread?.removeSource(source)
                 runLoopSource = nil
@@ -2805,7 +2885,7 @@ final class SoftKvmController: ObservableObject {
         permissionPollTimer = timer
     }
 
-    // MARK: - 全对称 CGEventTap 启停（独立 .userInteractive RunLoop 线程；Locked 态仅键盘热键 0 鼠标开销；合体态全量 .cghidEventTap）
+    // MARK: - 全对称 CGEventTap 启停（独立 .userInteractive RunLoop 线程，按需订阅滚轮）
 
     private var desiredTapMode: TapMode {
         withTapStateLock {
@@ -2814,13 +2894,11 @@ final class SoftKvmController: ObservableObject {
                 guard isAccessibilityTrusted else { return .none }
                 return .pooledFull
             }
-            guard isEnabled, peerLink.pairedPeer != nil, isAccessibilityTrusted else {
-                return .none
-            }
-            if stateMachine.state.isPooled {
-                return .pooledFull
-            }
-            return .lockedHotkeyOnly
+            guard isAccessibilityTrusted else { return .none }
+            let hotkeys = isEnabled && peerLink.pairedPeer != nil
+            if hotkeys && stateMachine.state.isPooled { return .pooledFull }
+            guard hotkeys || wheelOptions.smooth else { return .none }
+            return .local(hotkeys: hotkeys, smooth: wheelOptions.smooth)
         }
     }
 
@@ -2913,13 +2991,21 @@ final class SoftKvmController: ObservableObject {
                 | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
                 | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
                 | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
-        case .lockedHotkeyOnly:
-            modeLabel = "lockedHotkeyOnly"
-            // Locked 独立态仅常驻极轻量键盘热键监听（0 鼠标/滚轮钩子开销）
-            mask =
-                (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
-                | (CGEventMask(1) << CGEventType.keyDown.rawValue)
-                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+        case .local(let hotkeys, let smooth):
+            modeLabel = smooth ? (hotkeys ? "lockedHotkeysAndWheel" : "wheelOnly") : "lockedHotkeyOnly"
+            var localMask: CGEventMask = 0
+            if hotkeys {
+                localMask |= (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+                    | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+                    | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+            }
+            if smooth {
+                localMask |= (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
+                    | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+                    | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
+                    | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
+            }
+            mask = localMask
         }
 
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
@@ -3000,6 +3086,7 @@ final class SoftKvmController: ObservableObject {
 
     private func stopEventTap(clearKeyState: Bool = true, stopThread: Bool = true, waitForThreadExit: Bool = false) {
         let (wasRunning, prevMode, threadToStop): (Bool, TapMode, EventTapRunLoopThread?) = withTapStateLock {
+            cancelWheelPlaybackLocked()
             let running = (eventTap != nil || runLoopSource != nil)
             let oldMode = currentTapMode
             if let source = runLoopSource {
@@ -3087,6 +3174,7 @@ final class SoftKvmController: ObservableObject {
             }
 
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                cancelWheelPlaybackLocked()
                 if let tap = eventTap {
                     CGEvent.tapEnable(tap: tap, enable: true)
                 }
@@ -3125,6 +3213,17 @@ final class SoftKvmController: ObservableObject {
                 return Unmanaged.passUnretained(event)
             }
 
+            if wheelPlaybackTimer != nil {
+                switch type {
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown, .flagsChanged, .keyDown:
+                    cancelWheelPlaybackLocked()
+                default: break
+                }
+            }
+            if case .local = currentTapMode,
+               type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+                return Unmanaged.passUnretained(event)
+            }
             // 记录真实本地物理键鼠输入时间戳，供 `.locked` 态下防对端 `auto_pool` 无故抢焦点使用
             switch type {
             case .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
@@ -3178,6 +3277,9 @@ final class SoftKvmController: ObservableObject {
                 }
             }
 
+            if type == .scrollWheel && !stateMachine.state.isPooled && !isCalibrationSessionActive {
+                return handleLocalWheelLocked(event)
+            }
             guard effectiveEnabledOffMain, !cachedIsRecordingCustomTrigger else {
                 return Unmanaged.passUnretained(event)
             }
@@ -3732,7 +3834,7 @@ final class SoftKvmController: ObservableObject {
                stateMachine.state.isPooledLocalFocus || stateMachine.state == .blockedNoPeerDisplay {
                 reconcileModifiersFromHardwareMouseEventOffMain(event, cursor: event.location)
             }
-            return Unmanaged.passUnretained(event)
+            return handleLocalWheelLocked(event)
 
         default:
             return Unmanaged.passUnretained(event)
@@ -5822,6 +5924,7 @@ final class SoftKvmController: ObservableObject {
                 pendingCrossOriginCursor = nil
                 pendingCrossOriginDelta = .zero
                 wheelAccumulator.reset()
+                cancelWheelPlaybackLocked()
                 inboundMouseScaler.reset()
                 keyMergeQueue.reset()
                 heldRemoteHidModifiers.removeAll()
@@ -6838,6 +6941,7 @@ final class SoftKvmController: ObservableObject {
             }
 
         case .mouseButton:
+            withTapStateLock { cancelWheelPlaybackLocked() }
             guard let button = KvmMouseButton(rawValue: event.code) else { return }
             let isDown = event.isMouseButtonDown
             if isCalibrationSessionActive && button == .left, let cal = calibrationController {
@@ -6918,28 +7022,19 @@ final class SoftKvmController: ObservableObject {
             }
 
         case .mouseWheel:
-            guard let decoded = wheelAccumulator.decodeIncoming(
-                wireX: event.valX,
-                wireY: event.valY,
-                isContinuous: event.isContinuousWheel
-            ) else {
-                return
-            }
-            let units: CGScrollEventUnit = decoded.usePixelUnits ? .pixel : .line
-            if let cg = CGEvent(
-                scrollWheelEvent2Source: injectedEventSource,
-                units: units,
-                wheelCount: 2,
-                wheel1: decoded.deltaY,
-                wheel2: decoded.deltaX,
-                wheel3: 0
-            ) {
-                cg.location = injectedCursorPos
-                cg.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
-                cg.flags = HidKeyMap.synthesizeEventFlags(
+            let scroll: KvmWheelFrame? = withTapStateLock {
+                guard stateMachine.state.isPooledLocalFocus else { return nil }
+                let flags = HidKeyMap.synthesizeEventFlags(
                     heldHidModifiers: perSourceKeys.unionHeldModifiers(),
                     capsLockOn: remoteCapsLockOn
                 )
+                guard let frame = KvmWheelFrame(
+                    event: event,
+                    accumulator: &wheelAccumulator, location: injectedCursorPos, flags: flags
+                ) else { return nil }
+                return prepareWheelFrameLocked(frame)
+            }
+            if let cg = scroll?.makeEvent(source: injectedEventSource) {
                 postSyntheticScrollWheelEvent(cg)
             }
 
@@ -7584,6 +7679,7 @@ final class SoftKvmController: ObservableObject {
         wheelCoalescer.reset()
         pendingWheelCoalesceUnifiedTsUs = nil
         wheelAccumulator.reset()
+        cancelWheelPlaybackLocked()
         disarmCoalesceTimerOffMain()
         forwardedRemoteKeyCodes.removeAll()
 
@@ -7661,6 +7757,7 @@ final class SoftKvmController: ObservableObject {
         wheelCoalescer.reset()
         pendingWheelCoalesceUnifiedTsUs = nil
         wheelAccumulator.reset()
+        cancelWheelPlaybackLocked()
         disarmCoalesceTimerOffMain()
         suppressedToggleKeyCodes.removeAll()
         forwardedRemoteKeyCodes.removeAll()
@@ -7767,6 +7864,7 @@ final class SoftKvmController: ObservableObject {
             wheelCoalescer.reset()
             pendingWheelCoalesceUnifiedTsUs = nil
             wheelAccumulator.reset()
+            cancelWheelPlaybackLocked()
             disarmCoalesceTimerOffMain()
             forwardedRemoteKeyCodes.removeAll()
 
