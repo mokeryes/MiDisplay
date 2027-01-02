@@ -52,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join("src/media.rs").display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join("src/file_chunk.rs").display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join("src/native_state.rs").display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("src/control.rs").display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join("src/types.rs").display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join("src/os_clock.rs").display());
     println!("cargo:rerun-if-env-changed=MIDISPLAY_UPDATE_HEADER");

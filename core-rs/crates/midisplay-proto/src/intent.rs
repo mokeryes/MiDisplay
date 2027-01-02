@@ -8,6 +8,9 @@ pub const MD_INTENT_ORIGIN_MASK: u32 = 0x0000_0003;
 pub const MD_INTENT_FLAG_USER_CONFIRMED: u32 = 1u32 << 8;
 /// Flag bit indicating dry-run validation without mutating state.
 pub const MD_INTENT_FLAG_DRY_RUN: u32 = 1u32 << 9;
+/// Flag bit indicating the intent originated from the `midisplay` CLI control plane.
+/// Does not alter the low 2-bit `MD_INTENT_ORIGIN_MASK`.
+pub const MD_INTENT_FLAG_CLI_ORIGIN: u32 = 1u32 << 10;
 
 /// Origin of a control-plane intent, encoded in the low 2 bits of `MdIntent.flags`.
 #[repr(u32)]
@@ -123,6 +126,17 @@ mod tests {
         assert_eq!(
             MdIntentOrigin::from_flags(3 | MD_INTENT_FLAG_DRY_RUN),
             MdIntentOrigin::System
+        );
+        assert_eq!(MD_INTENT_ORIGIN_MASK, 0x0000_0003);
+        assert_eq!(MD_INTENT_FLAG_CLI_ORIGIN, 1u32 << 10);
+        assert_eq!(MD_INTENT_FLAG_CLI_ORIGIN & MD_INTENT_ORIGIN_MASK, 0);
+        assert_eq!(
+            MdIntentOrigin::from_flags((MdIntentOrigin::LocalUi as u32) | MD_INTENT_FLAG_CLI_ORIGIN),
+            MdIntentOrigin::LocalUi
+        );
+        assert_eq!(
+            MdIntentOrigin::from_flags((MdIntentOrigin::AiAgent as u32) | MD_INTENT_FLAG_CLI_ORIGIN),
+            MdIntentOrigin::AiAgent
         );
     }
 

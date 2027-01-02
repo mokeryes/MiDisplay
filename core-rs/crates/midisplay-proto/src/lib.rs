@@ -16,7 +16,7 @@ pub use identity::{
     MonitorLeaseHostId, PeerHostId, ProtoError,
 };
 pub use intent::{
-    MdIntentKind, MdIntentOrigin, MD_INTENT_FLAG_DRY_RUN, MD_INTENT_FLAG_USER_CONFIRMED,
-    MD_INTENT_ORIGIN_MASK,
+    MdIntentKind, MdIntentOrigin, MD_INTENT_FLAG_CLI_ORIGIN, MD_INTENT_FLAG_DRY_RUN,
+    MD_INTENT_FLAG_USER_CONFIRMED, MD_INTENT_ORIGIN_MASK,
 };
 pub use wire::{Mda2FrameHeader, Mdf3FrameHeader, NodeCapabilityDescriptor};
