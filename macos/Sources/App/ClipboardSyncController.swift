@@ -106,7 +106,7 @@ final class ClipboardSyncController: ObservableObject {
     private nonisolated let codecQueue = DispatchQueue(label: "com.midisplay.clipboard.codec", qos: .userInitiated)
     private var lastObservedChangeCount: Int
     private var isResolvingPasteTarget = false
-    private var activePasteDirectoryPanel: NSOpenPanel?
+    private let uiPromptDelegate: EngineUiPromptDelegate
 
     // 动态 Carbon Cmd+V 热键（仅当远程文件索引激活且链路在线时注册；平时 100% 不拦截原生 Cmd+V）
     private var cmdVEventHandlerRef: EventHandlerRef?
@@ -132,8 +132,12 @@ final class ClipboardSyncController: ObservableObject {
     }
     private var pendingPullContexts: [String: PendingPullContext] = [:]
 
-    init(peerLink: PeerLinkController) {
+    init(
+        peerLink: PeerLinkController,
+        uiPromptDelegate: EngineUiPromptDelegate? = nil
+    ) {
         self.peerLink = peerLink
+        self.uiPromptDelegate = uiPromptDelegate ?? AppKitEngineUiPromptDelegate()
         let initialEnabled = Config.clipboardSyncEnabled
         self.isEnabled = initialEnabled
         self.defaultPasteDirectoryPath = Config.defaultPasteDirectoryPath
@@ -657,32 +661,27 @@ final class ClipboardSyncController: ObservableObject {
         }
     }
 
-    func chooseDefaultPasteDirectory() {
-        if let existing = activePasteDirectoryPanel {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
-            return
+    func setDefaultPasteDirectory(path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaultPasteDirectoryPath = Config.fallbackDefaultPasteDirectoryURL.path
+            Config.setDefaultPasteDirectoryPath("")
+        } else {
+            defaultPasteDirectoryPath = (trimmed as NSString).expandingTildeInPath
         }
+    }
 
-        let panel = NSOpenPanel()
-        panel.title = "选择跨机文件默认接收目录"
-        panel.message = "在微信、浏览器或聊天软件中按 ⌘V 粘贴对端文件时将默认保存到此目录。"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = defaultPasteDirectoryURL
-
-        activePasteDirectoryPanel = panel
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { [weak self] response in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.activePasteDirectoryPanel = nil
-                if response == .OK, let selected = panel.url {
-                    self.defaultPasteDirectoryPath = selected.path
-                }
-            }
+    func chooseDefaultPasteDirectory() {
+        let request = EngineDirectoryPanelRequest(
+            identifier: "clipboard.default_paste_directory",
+            title: "选择跨机文件默认接收目录",
+            message: "在微信、浏览器或聊天软件中按 ⌘V 粘贴对端文件时将默认保存到此目录。",
+            initialDirectoryURL: defaultPasteDirectoryURL,
+            canCreateDirectories: true
+        )
+        uiPromptDelegate.chooseDirectory(request) { [weak self] selected in
+            guard let self, let selected else { return }
+            self.defaultPasteDirectoryPath = selected.path
         }
     }
 
@@ -1472,7 +1471,7 @@ final class ClipboardSyncController: ObservableObject {
         transfers = sorted
         activeTransfer = sorted.first
 
-        if sorted.isEmpty {
+        if sorted.isEmpty || !uiPromptDelegate.shouldPresentInteractiveOverlayPanels() {
             capsuleController.hide()
         } else {
             capsuleController.show(snapshots: sorted)
@@ -1601,6 +1600,7 @@ final class ClipboardSyncController: ObservableObject {
             "并发传输已达上限（活跃接收 >= \(Self.maxActiveReceiveSlots) 或未终结任务 >= \(Self.maxTotalOngoingTransfers)），请等待或暂停现有任务",
             category: .peer
         )
+        guard uiPromptDelegate.shouldPresentInteractiveOverlayPanels() else { return }
         capsuleController.flash(snapshots: transfers)
     }
 }

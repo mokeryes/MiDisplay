@@ -31,21 +31,19 @@ func later(_ delay: Double, _ f: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: f)
 }
 
-let knownModes: Set<String> = [
-  "--manual", "--showcase", "--exercise", "--bench", "--cold", "--smoke",
-  "--idle", "--cycles", "--gallery", "--center", "--panel",
-]
-let mode: String = {
-  let profile = ProcessInfo.processInfo.environment["MIDISPLAY_PROFILE"] ?? ""
-  if ["cold", "bench", "cycles", "idle"].contains(profile) {
-    return "--" + profile
+let launchOptions: DaemonLaunchOptions = {
+  do {
+    return try DaemonLaunchOptions.parse(
+      arguments: CommandLine.arguments,
+      environment: ProcessInfo.processInfo.environment
+    )
+  } catch {
+    FileHandle.standardError.write(Data("MiDisplay 启动参数错误: \(error)\n".utf8))
+    exit(2)
   }
-  if let arg = CommandLine.arguments.dropFirst().first(where: { knownModes.contains($0) }) {
-    return arg
-  }
-  return "--menubar"
 }()
-let automatic = ["--bench", "--cold", "--smoke", "--idle", "--cycles", "--gallery"].contains(mode)
+let mode: String = launchOptions.guiMode
+let automatic = launchOptions.isAutomaticGuiMode
 let bootKey = "gpui.arm64.unfinishedLaunch"
 let launchedKey = "MiDisplay.hasLaunchedBefore"
 @MainActor var hardware: DisplaySession?
@@ -64,12 +62,12 @@ func releaseInstanceLock() {
   _ = Darwin.close(fd)
 }
 
-func acquireSingleInstanceLock() {
+func acquireSingleInstanceLock(options: DaemonLaunchOptions = launchOptions) {
   _ = AppLogger.shared
-  let appSupportDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/MiDisplay", isDirectory: true)
-  try? FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
-  let lockPath = appSupportDir.appendingPathComponent("instance.lock").path
+  let lockURL = options.instanceLockURL()
+  let lockDir = lockURL.deletingLastPathComponent()
+  try? FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+  let lockPath = lockURL.path
 
   let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
   guard fd >= 0 else {
@@ -112,17 +110,20 @@ func acquireSingleInstanceLock() {
         existingPid = 0
       }
 
-      if let identifier = Bundle.main.bundleIdentifier {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-          .filter { $0.processIdentifier != getpid() && !$0.isTerminated }
-        let target = running.first(where: { $0.processIdentifier == existingPid }) ?? running.first
-        target?.activate(options: [.activateIgnoringOtherApps])
-      } else if existingPid > 0, existingPid != getpid() {
-        NSRunningApplication(processIdentifier: existingPid)?
-          .activate(options: [.activateIgnoringOtherApps])
+      // 纯无头 --daemon 或隔离 --config-dir 实例绝不激活其他 GUI 实例，避免干扰桌面焦点
+      if !options.isDaemon && !options.isIsolatedConfigDir {
+        if let identifier = Bundle.main.bundleIdentifier {
+          let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+            .filter { $0.processIdentifier != getpid() && !$0.isTerminated }
+          let target = running.first(where: { $0.processIdentifier == existingPid }) ?? running.first
+          target?.activate(options: [.activateIgnoringOtherApps])
+        } else if existingPid > 0, existingPid != getpid() {
+          NSRunningApplication(processIdentifier: existingPid)?
+            .activate(options: [.activateIgnoringOtherApps])
+        }
       }
 
-      AppLogger.shared.info("检测到已有运行中实例 (pid=\(existingPid))，已激活既有实例并退出")
+      AppLogger.shared.info("检测到已有运行中实例 (pid=\(existingPid), daemon=\(options.isDaemon))，退出重复启动")
       AppLogger.shared.flush()
       _ = Darwin.close(fd)
       exit(0)
@@ -1235,7 +1236,14 @@ func bridge(_ event: UInt32, _ raw: UInt, _ value: UInt32) {
   }
 }
 
-acquireSingleInstanceLock()
+acquireSingleInstanceLock(options: launchOptions)
+if launchOptions.isDaemon {
+  log("start --daemon noLanBind=\(launchOptions.noLanBind) configDir=\(launchOptions.configDir ?? "default")")
+  MainActor.assumeIsolated {
+    HeadlessDaemonHost.run(options: launchOptions, releaseLock: releaseInstanceLock)
+  }
+  exit(0)
+}
 if !automatic {
   let defaults = UserDefaults.standard
   let attempts = defaults.integer(forKey: bootKey)

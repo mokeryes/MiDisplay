@@ -57,7 +57,11 @@ import Combine
     let identify: [IdentifyLabel]?
     let moves: [LayoutMove]?
   }
-  let state = AppState(deferStartupServices: true)
+  let state = AppState(
+    deferStartupServices: true,
+    disableLanBind: launchOptions.noLanBind,
+    configDirURL: launchOptions.configDirURL
+  )
   var peerHandles = [String: UInt32]()
   var peerKeys = Set<String>()
   var toolTokens = [String: UInt32]()

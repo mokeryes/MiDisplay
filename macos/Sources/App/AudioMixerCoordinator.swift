@@ -495,6 +495,7 @@ final class AudioMixerCoordinator: ObservableObject {
     private var calibratingOutputGlobalId: String?
     private var pendingChirpOutputGlobalId: String?
     private var hasCompletedInitialCatalogProbe: Bool = false
+    private let disableLanBind: Bool
 
     var localHostId: String {
         peerLink?.localHostId ?? Config.hostId
@@ -513,10 +514,12 @@ final class AudioMixerCoordinator: ObservableObject {
     init(
         peerLink: PeerLinkController,
         audioOutputMonitor: SystemAudioOutputMonitor,
-        backend: AudioEngineBackend = AudioEngineBackend.resolve()
+        backend: AudioEngineBackend = AudioEngineBackend.resolve(),
+        disableLanBind: Bool = false
     ) {
         self.peerLink = peerLink
         self.audioOutputMonitor = audioOutputMonitor
+        self.disableLanBind = disableLanBind
         self.routerExpanded = Config.audioRouterExpanded
         self.routerViewMode = Config.audioRouterViewMode
         self.micExpanded = Config.audioMicExpanded
@@ -5992,6 +5995,10 @@ final class AudioMixerCoordinator: ObservableObject {
     }
 
     private func handlePeerConnected() {
+        if disableLanBind {
+            AudioDiagnosticsLog.info("audioMixer 已启用 --no-lan-bind，跳过 UDP 49530 媒体端口绑定")
+            return
+        }
         let currentPeerId = peerLink?.connectedPeerHostId
         let needsKeyRotation = (activeConnectedPeerHostId == nil)
             || (currentPeerId != nil && activeConnectedPeerHostId != currentPeerId)
