@@ -6,12 +6,12 @@ use super::{
     *,
 };
 use crate::layout::ui;
-const PREVIEW_OUTPUTS: &[&str] = &[
-    "墨客儿的 AirPods Pro",
-    "桌面音响",
-    "Redmi 27U",
-    "本机扬声器",
-    "录音室耳机",
+const PREVIEW_OUTPUTS: &[(&str, &str)] = &[
+    ("墨客儿的 AirPods Pro", "earbuds"),
+    ("桌面音响", "speaker"),
+    ("Redmi 27U", "monitor"),
+    ("本机扬声器", "laptop"),
+    ("录音室耳机", "ear"),
 ];
 pub const CORNER_RADIUS: f32 = 31.;
 

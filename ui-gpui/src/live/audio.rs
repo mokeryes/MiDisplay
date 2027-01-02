@@ -1,6 +1,8 @@
 use super::*;
 use model::{Action::*, Model};
 
+mod output_icon;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(transparent)]
 pub struct UnitLevel(pub f32);
@@ -59,6 +61,7 @@ pub(crate) struct AudioSyncTelemetry {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct Mixer {
     pub hosts: [Option<Track>; 2],
+    #[serde(deserialize_with = "output_icon::deserialize")]
     pub outputs: Vec<Track>,
     pub inputs: Vec<Track>,
     pub dial: bool,
@@ -171,7 +174,7 @@ impl Mixer {
         m.first = m.first.min(max_first);
         if let Some(id) = m.audio_menu
             && (m.mic != 0
-                || if m.dial {
+                || if m.dial || !m.audio_matrix {
                     self.outputs.get(m.endpoint).map(|t| t.id) != Some(id)
                 } else {
                     !self
@@ -239,6 +242,7 @@ impl Mixer {
                 None
             }
             Dial => Some(Op::Setting(0, "audio.dial", m.dial as u32)),
+            AudioMatrix(_) if old.dial => Some(Op::Setting(0, "audio.dial", 0)),
             Mic(_) => {
                 let active = list.iter().enumerate().find(|(_, t)| t.active);
                 m.active_track[m.mic] = active.map(|(i, t)| (t.id, i));
@@ -361,6 +365,7 @@ mod tests {
         mix.outputs = (20..27).map(track).collect();
         let mut m = Model {
             audio_menu: Some(21),
+            audio_matrix: true,
             ..Model::default()
         };
         let state = State::default();
@@ -386,6 +391,42 @@ mod tests {
         mix.restore(&mut m, &state);
         assert_eq!(m.audio_menu, None);
     }
+    #[test]
+    fn diagram_and_matrix_preserve_routes_and_only_leave_the_dial_once() {
+        use Action::{AudioMatrix, First};
+        let mut mix = mixer();
+        mix.outputs = (20..28).map(track).collect();
+        mix.outputs[6].active = true;
+        mix.outputs[6].bits = 2;
+        let mut m = Model {
+            page: 7,
+            ..Model::default()
+        };
+        let state = State::default();
+        mix.restore(&mut m, &state);
+        assert_eq!(m.endpoint, 6);
+        let old = m;
+        m.apply(AudioMatrix(false));
+        assert_eq!(
+            mix.event(AudioMatrix(false), &old, &mut m),
+            Some(Op::Setting(0, "audio.dial", 0))
+        );
+        mix.dial = false;
+        m.audio_menu = Some(25);
+        mix.restore(&mut m, &state);
+        assert!(m.audio_menu.is_none());
+        assert!(!m.dial && !m.audio_matrix);
+        let old = m;
+        m.apply(AudioMatrix(true));
+        assert_eq!(mix.event(AudioMatrix(true), &old, &mut m), None);
+        assert_eq!(m.routes, old.routes);
+        assert_eq!(m.endpoint, 6);
+        assert!(!m.dial && m.audio_matrix);
+        m.apply(First(0));
+        m.apply(AudioMatrix(false));
+        assert!((m.first..m.first + m.audio_page_size()).contains(&m.endpoint));
+    }
+
     #[test]
     fn removing_a_preceding_device_keeps_the_dial_on_the_same_output() {
         let mut mix = mixer();

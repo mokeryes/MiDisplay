@@ -1,4 +1,5 @@
 //! Control-center mixer. Host slots are protocol bits, not visible column indices.
+mod diagram;
 mod tray;
 use super::*;
 use crate::gesture::Kind;
@@ -31,7 +32,6 @@ fn mute(t: &Track) -> Action {
 fn symbol(t: &Track, mic: bool) -> &str {
     match (t.muted, mic) {
         (true, true) => "mic-off",
-        (true, false) => "silent",
         (false, true) => "mic",
         _ => &t.icon,
     }
@@ -80,9 +80,13 @@ impl Kit {
     fn mixer_toolbar(&self) -> Div {
         let mic = self.m.mic == 1;
         let dial = self.m.dial;
+        let matrix = mic || self.m.audio_matrix;
         row()
             .justify_between()
             .flex_none()
+            .pb(ui(12.))
+            .border_b_1()
+            .border_color(self.line)
             .child(
                 self.track().h(ui(37.)).children(
                     [
@@ -107,13 +111,27 @@ impl Kit {
             .child(
                 self.track().h(ui(37.)).children(
                     [
-                        ("audio-grid", "grid", "矩阵视图", !dial),
-                        ("audio-dial", "dial", "旋钮视图", dial),
+                        (
+                            "audio-map",
+                            "topology",
+                            "路由视图",
+                            !dial && !matrix,
+                            AudioMatrix(false),
+                        ),
+                        (
+                            "audio-grid",
+                            "grid",
+                            "矩阵视图",
+                            !dial && matrix,
+                            if mic { Dial } else { AudioMatrix(true) },
+                        ),
+                        ("audio-dial", "dial", "旋钮视图", dial, Dial),
                     ]
                     .into_iter()
-                    .map(|(id, sym, tip, active)| {
+                    .skip(usize::from(mic))
+                    .map(|(id, sym, tip, active, action)| {
                         self.panel_tip(
-                            self.choice("mixer-mode", id, (!active).then_some(Dial), active)
+                            self.choice("mixer-mode", id, (!active).then_some(action), active)
                                 .flex_none()
                                 .w(ui(41.))
                                 .child(icon(sym, 16.).text_color(if active {
@@ -158,6 +176,8 @@ impl Kit {
         }
         let mixer = if self.m.dial {
             self.mixer_dial(a, list)
+        } else if !mic && !self.m.audio_matrix {
+            self.routing_diagram(a, width)
         } else {
             self.mixer_matrix(a, list, width)
         };
@@ -297,9 +317,22 @@ impl Kit {
                 .active(|s| s.opacity(0.75))
         };
         self.panel_tip(
-            b.child(icon(symbol(t, mic), 19.).text_color(color)),
+            b.child(icon(symbol(t, mic), 19.).text_color(color))
+                .when(!mic && t.muted, |b| b.child(self.muted_badge())),
             format!("{label} · {}", t.name),
         )
+    }
+
+    fn muted_badge(&self) -> Div {
+        row()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .justify_center()
+            .size(ui(15.))
+            .rounded_full()
+            .bg(self.face)
+            .child(self.icon("silent", 12.))
     }
 
     fn mixer_more(&self, i: usize, t: &Track) -> Div {
@@ -667,6 +700,7 @@ impl Kit {
                                     .max_w_full()
                                     .truncate(),
                             )
+                            .when(!mic && device.muted, |d| d.child(self.muted_badge()))
                             .when(device.bits != 0 && !device.muted, |d| {
                                 d.child(
                                     div()

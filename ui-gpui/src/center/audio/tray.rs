@@ -6,7 +6,8 @@ const CELL: f32 = 50.;
 const GAP: f32 = 8.;
 const INSET: f32 = 12.;
 const HEADER: f32 = 74.;
-const ROW: f32 = 92.;
+// Four endpoints fit below the header inside the 414pt quick-panel body.
+const ROW: f32 = 84.;
 
 fn columns<T>(hosts: &[Option<T>; 2], local: usize) -> impl Iterator<Item = (usize, &T)> {
     [local, 1 - local]

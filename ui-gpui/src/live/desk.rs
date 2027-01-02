@@ -285,6 +285,17 @@ impl ScreenRow {
             format!("{}″", size.trim_end_matches(".0"))
         })
     }
+
+    fn source_port(&self) -> Option<&str> {
+        (!self.card.asleep && !self.port.is_empty()).then_some(&self.port)
+    }
+
+    fn source_label(&self) -> String {
+        self.source_port().map_or_else(
+            || self.host.clone(),
+            |port| format!("{} · {port}", self.host),
+        )
+    }
 }
 
 /// Keep the physical desk identical to the local workbench. Other displays
@@ -436,14 +447,6 @@ impl Kit {
         self.ink.opacity(if self.m.dark { 0.05 } else { 0.065 })
     }
 
-    fn desk_choice(&self, id: &str, action: Action, selected: bool) -> Button {
-        if self.m.soft && selected {
-            self.pressable(act_plain(id, action), true)
-        } else {
-            self.keycap(id, action)
-        }
-    }
-
     // Navigation labels and menu rows stay flat until pressed.
     fn desk_link(&self, id: &str, action: Action) -> Button {
         if self.m.soft {
@@ -453,14 +456,6 @@ impl Kit {
             })
         } else {
             act(id, action)
-        }
-    }
-
-    fn desk_secondary(&self, id: &str, action: Action) -> Button {
-        if self.liquid() {
-            self.quiet_plate(id, act_plain(id, action), 12.)
-        } else {
-            self.desk_link(id, action)
         }
     }
 
@@ -507,6 +502,48 @@ impl Kit {
                     )
                     .when(l.hardware_busy() && l.hardware_available(), |d| {
                         d.child(self.pill("切源进度", Device(Op::Hardware), "swap"))
+                    }),
+            )
+    }
+
+    // Keep labels clear of the panorama and the number in the top-left.
+    // The table still carries the full source for very small displays.
+    fn desk_caption(&self, r: &ScreenRow, w: f32, h: f32) -> Div {
+        let tight = w < 112. || h < 74.;
+        let inset = if h < 52. { 28. } else { 3. };
+        let label = |text: String| {
+            txt(text, if tight { 10. } else { 11.5 })
+                .font_weight(FontWeight::MEDIUM)
+                .min_w_0()
+                .truncate()
+        };
+        row()
+            .absolute()
+            .left(ui(inset))
+            .right(ui(inset))
+            .bottom(ui(if tight { 4. } else { 7. }))
+            .justify_center()
+            .child(
+                row()
+                    .max_w_full()
+                    .min_w_0()
+                    .gap_0()
+                    .px(ui(if tight { 4. } else { 11. }))
+                    .py(ui(2.))
+                    .rounded(ui(7.))
+                    .bg(self.surface(Finish::Badge))
+                    .border_1()
+                    .border_color(rgba(0xffffff40))
+                    .text_color(rgb(0xffffff))
+                    // Reserve room for the port even when a host has a long alias.
+                    .child(label(r.host.clone()))
+                    .when_some(r.source_port(), |d, port| {
+                        let dot = if tight { "·" } else { " · " };
+                        d.child(
+                            label(format!("{dot}{port}"))
+                                .flex_none()
+                                .max_w(ui((w - 2. * inset) * 0.55)),
+                        )
                     }),
             )
     }
@@ -588,7 +625,7 @@ impl Kit {
             .h(ui(height))
             .flex_none()
             .justify_center()
-            .child(super::grid::grid(self.sub, true))
+            .child(super::grid::grid(self.ink, true))
             .when(drawer, |d| {
                 d.child(
                     div()
@@ -698,46 +735,29 @@ impl Kit {
                             }),
                     )
                 });
-            // Soft captions sit directly on the panorama. Darken only the
-            // center behind the text, not the selected bezel or the whole image.
-            if self.m.soft && !self.comfort.contrast && w >= 95. && h >= 66. {
-                // GPUI fits an SVG by width and centers it. Keep that aspect
-                // and tint, but cache one alpha mask instead of rasterizing a
-                // new one at every monitor width during live resize.
-                let inner = w - 2. * trim;
-                let scale = inner / 136.;
-                surface = surface.child(gpui::svg()
-                    .data(br##"<svg xmlns="http://www.w3.org/2000/svg" width="136" height="96" viewBox="0 0 136 96" preserveAspectRatio="none"><defs><radialGradient id="s" r="56%"><stop offset="0%" stop-color="white" stop-opacity=".67"/><stop offset="37%" stop-color="white" stop-opacity=".48"/><stop offset="100%" stop-color="white" stop-opacity="0"/></radialGradient></defs><rect width="136" height="96" fill="url(#s)"/></svg>"##.as_slice())
-                    .absolute()
-                    .left(ui((inner - 136.) / 2.))
-                    .top(ui((h - 2. * trim - 96.) / 2.))
-                    .w(ui(136.))
-                    .h(ui(96.))
-                    .with_transformation(gpui::Transformation::scale(gpui::size(scale, scale)))
-                    .text_color(rgb(0x0b111c)));
+            if (w >= 66. && h >= 52.) || (w >= 126. && h >= 38.) {
+                surface = surface.child(self.desk_caption(r, w, h));
             }
-            if w >= 62. && h >= 38. {
-                surface = surface.child(self.screen_badge(&r.host, &r.port, w, h));
-            }
-            if w >= 30. && h >= 30. && (h >= 74. || w < 62.) {
+            if w >= 30. && h >= 30. {
                 let inset = ((w.min(h) - 64.) * 0.5).clamp(5., 11.) - trim;
+                let compact = w.min(h) < 56.;
                 surface = surface.child(
                     row()
                         .absolute()
                         .left(ui(inset))
                         .top(ui(inset))
-                        .size(ui(20.))
+                        .size(ui(if compact { 19. } else { 23. }))
                         .rounded_full()
                         .justify_center()
-                        .bg(if lit {
-                            rgb(0xf1f4f6).into()
+                        .bg(if r.selected {
+                            rgb(0xf9fafb).into()
                         } else {
                             self.surface(Finish::Badge)
                         })
                         .border_1()
-                        .border_color(rgba(0xffffff50))
-                        .text_color(rgb(if lit { 0x181b20 } else { 0xffffff }))
-                        .child(bold(r.number.to_string(), 11.)),
+                        .border_color(rgba(0xffffff80))
+                        .text_color(rgb(if r.selected { 0x181b20 } else { 0xffffff }))
+                        .child(bold(r.number.to_string(), if compact { 10. } else { 12.5 })),
                 );
             }
             let bezel = div()
@@ -755,7 +775,7 @@ impl Kit {
                         .inset_0()
                         .size_full()
                         .rounded(ui(radius))
-                        .border(ui(1.8))
+                        .border(ui(if r.selected { 2.6 } else { 1.5 }))
                         .border_color(self.jade),
                 );
             }
@@ -800,21 +820,21 @@ impl Columns {
         let stacked = width < 732.;
         let narrow = width < 508.;
         let spare = ((width - 732.) / (850. - 732.)).clamp(0., 1.);
-        let inset = 12. + 4. * spare;
-        let gap = 10. + 6. * spare;
+        let inset = 12. + 8. * spare;
+        let gap = 10. + 8. * spare;
         let free = width - 2. * inset;
         let available = free - 3. * gap - 48.;
         let name = if stacked {
             free - 48. - gap
         } else {
-            (available * 0.37).max(243.)
+            (available * 0.39).max(243.)
         };
         let route = if narrow {
             free
         } else if stacked {
             free * 0.55
         } else {
-            (available * 0.355).max(218.)
+            (available * 0.29).max(200.)
         };
         let light = if narrow {
             free
@@ -886,32 +906,32 @@ impl Kit {
     }
 
     fn desk_routes(&self, r: &ScreenRow, width: f32) -> Div {
-        let cell = col().flex_none().w(ui(width)).justify_center();
-        if r.card.asleep {
-            return cell.child(txt(r.host.clone(), 12.).text_center().text_color(self.sub));
-        }
+        let cell = col()
+            .flex_none()
+            .w(ui(width))
+            .items_start()
+            .justify_center();
         if let Some(routes) = r.picker_routes() {
-            return cell.child(self.source_trigger(r, routes));
+            return cell.child(
+                self.source_trigger(r, routes)
+                    .max_w(ui((width * 0.78).clamp(172., 218.))),
+            );
         }
-        let label = if r.port.is_empty() {
-            r.host.clone()
-        } else {
-            format!("{} · {}", r.host, r.port)
-        };
         cell.child(
             row()
-                .justify_center()
+                .max_w_full()
+                .pl(ui(12.))
                 .gap(ui(6.))
                 .text_color(self.sub)
-                .when(r.card.builtin_host.is_some(), |d| {
-                    d.child(icon("laptop", 16.).text_color(self.sub))
+                .when(!r.card.asleep && r.card.builtin_host.is_some(), |d| {
+                    d.child(icon("laptop", 17.).text_color(self.sub))
                 })
-                .child(txt(label, 12.).truncate()),
+                .child(txt(r.source_label(), 13.).min_w_0().truncate()),
         )
     }
 
     fn desk_meter(&self, r: &ScreenRow, width: f32) -> Div {
-        let cell = row().w(ui(width)).flex_none().justify_center().gap(ui(6.));
+        let cell = row().w(ui(width)).flex_none().gap(ui(6.));
         if !r.card.asleep
             && let V27Brightness::Available {
                 value,
@@ -924,7 +944,7 @@ impl Kit {
                 .child(icon("sun", 17.).text_color(self.sub))
                 .child(self.slider(id, value, move |v| Device(Op::Light(key, v))))
                 .child(
-                    txt(format!("{value}%"), 12.)
+                    txt(format!("{value}%"), 13.)
                         .w(ui(38.))
                         .flex_none()
                         .text_right()
@@ -940,52 +960,46 @@ impl Kit {
             _ if r.card.asleep => "暂不可用".to_string(),
             _ => "未读到亮度".to_string(),
         };
-        cell.child(txt(message, 12.).text_color(self.sub).truncate())
+        cell.pl(ui(23.))
+            .child(txt(message, 13.).text_color(self.sub).min_w_0().truncate())
     }
 
     fn desk_name(&self, r: &ScreenRow, width: f32) -> Div {
         let name_id = format!("desk-name-{}", r.card.id);
-        let mut name = if self.liquid() {
-            self.quiet_plate(&name_id, act_plain(&name_id, r.select), 13.)
-        } else if self.m.soft && !self.comfort.contrast {
-            self.desk_link(&name_id, r.select)
-        } else {
-            self.keycap(&name_id, r.select)
-                .bg(self.surface(Finish::Control))
-        }
-        .on_click(|_, _, _| dispatch(Page(1)))
-        .justify_start()
-        .flex_1()
-        .min_w_0()
-        .h(ui(50.))
-        .px(ui(8.))
-        .rounded(ui(13.))
-        .gap(ui(3.))
-        .child(bold(r.card.name.clone(), 13.5).min_w_0().truncate())
-        .child(icon("right", 13.).text_color(self.sub).flex_none());
+        let mut name = self
+            .desk_link(&name_id, r.select)
+            .on_click(|_, _, _| dispatch(Page(1)))
+            .justify_start()
+            .flex_1()
+            .min_w_0()
+            .h(ui(50.))
+            .px(ui(8.))
+            .rounded(ui(9.))
+            .gap(ui(5.))
+            .child(bold(r.card.name.clone(), 14.).min_w_0().truncate())
+            .child(icon("right", 13.).text_color(self.sub).flex_none());
         if let Some(key) = r.local {
             name = name.on_mouse_down(MouseButton::Right, move |_, _, _| {
                 dispatch(Device(Op::Options(key, None)))
             });
         }
-        let number = self
-            .desk_link(&format!("desk-number-{}", r.card.id), r.select)
+        let number = act_plain(&format!("desk-number-{}", r.card.id), r.select)
             .flex_none()
-            .size(ui(26.))
+            .size(ui(28.))
             .rounded_full()
             .border_1()
-            .border_color(self.line)
-            .bg(self.surface(if r.selected {
-                Finish::Highlight
-            } else if self.m.soft {
-                Finish::Selection
-            } else {
-                Finish::Control
-            }))
-            .text_color(if r.selected { self.ink } else { self.sub })
-            .child(bold(r.number.to_string(), 12.));
+            .border_color(if r.selected { self.jade } else { self.line })
+            .when_else(
+                r.selected,
+                |d| d.bg(self.jade).text_color(self.primary_ink()),
+                |d| d.bg(self.ink.opacity(0.035)).text_color(self.ink),
+            )
+            .hover(|s| s.border_color(self.accent))
+            .active(|s| s.opacity(0.75))
+            .child(bold(r.number.to_string(), 12.5));
         row()
             .w(ui(width))
+            .gap(ui(10.))
             .flex_none()
             .child(number)
             .child(name)
@@ -996,13 +1010,13 @@ impl Kit {
                         .size(ui(30.))
                         .flex_none()
                         .rounded_full()
-                        .child(icon("pencil", 14.).text_color(self.sub)),
+                        .child(icon("pencil", 16.).text_color(self.sub)),
                 )
             })
     }
 
     fn desk_table(&self, rows: &[ScreenRow], hover: Option<u32>, c: &Columns) -> Div {
-        let mut table = self.card().w_full().rounded(ui(17.)).overflow_hidden();
+        let mut table = self.card().w_full().rounded(ui(12.)).overflow_hidden();
         if !c.stacked {
             table = table.child(
                 row()
@@ -1010,11 +1024,11 @@ impl Kit {
                     .flex_none()
                     .px(ui(c.inset))
                     .gap(ui(c.gap))
-                    .text_color(self.sub)
-                    .child(bold("显示器", 11.5).w(ui(c.name)))
-                    .child(bold("信号源", 11.5).w(ui(c.route)).text_center())
-                    .child(bold("亮度", 11.5).w(ui(c.light)).text_center())
-                    .child(bold("电源", 11.5).w(ui(48.)).text_center()),
+                    .text_color(self.ink)
+                    .child(bold("显示器", 12.5).w(ui(c.name)))
+                    .child(bold("信号源", 12.5).w(ui(c.route)))
+                    .child(bold("亮度", 12.5).w(ui(c.light)).pl(ui(23.)))
+                    .child(bold("电源", 12.5).w(ui(48.)).text_center()),
             );
         }
         for r in rows {
@@ -1052,27 +1066,13 @@ impl Kit {
                     .border_t_1()
                     .border_color(self.line)
                     .when(r.selected || hover == Some(key), |d| {
-                        // Keep the row neutral so the leading marker and brightness
-                        // fill remain distinct on both materials.
                         if self.comfort.contrast {
                             d.bg(self.surface(Finish::Highlight))
-                        } else if hover == Some(key) {
-                            d.bg(self.ink.opacity(0.055))
+                        } else if r.selected {
+                            d.bg(self.jade.opacity(if self.m.dark { 0.15 } else { 0.09 }))
                         } else {
-                            d.bg(self.display_selection_tint())
+                            d.bg(self.jade.opacity(0.045))
                         }
-                    })
-                    .when(r.selected, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(ui((c.height() - 30.) / 2.))
-                                .h(ui(30.))
-                                .w(ui(3.))
-                                .rounded_full()
-                                .bg(self.jade),
-                        )
                     })
                     .id(SharedString::from(format!("desk-row-{}", r.card.id)))
                     .on_hover(move |v, _, _| dispatch(Device(Op::DeskHover(key, *v)))),
@@ -1082,15 +1082,17 @@ impl Kit {
     }
 }
 
+const DEFAULT_MOUSE_SPEED: u32 = 100;
+
 pub(crate) fn snap_mouse_speed(raw: u32, source_speed: Option<u32>) -> u32 {
     let raw = raw.clamp(25, 200);
+    if raw.abs_diff(DEFAULT_MOUSE_SPEED) <= 3 {
+        return DEFAULT_MOUSE_SPEED;
+    }
     if let Some(src) = source_speed.map(|s| s.clamp(25, 200))
         && raw.abs_diff(src) <= 3
     {
         return src;
-    }
-    if raw.abs_diff(100) <= 3 {
-        return 100;
     }
     raw
 }
@@ -1130,14 +1132,16 @@ impl Kit {
             |(peer, _, _)| format!("{} 与 {peer}", model::HOSTS[LOCAL]),
         );
         let destination = if control.is_some() { 4 } else { 3 };
-        let mut body = row()
-            .size_full()
-            .gap(ui(10.))
+        let body = row()
+            .w(ui(width))
+            .h(ui(height))
+            .flex_none()
+            .gap(ui(9.))
             .px(ui(16.))
-            .child(icon("mouse", 19.).text_color(self.sub).flex_none())
+            .child(icon("mouse", 23.).text_color(self.sub))
             .child(
-                self.desk_secondary("desk-keyboard-page", Page(destination))
-                    .w(ui((width * 0.33).clamp(96., 154.)))
+                self.desk_link("desk-keyboard-page", Page(destination))
+                    .w(ui((width * 0.32).clamp(96., 148.)))
                     .flex_none()
                     .min_w_0()
                     .justify_start()
@@ -1148,13 +1152,8 @@ impl Kit {
                             .gap(ui(3.))
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                row()
-                                    .gap(ui(3.))
-                                    .child(bold("键鼠共享", 13.5))
-                                    .child(icon("right", 13.).text_color(self.sub).flex_none()),
-                            )
-                            .child(txt(sub, 11.5).text_color(self.sub).truncate()),
+                            .child(bold("键鼠共享", 14.))
+                            .child(txt(sub, 12.).text_color(self.sub).truncate()),
                     ),
             )
             .child(self.speed_slider(
@@ -1162,7 +1161,7 @@ impl Kit {
                 speed,
                 25,
                 200,
-                source_speed,
+                slider_enabled.then_some(DEFAULT_MOUSE_SPEED),
                 slider_enabled,
                 move |raw| snap_mouse_speed(raw, source_speed),
                 center::collaboration::mouse_speed,
@@ -1175,7 +1174,7 @@ impl Kit {
                     .text_right()
                     .flex_none(),
             );
-        body = if let Some((_, on, action)) = control {
+        if let Some((_, on, action)) = control {
             body.child(self.live_switch("desk-cross", on, action))
         } else {
             body.child(
@@ -1183,12 +1182,7 @@ impl Kit {
                     .p_0()
                     .size(ui(32.)),
             )
-        };
-        self.card()
-            .rounded(ui(17.))
-            .w(ui(width))
-            .h(ui(height))
-            .child(body)
+        }
     }
 
     fn desk_audio(&self, l: &State, width: f32, height: f32) -> Div {
@@ -1204,40 +1198,46 @@ impl Kit {
             },
             |(t, _)| &t.name,
         );
-        let mut body = row().size_full().px(ui(15.)).gap(ui(10.));
+        let mut body = row()
+            .relative()
+            .w(ui(width))
+            .h(ui(height))
+            .flex_none()
+            .px(ui(15.))
+            .gap(ui(9.));
         if let Some((track, _)) = active {
-            body = body.child(
-                self.btn(
+            let device = self
+                .desk_link(
                     &format!("desk-mute-{}", track.id),
                     Device(Op::Setting(track.id, "audio.mute", 0)),
-                    if muted { "silent" } else { "sound" },
-                    "",
-                    false,
                 )
-                .p_0()
                 .flex_none()
-                .size(ui(34.)),
-            );
+                .size(ui(34.))
+                .rounded_full()
+                .child(icon(&track.icon, 25.).text_color(self.sub));
+            body = body.child(self.panel_tip(device, if muted { "取消静音" } else { "静音" }));
         } else {
-            body = body.child(icon("sound", 18.).text_color(self.sub));
+            body = body.child(icon("sound", 23.).text_color(self.sub));
         }
         let labels = col()
             .gap(ui(2.))
             .min_w_0()
-            .w(ui((width * 0.45).clamp(115., 214.)))
+            .w(ui((width * 0.39).clamp(115., 200.)))
             .flex_none()
             .items_start()
             .child(
-                self.desk_secondary("desk-audio-page", Page(7))
-                    .gap(ui(3.))
+                self.desk_link("desk-audio-page", Page(7))
+                    .gap(ui(5.))
                     .h(ui(24.))
                     .rounded_full()
                     .px(ui(7.))
                     .on_click(|_, _, _| dispatch(Action::Mic(0)))
-                    .child(bold("音频路由", 13.5))
-                    .child(icon("right", 13.).text_color(self.sub))
-                    .when(muted && width >= 330., |d| {
-                        d.child(txt("已静音", 11.).text_color(self.sub))
+                    .child(bold("音频路由", 14.))
+                    .when(muted, |d| {
+                        d.child(icon("silent", 14.).text_color(self.sub))
+                            .when(width >= 360., |d| {
+                                d.child(txt("已静音", 11.).text_color(self.sub))
+                            })
                     }),
             )
             .child(if outputs.is_empty() {
@@ -1246,30 +1246,23 @@ impl Kit {
                     .child(txt(title.to_owned(), 11.5).text_color(self.sub).truncate())
             } else {
                 let action = Device(Op::DeskOutputs(!show));
-                let picker = if self.liquid() && !show {
-                    self.quiet_plate(
-                        "desk-output-picker",
-                        act_plain("desk-output-picker", action),
-                        12.5,
-                    )
-                } else {
-                    self.desk_choice("desk-output-picker", action, show)
-                        .bg(self.surface(Finish::Control))
-                };
+                let picker = self
+                    .desk_link("desk-output-picker", action)
+                    .when(show, |b| b.bg(self.surface(Finish::Highlight)));
                 row().max_w_full().child(
                     picker
                         .max_w_full()
                         .rounded_full()
                         .gap(ui(4.))
-                        .px(ui(8.))
+                        .px(ui(7.))
                         .h(ui(25.))
                         .child(
-                            txt(title.to_owned(), 11.5)
+                            txt(title.to_owned(), 12.)
                                 .text_color(self.sub)
                                 .min_w_0()
                                 .truncate(),
                         )
-                        .child(icon("chevron-down", 11.).text_color(self.sub)),
+                        .child(icon("chevron-down", 13.).text_color(self.sub)),
                 )
             });
         body = body.child(labels);
@@ -1293,13 +1286,6 @@ impl Kit {
                 .child(div().flex_1())
                 .child(txt("音量不可调", 11.5).text_color(self.sub));
         }
-        let mut card = self
-            .card()
-            .relative()
-            .rounded(ui(17.))
-            .w(ui(width))
-            .h(ui(height))
-            .child(body);
         if show {
             let popover = col()
                 .id("desk-outputs")
@@ -1338,9 +1324,9 @@ impl Kit {
                             d.child(icon("check", 14.).text_color(self.accent))
                         })
                 }));
-            card = card.child(popover);
+            body = body.child(popover);
         }
-        card
+        body
     }
 }
 
@@ -1394,14 +1380,23 @@ impl Kit {
             stacked,
             canvas_h,
         } = DeskLayout::new(width, height, rows.len());
-        let kvm_w = if stacked {
-            width
-        } else {
-            (width - gap) * 0.5
-        };
-        let audio_w = if stacked { width } else { width - gap - kvm_w };
         let status = l.status_label();
-        let deck = if stacked { col() } else { row() };
+        let (deck, section_w, divider) = if stacked {
+            (
+                col(),
+                width,
+                row()
+                    .h(ui(gap))
+                    .px(ui(16.))
+                    .child(div().w_full().h(ui(1.)).bg(self.line)),
+            )
+        } else {
+            (
+                row().gap_0(),
+                (width - 1.) * 0.5,
+                div().flex_none().w(ui(1.)).h(ui(panel - 26.)).bg(self.line),
+            )
+        };
         col()
             .w_full()
             .flex_none()
@@ -1431,10 +1426,12 @@ impl Kit {
                 d.child(self.desk_other_displays(l, &others))
             })
             .child(
-                deck.gap(ui(gap))
-                    .flex_none()
-                    .child(self.desk_keyboard(l, kvm_w, panel))
-                    .child(self.desk_audio(l, audio_w, panel)),
+                self.card().w_full().rounded(ui(12.)).child(
+                    deck.flex_none()
+                        .child(self.desk_keyboard(l, section_w, panel))
+                        .child(divider)
+                        .child(self.desk_audio(l, section_w, panel)),
+                ),
             )
     }
 }

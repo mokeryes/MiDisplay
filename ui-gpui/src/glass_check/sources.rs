@@ -146,7 +146,11 @@ pub(super) fn open_menu(gestures: &gesture::Gestures, w: &mut Window, cx: &mut A
         draw(w, cx);
         let end = gestures.test_target("desk-route-topo-2-28").unwrap();
         assert!(end.size.width > button.size.width && end.size.height > px(0.));
-        assert!(end.top() >= px(0.) && end.bottom() <= button.top());
+        assert!(
+            end.top() >= px(0.) && end.bottom() <= button.top(),
+            "last input {end:?} must fit above {button:?} in {:?}",
+            w.viewport_size()
+        );
         assert!(end.left() >= px(0.) && end.right() <= w.viewport_size().width);
         return;
     }
@@ -163,7 +167,11 @@ pub(super) fn open_menu(gestures: &gesture::Gestures, w: &mut Window, cx: &mut A
         );
         assert!(row.size.height > px(0.) && row.size.width > px(0.));
         if let Some(prev) = last {
-            assert!(row.top() >= prev, "ports must be stacked, in host order");
+            assert!(
+                row.top() >= prev,
+                "port {id} at {:?} overlaps the previous row ending at {prev:?}",
+                row.top()
+            );
         }
         last = Some(row.bottom());
     }

@@ -86,21 +86,6 @@ impl Render for Surface {
             eprintln!("profile render role={}", self.role);
         }
         let mut k = Kit::new(self.model);
-        // Win32 Acrylic paints the entire HWND even outside SetWindowRgn.
-        // Keep the HUD transparent and let its rounded GPUI surface supply
-        // the glass. Only notifications switch the native backdrop.
-        #[cfg(windows)]
-        if self.role == NOTICE {
-            let blur = w.use_keyed_state("overlay-blur", cx, |_, _| std::cell::Cell::new(false));
-            let liquid = k.liquid();
-            if blur.read(cx).replace(liquid) != liquid {
-                w.set_background_appearance(if liquid {
-                    WindowBackgroundAppearance::Blurred
-                } else {
-                    WindowBackgroundAppearance::Transparent
-                });
-            }
-        }
         if self.role == PANEL {
             w.set_rem_size(px(16. * layout::panel_scale(w.viewport_size().width)));
             k.use_panel_palette();

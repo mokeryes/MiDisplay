@@ -315,7 +315,7 @@ impl Kit {
         let mut item = col()
             .flex_none()
             .when(border, |d| d.border_t_1().border_color(self.line))
-            .child(row().min_h(ui(77.)).child(button).when(copy, |r| {
+            .child(row().min_h(ui(70.)).child(button).when(copy, |r| {
                 let key = format!("peer-{id}-copy");
                 let copy = act(&key, command("peer.copy", id))
                     .size(ui(32.))

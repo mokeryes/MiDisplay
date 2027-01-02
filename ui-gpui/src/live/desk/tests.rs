@@ -80,6 +80,34 @@ fn calibrated_coordinates_keep_negative_origin_and_true_aspects() {
 }
 
 #[test]
+fn desk_labels_and_numbering_follow_the_selected_physical_screen() {
+    let mut l = state(json!([
+        {"id":9, "name":"Panel (1)", "displayKey":41, "desktopUm":[0,0,520000,320000],
+         "ports":[port(10,"HDMI 1",1,true)]},
+        {"id":2, "name":"Panel (2)", "displayKey":17, "desktopUm":[-300000,0,300000,520000],
+         "ports":[port(20,"DP",0,true),port(21,"HDMI 2",1,false)]}
+    ]));
+    for (key, number, source) in [(2, 2, "Windows · DP"), (9, 1, "Mac · HDMI 1")] {
+        l.select_topo_request(key);
+        let mut rows = collect_rows(&l);
+        Scene::arrange(&mut rows);
+        assert_eq!(rows.iter().filter(|r| r.selected).count(), 1);
+        let selected = rows.iter().find(|r| r.selected).unwrap();
+        assert_eq!(selected.number, number);
+        assert_eq!(selected.source_label(), source);
+        let panels = l.quick_panels(true, true);
+        assert_eq!(
+            panels
+                .iter()
+                .find(|p| p.select == Some(selected.select))
+                .unwrap()
+                .number,
+            number
+        );
+    }
+}
+
+#[test]
 fn identify_numbers_match_the_initiating_desk_even_when_the_peer_drives_a_panel() {
     let mut l = state(json!([
         {"id":9, "name":"Mi Monitor (2)","displayKey":41,
@@ -456,6 +484,7 @@ fn provisional_sources_require_confirmation_and_retain_their_port_actions() {
         "ports":[port(71,"HDMI 1",0,true),port(72,"DP",1,true)]
     }]));
     for rows in [collect_rows(&l), super::manager::managed_rows(&l)] {
+        assert_eq!(rows[0].source_label(), "待确认");
         let items = rows[0].picker_routes().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| !item.active));
@@ -797,7 +826,7 @@ fn direct_control_requests_bypass_confirm_enforce_single_flight_and_guard_target
 }
 
 #[test]
-fn snap_and_format_mouse_speed_follow_source_priority_and_bounds() {
+fn snap_and_format_mouse_speed_follow_default_marker_and_bounds() {
     use super::{format_mouse_speed, snap_mouse_speed};
 
     // Snap to source_mouse_speed within +/-3.
@@ -814,10 +843,12 @@ fn snap_and_format_mouse_speed_follow_source_priority_and_bounds() {
     assert_eq!(snap_mouse_speed(104, None), 104);
     assert_eq!(snap_mouse_speed(97, Some(69)), 100);
 
-    // Source wins when both source and 100 are within +/-3.
-    assert_eq!(snap_mouse_speed(100, Some(98)), 98);
-    assert_eq!(snap_mouse_speed(99, Some(102)), 102);
-    assert_eq!(snap_mouse_speed(100, Some(103)), 103);
+    // The visible 1.00× tick stays reachable even near the source speed.
+    for source in 94..=106 {
+        for raw in 97..=103 {
+            assert_eq!(snap_mouse_speed(raw, Some(source)), 100);
+        }
+    }
 
     // Out-of-range raw and source values are clamped to 25..=200.
     assert_eq!(snap_mouse_speed(10, None), 25);

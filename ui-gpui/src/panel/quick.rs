@@ -2,18 +2,45 @@
 //! collaboration and audio models. Only visual state is local to the panel.
 use super::*;
 
+const HEADER_TOP: f32 = 17.;
+const HEADER_HEIGHT: f32 = 40.;
+const HEADER_GAP: f32 = 13.;
+const FOOTER_HEIGHT: f32 = 72.;
+const LEVEL_HEIGHT: f32 = 30.;
+const AUDIO_HEIGHT: f32 = 84.;
+const SHARING_HEIGHT: f32 = 60.;
+
+fn has_slider(screen: &QuickPanel) -> bool {
+    !screen.card.asleep && matches!(screen.card.brightness, V27Brightness::Available { .. })
+}
+
+// Reserve space for the shortcut rows before spending extra height on
+// monitors. At three simultaneous brightness sliders every target still
+// fits the native popup. Larger sets scroll without shrinking the controls.
+fn screen_title_height(screens: &[QuickPanel], audio: bool) -> f32 {
+    let rows = screens.len().max(1) as f32;
+    let sliders = screens.iter().filter(|s| has_slider(s)).count() as f32;
+    let available = crate::layout::PANEL_HEIGHT
+        - HEADER_TOP
+        - HEADER_HEIGHT
+        - HEADER_GAP
+        - FOOTER_HEIGHT
+        - SHARING_HEIGHT
+        - if audio { AUDIO_HEIGHT } else { 0. };
+    ((available - sliders * LEVEL_HEIGHT) / rows).clamp(60., 76.)
+}
+
 fn miniature_size(size: Option<(f32, f32)>, book: bool) -> Option<(f32, f32)> {
     let (w, h) = size?;
     if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
         return None;
     }
-    let (max_w, max_h) = if book { (42., 29.) } else { (44., 34.) };
+    let (max_w, max_h) = if book { (54., 36.) } else { (56., 44.) };
     let scale = (max_w / w).min(max_h / h);
     Some((w * scale, h * scale))
 }
 
-// Keep transient actions visible. Device specifications and reasons for
-// unavailable controls live in the existing tooltips.
+// Transient input actions take priority over the usual source label.
 fn status(screen: &QuickPanel) -> Option<&'static str> {
     if screen.pending {
         Some("正在切换…")
@@ -27,6 +54,28 @@ fn status(screen: &QuickPanel) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn screen_detail(card: &V27Card) -> String {
+    if card.asleep {
+        return card.subtitle.clone();
+    }
+    if card.power == Some(V27Power::RemoteOnly)
+        && let V27Routes::Switch(routes) = &card.routes
+        && let Some(owner) = routes.iter().find(|r| r.active && !r.host.is_empty())
+    {
+        return format!("由 {} 管理", owner.host);
+    }
+    if let Some(host) = &card.builtin_host {
+        return host.clone();
+    }
+    if card.brightness == V27Brightness::Unavailable {
+        return "未读到亮度".to_owned();
+    }
+    if card.routes == V27Routes::Unavailable {
+        return "无可切换信号源".to_owned();
+    }
+    card.subtitle.clone()
 }
 
 fn preview_screens(m: &Model) -> Vec<QuickPanel> {
@@ -51,43 +100,36 @@ fn preview_screens(m: &Model) -> Vec<QuickPanel> {
 }
 
 impl Kit {
-    // Gallery secondary plates rest at 36% opacity over the paper card. Only
-    // the material moves on press, leaving labels, focus and hit boxes fixed.
+    // Secondary actions share the sheet at rest. Preserve their full hit
+    // boxes and keyboard focus without drawing a pill around every label.
     fn quick_plate(&self, id: &str, action: Action) -> Button {
-        if self.liquid() {
-            let radius = if id.starts_with("quick-info-") {
-                14.
-            } else {
-                0.
-            };
-            self.quiet_plate(id, act_plain(id, action), radius)
-        } else if self.quick_panel {
-            act_plain(id, action)
-                .hover(|s| s.bg(self.pad))
-                .active(|s| s.bg(self.surface(Finish::Pressed)))
-        } else {
-            self.keycap(id, action)
-        }
+        act_plain(id, action)
+            .hover(|s| s.bg(self.ink.opacity(0.055)))
+            .active(|s| s.bg(self.ink.opacity(0.09)))
     }
 
     fn quick_header(&self) -> Div {
-        self.track().h(ui(42.)).mb(ui(10.)).flex_none().children(
-            TABS.into_iter()
-                .enumerate()
-                .filter(|(_, (tab, ..))| *tab != MIXER_PANEL || self.m.enabled(1))
-                .map(|(order, (tab, symbol, label))| {
-                    self.segment("tray-tabs", label, Tab(tab), self.m.tab == tab)
-                        .tab_index([-3, -2, -1][order])
-                        .gap(ui(5.))
-                        .min_w_0()
-                        .child(icon(symbol, 17.).text_color(if self.m.tab == tab {
-                            self.ink
-                        } else {
-                            self.sub
-                        }))
-                        .child(bold(label, 14.))
-                }),
-        )
+        self.track()
+            .h(ui(HEADER_HEIGHT))
+            .mb(ui(HEADER_GAP))
+            .flex_none()
+            .children(
+                TABS.into_iter()
+                    .enumerate()
+                    .filter(|(_, (tab, ..))| *tab != MIXER_PANEL || self.m.enabled(1))
+                    .map(|(order, (tab, symbol, label))| {
+                        self.segment("tray-tabs", label, Tab(tab), self.m.tab == tab)
+                            .tab_index([-3, -2, -1][order])
+                            .gap(ui(5.))
+                            .min_w_0()
+                            .child(icon(symbol, 18.).text_color(if self.m.tab == tab {
+                                self.accent
+                            } else {
+                                self.sub
+                            }))
+                            .child(bold(label, 14.))
+                    }),
+            )
     }
 
     fn quick_footer(&self, message: String) -> Button {
@@ -102,11 +144,11 @@ impl Kit {
             message
         };
         let button = act("quick-center", Page(page))
-            .h(ui(48.))
+            .h(ui(50.))
             .flex_none()
             .rounded(ui(14.))
-            .px(ui(7.))
-            .gap(ui(6.))
+            .px(ui(5.))
+            .gap(ui(9.))
             .child(art(5).size(ui(21.)).flex_none())
             .child(bold(label.clone(), 14.).flex_1().min_w_0().truncate())
             .child(txt("控制中心", 13.).flex_none().text_color(self.sub))
@@ -121,8 +163,8 @@ impl Kit {
             .items_center()
             .justify_center()
             .flex_none()
-            .w(ui(44.))
-            .h(ui(44.));
+            .w(ui(64.))
+            .h(ui(52.));
         let Some((w, h)) = miniature_size(panel.size, book) else {
             return holder.child(self.icon(if book { "laptop" } else { "monitor" }, 30.));
         };
@@ -148,8 +190,8 @@ impl Kit {
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(rgba(0x12182066))
-                        .when(self.liquid(), |d| d.rounded(ui(3.)).bg(rgba(0x12182033))),
+                        .rounded(ui(2.5))
+                        .bg(rgba(0x003d302b)),
                 )
             })
             .child(
@@ -162,16 +204,16 @@ impl Kit {
                     .when(self.liquid(), |d| d.rounded(ui(3.)).border(ui(1.5))),
             )
             .when(panel.number > 0 && w >= 16. && h >= 15., |d| {
-                d.child(bold(panel.number.to_string(), 11.).text_color(rgb(0xffffff)))
+                d.child(bold(panel.number.to_string(), 15.).text_color(rgb(0xffffff)))
             });
         holder
             .child(frame)
             .when(!book, |d| {
-                d.child(div().w(ui(8.)).h(ui(3.)).bg(rgb(0xbfc1c2)))
+                d.child(div().w(ui(9.)).h(ui(5.)).bg(rgb(0xbfc1c2)))
             })
             .child(
                 div()
-                    .w(ui(if book { w + 5. } else { 22. }))
+                    .w(ui(if book { w + 7. } else { 26. }))
                     .h(ui(if book { 2. } else { 1. }))
                     .rounded_full()
                     .bg(rgb(0x9ca4a6)),
@@ -196,32 +238,36 @@ impl Kit {
             V27Power::Off(a) => (Some(a), "", "软关闭屏幕"),
         };
         let button = if let Some(a) = op.filter(|_| !screen.pending) {
-            self.btn(
-                &id,
-                a,
-                if label.is_empty() { "power" } else { "" },
-                label,
-                self.liquid() && !label.is_empty(),
-            )
-            .when(matches!(power, V27Power::Protected(_)), |b| b.opacity(0.5))
+            if label.is_empty() {
+                let available = matches!(power, V27Power::Off(_));
+                self.quick_plate(&id, a)
+                    .rounded_full()
+                    .child(icon("power", 20.).text_color(if available {
+                        self.jade
+                    } else {
+                        self.sub.opacity(0.62)
+                    }))
+            } else {
+                self.btn(&id, a, "", label, self.liquid())
+            }
         } else {
             row()
                 .id(SharedString::from(id))
                 .justify_center()
-                .bg(self.surface(Finish::Control))
                 .rounded_full()
-                .opacity(0.46)
+                .text_color(self.sub)
+                .opacity(0.62)
                 .cursor_default()
                 .when_else(
                     label.is_empty(),
-                    |d| d.child(self.icon("power", 17.)),
+                    |d| d.child(icon("power", 20.).text_color(self.sub)),
                     |d| d.child(bold(label, 13.)),
                 )
         };
         self.panel_tip(
-            button.flex_none().h(ui(33.)).when_else(
+            button.flex_none().h(ui(32.)).when_else(
                 label.is_empty(),
-                |b| b.w(ui(33.)).p_0(),
+                |b| b.w(ui(32.)).p_0(),
                 |b| b.px(ui(10.)),
             ),
             if screen.pending {
@@ -237,11 +283,12 @@ impl Kit {
         let can_open = routes.len() > 1 && !screen.pending;
         let button = row()
             .id(SharedString::from(id.clone()))
-            .h(ui(32.))
-            .rounded_full()
-            .gap(ui(3.))
-            .px(ui(6.))
-            .max_w(ui(119.))
+            .h(ui(29.))
+            .rounded(ui(8.))
+            .gap(ui(2.))
+            .px(ui(3.))
+            .w(ui(108.))
+            .justify_center()
             .flex_none();
         // A single reported cable is a label. For multiple inputs reuse the
         // workbench's vertical picker, anchored in the tray window itself.
@@ -270,8 +317,9 @@ impl Kit {
         let button = button
             .when(!host.is_empty(), |b| {
                 b.child(
-                    bold(short.to_owned(), 12.5)
+                    bold(short.to_owned(), 12.)
                         .min_w_0()
+                        .when(matches!(short, "Win" | "Mac"), |d| d.flex_none())
                         .truncate()
                         .text_color(color),
                 )
@@ -283,8 +331,8 @@ impl Kit {
                     format!("· {}", port.replace("HDMI ", "HDMI"))
                 };
                 b.child(
-                    bold(label, 12.5)
-                        .max_w(ui(61.))
+                    bold(label, 12.)
+                        .max_w(ui(if host.is_empty() { 80. } else { 55. }))
                         .flex_none()
                         .truncate()
                         .text_color(color),
@@ -299,20 +347,28 @@ impl Kit {
 
     fn quick_level(&self, symbol: impl IntoElement, slider: Button, value: u32) -> Div {
         row()
-            .gap(ui(9.))
-            .h(ui(28.))
-            .child(symbol)
+            .gap(ui(7.))
+            .h(ui(LEVEL_HEIGHT))
+            .px(ui(2.))
+            .flex_none()
+            .child(
+                row()
+                    .size(ui(24.))
+                    .justify_center()
+                    .flex_none()
+                    .child(symbol),
+            )
             .child(slider)
             .child(
-                txt(format!("{value}%"), 13.5)
+                txt(format!("{value}%"), 14.)
                     .font_weight(FontWeight::MEDIUM)
-                    .w(ui(42.))
+                    .w(ui(40.))
                     .text_right()
                     .flex_none(),
             )
     }
 
-    fn quick_screen(&self, panel: &QuickPanel, divider: bool) -> Div {
+    fn quick_screen(&self, panel: &QuickPanel, divider: bool, title_height: f32) -> Div {
         let card = &panel.card;
         let select = panel.select;
         let details = self
@@ -328,12 +384,23 @@ impl Kit {
             })
             .flex_1()
             .min_w_0()
-            .h(ui(44.))
+            .h(ui(54.))
             .rounded(ui(14.))
-            .gap(ui(6.))
+            .gap(ui(7.))
             .justify_start()
             .child(self.quick_monitor(panel))
-            .child(bold(card.name.clone(), 13.5).min_w_0().truncate());
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(ui(1.))
+                    .child(bold(card.name.clone(), 14.).truncate())
+                    .child(
+                        txt(screen_detail(card), 11.5)
+                            .text_color(self.sub)
+                            .truncate(),
+                    ),
+            );
         let hint = if card.asleep {
             None
         } else {
@@ -348,29 +415,19 @@ impl Kit {
                 hint.map_or_else(String::new, |msg| format!(" · {msg}"))
             ),
         ));
-        if !card.asleep {
-            if let V27Routes::Switch(routes) = &card.routes
-                && !routes.is_empty()
-            {
-                title = title.child(self.quick_routes(panel, routes));
-            } else if let Some(host) = &card.builtin_host {
-                title = title.child(
-                    txt(host.clone(), 13.)
-                        .max_w(ui(90.))
-                        .mr(ui(7.))
-                        .truncate()
-                        .text_color(self.sub),
-                );
-            }
+        if !card.asleep
+            && let V27Routes::Switch(routes) = &card.routes
+            && !routes.is_empty()
+        {
+            title = title.child(self.quick_routes(panel, routes));
         }
-        let with_slider =
-            !card.asleep && matches!(card.brightness, V27Brightness::Available { .. });
-        let height = if with_slider { 102. } else { 62. };
+        let with_slider = has_slider(panel);
+        let height = title_height + if with_slider { LEVEL_HEIGHT } else { 0. };
         let mut d = col()
             .flex_none()
             .justify_center()
             .h(ui(height))
-            .gap(ui(3.))
+            .gap(ui(2.))
             .when(divider, |d| d.border_t_1().border_color(self.line))
             .child(title.children(card.power.map(|p| self.quick_power(panel, p))));
         if !with_slider {
@@ -387,7 +444,7 @@ impl Kit {
                 V27LightTarget::Live(key) => Device(live::Op::Light(key, v)),
                 V27LightTarget::Preview(i) => QuickLight(i, v),
             });
-            d = d.child(self.quick_level(self.icon("sun", 18.), slider, *value));
+            d = d.child(self.quick_level(self.icon("sun", 20.), slider, *value));
         }
         d
     }
@@ -402,18 +459,16 @@ impl Kit {
         } else {
             Some((DEV[0].to_owned(), self.m.on(0), Switch(0)))
         };
-        let sharing = if self.liquid() || self.quick_panel {
-            self.quick_plate("quick-sharing", Page(4))
-                .rounded_full()
-                .child(self.icon("mouse", 17.))
-                .child(bold("键鼠共享", 13.))
-        } else {
-            self.btn("quick-sharing", Page(4), "mouse", "键鼠共享", false)
-        }
-        .gap(ui(8.))
-        .h(ui(31.))
-        .flex_none()
-        .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
+        let sharing = self
+            .quick_plate("quick-sharing", Page(4))
+            .rounded(ui(10.))
+            .px(ui(4.))
+            .child(self.icon("mouse", 20.))
+            .child(bold("键鼠共享", 14.))
+            .gap(ui(9.))
+            .h(ui(32.))
+            .flex_none()
+            .on_click(|_, _, _| dispatch(Action::Window(CENTER)));
         let peer = self
             .quick_plate("quick-peer", Page(3))
             .on_click(|_, _, _| dispatch(Action::Window(CENTER)))
@@ -421,22 +476,19 @@ impl Kit {
             .px(ui(8.))
             .gap(ui(5.))
             .rounded_full()
-            .when(!self.liquid() && !self.quick_panel, |b| {
-                b.bg(self.surface(Finish::Control))
-            })
             .min_w_0()
             .max_w(ui(156.));
         let d = row()
-            .h(ui(50.))
-            .when(self.m.enabled(1), |d| {
-                d.border_t_1().border_color(self.line)
-            })
+            .flex_none()
+            .h(ui(SHARING_HEIGHT))
+            .border_t_1()
+            .border_color(self.line)
             .gap(ui(7.))
             .child(sharing)
             .child(div().flex_1());
         if let Some((name, on, command)) = kvm {
             let peer = peer.child(
-                txt(name.clone(), 13.)
+                txt(name.clone(), 13.5)
                     .min_w_0()
                     .truncate()
                     .text_color(self.sub),
@@ -467,6 +519,7 @@ impl Kit {
                 .map(|t| Output {
                     id: t.id,
                     name: t.name.clone(),
+                    icon: t.icon.clone(),
                     hint: t.hint.clone(),
                     active: t.active,
                     pick: Device(live::Op::Setting(t.id, "audio.focus", 0)),
@@ -481,9 +534,10 @@ impl Kit {
             let list = PREVIEW_OUTPUTS
                 .iter()
                 .enumerate()
-                .map(|(i, name)| Output {
+                .map(|(i, &(name, icon))| Output {
                     id: i as u32,
-                    name: (*name).to_owned(),
+                    name: name.to_owned(),
+                    icon: icon.to_owned(),
                     hint: String::new(),
                     active: self.m.endpoint == i,
                     pick: Endpoint(i),
@@ -499,30 +553,24 @@ impl Kit {
                 outputs.is_empty(),
                 |d| {
                     self.gestures.tray_output.set(false);
-                    d.child(txt("暂无音频输出设备", 13.).text_color(self.sub))
+                    d.child(self.icon("speaker", 20.).text_color(self.sub))
+                        .child(txt("暂无音频输出设备", 13.).text_color(self.sub))
                 },
                 |d| {
-                    let name = outputs
+                    let (name, symbol) = outputs
                         .iter()
                         .find(|t| t.active)
-                        .map_or("选择输出设备", |t| t.name.as_str());
+                        .map_or(("选择输出设备", "speaker"), |t| {
+                            (t.name.as_str(), t.icon.as_str())
+                        });
                     let id = "quick-output-picker";
-                    let trigger = row().id(id);
-                    let trigger = if self.liquid() {
-                        self.quiet_plate(id, trigger, 0.)
-                    } else if self.quick_panel {
-                        trigger
-                            .hover(|s| s.bg(self.pad))
-                            .active(|s| s.bg(self.surface(Finish::Pressed)))
-                    } else {
-                        trigger.bg(self.surface(Finish::Control)).when_else(
-                            self.m.soft,
-                            |b| self.pressable(b, false),
-                            |b| b.hover(|s| s.opacity(0.82)),
-                        )
-                    }
-                    .child(bold(name.to_owned(), 13.5).min_w_0().truncate())
-                    .child(icon("chevron-down", 13.).text_color(self.sub));
+                    let trigger = row()
+                        .id(id)
+                        .hover(|s| s.bg(self.ink.opacity(0.055)))
+                        .active(|s| s.bg(self.ink.opacity(0.09)))
+                        .child(self.icon(symbol, 20.))
+                        .child(bold(name.to_owned(), 14.).min_w_0().truncate())
+                        .child(icon("chevron-down", 14.).text_color(self.sub));
                     d.child(OutputPicker {
                         open: self.gestures.tray_output.clone(),
                         trigger: self.panel_tip(trigger, format!("选择要调节的输出设备 · {name}")),
@@ -540,17 +588,20 @@ impl Kit {
                 d.child(txt("已静音", 12.5).text_color(self.sub).flex_none())
             });
         col()
-            .py(ui(5.))
-            .gap(ui(2.))
+            .flex_none()
+            .h(ui(if focused.is_some() { AUDIO_HEIGHT } else { 52. }))
+            .justify_center()
+            .border_t_1()
+            .border_color(self.line)
+            .gap(ui(3.))
             .child(top)
             .when_some(focused, |d, (id, muted, volume)| {
                 let mute = id.map_or(Mute, |id| Device(live::Op::Setting(id, "audio.mute", 0)));
                 let symbol = self
                     .quick_plate("quick-mute", mute)
-                    .when(self.quick_panel, |b| b.bg(self.pad))
-                    .size(ui(22.))
+                    .size(ui(24.))
                     .rounded_full()
-                    .child(self.icon(if muted { "silent" } else { "sound" }, 18.));
+                    .child(self.icon(if muted { "silent" } else { "sound" }, 20.));
                 let slider = self.audio_slider(
                     format!("quick-output-level-{id:?}"),
                     volume,
@@ -570,7 +621,9 @@ impl Kit {
     }
 
     fn quick_overview(&self, screens: &[QuickPanel]) -> Div {
-        let mut displays = self.card().px(ui(11.));
+        let audio = self.m.enabled(1);
+        let title_height = screen_title_height(screens, audio);
+        let mut displays = col().flex_none();
         if screens.is_empty() {
             displays = displays
                 .py(ui(14.))
@@ -583,7 +636,7 @@ impl Kit {
                 screens
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| self.quick_screen(s, i > 0)),
+                    .map(|(i, s)| self.quick_screen(s, i > 0, title_height)),
             );
         }
         // The usual three screens and both shortcuts fit at native size.
@@ -594,14 +647,10 @@ impl Kit {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .gap(ui(10.))
+                .px(ui(4.))
                 .child(displays)
-                .child(
-                    self.card()
-                        .px(ui(14.))
-                        .when(self.m.enabled(1), |d| d.child(self.quick_audio()))
-                        .child(self.quick_sharing()),
-                ),
+                .when(audio, |d| d.child(self.quick_audio()))
+                .child(self.quick_sharing()),
         )
     }
 
@@ -636,8 +685,8 @@ impl Kit {
             .overflow_hidden()
             .relative()
             .text_color(self.ink)
-            .px(ui(13.))
-            .pt(ui(13.))
+            .px(ui(11.))
+            .pt(ui(HEADER_TOP))
             .child(self.backdrop(true))
             .child(
                 div()
@@ -652,13 +701,21 @@ impl Kit {
             )
             .child(self.quick_header())
             .child(col().flex_1().min_h_0().child(page))
-            .child(self.quick_footer(message))
+            .child(
+                col()
+                    .flex_none()
+                    .h(ui(FOOTER_HEIGHT))
+                    .justify_center()
+                    .when(m.tab == 0, |d| d.border_t_1().border_color(self.line))
+                    .child(self.quick_footer(message)),
+            )
     }
 }
 
 struct Output {
     id: u32,
     name: String,
+    icon: String,
     hint: String,
     active: bool,
     pick: Action,
@@ -690,9 +747,9 @@ impl RenderOnce for OutputPicker {
             .tab_stop(true)
             .focus_visible(|b| b.border_1().border_color(self.accent))
             .cursor_pointer()
-            .rounded_full()
-            .px(ui(2.))
-            .gap(ui(6.))
+            .rounded(ui(10.))
+            .px(ui(4.))
+            .gap(ui(9.))
             .h(ui(30.))
             .max_w_full()
             .on_click(move |_, w, _| {
@@ -742,7 +799,7 @@ impl RenderOnce for OutputPicker {
                         .rounded(ui(12.))
                         .when(t.active, |d| d.bg(self.selected))
                         .hover(|d| d.bg(self.ink.opacity(0.06)))
-                        .child(icon("sound", 16.).text_color(self.ink))
+                        .child(icon(&t.icon, 17.).text_color(self.ink))
                         .child(bold(t.name, 13.).min_w_0().flex_1().truncate())
                         .when(!t.hint.is_empty(), |b| {
                             b.child(txt(t.hint, 13.).max_w(ui(64.)).truncate())
@@ -776,7 +833,11 @@ impl RenderOnce for OutputPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::{miniature_size, preview_screens, status};
+    use super::{
+        AUDIO_HEIGHT, FOOTER_HEIGHT, HEADER_GAP, HEADER_HEIGHT, HEADER_TOP, LEVEL_HEIGHT,
+        PREVIEW_OUTPUTS, SHARING_HEIGHT, miniature_size, preview_screens, screen_detail,
+        screen_title_height, status,
+    };
     use crate::model::{Action, Model};
     use crate::panel::{V27Brightness, V27Power, V27Routes};
 
@@ -812,7 +873,7 @@ mod tests {
         ] {
             for book in [false, true] {
                 let (frame_w, frame_h) = miniature_size(Some((w, h)), book).unwrap();
-                let (max_w, max_h) = if book { (42., 29.) } else { (44., 34.) };
+                let (max_w, max_h) = if book { (54., 36.) } else { (56., 44.) };
                 assert!(frame_w <= max_w + 0.001 && frame_h <= max_h + 0.001);
                 assert!((frame_w / frame_h - w / h).abs() < 0.001);
             }
@@ -826,6 +887,56 @@ mod tests {
         ] {
             assert_eq!(miniature_size(bad, false), None);
         }
+    }
+
+    #[test]
+    fn tray_keeps_three_screens_and_both_shortcuts_visible() {
+        let mut screens = preview_screens(&Model::default());
+        for available in (0..=3).rev() {
+            let title = screen_title_height(&screens, true);
+            let total = HEADER_TOP
+                + HEADER_HEIGHT
+                + HEADER_GAP
+                + FOOTER_HEIGHT
+                + AUDIO_HEIGHT
+                + SHARING_HEIGHT
+                + title * 3.
+                + LEVEL_HEIGHT * available as f32;
+            assert!(total <= crate::layout::PANEL_HEIGHT);
+            assert!(title >= 60.);
+            if available > 0 {
+                screens[available - 1].card.brightness = V27Brightness::Unavailable;
+            }
+        }
+        assert_eq!(screen_title_height(&screens, true), 76.);
+    }
+
+    #[test]
+    fn tray_shows_confirmed_owner_or_real_brightness_status() {
+        let mut screens = preview_screens(&Model::default());
+        assert_eq!(screen_detail(&screens[2].card), "Mac");
+        let card = &mut screens[1].card;
+        card.brightness = V27Brightness::Unavailable;
+        assert_eq!(screen_detail(card), "未读到亮度");
+        card.power = Some(V27Power::RemoteOnly);
+        assert_eq!(screen_detail(card), "由 Windows 管理");
+        let V27Routes::Switch(routes) = &mut card.routes else {
+            panic!()
+        };
+        routes.iter_mut().for_each(|r| r.active = false);
+        assert_eq!(screen_detail(card), "未读到亮度");
+        card.brightness = V27Brightness::Hidden;
+        assert_eq!(screen_detail(card), card.subtitle);
+        card.asleep = true;
+        card.subtitle = "未连接".to_owned();
+        card.brightness = V27Brightness::Unavailable;
+        assert_eq!(screen_detail(card), "未连接");
+    }
+
+    #[test]
+    fn output_preview_uses_the_same_five_symbols_as_the_picker() {
+        let icons: Vec<_> = PREVIEW_OUTPUTS.iter().map(|(_, icon)| *icon).collect();
+        assert_eq!(icons, ["earbuds", "speaker", "monitor", "laptop", "ear"]);
     }
 
     #[test]

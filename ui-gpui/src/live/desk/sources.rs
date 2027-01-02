@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 const PAD: f32 = 7.;
 const ITEM: f32 = 35.;
+// Keep adjacent hit targets distinct after fractional DPI rounding.
+const ITEM_GAP: f32 = 1.;
 const GAP: f32 = 6.;
 const TRAY_HEADING: f32 = 30.;
 const TRAY_ITEM: f32 = 40.;
@@ -291,7 +293,7 @@ fn place(
         (f32::from(anchor.center().x) / scale - width / 2.).clamp(10., (vw - width - 10.).max(10.));
     let row_height = if tray { TRAY_ITEM } else { ITEM };
     let chrome = 2. * PAD + if tray { TRAY_HEADING } else { 0. };
-    let need = rows as f32 * row_height + chrome;
+    let need = rows as f32 * row_height + rows.saturating_sub(1) as f32 * ITEM_GAP + chrome;
     let below = f32::from(anchor.bottom()) / scale + GAP;
     let above = f32::from(anchor.top()) / scale - GAP;
     let room = vh - 10. - below;
@@ -349,7 +351,11 @@ impl Kit {
             .relative()
             .border_1()
             .border_color(if expanded { self.jade } else { rgba(0) })
-            .when_else(self.liquid(), |b| self.plate(&id, b, base), |b| b.bg(base))
+            .when_else(
+                self.liquid(),
+                |b| self.button_plate(&id, b, base, 8., false),
+                |b| b.bg(base),
+            )
             .child(picker.measure(id.clone()));
         self.bind_picker(button, id, routes.into(), (243., 306.), expanded, hover)
     }
@@ -499,15 +505,15 @@ impl Kit {
             .w_full()
             .h(ui(38.))
             .flex_none()
-            .rounded(ui(19.))
-            .pl(ui(14.))
+            .rounded(ui(11.))
+            .pl(ui(12.))
             .pr(ui(10.))
             .gap(ui(8.))
             .border_1()
             .border_color(if expanded {
                 self.jade
             } else if self.liquid() {
-                self.line.opacity(0.38)
+                self.line.opacity(0.7)
             } else {
                 self.line
             })
@@ -516,11 +522,12 @@ impl Kit {
             })
             .when_else(
                 self.liquid() && !pending,
-                |b| self.plate(&id, b, material),
+                |b| self.button_plate(&id, b, material, 11., false),
                 |b| b.bg(material),
             )
             .child(
-                bold(host.to_owned(), 12.5)
+                txt(host.to_owned(), 13.)
+                    .font_weight(FontWeight::MEDIUM)
                     .flex_1()
                     .min_w_0()
                     .whitespace_normal()
@@ -529,9 +536,15 @@ impl Kit {
                     .text_ellipsis(),
             )
             .when(!port.is_empty(), |d| {
-                d.child(txt(port.to_owned(), 12.).flex_none().text_color(self.sub))
+                d.child(
+                    txt(port.to_owned(), 12.5)
+                        .max_w(relative(0.43))
+                        .min_w_0()
+                        .truncate()
+                        .text_color(self.sub),
+                )
             })
-            .child(icon(if pending { "reset" } else { "swap" }, 16.).text_color(indicator))
+            .child(icon(if pending { "reset" } else { "chevron-down" }, 15.).text_color(indicator))
             .child(picker.measure(id.clone()));
         if pending {
             return button;
@@ -557,6 +570,7 @@ impl Kit {
         );
         let mut list = col()
             .id("desk-source-options")
+            .gap(ui(ITEM_GAP))
             .w_full()
             .min_h_0()
             .overflow_y_scroll()
@@ -695,8 +709,8 @@ impl Kit {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, Device, GAP, ITEM, Menu, Op, Rc, ScrollHandle, SourcePicker, V27Route, gesture,
-        place, point, px, size,
+        Bounds, Device, GAP, ITEM, ITEM_GAP, Menu, Op, PAD, Rc, ScrollHandle, SourcePicker,
+        V27Route, gesture, place, point, px, size,
     };
 
     #[test]
@@ -715,6 +729,7 @@ mod tests {
                 assert!(p.top + p.height <= y - GAP + 0.01 || p.top >= y + 38. + GAP - 0.01);
                 if rows == 4 {
                     assert!(p.top < y);
+                    assert_eq!(p.height, 2. * PAD + 4. * ITEM + 3. * ITEM_GAP);
                 }
                 if rows == 8 {
                     assert!(p.height < 8. * ITEM);

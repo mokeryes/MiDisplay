@@ -5,6 +5,7 @@ use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scene {
+    Router,
     Matrix,
     WideDrawer,
     Drawer,
@@ -19,6 +20,8 @@ pub(super) enum Scene {
 
 // Each scene runs in both materials. Include the primary matrix in both tones.
 pub(super) const SCENES: &[(Scene, bool)] = &[
+    (Scene::Router, false),
+    (Scene::Router, true),
     (Scene::Matrix, false),
     (Scene::Matrix, true),
     (Scene::WideDrawer, false),
@@ -89,6 +92,10 @@ impl Scene {
             "syncErrorUs":500, "calibration":"ok:+12.4ms", "hint":""
         });
         match self {
+            Self::Router => {
+                outputs[1]["active"] = json!(false);
+                outputs[3]["active"] = json!(true);
+            }
             Self::Paged => {
                 outputs.extend([
                     output(25, "扬声器 (Realtek(R) Audio)", "speaker", 52, true, 0),
@@ -134,6 +141,7 @@ impl Scene {
             _ => {}
         }
         let fault = self == Self::Drawer;
+        model.audio_matrix = !matches!(self, Self::Router | Self::Local);
         model.mic = usize::from(matches!(self, Self::Microphones | Self::Drawer));
         sample["audio"] = json!({
             "hosts":hosts, "outputs":outputs, "inputs":inputs, "dial":self == Self::Dial,
@@ -187,7 +195,37 @@ impl Scene {
         };
         actions();
         match self {
+            Self::Router => {
+                let mix = live::audio::mixer().unwrap();
+                assert_eq!(mix.outputs[3].icon, "earbuds");
+                click(w, cx, "route-device-22", Endpoint(1));
+                click(w, cx, "audio-route-24-11", Route(3, 0));
+                click(w, cx, "audio-route-24-12", Route(3, 1));
+                click(w, cx, "audio-more-3", AudioMenu(Some(24)));
+                click(
+                    w,
+                    cx,
+                    "audio-mute-3",
+                    Device(live::Op::Setting(24, "audio.mute", 0)),
+                );
+                click(w, cx, "audio-grid", AudioMatrix(true));
+                click(w, cx, "audio-dial", Dial);
+                assert!(target("audio-volume-11").right() < target("audio-route-24-11").left());
+                assert!(target("audio-route-24-12").right() < target("audio-volume-24").left());
+                let gain = target("audio-volume-24");
+                drag(
+                    w,
+                    cx,
+                    gain.center(),
+                    point(gain.right() - px(1.), gain.center().y),
+                );
+                assert_eq!(
+                    actions().last(),
+                    Some(&Device(live::Op::Setting(24, "audio.volume", 100)))
+                );
+            }
             Self::Matrix => {
+                click(w, cx, "audio-map", AudioMatrix(false));
                 assert!(gestures.test_target("audio.aec").is_none());
                 click(w, cx, "audio-settings", AudioSettings);
                 click(w, cx, "audio-mic", Mic(1));
@@ -296,7 +334,8 @@ impl Scene {
                 assert_eq!(actions(), [ToggleGain(3)], "dial center toggles mute");
                 drag(w, cx, point(b.center().x, b.top() + px(7.)), b.center());
                 assert_eq!(actions(), [Gain(50)], "ring drag should not toggle mute");
-                click(w, cx, "audio-grid", Dial);
+                click(w, cx, "audio-grid", AudioMatrix(true));
+                click(w, cx, "audio-map", AudioMatrix(false));
             }
             Self::Paged => {
                 target("audio-volume-23");

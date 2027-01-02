@@ -64,26 +64,26 @@ impl Render for CaptionHint {
 impl Kit {
     fn nav_item(&self, index: usize) -> Button {
         let (symbol, title, pages) = GROUPS[index];
-        let t = self.selection(title, pages.contains(&self.m.page));
-        // The moving plate identifies the active page. With relief disabled,
-        // vary the label contrast as well so selection survives the loss of depth.
-        let flat = self.m.soft && (self.m.depth == 0 || self.comfort.contrast);
-        let icon_color = motion::mix(self.sub, self.ink, t);
-        let fg = if flat { icon_color } else { self.ink };
+        let selected = pages.contains(&self.m.page);
+        let t = self.selection(title, selected);
+        let icon_color = motion::mix(self.sub, self.accent, t);
+        let fg = motion::mix(self.ink, self.accent, t);
         let id = format!("nav-{index}");
         let b = if self.m.soft {
             act_plain(&id, Page(pages[0]))
                 .hover(|s| s.bg(self.face).shadow(self.shadow(false)))
                 .active(|s| s.bg(self.pad).shadow(self.shadow(true)))
         } else {
-            act(&id, Page(pages[0]))
+            act_plain(&id, Page(pages[0]))
+                .hover(|s| s.bg(self.ink.opacity(0.045)))
+                .active(|s| s.bg(self.ink.opacity(0.085)))
         }
         .justify_start()
         .gap(ui(10.))
         .pl(ui(12.))
-        .rounded_full()
+        .rounded(ui(12.))
         .flex_none()
-        .h(ui(36.));
+        .h(ui(38.));
         // A rail paints once, inside its first member's clip. The pinned
         // footer must fade in place instead of sliding through the peer list.
         let rail = if index == SETTINGS_SECTION {
@@ -91,29 +91,32 @@ impl Kit {
         } else {
             "sidebar"
         };
+        // Match the current monitor and its row. Use an opaque tint on relief
+        // so shadows below the selection don't change its contrast.
+        let wash = if self.m.dark { 0.19 } else { 0.12 };
+        let plate = if self.m.soft || self.comfort.opaque || self.comfort.contrast {
+            motion::mix(self.face, self.jade, wash).into()
+        } else {
+            self.jade.opacity(wash).into()
+        };
         self.thumb(
             b,
             rail,
             t,
-            if flat {
-                self.surface(Finish::Highlight)
-            } else if self.m.soft && self.m.dark {
-                // Precompose the wash: the raised shadow is drawn under this face.
-                rgb(0x30343a).into()
-            } else {
-                self.surface(Finish::Selection)
-            },
+            plate,
             if self.m.soft {
                 self.shadow(false)
-            } else if self.liquid() {
-                vec![]
             } else {
-                vec![shade(1., 4., 0x1423311c)]
+                vec![]
             },
         )
         .text_color(fg)
-        .child(icon(symbol, 17.).text_color(icon_color))
-        .child(txt(title, 13.).font_weight(FontWeight::MEDIUM))
+        .child(icon(symbol, 18.).text_color(icon_color))
+        .child(txt(title, 14.).font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        }))
     }
     fn fold_button(&self) -> Button {
         let name = if self.m.sidebar_hidden {
@@ -132,11 +135,17 @@ impl Kit {
     }
     fn sidebar(&self, width: f32) -> Div {
         let label = |name: &'static str| {
-            bold(name, 11.)
+            bold(name, 11.5)
                 .text_color(self.sub)
-                .h(ui(27.))
-                .pl(ui(12.))
-                .mt(ui(22.))
+                .h(ui(35.))
+                .pt(ui(11.))
+                .mx(ui(12.))
+                .mt(ui(12.))
+                .border_t_1()
+                .border_color(
+                    self.ink
+                        .opacity(if self.comfort.contrast { 0.45 } else { 0.10 }),
+                )
                 .flex_none()
         };
         let computer = |name: &str, local: bool, desktop: bool| {
@@ -145,9 +154,13 @@ impl Kit {
                 .flex_none()
                 .px(ui(12.))
                 .gap(ui(7.))
-                .child(icon(if desktop { "monitor" } else { "laptop" }, 16.).text_color(self.sub))
+                .child(icon(if desktop { "monitor" } else { "laptop" }, 17.).text_color(self.sub))
                 .child(txt(name.to_owned(), 13.).flex_1().min_w_0().truncate())
-                .child(txt(if local { "本机" } else { "已连接" }, 10.).text_color(self.sub))
+                .child(
+                    txt(if local { "本机" } else { "已连接" }, 11.)
+                        .text_color(self.sub)
+                        .flex_none(),
+                )
                 .child(div().size(ui(6.)).flex_none().rounded_full().bg(self.jade))
         };
         let connected = live::peers(|peers| {
@@ -221,7 +234,7 @@ impl Kit {
                     .pl(ui(16.))
                     .gap(ui(10.))
                     .child(art(5).size(ui(30.)))
-                    .child(bold("MiDisplay", 16.).font_weight(FontWeight::BOLD)),
+                    .child(bold("MiDisplay", 17.).font_weight(FontWeight::BOLD)),
             ))
             .child(items)
             .child(
@@ -348,7 +361,7 @@ impl Kit {
                 row()
                     .flex_1()
                     .h_full()
-                    .child(bold(GROUPS[section(m.page)].1, 18.)),
+                    .child(bold(GROUPS[section(m.page)].1, 20.)),
             ))
             .when(mixer.is_some(), |d| d.child(self.audio_settings_button()))
             .when(show_inspector_button, |d| {

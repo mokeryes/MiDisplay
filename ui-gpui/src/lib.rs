@@ -293,9 +293,9 @@ fn options(role: u32, display: &dyn PlatformDisplay) -> (WindowOptions, Pixels) 
             _ => WindowBackgroundAppearance::Transparent,
         },
         focus: false,
-        // The Windows host shows the HUD at its final position after removing
-        // the overlapped frame. Avoid flashing the unconfigured window first.
-        show: cfg!(windows) && role != HUD,
+        // Show these overlays only after the Windows host removes the frame
+        // and sets their final position and size.
+        show: cfg!(windows) && !matches!(role, HUD | NOTICE),
         is_resizable: role == CENTER,
         is_movable: role == CENTER,
         is_minimizable: role == CENTER,
@@ -494,6 +494,7 @@ fn md_run_inner(callback: Event) {
                                 | Action::AudioSettings
                                 | Action::Mic(_)
                                 | Action::Dial
+                                | Action::AudioMatrix(_)
                                 | Action::LayoutTab(_)
                                 | Action::SettingsTab(_)
                                 | Action::Tab(_)

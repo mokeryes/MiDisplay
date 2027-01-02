@@ -799,6 +799,9 @@ void configure(HWND win, unsigned role)
     else if (role == 16)
     {
         SetWindowTextW(win, L"MiDisplay Notice");
+        // Keep the entire DPI-scaled notice available to the rounded card.
+        auto const frame = GetWindowLongPtrW(win, GWL_STYLE);
+        SetWindowLongPtrW(win, GWL_STYLE, (frame & ~(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP);
         auto const style = GetWindowLongPtrW(win, GWL_EXSTYLE);
         // Keep notice clickable so the user can open settings or dismiss.
         SetWindowLongPtrW(win, GWL_EXSTYLE, (style & ~WS_EX_LAYERED) | WS_EX_NOACTIVATE);

@@ -604,6 +604,9 @@ void TestHostCppStaticSourceContract()
     const size_t setPosCall = cfgBody.find("SetWindowPos(", role16Pos);
     assert(setPosCall != std::string_view::npos);
     const std::string_view role16Block = cfgBody.substr(role16Pos, setPosCall - role16Pos);
+    assert(role16Block.find("~(WS_CAPTION | WS_THICKFRAME)") != std::string_view::npos);
+    assert(role16Block.find("| WS_POPUP") != std::string_view::npos);
+    assert(role16Block.find("SWP_FRAMECHANGED") != std::string_view::npos);
     assert(role16Block.find("WS_EX_NOACTIVATE") != std::string_view::npos);
     assert(role16Block.find("WS_EX_TRANSPARENT") == std::string_view::npos);
     assert(role16Block.find("MONITOR_DEFAULTTOPRIMARY") != std::string_view::npos);

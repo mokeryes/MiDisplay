@@ -134,6 +134,8 @@ pub struct Model {
     pub audio_menu: Option<u32>,
     pub mic: usize,
     pub dial: bool,
+    /// The routing diagram and the matrix share the host's non-dial mode.
+    pub audio_matrix: bool,
     pub endpoint: usize,
     pub active_track: [Option<(u32, usize)>; 2],
     pub muted_tracks: u64,
@@ -275,6 +277,7 @@ impl Default for Model {
             audio_menu: None,
             mic: 0,
             dial: false,
+            audio_matrix: false,
             endpoint: 0,
             active_track: [None; 2],
             muted_tracks: 0,
@@ -349,6 +352,7 @@ pub enum Action {
     AudioMenu(Option<u32>),
     Mic(usize),
     Dial,
+    AudioMatrix(bool),
     Endpoint(usize),
     Route(usize, usize),
     Gain(u32),
@@ -803,6 +807,17 @@ impl Model {
                     .first
                     .min(self.max_audio_first(self.audio_count[self.mic]));
             }
+            AudioMatrix(matrix) => {
+                self.audio_matrix = matrix;
+                self.dial = false;
+                let last = self.max_audio_first(self.audio_count[self.mic]);
+                self.first = self.first.min(last);
+                if self.endpoint < self.first
+                    || self.endpoint >= self.first + self.audio_page_size()
+                {
+                    self.first = self.endpoint.min(last);
+                }
+            }
             Endpoint(i) if i < self.audio_count[self.mic] => self.endpoint = i,
             Route(i, h) if i < self.audio_count[self.mic] && h < 2 => {
                 if self.mic == 1 {
@@ -831,7 +846,7 @@ impl Model {
             self.audio_menu = None;
         } else if matches!(
             a,
-            Mic(_) | Dial | Endpoint(_) | First(_) | Route(..) | Modal(_)
+            Mic(_) | Dial | AudioMatrix(_) | Endpoint(_) | First(_) | Route(..) | Modal(_)
         ) {
             self.audio_menu = None;
         }

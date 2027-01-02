@@ -94,19 +94,38 @@ impl Kit {
     }
 
     fn audio_level(&self, value: f32, height: f32) -> Div {
-        div()
-            .h(ui(height))
-            .rounded_full()
-            .bg(self.level_track())
-            .when(value > 0., |d| {
-                d.child(
-                    div()
-                        .h_full()
-                        .w(relative(value))
-                        .rounded_full()
-                        .bg(self.jade),
-                )
-            })
+        let on = self.jade;
+        let off = self.level_track();
+        // The output meter is read-only effective gain. Use a single canvas,
+        // not a slider (or dozens of hidden controls for every active route).
+        div().h(ui(height)).child(
+            canvas(
+                |_, _, _| (),
+                move |b, (), window, _| {
+                    if b.intersect(&window.content_mask().bounds).is_empty() {
+                        return;
+                    }
+                    let scale = layout::scale(window);
+                    let count = (f32::from(b.size.width) / (11. * scale))
+                        .round()
+                        .clamp(1., 80.);
+                    let gap = px(scale);
+                    let pitch = (b.size.width + gap) / count;
+                    let filled = (count * value).round() as usize;
+                    for i in 0..count as usize {
+                        let bounds = Bounds::new(
+                            b.origin + point(pitch * i as f32, px(0.)),
+                            size((pitch - gap).max(px(0.)), b.size.height),
+                        );
+                        window.paint_quad(
+                            fill(bounds, if i < filled { on } else { off })
+                                .corner_radii(Corners::all(px(scale))),
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
     }
 
     fn monitor_host(&self, slot: usize, host: &Track, color: Rgba) -> Div {
@@ -143,7 +162,16 @@ impl Kit {
                             .child(txt("回声消除中", 12.)),
                     )
                 });
-        let mut flows = col().gap(ui(3.));
+        // Reserve a little more room for user-assigned host names. Keep all
+        // arrows and meters aligned regardless of which host the route uses.
+        let long_host =
+            routed_hosts(&a.hosts, 3).any(|(slot, h)| host_label(slot, h).chars().count() > 8);
+        let host_width = if long_host && width >= 730. {
+            (width * 0.185).min(215.)
+        } else {
+            (width * 0.088).clamp(68., 108.)
+        };
+        let mut flows = col();
         let mut connected = false;
         for out in &a.outputs {
             for (slot, host) in routed_hosts(&a.hosts, out.bits) {
@@ -156,18 +184,27 @@ impl Kit {
                         out.id, host.id
                     )))
                     .gap(ui(if width < 570. { 5. } else { 10. }))
-                    .min_h(ui(31.))
+                    .min_h(ui(40.))
+                    .border_t_1()
+                    .border_color(self.line)
                     .child(
-                        self.monitor_host(slot, host, self.sub)
-                            .w(ui((width * 0.105).clamp(78., 115.)))
-                            .flex_none(),
+                        txt(host_label(slot, host).to_owned(), 13.)
+                            .w(ui(host_width))
+                            .flex_none()
+                            .truncate(),
                     )
                     .child(self.icon("arrow", 15.).text_color(self.sub))
                     .child(txt(out.name.clone(), 13.).flex_1().min_w_0().truncate())
                     .when(width > 425., |r| {
                         r.child(
-                            self.audio_level(level.unwrap_or_default() as f32 / 100., 4.)
-                                .w(relative(if width < 570. { 0.17 } else { 0.35 }))
+                            self.audio_level(level.unwrap_or_default() as f32 / 100., 6.)
+                                .w(relative(if width < 570. {
+                                    0.25
+                                } else if width < 810. || long_host {
+                                    0.46
+                                } else {
+                                    0.56
+                                }))
                                 .flex_none(),
                         )
                     })

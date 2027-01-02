@@ -182,12 +182,20 @@ fn change_fixture(kind: usize, rx: &async_channel::Receiver<Message>) {
     load_fixture(sample, rx);
 }
 
-fn load_fixture(mut sample: serde_json::Value, rx: &async_channel::Receiver<Message>) {
+fn load_fixture(
+    mut sample: serde_json::Value,
+    rx: &async_channel::Receiver<Message>,
+) -> serde_json::Value {
     // All scenes share one live session. Even restoring a previous dataset
     // needs a new generation, or the real late-snapshot guard discards it.
     use std::sync::atomic::{AtomicU64, Ordering};
     static GENERATION: AtomicU64 = AtomicU64::new(2);
     sample["generation"] = json!(GENERATION.fetch_add(1, Ordering::Relaxed));
+    send_fixture(&sample, rx);
+    sample
+}
+
+fn send_fixture(sample: &serde_json::Value, rx: &async_channel::Receiver<Message>) {
     let bytes = sample.to_string().into_bytes();
     while rx.try_recv().is_ok() {}
     assert!(unsafe { live::md_live_snapshot(bytes.as_ptr(), bytes.len()) });
@@ -291,6 +299,81 @@ fn check_settings_selection(win: &mut Window, cx: &mut App, rx: &async_channel::
     );
 }
 
+// Keep the peer connected and echo each value before the next mouse event.
+// A drag must survive all of these re-renders, including direction changes.
+fn check_speed_drag(
+    gestures: &gesture::Gestures,
+    win: &mut Window,
+    cx: &mut App,
+    rx: &async_channel::Receiver<Message>,
+) {
+    let mut sample = load_fixture(serde_json::from_slice(&fixture()).unwrap(), rx);
+    draw(win, cx);
+    let id = "desk-kvm-speed";
+    let b = gestures.test_target(id).unwrap();
+    let inset = b.size.height * 0.5;
+    let normal = point(
+        b.left() + inset + (b.size.width - inset * 2.) * (75. / 175.),
+        b.center().y,
+    );
+    win.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: normal,
+            ..Default::default()
+        }),
+        cx,
+    );
+    draw(win, cx);
+    while rx.try_recv().is_ok() {}
+    for (x, expected) in [
+        (normal.x, 100),
+        (b.right(), 200),
+        (b.left(), 25),
+        (normal.x, 100),
+    ] {
+        let position = point(x, normal.y);
+        let event = if gestures.active(id).is_none() {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            })
+        } else {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            })
+        };
+        win.dispatch_event(event, cx);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Message::Ui(Action::Device(live::Op::Setting(
+                0,
+                "peer.mouse_speed",
+                expected
+            ))))
+        );
+        sample["collaboration"]["mouse_speed"] = json!(expected);
+        send_fixture(&sample, rx);
+        draw(win, cx);
+        assert_eq!(gestures.active(id).unwrap().1, Some(expected));
+    }
+    win.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: normal,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    draw(win, cx);
+    assert!(gestures.active(id).is_none());
+    assert!(rx.try_recv().is_err(), "release repeated the last speed");
+}
+
 fn check_controls(
     gestures: &gesture::Gestures,
     role: u32,
@@ -356,6 +439,7 @@ fn check_controls(
             [Action::Device(live::Op::Setting(0, "peer.cross", 19))]
         );
     } else if page == 0 {
+        check_speed_drag(gestures, win, cx, rx);
         let t = bounds("desk-cross").center();
         drag(win, cx, t, t);
         let events = actions();
@@ -564,6 +648,10 @@ pub fn run() {
                 }
                 let audio_scene = check_audio.then(|| audio::SCENES[tab].0);
                 let handoff_scene = check_handoff.then(|| handoff::SCENES[tab]);
+                let source_menu = !check_handoff
+                    && !check_audio
+                    && role == CENTER
+                    && matches!(tab, sources::MENU | sources::LONG_MENU);
                 let history = (role == CENTER && matches!(page, 5 | 6) && tab == 0)
                     || (role == PANEL && tab == 1);
                 let tray_audio = role == PANEL && (2..=4).contains(&tab) && !check_handoff;
@@ -668,8 +756,9 @@ pub fn run() {
                     cx.update_window(window.into(), |_, w, cx| {
                         #[cfg(windows)]
                         if static_reference
-                            || role == PANEL
+                            || matches!(role, PANEL | NOTICE)
                             || bench.is_some()
+                            || source_menu
                             || (role == CENTER && matches!(tab, 3 | 4))
                         {
                             w.resize(requested);
@@ -690,12 +779,6 @@ pub fn run() {
                         draw(w, cx);
                         if role == CENTER && !static_reference {
                             assert_eq!(w.rem_size(), rem, "unexpected center density");
-                        }
-                        if !check_handoff
-                            && !check_audio
-                            && matches!(tab, sources::MENU | sources::LONG_MENU)
-                        {
-                            sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
                         }
                     })
                 })
@@ -729,13 +812,18 @@ pub fn run() {
                         draw(w, cx);
                         // Win32 delivers the requested resize asynchronously.
                         #[cfg(windows)]
-                        if role == PANEL {
+                        if matches!(role, PANEL | NOTICE) || source_menu {
                             let actual = w.viewport_size();
                             assert!(
                                 (actual.width - requested.width).abs() <= px(1.)
                                     && (actual.height - requested.height).abs() <= px(1.),
-                                "unexpected tray viewport {actual:?}, requested {requested:?}"
+                                "unexpected viewport {actual:?}, requested {requested:?}"
                             );
+                        }
+                        // Open against the settled client bounds. Opening before
+                        // WM_SIZE anchors the menu to the default desktop-sized window.
+                        if source_menu {
+                            sources::open_menu(&gestures, w, cx, tab == sources::LONG_MENU);
                         }
                         let name = format!(
                             "{}{}-{}",
@@ -764,6 +852,21 @@ pub fn run() {
                                 && frame.height() > 50
                                 && frame.pixels().any(|p| p.0[3] > 128)
                         );
+                        #[cfg(windows)]
+                        if role == NOTICE {
+                            let (w, h) = frame.dimensions();
+                            for (x, y) in [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)] {
+                                assert_eq!(
+                                    frame.get_pixel(x, y).0[3],
+                                    0,
+                                    "opaque corner in {name}"
+                                );
+                            }
+                            assert!(
+                                frame.get_pixel(w / 2, h / 2).0[3] > 190,
+                                "empty card in {name}"
+                            );
+                        }
                         #[cfg(target_os = "macos")]
                         if role == NOTICE {
                             // Below the text but inside the card. The Metal
@@ -900,7 +1003,7 @@ pub fn run() {
                         if (role == CENTER && page < 2 && tab == 0) || (role == PANEL && tab == 0) {
                             check_controls(&gestures, role, page, w, cx, &rx);
                         }
-                        if matches!(tab, sources::MENU | sources::LONG_MENU) {
+                        if source_menu {
                             sources::select_last(&gestures, w, cx, &rx, tab == sources::LONG_MENU);
                         }
                         if role == PANEL && (tab == 0 || tray_audio) {

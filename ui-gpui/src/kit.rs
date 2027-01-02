@@ -512,7 +512,7 @@ impl Kit {
         let radius = match group {
             "endpoints" => Some(12.),
             "peers" => Some(13.),
-            _ if sidebar && self.m.soft => Some(11.),
+            _ if sidebar => Some(12.),
             _ => None,
         };
         button.relative().child(
@@ -703,6 +703,17 @@ impl Kit {
     }
 
     fn thumb_size(&self, toggle: bool, pressed: bool, expansion: f32) -> (f32, f32) {
+        // Keep the full 28pt gesture target. At rest, a circular slider thumb
+        // leaves more of a compact range visible and differs from a switch.
+        if cfg!(windows) && !toggle && !self.m.soft {
+            let lift = if self.liquid() {
+                expansion
+            } else {
+                f32::from(pressed && !self.still())
+            };
+            let diameter = 18. + 10. * lift;
+            return (diameter, diameter);
+        }
         if self.liquid() {
             lens_size(toggle, expansion)
         } else if self.m.soft {
@@ -922,8 +933,31 @@ impl Kit {
         } else {
             ControlKind::Slider
         };
-        let mut b = if let Some(control) = self.gallery_control(&id, kind, target, pressed) {
+        // Both centers follow the pointer's 14pt inset, even on skins where
+        // the painted track extends farther toward the ends.
+        let offset = |t: f32, width: f32| ui(14. - 28. * t - width * 0.5);
+        let tick = marker.map(|m| {
+            let mt = (m.clamp(min, hi) - min) as f32 / span;
+            div()
+                .absolute()
+                .top(ui(7.))
+                .left(relative(mt))
+                .ml(offset(mt, 5.))
+                .w(ui(5.))
+                .h(ui(14.))
+                .rounded_full()
+                .bg(self.jade)
+                .border_1()
+                .border_color(self.face.opacity(0.92))
+                .shadow(vec![shade(
+                    0.5,
+                    2.,
+                    if self.m.dark { 0x00000066 } else { 0x10182028 },
+                )])
+        });
+        let b = if let Some(control) = self.gallery_control(&id, kind, target, pressed) {
             b.child(control)
+                .children(tick.filter(|_| marker != Some(shown)))
         } else {
             let t = if !self.liquid() || self.still() {
                 target
@@ -935,36 +969,15 @@ impl Kit {
             let lift = self.lift(&id, Control::Thumb, pressed);
             let (w, h) = self.thumb_size(false, pressed, lift.expansion);
             b.child(self.slider_track(t, if muted { self.sub } else { self.jade }))
+                .children(tick)
                 .child(
                     self.handle(false, pressed, lift)
                         .left(relative(t))
-                        .ml(ui(14. - 28. * t - w * 0.5))
+                        .ml(offset(t, w))
                         .w(ui(w))
                         .h(ui(h)),
                 )
         };
-        if let Some(m) = marker {
-            let mt = (m.clamp(min, hi) - min) as f32 / span;
-            let inset = if self.liquid() { 14. } else { 7. };
-            b = b.child(
-                div()
-                    .absolute()
-                    .top(ui(7.))
-                    .left(relative(mt))
-                    .ml(ui(inset - 2. * inset * mt - 2.5))
-                    .w(ui(5.))
-                    .h(ui(14.))
-                    .rounded_full()
-                    .bg(self.jade)
-                    .border_1()
-                    .border_color(self.face.opacity(0.92))
-                    .shadow(vec![shade(
-                        0.5,
-                        2.,
-                        if self.m.dark { 0x00000066 } else { 0x10182028 },
-                    )]),
-            );
-        }
         if !enabled {
             return b.opacity(0.42).rounded_full();
         }
@@ -975,7 +988,9 @@ impl Kit {
                 b,
                 &id,
                 &id,
-                Some(f(current)),
+                // Gesture capture compares actions across renders. Changing the
+                // live value must leave the target identity stable during drag.
+                Some(f(min)),
                 Kind::BoundedRange {
                     min,
                     max: hi,
@@ -1184,6 +1199,9 @@ mod tests {
                     assert_eq!(kit.switch_well(0.), rgb(0x85888c));
                     assert_eq!(kit.switch_well(1.), rgb(panel_on));
                     assert_eq!(kit.thumb_size(true, false, 0.), (17., 17.));
+                } else if cfg!(windows) {
+                    assert_eq!(kit.thumb_size(false, false, 0.), (18., 18.));
+                    assert_eq!(kit.thumb_size(false, true, 1.), (28., 28.));
                 }
                 kit.comfort.contrast = true;
                 assert!(kit.shadow(false).is_empty());

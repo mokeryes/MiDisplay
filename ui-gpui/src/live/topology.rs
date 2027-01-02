@@ -645,11 +645,15 @@ impl Kit {
             self.segment("layout-view", id, a, on)
                 .flex_none()
                 .h_full()
-                .gap(ui(5.))
-                .px(ui(12.))
+                .gap(ui(7.))
+                .px(ui(17.))
                 .rounded_full()
-                .child(icon(symbol, 14.).text_color(self.layout_tab_icon_ink(on)))
-                .child(txt(label, 12.).font_weight(FontWeight::MEDIUM))
+                .child(icon(symbol, 16.).text_color(self.layout_tab_icon_ink(on)))
+                .child(txt(label, 13.).font_weight(if on {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                }))
         };
         let overview = if self.m.page == 1 { Page(1) } else { Page(0) };
         self.track()
@@ -657,7 +661,7 @@ impl Kit {
             .flex_none()
             .child(tab(
                 "layout-tab-overview",
-                "grid",
+                "monitor",
                 overview,
                 "桌面总览",
                 self.m.page <= 1,

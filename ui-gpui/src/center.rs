@@ -337,7 +337,7 @@ impl Kit {
                     .when(count > 0, |d| d.border_t_1().border_color(self.line))
                     .child(self.bubble(46.).child(self.icon(
                         track.map(|t| t.icon.as_str()).unwrap_or_else(|| {
-                            ["ear", "speaker", "monitor", "laptop", "ear"]
+                            ["earbuds", "speaker", "monitor", "laptop", "ear"]
                                 .get(i)
                                 .copied()
                                 .unwrap_or("speaker")
@@ -971,6 +971,15 @@ impl Kit {
             self.floating()
         }
     }
+    fn overlay_surface(&self, floating: bool) -> Hsla {
+        let mut surface = self.surface(Finish::Overlay);
+        if cfg!(windows) && floating && self.liquid() {
+            // Win32 Acrylic fills even the corners outside SetWindowRgn.
+            // Keep the HWND transparent and tint only the rounded glass.
+            surface.a = 0.94;
+        }
+        surface
+    }
     pub fn notice_box(&self, floating: bool) -> Button {
         let banner = floating
             .then(|| live::prefs(|p| p.banner.clone()).flatten())
@@ -986,12 +995,12 @@ impl Kit {
             )
             .relative()
             .justify_start()
-            .w(ui(347.))
-            .h(ui(77.))
+            .w(ui(NOTICE_WIDTH))
+            .h(ui(NOTICE_HEIGHT))
             .pl(ui(14.))
             .pr(ui(32.))
             .gap(ui(13.))
-            .bg(self.surface(Finish::Overlay))
+            .bg(self.overlay_surface(floating))
             .when(self.liquid(), |b| {
                 b.hover(|s| s.border_color(self.jade.opacity(0.5)))
                     .active(|s| s.bg(self.surface(Finish::Pressed)))
@@ -1134,12 +1143,6 @@ impl Kit {
             }
         };
         let has_detail = state.detail.is_some();
-        let mut surface = self.surface(Finish::Overlay);
-        if cfg!(windows) && hardware && self.liquid() {
-            // Without a window-wide blur, limit the contrast of desktop
-            // content behind the readout. Preserve the glass shader key.
-            surface.a = 0.94;
-        }
         row()
             .w(ui(HUD_WIDTH))
             .h(ui(HUD_HEIGHT))
@@ -1147,7 +1150,7 @@ impl Kit {
             .pr(ui(22.))
             .gap(ui(14.))
             .rounded_full()
-            .bg(surface)
+            .bg(self.overlay_surface(hardware))
             .border_1()
             .border_color(self.popup_edge())
             .when(!cfg!(windows) || !hardware, |d| {
@@ -1747,6 +1750,27 @@ mod tests {
         HUD_HEIGHT, HUD_LABEL_MAX_WIDTH, HUD_WIDTH, HudIndicatorState, master_subtitle,
         output_subtitle, preferences::Level, resolve_hud_level_state,
     };
+
+    #[test]
+    fn floating_glass_uses_card_tint_only_on_windows() {
+        use super::{Finish, Kit, Model};
+        for dark in [false, true] {
+            let mut kit = Kit::new(Model {
+                soft: false,
+                dark,
+                ..Model::default()
+            });
+            kit.comfort = Default::default();
+            let mut glass = kit.surface(Finish::Overlay);
+            assert_eq!(kit.overlay_surface(false), glass);
+            if cfg!(windows) {
+                glass.a = 0.94;
+            }
+            assert_eq!(kit.overlay_surface(true), glass);
+            kit.comfort.opaque = true;
+            assert!(kit.overlay_surface(true).is_opaque());
+        }
+    }
 
     #[test]
     fn hud_label_max_width_matches_widened_capsule_budget() {
