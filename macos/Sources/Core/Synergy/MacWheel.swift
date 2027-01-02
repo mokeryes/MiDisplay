@@ -3,23 +3,75 @@ import Foundation
 
 /// 只属于这台 Mac，不随跨屏速度或布局同步到另一台电脑。
 struct MacWheelOptions: Equatable {
+    private static let reverseKey = "MiDisplay.mouse.reverseWheel"
+    private static let trackpadReverseKey = "MiDisplay.mouse.reverseTrackpad"
     private static let smoothKey = "MiDisplay.mouse.smoothWheel"
+    var reverse: Bool
+    var trackpadReverse: Bool
     var smooth: Bool
+    var active: Bool { reverse || trackpadReverse || smooth }
 
-    func shouldSmooth(flags: CGEventFlags) -> Bool {
-        smooth && flags.intersection([.maskControl, .maskCommand, .maskAlternate]).isEmpty
+    // 不接管缩放等快捷键，Shift + 滚轮可由应用转换成横向滚动。
+    private func canAdjust(_ flags: CGEventFlags) -> Bool {
+        flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty
+    }
+
+    func shouldSmooth(continuous: Bool, flags: CGEventFlags) -> Bool {
+        smooth && !continuous && canAdjust(flags)
+    }
+
+    func shouldReverse(continuous: Bool, flags: CGEventFlags) -> Bool {
+        (continuous ? trackpadReverse : reverse) && canAdjust(flags)
     }
 
     init(defaults: UserDefaults = .standard) {
+        reverse = defaults.bool(forKey: Self.reverseKey)
+        trackpadReverse = defaults.bool(forKey: Self.trackpadReverseKey)
         smooth = defaults.bool(forKey: Self.smoothKey)
     }
 
     func save(to defaults: UserDefaults = .standard) {
+        defaults.set(reverse, forKey: Self.reverseKey)
+        defaults.set(trackpadReverse, forKey: Self.trackpadReverseKey)
         defaults.set(smooth, forKey: Self.smoothKey)
+    }
+
+    /// 仅离散滚轮平滑时需要新帧。其他情况原地调整当前事件或直接放行。
+    func prepareLocalScroll(_ event: CGEvent) -> KvmWheelFrame? {
+        guard active, event.type == .scrollWheel,
+              event.getIntegerValueField(.eventSourceUnixProcessID) == 0,
+              event.getIntegerValueField(.eventSourceUserData) != SoftKvmWireConstants.selfInjectedMagicTag
+        else { return nil }
+        // Quartz 的连续滚动标记和手势相位用于识别触控板，包括手指离开后的惯性。
+        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            || event.getIntegerValueField(.scrollWheelEventScrollPhase) != 0
+            || event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0
+        if shouldSmooth(continuous: continuous, flags: event.flags),
+           let frame = KvmWheelFrame(discrete: event) {
+            // 平滑帧在 MacWheelPlayback 中统一决定方向，避免两次反转。
+            return frame
+        }
+        if shouldReverse(continuous: continuous, flags: event.flags) {
+            Self.reverseVerticalScroll(event, continuous: continuous)
+        }
+        return nil
+    }
+
+    /// 只改纵向，保留横向导航、手势相位、惯性和原生滚动精度。
+    static func reverseVerticalScroll(_ event: CGEvent, continuous: Bool) {
+        let lines = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let points = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        guard lines != 0 || fixed != 0 || points != 0 else { return }
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0 &- lines)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0 &- points)
+        // 已处理的离散滚轮不要再被 Mos 反转。触控板的原始计数不变。
+        if !continuous { event.setIntegerValueField(.scrollWheelEventScrollCount, value: 1) }
     }
 }
 
-/// 本地与远端滚轮统一以 Quartz 像素表示。触控板、惯性和合成事件不重复处理。
+/// 本地离散滚轮平滑和远端滚轮统一以 Quartz 像素表示。
 struct KvmWheelFrame {
     var deltaX: Int32
     var deltaY: Int32
@@ -28,13 +80,7 @@ struct KvmWheelFrame {
     let remote: Bool
     let continuous: Bool
 
-    init?(physical event: CGEvent) {
-        guard event.type == .scrollWheel,
-              event.getIntegerValueField(.eventSourceUnixProcessID) == 0,
-              event.getIntegerValueField(.eventSourceUserData) != SoftKvmWireConstants.selfInjectedMagicTag,
-              event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
-              event.getIntegerValueField(.scrollWheelEventScrollPhase) == 0,
-              event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0 else { return nil }
+    fileprivate init?(discrete event: CGEvent) {
         func pixels(_ point: CGEventField, _ line: CGEventField) -> Int32 {
             let value = event.getIntegerValueField(point)
             if value != 0 { return Int32(clamping: value) }
@@ -103,17 +149,21 @@ struct MacWheelPlayback {
     }
 
     mutating func push(_ frame: KvmWheelFrame, options: MacWheelOptions, nowUs: Int64) -> KvmWheelFrame? {
-        // 缩放快捷键保持即时响应，松开修饰键后不留下仍在缩放的尾帧。
-        guard !frame.continuous, options.shouldSmooth(flags: frame.flags) else {
+        var next = frame
+        if options.shouldReverse(continuous: frame.continuous, flags: frame.flags) {
+            next.deltaY = Int32(clamping: -Int64(frame.deltaY))
+        }
+        // 跨屏触控板已经是连续输入，不进行二次平滑。
+        guard options.shouldSmooth(continuous: frame.continuous, flags: frame.flags) else {
             reset()
-            return frame
+            return next
         }
         if let old = target, old.remote != frame.remote || old.flags != frame.flags
             || abs(old.location.x - frame.location.x) > 12 || abs(old.location.y - frame.location.y) > 12 {
             reset()
         }
-        target = frame
-        let delta = smoother.push(dx: frame.deltaX, dy: frame.deltaY, nowUs: nowUs)
+        target = next
+        let delta = smoother.push(dx: next.deltaX, dy: next.deltaY, nowUs: nowUs)
         return output(delta)
     }
 

@@ -282,6 +282,12 @@ struct MockPreferencesBackend final : IPreferencesBackend
         calls.push_back(enabled ? "brightness:1" : "brightness:0");
         return returnValue;
     }
+    bool SetScrollReverse(bool trackpad, bool enabled) override
+    {
+        lastBoolValue = enabled;
+        calls.push_back(trackpad ? "trackpadReverse" : "wheelReverse");
+        return returnValue;
+    }
     bool SetBrightnessTarget(std::string_view targetKey) override
     {
         lastTargetKey = std::string(targetKey);
@@ -767,6 +773,7 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
     in.login = true;
     in.approval = true;
     in.brightnessEnabled = true;
+    in.trackpadReverse = true;
     in.brightnessHookActive = true;
     in.inputService = { false, "服务版本不兼容 · 需要更新", "更新服务" };
     in.bluetoothRadioReady = true;
@@ -785,6 +792,7 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
 
     auto dto = controller.BuildState(in, ids);
     assert(dto.selected == ids.FindId("target:cursor"));
+    assert(SerializePrefs(dto).find(R"("wheel":{"reverse":false,"trackpadReverse":true})") != std::string::npos);
 
     // Reject non-pref command & pref.dock on Windows
     assert(controller.HandleCommand(MakePrefCmd("audio.mute", 1u), backend) == "denied");
@@ -795,6 +803,7 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
     // Reject invalid bool switch values (> 1)
     const char* boolOps[] = {
         "pref.login", "pref.brightness", "pref.hud", "pref.files", "pref.devices", "pref.debug",
+        "pref.wheelReverse", "pref.trackpadReverse",
     };
     for (const char* op : boolOps)
     {
@@ -804,6 +813,12 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
         assert(controller.HandleCommand(MakePrefCmd(op, 0u), backend) == "ok");
         assert(!backend.lastBoolValue);
     }
+
+    assert(controller.HandleCommand(MakePrefCmd("pref.wheelReverse", 1u), backend) == "ok");
+    assert(backend.calls.back() == "wheelReverse");
+    assert(controller.HandleCommand(MakePrefCmd("pref.trackpadReverse", 0u), backend) == "ok");
+    assert(backend.calls.back() == "trackpadReverse");
+    assert(controller.HandleCommand(MakePrefCmd("pref.wheelSmooth", 1u), backend) == "denied");
 
     // Reject non-zero value on parameterless action ops
     assert(controller.HandleCommand(MakePrefCmd("pref.refresh", 1u), backend) == "denied");
@@ -840,6 +855,8 @@ void TestAllPrefCommandsAndDisplayBridgeRoundTrip()
 
     // Backend failure propagates as "denied"
     backend.returnValue = false;
+    assert(controller.HandleCommand(MakePrefCmd("pref.wheelReverse", 1u), backend) == "denied");
+    assert(controller.HandleCommand(MakePrefCmd("pref.trackpadReverse", 1u), backend) == "denied");
     assert(controller.HandleCommand(MakePrefCmd("pref.refresh"), backend) == "denied");
     assert(controller.HandleCommand(MakePrefCmd("pref.login", 1u), backend) == "denied");
     backend.returnValue = true;

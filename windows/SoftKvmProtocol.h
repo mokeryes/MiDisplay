@@ -1848,6 +1848,15 @@ namespace SoftKvm
         KvmRole role{ KvmRole::Controlled }; // Windows 新装 / 旧配置无该字段时默认被控
         std::string controllerHostId;        // 当前主控端 hostId；空 = 未知（对端离线时手动点了被控）
         int64_t roleUpdatedAtMs{ 0 };        // LWW UTC 毫秒时间戳；0 = 从未手动选过
+        // 只用于本机接收的跨屏纵向滚动，不随输入批次发送给对端。
+        bool wheelReverse{ false };
+        bool trackpadReverse{ false };
+
+        constexpr bool ShouldReverseIncomingWheel(bool continuous, bool hasModifier) const noexcept
+        {
+            // 保留 Ctrl + 滚轮缩放、Shift + 滚轮横移等快捷操作。
+            return !hasModifier && (continuous ? trackpadReverse : wheelReverse);
+        }
 
         constexpr bool MatchesToggleHotkey(uint32_t activeModMask, uint16_t vk) const noexcept
         {
@@ -1984,6 +1993,8 @@ namespace SoftKvm
         obj["toggleVk"] = static_cast<int64_t>(normalized.toggleVk);
         obj["swapCmdCtrl"] = normalized.swapCmdCtrl;
         obj["followFocusOnInputSwitch"] = normalized.followFocusOnInputSwitch;
+        obj["wheelReverse"] = normalized.wheelReverse;
+        obj["trackpadReverse"] = normalized.trackpadReverse;
         obj["role"] = std::string(KvmRoleToString(normalized.role));
         obj["controllerHostId"] = normalized.controllerHostId;
         obj["roleUpdatedAtMs"] = normalized.roleUpdatedAtMs;
@@ -2025,6 +2036,8 @@ namespace SoftKvm
 
         if (auto const* p = root->Get("swapCmdCtrl")) cfg.swapCmdCtrl = p->AsBool(true);
         if (auto const* p = root->Get("followFocusOnInputSwitch")) cfg.followFocusOnInputSwitch = p->AsBool(false);
+        if (auto const* p = root->Get("wheelReverse")) cfg.wheelReverse = p->AsBool(false);
+        if (auto const* p = root->Get("trackpadReverse")) cfg.trackpadReverse = p->AsBool(false);
         if (auto const* p = root->Get("role")) cfg.role = ParseKvmRole(p->AsString(), KvmRole::Controlled);
         if (auto const* p = root->Get("controllerHostId")) cfg.controllerHostId = p->AsString();
         if (auto const* p = root->Get("roleUpdatedAtMs")) cfg.roleUpdatedAtMs = p->AsInt64(0);
@@ -2564,8 +2577,19 @@ namespace SoftKvm
             , m_scale(scale)
         {}
 
-        EmittedScroll Accumulate(int32_t wireDeltaX, int32_t wireDeltaY, uint64_t nowMs = 0) noexcept
+        EmittedScroll Accumulate(int32_t wireDeltaX, int32_t wireDeltaY, uint64_t nowMs = 0,
+                                 bool reverseVertical = false) noexcept
         {
+            // 切换方向后丢弃旧方向的纵向余量，保留横向精度。
+            if (m_reverseVertical != reverseVertical)
+            {
+                m_reverseVertical = reverseVertical;
+                m_remY = 0.0;
+            }
+            if (reverseVertical)
+            {
+                wireDeltaY = wireDeltaY == INT32_MIN ? INT32_MAX : -wireDeltaY;
+            }
             // 超过 350ms 停顿自动清零历史残余，避免下次反向滚动有滞涩
             if (nowMs > 0 && m_lastEventMs > 0 && nowMs >= m_lastEventMs && (nowMs - m_lastEventMs) > 350)
             {
@@ -2612,6 +2636,7 @@ namespace SoftKvm
         double m_remX{ 0.0 };
         double m_remY{ 0.0 };
         uint64_t m_lastEventMs{ 0 };
+        bool m_reverseVertical{ false };
     };
 
     // 3× Esc (800ms) 紧急强制收回检测器（忽略系统自动连发 repeat）
@@ -2949,7 +2974,7 @@ namespace SoftKvm
             {
                 // MouseMoveRelative 与 MouseWheel 在未跨越 WarpAbsolute / MouseButton / KeyHid 栅栏时可交换合并：
                 // 即使连续拨动物理滚轮时伴随 ±1px 鼠标传感器微抖动产生 Move->Wheel->Move->Wheel 交错序列，
-                // 也能在单次 workerThread 排空中坍缩为至多 1 次 Move + 1 次 Wheel，彻底消除队列堆积卡顿。
+                // 同向输入也能在单次 workerThread 排空中合并为 1 次 Move + 1 次 Wheel。
                 for (size_t idx = m_ops.size(); idx > 0; --idx)
                 {
                     auto& prev = m_ops[idx - 1];
@@ -2966,6 +2991,9 @@ namespace SoftKvm
                     {
                         // Raw counts and legacy desktop deltas use different units.
                         if (prev.rawUnscaledMouseDelta != effectiveOp.rawUnscaledMouseDelta) break;
+                        // 相反方向的滚动在页面边界处不能直接相抵，保留它们的顺序。
+                        if (prev.kind == PendingInjectKind::MouseWheel
+                            && (int64_t(prev.x) * effectiveOp.x < 0 || int64_t(prev.y) * effectiveOp.y < 0)) break;
                         int64_t sumX = static_cast<int64_t>(prev.x) + static_cast<int64_t>(effectiveOp.x);
                         int64_t sumY = static_cast<int64_t>(prev.y) + static_cast<int64_t>(effectiveOp.y);
                         prev.x = static_cast<int32_t>(std::clamp<int64_t>(sumX, INT32_MIN, INT32_MAX));

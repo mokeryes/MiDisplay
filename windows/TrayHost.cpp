@@ -2317,6 +2317,8 @@ namespace
             bool const hasEffectiveUp = upBinding.has_value() || usingDefaultF14F15;
             bool const hasEffectiveDown = downBinding.has_value() || usingDefaultF14F15;
             prefsIn.brightnessEnabled = brightnessKeysEnabled_;
+            prefsIn.wheelReverse = kvmCfg.wheelReverse;
+            prefsIn.trackpadReverse = kvmCfg.trackpadReverse;
             prefsIn.brightnessHookActive = brightnessKeysEnabled_ && hotkeys.IsRunning()
                 && (hasEffectiveUp || hasEffectiveDown)
                 && (!hasEffectiveUp || regStatus[Hotkeys::HotkeyActionIndex(Hotkeys::HotkeyAction::BrightnessUp)])
@@ -3168,6 +3170,16 @@ namespace
                             host.brightnessKeysEnabled_ = enabled;
                             WriteRegBool(kPrefBrightnessEnabledVal, enabled);
                             host.ApplyActiveHotkeys();
+                            return true;
+                        }
+                        bool SetScrollReverse(bool trackpad, bool enabled) override
+                        {
+                            auto cfg = Config::LoadSoftKvmConfig();
+                            auto& reverse = trackpad ? cfg.trackpadReverse : cfg.wheelReverse;
+                            if (reverse == enabled) return true;
+                            reverse = enabled;
+                            if (!Config::SaveSoftKvmConfig(cfg)) return false;
+                            app.ReloadSoftKvmConfig();
                             return true;
                         }
                         bool SetBrightnessTarget(std::string_view targetKey) override

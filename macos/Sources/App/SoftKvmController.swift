@@ -442,12 +442,26 @@ final class SoftKvmController: ObservableObject {
     private nonisolated(unsafe) var wheelPlaybackTimer: DispatchSourceTimer?
     private nonisolated(unsafe) var pendingMouseIsRawUnscaled: Bool? = nil
 
-    var wheelSmoothEnabled: Bool { withTapStateLock { wheelOptions.smooth } }
+    var wheelSettings: (options: MacWheelOptions, natural: Bool) {
+        withTapStateLock { (wheelOptions, cachedNaturalScrolling) }
+    }
+
+    func setWheelReverseEnabled(_ enabled: Bool) {
+        updateWheelOptions { $0.reverse = enabled }
+    }
+
+    func setTrackpadReverseEnabled(_ enabled: Bool) {
+        updateWheelOptions { $0.trackpadReverse = enabled }
+    }
 
     func setWheelSmoothEnabled(_ enabled: Bool) {
+        updateWheelOptions { $0.smooth = enabled }
+    }
+
+    private func updateWheelOptions(_ change: (inout MacWheelOptions) -> Void) {
         var next = withTapStateLock { wheelOptions }
-        guard next.smooth != enabled else { return }
-        next.smooth = enabled
+        change(&next)
+        guard withTapStateLock({ wheelOptions != next }) else { return }
         objectWillChange.send()
         withTapStateLock {
             cancelWheelPlaybackLocked()
@@ -455,6 +469,13 @@ final class SoftKvmController: ObservableObject {
         }
         next.save()
         reconcileEventTap()
+    }
+
+    private func refreshNaturalScrolling() {
+        let natural = Self.queryNaturalScrollingSetting()
+        guard withTapStateLock({ cachedNaturalScrolling != natural }) else { return }
+        objectWillChange.send()
+        withTapStateLock { cachedNaturalScrolling = natural }
     }
 
     // 窄带近边辉光缓存与量化去重状态（步长 0.02，杜绝高频无谓重绘）
@@ -614,7 +635,7 @@ final class SoftKvmController: ObservableObject {
     private enum TapMode: Equatable {
         case none
         /// 未配对时不订阅热键，仅在平滑开启时订阅用来停止滚动的点击。
-        case local(hotkeys: Bool, smooth: Bool)
+        case local(hotkeys: Bool, wheel: Bool, smooth: Bool)
         /// 合体激活态（`PooledLocalFocus` / `PooledRemoteFocus`）与校准态：全量 `.cghidEventTap`
         case pooledFull
     }
@@ -833,9 +854,7 @@ final class SoftKvmController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                let natural = Self.queryNaturalScrollingSetting()
-                self.withTapStateLock { self.cachedNaturalScrolling = natural }
+                self?.refreshNaturalScrolling()
             }
         }
         if let localTopo = peerLink.localTopology {
@@ -1145,9 +1164,9 @@ final class SoftKvmController: ObservableObject {
     // 本机鼠标在 HID 阶段已经带有系统方向，跨屏滚轮也已完成线协议换算。
     // 仅在本机为焦点且通过双鼠仲裁后执行，避免对发往 Windows 的事件重复处理。
     nonisolated private func handleLocalWheelLocked(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard wheelOptions.shouldSmooth(flags: event.flags), !isCalibrationSessionActive, !cachedIsRecordingCustomTrigger,
-              let frame = KvmWheelFrame(physical: event) else {
-            if event.getIntegerValueField(.eventSourceUnixProcessID) == 0 {
+        guard !isCalibrationSessionActive, !cachedIsRecordingCustomTrigger,
+              let frame = wheelOptions.prepareLocalScroll(event) else {
+            if wheelPlaybackTimer != nil && event.getIntegerValueField(.eventSourceUnixProcessID) == 0 {
                 cancelWheelPlaybackLocked()
             }
             return Unmanaged.passUnretained(event)
@@ -2404,6 +2423,7 @@ final class SoftKvmController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.refreshNaturalScrolling()
                 self?.recheckAccessibilityStatus(trigger: "app_became_active")
             }
         }
@@ -2897,8 +2917,8 @@ final class SoftKvmController: ObservableObject {
             guard isAccessibilityTrusted else { return .none }
             let hotkeys = isEnabled && peerLink.pairedPeer != nil
             if hotkeys && stateMachine.state.isPooled { return .pooledFull }
-            guard hotkeys || wheelOptions.smooth else { return .none }
-            return .local(hotkeys: hotkeys, smooth: wheelOptions.smooth)
+            guard hotkeys || wheelOptions.active else { return .none }
+            return .local(hotkeys: hotkeys, wheel: wheelOptions.active, smooth: wheelOptions.smooth)
         }
     }
 
@@ -2991,17 +3011,17 @@ final class SoftKvmController: ObservableObject {
                 | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
                 | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
                 | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
-        case .local(let hotkeys, let smooth):
-            modeLabel = smooth ? (hotkeys ? "lockedHotkeysAndWheel" : "wheelOnly") : "lockedHotkeyOnly"
+        case .local(let hotkeys, let wheel, let smooth):
+            modeLabel = wheel ? (hotkeys ? "lockedHotkeysAndWheel" : "wheelOnly") : "lockedHotkeyOnly"
             var localMask: CGEventMask = 0
             if hotkeys {
                 localMask |= (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
                     | (CGEventMask(1) << CGEventType.keyDown.rawValue)
                     | (CGEventMask(1) << CGEventType.keyUp.rawValue)
             }
+            if wheel { localMask |= CGEventMask(1) << CGEventType.scrollWheel.rawValue }
             if smooth {
-                localMask |= (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
-                    | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+                localMask |= (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
                     | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
                     | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
             }

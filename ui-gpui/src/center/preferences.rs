@@ -1,5 +1,8 @@
 use super::*;
 use serde::Deserialize;
+mod wheel;
+pub(crate) use wheel::ScrollPreview;
+use wheel::WheelPreferences;
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Target {
     id: u32,
@@ -56,7 +59,7 @@ pub(crate) struct Preferences {
     login_error: String,
     access: bool,
     input_service: Option<InputService>,
-    wheel_smooth: Option<bool>,
+    wheel: Option<WheelPreferences>,
     bluetooth: bool,
     network: String,
     tap: bool,
@@ -79,10 +82,6 @@ pub(crate) struct Preferences {
     pub engine: Option<EngineDiagnostics>,
 }
 impl Preferences {
-    fn wheel_smooth_for_host(&self, macos: bool) -> Option<bool> {
-        self.wheel_smooth.filter(|_| macos)
-    }
-
     fn permission_row<'a>(
         &'a self,
         windows: bool,
@@ -130,28 +129,6 @@ impl Kit {
         self.detail_row(73., true)
             .child(self.detail_line(title, desc))
             .child(self.live_switch(op, on, pref(op, u32::from(!on))))
-    }
-    fn wheel_settings(&self, smooth: bool, access: bool) -> Div {
-        self.group("鼠标滚轮")
-            .child(self.pref_row(
-                "平滑滚动",
-                "平滑本机和跨屏鼠标滚轮，保留触控板手势",
-                "pref.wheelSmooth",
-                smooth,
-            ))
-            .when(!access, |g| {
-                g.child(
-                    self.detail_row(66., true)
-                        .child(self.detail_line("设备控制和数据访问", "授权后滚轮设置生效"))
-                        .child(self.btn(
-                            "pref.access",
-                            pref("pref.access", 0),
-                            "right",
-                            "系统设置",
-                            false,
-                        )),
-                )
-            })
     }
     pub(super) fn system_settings(&self, p: &Preferences) -> Div {
         let general = self
@@ -201,10 +178,9 @@ impl Kit {
             return col()
                 .gap(ui(14.))
                 .child(general)
-                .when_some(
-                    p.wheel_smooth_for_host(cfg!(target_os = "macos")),
-                    |d, smooth| d.child(self.wheel_settings(smooth, p.access)),
-                )
+                .when_some(p.wheel, |d, wheel| {
+                    d.child(self.wheel_settings(wheel, p.access))
+                })
                 .child(notifications);
         }
         if self.m.settings_tab == 1 {
@@ -429,23 +405,8 @@ mod tests {
         assert!(prefs.banner.is_none() && prefs.level.is_none());
         assert!(prefs.brightness_up_key.is_empty() && prefs.brightness_down_key.is_empty());
         assert!(prefs.engine.is_none());
-        assert!(prefs.wheel_smooth_for_host(true).is_none());
+        assert!(prefs.wheel.is_none());
         assert_eq!(prefs.selected, prefs.targets[0].id);
-    }
-    #[test]
-    fn wheel_smoothing_is_only_visible_on_a_supported_mac_even_before_authorization() {
-        let mut snapshot = serde_json::json!({
-            "login":false,"dock":true,"brightness":false,"debug":false,"hud":true,
-            "files":true,"devices":true,"approval":false,"loginError":"","access":false,
-            "bluetooth":false,"network":"","tap":false,"version":"0","update":"",
-            "action":"check","size":"","feedback":"","targets":[],"selected":0
-        });
-        for smooth in [false, true] {
-            snapshot["wheelSmooth"] = serde_json::json!(smooth);
-            let prefs: Preferences = serde_json::from_value(snapshot.clone()).unwrap();
-            assert!(prefs.wheel_smooth_for_host(false).is_none());
-            assert_eq!(prefs.wheel_smooth_for_host(true), Some(smooth));
-        }
     }
     #[test]
     fn input_service_status_is_windows_only_and_suppresses_stale_actions() {

@@ -216,6 +216,41 @@ namespace
         EXPECT_TRUE(syncDec.has_value() && *syncDec == sync);
     }
 
+    void TestIncomingWheelDirections()
+    {
+        using namespace SoftKvm;
+        auto old = ParseSoftKvmConfigJson(R"({"enabled":true})");
+        EXPECT_TRUE(old && !old->wheelReverse && !old->trackpadReverse);
+        for (bool wheelReverse : { false, true })
+        {
+            for (bool trackpadReverse : { false, true })
+            {
+                SoftKvmConfig config{};
+                config.wheelReverse = wheelReverse;
+                config.trackpadReverse = trackpadReverse;
+                auto parsed = ParseSoftKvmConfigJson(SerializeSoftKvmConfigJson(config));
+                EXPECT_TRUE(parsed && *parsed == config);
+                WheelAccumulator discrete(120), continuous(30);
+                auto wheel = discrete.Accumulate(-120, 120, 10, parsed->ShouldReverseIncomingWheel(false, false));
+                auto pad = continuous.Accumulate(30, -30, 10, parsed->ShouldReverseIncomingWheel(true, false));
+                EXPECT_EQ(wheel.horizontal, -120);
+                EXPECT_EQ(wheel.vertical, wheelReverse ? -120 : 120);
+                EXPECT_EQ(pad.horizontal, 30);
+                EXPECT_EQ(pad.vertical, trackpadReverse ? 30 : -30);
+                EXPECT_TRUE(!parsed->ShouldReverseIncomingWheel(false, true));
+                EXPECT_TRUE(!parsed->ShouldReverseIncomingWheel(true, true));
+            }
+        }
+        // Changing the vertical direction clears only that axis's partial notch.
+        WheelAccumulator acc(120);
+        acc.Accumulate(90, 90, 1, false);
+        auto first = acc.Accumulate(30, -30, 2, true);
+        EXPECT_EQ(first.horizontal, 120);
+        EXPECT_EQ(first.vertical, 0);
+        EXPECT_EQ(acc.Accumulate(0, -90, 3, true).vertical, 120);
+        EXPECT_EQ(WheelAccumulator().Accumulate(0, INT32_MIN, 1, true).vertical, INT32_MAX);
+    }
+
     void TestCrossedWheelRelayAndNativeBatch()
     {
         namespace IS = MiDisplay::InputService;
@@ -1079,6 +1114,13 @@ namespace
         EXPECT_EQ(wheelOps.size(), 1u);
         EXPECT_EQ(wheelOps[0].kind, SoftKvm::PendingInjectKind::MouseWheel);
         EXPECT_EQ(wheelOps[0].y, 120);
+
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, 120 });
+        q.Enqueue({ SoftKvm::PendingInjectKind::MouseWheel, false, false, 0, 7, 0, -120 });
+        auto reversal = q.DrainAll();
+        EXPECT_EQ(reversal.size(), 2u);
+        EXPECT_EQ(reversal[0].y, 120);
+        EXPECT_EQ(reversal[1].y, -120);
 
         // 1c) 连续拨动物理滚轮伴随鼠标 ±1px 微抖动产生 Move->Wheel->Move->Wheel 交错时，必须在未跨点击/按键栅栏前分别合并为 1 条 Move + 1 条 Wheel
         q.Enqueue({ SoftKvm::PendingInjectKind::MouseMoveRelative, false, false, 0, 7, 1, 0 });
@@ -10021,6 +10063,7 @@ int main()
     RunTest("HidKeyMap full bidirectional round-trip & swapCmdCtrl", TestHidKeyMapFullBidirectionalRoundTrip);
     RunTest("KvmInputBatch 8B+12B big-endian & JSON codecs", TestBinaryBatchAndJsonCodecs);
     RunTest("Crossed wheel relay, direction and axis boundaries, timed native v2 packet", TestCrossedWheelRelayAndNativeBatch);
+    RunTest("Incoming wheel and trackpad directions, independent persistence and fractional steps", TestIncomingWheelDirections);
     RunTest("Toggle state machine (Landscape Mac <-> Portrait Win)", TestHoldToCrossStateMachineLandscapeMacPortraitWin);
     RunTest("3x Esc, toggle hotkey, coalescer, wheel accumulator, 1500ms watchdog, schtasks", TestCoalescerWheelEscWatchdogAndSchtasks);
     RunTest("Multi-screen UnifiedWorkspaceLayout Soft KVM seam resolution", TestMultiScreenUnifiedWorkspaceSeams);

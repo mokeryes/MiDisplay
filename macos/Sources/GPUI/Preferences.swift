@@ -15,6 +15,9 @@ extension DisplaySession {
   struct Banner: Encodable, Equatable {
     let kind: Int, title: String, detail: String, page: Int, screen: UInt32
   }
+  struct WheelPreferences: Encodable, Equatable {
+    let reverse: Bool, trackpadReverse: Bool, smooth: Bool, natural: Bool
+  }
   struct EngineDiagnosticsDTO: Encodable, Equatable {
     let abiVersion: String
     let audioBackend: String
@@ -31,7 +34,7 @@ extension DisplaySession {
       tap: Bool
     let version: String, update: String, action: String, size: String, feedback: String
     let targets: [Choice], selected: UInt32
-    let wheelSmooth: Bool
+    let wheel: WheelPreferences
     let level: Level?, banner: Banner?
     let engine: EngineDiagnosticsDTO?
   }
@@ -186,6 +189,7 @@ extension DisplaySession {
       transferProtocol: transferProtocol,
       kvmPollingHz: kvmPollingHz,
       peerRttUs: peerRttUs)
+    let wheel = state.softKvm.wheelSettings
     return Preferences(
       login: state.launchAtLoginEnabled, dock: state.showDockIcon,
       brightness: state.captureBrightnessKeys, debug: state.debugLoggingEnabled,
@@ -197,7 +201,10 @@ extension DisplaySession {
         ? "已授权" : permission.localNetwork == .checking ? "检测中" : "需要授权", tap: state.volumeTapActive,
       version: state.currentAppVersion, update: update, action: action,
       size: state.logSizeDescription, feedback: state.diagnosticLogNotice ?? "", targets: targets,
-      selected: selected, wheelSmooth: state.softKvm.wheelSmoothEnabled,
+      selected: selected,
+      wheel: WheelPreferences(
+        reverse: wheel.options.reverse, trackpadReverse: wheel.options.trackpadReverse,
+        smooth: wheel.options.smooth, natural: wheel.natural),
       level: level, banner: banner, engine: engine)
   }
   func configure(_ cmd: Command) -> Bool {
@@ -211,6 +218,8 @@ extension DisplaySession {
     case "pref.login": state.setLaunchAtLogin(on)
     case "pref.approval": state.openLoginItemsSettings()
     case "pref.dock": state.showDockIcon = on
+    case "pref.wheelReverse": state.softKvm.setWheelReverseEnabled(on)
+    case "pref.trackpadReverse": state.softKvm.setTrackpadReverseEnabled(on)
     case "pref.wheelSmooth": state.softKvm.setWheelSmoothEnabled(on)
     case "pref.brightness": state.captureBrightnessKeys = on
     case "pref.target":

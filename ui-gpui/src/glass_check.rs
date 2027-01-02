@@ -31,6 +31,11 @@ fn preview_jpeg() -> &'static str {
 use std::time::Duration;
 
 fn fixture() -> Vec<u8> {
+    let wheel = if std::env::var("MIDISPLAY_WHEEL_CHECK").as_deref() == Ok("windows") {
+        json!({"reverse":false,"trackpadReverse":true})
+    } else {
+        json!({"reverse":false,"trackpadReverse":true,"smooth":true,"natural":true})
+    };
     let mut monitors = Vec::new();
     let mut screens = Vec::new();
     let mut tiles = Vec::new();
@@ -112,7 +117,7 @@ fn fixture() -> Vec<u8> {
         "collaboration": collaboration,
         "preferences":{"login":false,"dock":false,"brightness":true,"debug":false,"hud":true,"files":true,"devices":true,"approval":true,"loginError":"","access":true,"bluetooth":true,"network":"已连接","tap":true,
         "version":"Test","update":"","action":"","size":"","feedback":"","targets":[],"selected":0,
-        "wheelSmooth":false,
+        "wheel":wheel,
         "level":{"label":"内置显示器","value":79,"volume":false,"muted":false},
         "banner":{"kind":1,"title":"设备已连接","detail":"Windows","page":3}}
     }).to_string().into_bytes()
@@ -440,13 +445,42 @@ fn check_controls(
             [Action::Device(live::Op::Setting(0, "peer.cross", 19))]
         );
     } else if page == 10 {
-        let op = "pref.wheelSmooth";
-        if cfg!(target_os = "macos") {
+        for (op, value) in [
+            ("pref.wheelReverse", 1),
+            ("pref.trackpadReverse", 0),
+            ("pref.wheelSmooth", 0),
+        ] {
+            if op == "pref.wheelSmooth"
+                && std::env::var("MIDISPLAY_WHEEL_CHECK").as_deref() == Ok("windows")
+            {
+                assert!(gestures.test_target(op).is_none());
+                continue;
+            }
             let p = bounds(op).center();
             drag(win, cx, p, p);
-            assert_eq!(actions(), [Action::Device(live::Op::Setting(0, op, 1))]);
-        } else {
-            assert!(gestures.test_target(op).is_none());
+            assert_eq!(actions(), [Action::Device(live::Op::Setting(0, op, value))]);
+            assert_eq!(
+                gestures.scroll_preview.get().selection().0,
+                op == "pref.trackpadReverse"
+            );
+        }
+        let toggle = bounds("pref.trackpadReverse");
+        let position = point(
+            toggle.right() + px(110.) * layout::scale(win),
+            toggle.center().y,
+        );
+        for dy in [-8., 5.] {
+            win.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            draw(win, cx);
+            assert_eq!(gestures.scroll_preview.get().selection().1, Some(dy < 0.));
+            assert!(actions().is_empty());
         }
     } else if page == 0 {
         check_speed_drag(gestures, win, cx, rx);
@@ -647,6 +681,9 @@ pub fn run() {
             if std::env::var("MIDISPLAY_TRAY_CHECK").as_deref() == Ok("1") {
                 assert!(!tones && !check_handoff && !check_audio && bench.is_none());
                 jobs.retain(|&(role, ..)| role == PANEL);
+            }
+            if std::env::var_os("MIDISPLAY_WHEEL_CHECK").is_some() {
+                jobs.retain(|&(role, page, tab, _)| role == CENTER && page == 10 && tab == 0);
             }
             let count = 2 * jobs.len();
             // Render the same snapshot in both materials, never just the settings swatch.

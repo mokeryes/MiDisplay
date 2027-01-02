@@ -7519,7 +7519,7 @@ func runSoftKvmTests() {
 
     // MARK: - Mission 2 (W / R / D) 全链路回归测试
 
-    test("Mac 滚轮顺滑保留原方向，不影响触控板或系统设置") {
+    test("Mac 滚轮与触控板可分别反转，平滑只影响离散滚轮，不改动系统设置") {
         let suite = "MiDisplay.WheelTests." + UUID().uuidString
         guard let defaults = UserDefaults(suiteName: suite) else {
             throw SoftKvmTestError(description: "cannot create wheel test defaults")
@@ -7527,41 +7527,94 @@ func runSoftKvmTests() {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "com.apple.swipescrolldirection")
         var options = MacWheelOptions(defaults: defaults)
-        try kvmExpect(!options.smooth)
+        try kvmExpect(!options.active)
         var playback = MacWheelPlayback()
-        let local = KvmWheelFrame(localX: 0, localY: -30, location: .zero, flags: [])!
+        let local = KvmWheelFrame(localX: 8, localY: -30, location: .zero, flags: [])!
         var accumulator = KvmScrollWheelAccumulator()
         let remote = KvmWheelFrame(
             event: .mouseWheel(dx: 0, dy: 120, isContinuous: false),
             accumulator: &accumulator, location: .zero, flags: []
         )!
         let pad = KvmWheelFrame(
-            event: .mouseWheel(dx: 0, dy: -40, isContinuous: true),
+            event: .mouseWheel(dx: 8, dy: -40, isContinuous: true),
             accumulator: &accumulator, location: .zero, flags: []
         )!
         try kvmExpectEqual(playback.push(local, options: options, nowUs: 0)?.deltaY, -30)
         try kvmExpectEqual(playback.push(remote, options: options, nowUs: 1)?.deltaY, 30)
+        for reverse in [false, true] {
+            for trackpadReverse in [false, true] {
+                options.reverse = reverse
+                options.trackpadReverse = trackpadReverse
+                options.save(to: defaults)
+                try kvmExpectEqual(MacWheelOptions(defaults: defaults), options)
+                try kvmExpectEqual(options.active, reverse || trackpadReverse)
+                let mouse = playback.push(local, options: options, nowUs: 2)
+                let touch = playback.push(pad, options: options, nowUs: 3)
+                try kvmExpectEqual(mouse?.deltaX, 8)
+                try kvmExpectEqual(mouse?.deltaY, reverse ? 30 : -30)
+                try kvmExpectEqual(touch?.deltaX, 2)
+                try kvmExpectEqual(touch?.deltaY, trackpadReverse ? 10 : -10)
+                try kvmExpectEqual(playback.push(remote, options: options, nowUs: 3)?.deltaY, reverse ? -30 : 30)
+                try kvmExpect(!playback.hasPending)
+            }
+        }
+        options.reverse = true
+        options.trackpadReverse = false
         options.smooth = true
         options.save(to: defaults)
         try kvmExpectEqual(MacWheelOptions(defaults: defaults), options)
         try kvmExpect(defaults.bool(forKey: "com.apple.swipescrolldirection"))
         let first = playback.push(remote, options: options, nowUs: 4)!
-        try kvmExpect(first.deltaY > 0 && first.deltaY < 30 && playback.hasPending)
+        try kvmExpect(first.deltaY < 0 && first.deltaY > -30 && playback.hasPending)
         // 接管时不能把上一只鼠标的余量带到新目标。
         let handoff = playback.push(local, options: options, nowUs: 5)!
         let end = playback.tick(nowUs: 150_000)!
-        try kvmExpectEqual(handoff.deltaY + end.deltaY, -30)
+        try kvmExpectEqual(handoff.deltaY + end.deltaY, 30)
         try kvmExpect(!playback.hasPending)
         _ = playback.push(remote, options: options, nowUs: 160_000)
         try kvmExpectEqual(playback.push(pad, options: options, nowUs: 161_000)?.deltaY, -10)
         try kvmExpect(!playback.hasPending)
-        let zoom = KvmWheelFrame(localX: 0, localY: 30, location: .zero, flags: .maskControl)!
-        try kvmExpectEqual(playback.push(zoom, options: options, nowUs: 162_000)?.deltaY, 30)
+        options.trackpadReverse = true
+        try kvmExpectEqual(playback.push(pad, options: options, nowUs: 161_500)?.deltaY, 10)
         try kvmExpect(!playback.hasPending)
+        for modifier in [CGEventFlags.maskControl, .maskCommand, .maskAlternate, .maskShift] {
+            let zoom = KvmWheelFrame(localX: 0, localY: 30, location: .zero, flags: modifier)!
+            try kvmExpectEqual(playback.push(zoom, options: options, nowUs: 162_000)?.deltaY, 30)
+            try kvmExpect(!options.shouldReverse(continuous: true, flags: modifier))
+            try kvmExpect(!playback.hasPending)
+        }
+        options.reverse = false
         let smoothOnly = playback.push(local, options: options, nowUs: 163_000)!
         try kvmExpect(smoothOnly.deltaY < 0 && smoothOnly.deltaY > -30)
         playback.reset()
         try kvmExpect(playback.tick(nowUs: 300_000) == nil)
+    }
+
+    test("Mac 原生反转保留触控板横向增量、相位、计数和精度，忽略本应用回投") {
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: CGEventSource(stateID: .privateState), units: .pixel,
+            wheelCount: 2, wheel1: -12, wheel2: 6, wheel3: 0
+        ) else { throw SoftKvmTestError(description: "missing trackpad CGEvent") }
+        event.flags = []
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: -1)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -1.25)
+        event.setIntegerValueField(.scrollWheelEventScrollCount, value: 7)
+        event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        MacWheelOptions.reverseVerticalScroll(event, continuous: true)
+        try kvmExpectEqual(event.getIntegerValueField(.scrollWheelEventDeltaAxis1), 1)
+        try kvmExpectEqual(event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1), -fixed)
+        try kvmExpectEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 12)
+        try kvmExpectEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), 6)
+        try kvmExpectEqual(event.getIntegerValueField(.scrollWheelEventScrollCount), 7)
+        try kvmExpectEqual(event.getIntegerValueField(.scrollWheelEventMomentumPhase), 2)
+        event.setIntegerValueField(.eventSourceUserData, value: SoftKvmWireConstants.selfInjectedMagicTag)
+        var options = MacWheelOptions()
+        options.reverse = true
+        options.trackpadReverse = true
+        options.smooth = true
+        try kvmExpect(options.prepareLocalScroll(event) == nil)
+        try kvmExpectEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 12)
     }
 
     test("Windows 0x32 v2 滚轮经两套解码器生成带滚动计数的像素事件") {
@@ -7594,7 +7647,6 @@ func runSoftKvmTests() {
             try kvmExpectEqual(cg.location, cursor)
             try kvmExpect(cg.flags.contains(.maskControl))
             try kvmExpectEqual(cg.getIntegerValueField(.eventSourceUserData), SoftKvmWireConstants.selfInjectedMagicTag)
-            try kvmExpect(KvmWheelFrame(physical: cg) == nil, "must not process our own wheel again")
             try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), delta.y)
             try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), delta.x)
             try kvmExpectEqual(cg.getIntegerValueField(.scrollWheelEventIsContinuous), 1)

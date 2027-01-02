@@ -77,6 +77,8 @@ struct PreferencesStateDto
     bool login{ false };
     bool dock{ false };
     bool brightness{ false };
+    bool wheelReverse{ false };
+    bool trackpadReverse{ false };
     bool debug{ false };
     bool hud{ true };
     bool files{ true };
@@ -145,6 +147,8 @@ struct PreferencesHostSnapshot
     bool approval{ false };
     std::string loginError;
     bool brightnessEnabled{ false };
+    bool wheelReverse{ false };
+    bool trackpadReverse{ false };
     bool brightnessHookActive{ false };
     std::string selectedBrightnessTargetKey; // "cursor", "selected", "all", or "monitor:<key>"
     std::vector<BrightnessTargetInput> monitorTargets;
@@ -176,6 +180,7 @@ struct IPreferencesBackend
     virtual bool SetLaunchAtLogin(bool enabled) = 0;
     virtual bool OpenStartupSettings() = 0;
     virtual bool SetCaptureBrightnessKeys(bool enabled) = 0;
+    virtual bool SetScrollReverse(bool trackpad, bool enabled) = 0;
     virtual bool SetBrightnessTarget(std::string_view targetKey) = 0;
     virtual bool RecordBrightnessHotkey(bool isUp, std::string_view capturedSpec) = 0;
     virtual bool ClearBrightnessHotkey(bool isUp) = 0;
@@ -355,6 +360,11 @@ inline bool SerializePreferencesSection(JsonWriter& w, const PreferencesStateDto
     w.KeyBool("login", p.login);
     w.KeyBool("dock", p.dock);
     w.KeyBool("brightness", p.brightness);
+    w.Key("wheel");
+    w.BeginObject();
+    w.KeyBool("reverse", p.wheelReverse);
+    w.KeyBool("trackpadReverse", p.trackpadReverse);
+    w.EndObject();
     w.KeyBool("debug", p.debug);
     w.KeyBool("hud", p.hud);
     w.KeyBool("files", p.files);
@@ -719,6 +729,8 @@ public:
         dto.login = in.login;
         dto.dock = false; // Windows has no Dock.
         dto.brightness = in.brightnessEnabled;
+        dto.wheelReverse = in.wheelReverse;
+        dto.trackpadReverse = in.trackpadReverse;
         dto.debug = in.debugLogging;
         dto.hud = in.hudEnabled;
         dto.files = in.filesNoticeEnabled;
@@ -814,6 +826,11 @@ public:
         {
             if (cmd.value > 1u) return "denied";
             return backend.SetCaptureBrightnessKeys(cmd.value == 1u) ? "ok" : "denied";
+        }
+        if (op == "wheelReverse" || op == "trackpadReverse")
+        {
+            if (cmd.value > 1u) return "denied";
+            return backend.SetScrollReverse(op == "trackpadReverse", cmd.value == 1u) ? "ok" : "denied";
         }
         if (op == "hud")
         {

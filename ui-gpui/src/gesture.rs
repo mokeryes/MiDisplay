@@ -258,6 +258,7 @@ impl Session {
 }
 #[derive(Clone, Default)]
 pub struct Gestures {
+    pub(crate) scroll_preview: Rc<std::cell::Cell<crate::center::preferences::ScrollPreview>>,
     pub(crate) audio: Option<crate::center::AudioFocus>,
     session: Rc<RefCell<Session>>,
     pub(crate) sources: crate::live::SourcePicker,

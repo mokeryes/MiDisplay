@@ -11135,9 +11135,10 @@ namespace SoftKvm
                     case InputEventKind::MouseWheel:
                     {
                         bool const isContinuous = (rec.argU8 & 0x01u) != 0;
-                        auto emitted = isContinuous
-                            ? m_impl->wheelAcc.Accumulate(rec.valX, rec.valY, nowMs)
-                            : m_impl->discreteWheelAcc.Accumulate(rec.valX, rec.valY, nowMs);
+                        bool const hasModifier = m_impl->heldMods.Any() || m_impl->perSourceKeys.EffectiveModifiersMask() != 0;
+                        bool const reverse = m_impl->config.ShouldReverseIncomingWheel(isContinuous, hasModifier);
+                        auto& accumulator = isContinuous ? m_impl->wheelAcc : m_impl->discreteWheelAcc;
+                        auto const emitted = accumulator.Accumulate(rec.valX, rec.valY, nowMs, reverse);
                         if (emitted.horizontal != 0 || emitted.vertical != 0)
                         {
                             auto const leaseDec = m_impl->motionLease.TryAcquireOrContinue(
