@@ -1,4 +1,5 @@
-#pragma once
+#ifndef MIDISPLAY_GPUI_PROBE_H
+#define MIDISPLAY_GPUI_PROBE_H
 #include <stdint.h>
 #include <stdbool.h>
 #ifdef __cplusplus
@@ -25,6 +26,31 @@ float md_layout_scale(float width, float height);
 #endif
 void md_run(MDProbeEvent callback);
 bool md_request(uint32_t command, uint32_t argument);
+
+// Phase 2 IPC client adapter (JSON-RPC 2.0 over local UDS on macOS / Named Pipe on Windows).
+// Both thin native shells (macOS MiDisplayUI.app and Windows MiDisplayUI.exe) share this exact C ABI.
+//
+// Starts the background IPC session & automatic exponential-backoff reconnect loop.
+// Pass NULL or "" for config_dir_utf8 to use default OS paths (or MIDISPLAY_CONFIG_DIR).
+bool md_ipc_start(const char *config_dir_utf8);
+// Starts the IPC adapter with optional config_dir and explicit UDS/Named Pipe endpoint overrides.
+bool md_ipc_start_with_endpoint(const char *config_dir_utf8, const char *endpoint_utf8);
+// Submits an uplink GPUI command JSON payload (raw event 120 JSON or enriched by native interactive
+// prompts with "text"/"text2", or native rename {"op":"profileName","key":...,"text":...}).
+// Copies the UTF-8 buffer synchronously before returning.
+bool md_ipc_submit_command(const uint8_t *json, uintptr_t len);
+// Persists GPUI appearance bitmask (event 106 / Model::prefs()) via `config.set` over IPC.
+bool md_ipc_save_prefs(uint32_t prefs_bits);
+// Reports open GPUI window bitmask (bit 1=panel, 2=center, 3=hud, 4=rulers, 16=notice) and
+// active control-center page index (0..11, or UINT32_MAX when center is closed) via `ui.report_state`.
+void md_ipc_report_ui_state(uint32_t open_windows_mask, uint32_t active_page);
+// Requests graceful headless engine shutdown (`daemon.stop`) via IPC.
+bool md_ipc_request_daemon_stop(void);
+// Returns true when the IPC adapter currently holds an active engine session.
+bool md_ipc_is_connected(void);
+// Gracefully shuts down the IPC adapter and joins its background threads.
+void md_ipc_stop(void);
 #ifdef __cplusplus
 }
 #endif
+#endif /* MIDISPLAY_GPUI_PROBE_H */

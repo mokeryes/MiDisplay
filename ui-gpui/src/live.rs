@@ -243,6 +243,17 @@ impl Snapshot {
     fn attached_screens(&self, remote: bool) -> impl Iterator<Item = &Screen> {
         self.displays.iter().filter(move |s| s.attached(remote))
     }
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid()
+    }
+    #[cfg(test)]
+    pub(crate) fn session_id(&self) -> u32 {
+        self.session
+    }
+    #[cfg(test)]
+    pub(crate) fn generation_id(&self) -> u32 {
+        self.generation
+    }
     fn valid(&self) -> bool {
         let mut ids = HashSet::new();
         self.version == 1
@@ -268,6 +279,13 @@ impl Snapshot {
             })
     }
 }
+pub(crate) fn push_snapshot(s: Snapshot) -> bool {
+    s.valid()
+        && TX
+            .get()
+            .is_some_and(|tx| tx.try_send(Message::Snapshot(Box::new(s))).is_ok())
+}
+
 /// # Safety
 /// data must be readable for len bytes during this call. No pointers are retained.
 #[unsafe(no_mangle)]
@@ -281,10 +299,7 @@ pub unsafe extern "C" fn md_live_snapshot(data: *const u8, len: usize) -> bool {
         else {
             return false;
         };
-        s.valid()
-            && TX
-                .get()
-                .is_some_and(|tx| tx.try_send(Message::Snapshot(Box::new(s))).is_ok())
+        push_snapshot(s)
     })
 }
 impl State {
@@ -3194,5 +3209,134 @@ mod tests {
             super::resolve_topo_brightness(&state, &remote_mon, None, true),
             V27Brightness::Unavailable
         );
+    }
+
+    #[test]
+    fn ipc_projector_non_structural_updates_preserve_pending_slider_options_and_draft_while_reconnect_resets_cleanly() {
+        use crate::ipc_adapter::projector::{EventApplyOutcome, IpcProjector};
+        use midisplay_control::protocol::EventEnvelope;
+        use midisplay_control::snapshot::{
+            AudioSnapshot, AudioTrackSnapshot, CanonicalStateSnapshot, DisplaySnapshot,
+            LayoutSnapshot, LayoutTileSnapshot, TransferItemSnapshot, TransferSnapshot,
+        };
+        use serde_json::json;
+
+        let base = CanonicalStateSnapshot {
+            host_id: "host:A1B2C3D4".into(),
+            platform: "macos".into(),
+            seq: 1,
+            structural_rev: 1,
+            displays: vec![DisplaySnapshot {
+                id: "disp:uuid:MAIN-1".into(),
+                name: "Mi 27".into(),
+                kind: "smart".into(),
+                is_physical: true,
+                is_smart: true,
+                is_online: true,
+                is_connected: true,
+                can_turn_off: true,
+                width: 3840,
+                height: 2160,
+                refresh_rate_hz: 144,
+                mm_w: 597,
+                mm_h: 336,
+                brightness: Some(50),
+                ..Default::default()
+            }],
+            layout: Some(LayoutSnapshot {
+                tiles: vec![LayoutTileSnapshot {
+                    id: "disp:uuid:MAIN-1".into(),
+                    name: "Mi 27".into(),
+                    host_id: "host:A1B2C3D4".into(),
+                    host_index: 1,
+                    x_mm: 0,
+                    y_mm: 0,
+                    w_mm: 597,
+                    h_mm: 336,
+                }],
+                ..Default::default()
+            }),
+            audio: Some(AudioSnapshot {
+                outputs: vec![AudioTrackSnapshot {
+                    id: "audio:spk:1".into(),
+                    name: "Speaker".into(),
+                    volume: 50,
+                    ..Default::default()
+                }],
+                mic_level: 0.1,
+                ..Default::default()
+            }),
+            transfer: TransferSnapshot {
+                active: vec![TransferItemSnapshot {
+                    id: "xfer:1".into(),
+                    title: "big.bin".into(),
+                    direction: "receive".into(),
+                    state: "active".into(),
+                    progress_percent: Some(10),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut proj = IpcProjector::new(777);
+        proj.apply_full_snapshot(base.clone(), false);
+        let mut live_state = State::default();
+        live_state.apply(proj.project(0, "").unwrap());
+
+        let key = live_state.snapshot.displays[0].key;
+        assert_eq!(live_state.snapshot.session, 777);
+        assert_eq!(live_state.snapshot.generation, 1);
+
+        // User actively drags brightness slider to 82 AND opens options popover.
+        let req = live_state
+            .resolve_device_request(key, "light", 82, super::Op::Light(key, 82), false)
+            .expect("optimistic slider request");
+        live_state.options = Some((key, None));
+        assert_eq!(live_state.light(&live_state.snapshot.displays[0]), 82);
+
+        // Flood of non-structural events (brightness readback, audio volume, mic meter, transfer progress, online).
+        for (seq, topic, kind, payload) in [
+            (2, "display", "display.brightness_changed", json!({"display_id": "disp:uuid:MAIN-1", "brightness": 55})),
+            (3, "audio", "audio.volume_changed", json!({"target_id": "audio:spk:1", "volume": 68})),
+            (4, "audio", "audio.mic_level", json!({"mic_level": 0.72})),
+            (5, "transfer", "transfer.progress", json!({"transfer_id": "xfer:1", "progress_percent": 48})),
+            (6, "display", "display.online_changed", json!({"display_id": "disp:uuid:MAIN-1", "online": true})),
+        ] {
+            let env = EventEnvelope {
+                seq,
+                ts_utc_ms: 1000 + seq as i64,
+                topic: topic.into(),
+                kind: kind.into(),
+                structural: false,
+                payload,
+            };
+            assert_eq!(proj.apply_event(&env), EventApplyOutcome::PatchedInPlace);
+            live_state.apply(proj.project(0, "").unwrap());
+
+            // AGENTS.md §3.1 INVARIANT: generation stayed 1, PendingKey optimistic slider 82 & options popover NEVER reset!
+            assert_eq!(live_state.snapshot.generation, 1, "generation changed on {kind}");
+            assert!(live_state.pending.contains_key(&PendingKey::Screen(key)));
+            assert_eq!(live_state.light(&live_state.snapshot.displays[0]), 82);
+            assert_eq!(live_state.options, Some((key, None)));
+        }
+
+        // Ack matching request clears PendingKey cleanly without bumping generation or closing options!
+        live_state.apply(proj.project(req.request, "ok").unwrap());
+        assert_eq!(live_state.snapshot.generation, 1);
+        assert!(!live_state.pending.contains_key(&PendingKey::Screen(key)));
+        assert_eq!(live_state.options, Some((key, None)));
+
+        // Reconnect keeps SAME session (so live::State::apply accepts it!) and increments generation to 2,
+        // cleanly closing stale overlays.
+        let mut reconnected = base.clone();
+        reconnected.displays[0].brightness = Some(90);
+        proj.mark_reconnected(reconnected);
+        live_state.apply(proj.project(0, "").unwrap());
+        assert_eq!(live_state.snapshot.session, 777);
+        assert_eq!(live_state.snapshot.generation, 2);
+        assert_eq!(live_state.options, None);
+        assert_eq!(live_state.light(&live_state.snapshot.displays[0]), 90);
     }
 }
