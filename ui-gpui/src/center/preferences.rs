@@ -82,6 +82,10 @@ pub(crate) struct Preferences {
     pub engine: Option<EngineDiagnostics>,
 }
 impl Preferences {
+    pub(super) fn has_wheel(&self) -> bool {
+        self.wheel.is_some()
+    }
+
     fn permission_row<'a>(
         &'a self,
         windows: bool,
@@ -125,6 +129,12 @@ pub(super) fn pref(op: &'static str, v: u32) -> Action {
     Device(live::Op::Setting(0, op, v))
 }
 impl Kit {
+    pub(super) fn mouse_trackpad(&self) -> Div {
+        live::prefs(|p| p.wheel.map(|wheel| self.wheel_settings(wheel, p.access)))
+            .flatten()
+            .unwrap_or_else(|| self.sheet().child(txt("当前版本未提供滚动设置", 14.)))
+    }
+
     fn pref_row(&self, title: &str, desc: &str, op: &'static str, on: bool) -> Div {
         self.detail_row(73., true)
             .child(self.detail_line(title, desc))
@@ -175,13 +185,7 @@ impl Kit {
                         .child(self.detail_line("通知与浮层", "预览通知、亮度和音量浮层"))
                         .child(self.pill("预览", Page(9), "right")),
                 );
-            return col()
-                .gap(ui(14.))
-                .child(general)
-                .when_some(p.wheel, |d, wheel| {
-                    d.child(self.wheel_settings(wheel, p.access))
-                })
-                .child(notifications);
+            return col().gap(ui(14.)).child(general).child(notifications);
         }
         if self.m.settings_tab == 1 {
             let keys = self.group("快捷键");
@@ -405,7 +409,7 @@ mod tests {
         assert!(prefs.banner.is_none() && prefs.level.is_none());
         assert!(prefs.brightness_up_key.is_empty() && prefs.brightness_down_key.is_empty());
         assert!(prefs.engine.is_none());
-        assert!(prefs.wheel.is_none());
+        assert!(!prefs.has_wheel());
         assert_eq!(prefs.selected, prefs.targets[0].id);
     }
     #[test]

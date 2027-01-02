@@ -445,6 +445,18 @@ fn check_controls(
             [Action::Device(live::Op::Setting(0, "peer.cross", 19))]
         );
     } else if page == 10 {
+        for op in [
+            "pref.wheelReverse",
+            "pref.trackpadReverse",
+            "pref.wheelSmooth",
+        ] {
+            assert!(gestures.test_target(op).is_none());
+        }
+    } else if matches!(page, 3 | 4) {
+        let tab = bounds(&format!("subpage-{}", model::MOUSE_TRACKPAD)).center();
+        drag(win, cx, tab, tab);
+        assert_eq!(actions(), [Action::Page(model::MOUSE_TRACKPAD)]);
+    } else if page == model::MOUSE_TRACKPAD {
         for (op, value) in [
             ("pref.wheelReverse", 1),
             ("pref.trackpadReverse", 0),
@@ -591,7 +603,7 @@ pub fn run() {
         cx.spawn(async move |cx| {
             let mut jobs = Vec::new();
             for dark in [false, true] {
-                for page in 0..12 {
+                for page in 0..model::NAV.len() {
                     jobs.push((CENTER, page, 0, dark));
                 }
                 jobs.push((CENTER, 2, 1, dark));
@@ -673,6 +685,8 @@ pub fn run() {
                     2
                 } else if key.contains("audio") {
                     7
+                } else if key.contains("wheel") {
+                    model::MOUSE_TRACKPAD
                 } else {
                     0
                 };
@@ -683,7 +697,10 @@ pub fn run() {
                 jobs.retain(|&(role, ..)| role == PANEL);
             }
             if std::env::var_os("MIDISPLAY_WHEEL_CHECK").is_some() {
-                jobs.retain(|&(role, page, tab, _)| role == CENTER && page == 10 && tab == 0);
+                jobs.retain(|&(role, page, tab, _)| {
+                    role == CENTER && matches!(page, 3 | 4 | 10 | model::MOUSE_TRACKPAD) && tab == 0
+                });
+                assert!(!jobs.is_empty(), "no mouse and trackpad scenes selected");
             }
             let count = 2 * jobs.len();
             // Render the same snapshot in both materials, never just the settings swatch.
@@ -1048,7 +1065,9 @@ pub fn run() {
                             }
                         }
                         if tab == 0
-                            && ((role == CENTER && matches!(page, 0 | 1 | 10)) || role == PANEL)
+                            && ((role == CENTER
+                                && matches!(page, 0 | 1 | 3 | 4 | 10 | model::MOUSE_TRACKPAD))
+                                || role == PANEL)
                         {
                             check_controls(&gestures, role, page, w, cx, &rx);
                         }

@@ -339,9 +339,9 @@ jobs:
           cargo +1.100.1 run --locked --release --target x86_64-pc-windows-msvc --features snapshots --example glass_check |
             Tee-Object -FilePath (Join-Path $out.FullName 'renderer.log')
           if ($LASTEXITCODE -ne 0) { throw 'GPUI D3D11 color fixtures failed.' }
-          # 12 pages, the alternate layout and three quick-panel tabs in four appearances.
+          # 13 pages, the alternate layout and three quick-panel tabs in four appearances.
           $frames = @(Get-ChildItem -LiteralPath $out.FullName -Filter '*.png' -File)
-          if ($frames.Count -ne 64) { throw "Expected 64 color fixtures, found $($frames.Count)." }
+          if ($frames.Count -ne 68) { throw "Expected 68 color fixtures, found $($frames.Count)." }
           foreach ($scene in '2-0-0','1-0-0') {
             $hashes = foreach ($theme in 'light','dark','soft-light','soft-dark') {
               (Get-FileHash -LiteralPath (Join-Path $out.FullName "$theme-$scene.png")).Hash

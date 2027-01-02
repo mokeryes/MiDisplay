@@ -47,7 +47,9 @@ impl Screen {
         )
     }
 }
-pub const NAV: [(&str, &str); 12] = [
+// Append destinations so existing native page requests keep their IDs.
+pub const MOUSE_TRACKPAD: usize = 12;
+pub const NAV: [(&str, &str); 13] = [
     ("grid", "工作台"),
     ("monitor", "单屏检查器"),
     ("layout", "排列与校准"),
@@ -60,6 +62,7 @@ pub const NAV: [(&str, &str); 12] = [
     ("bell", "通知与浮层"),
     ("settings", "通用设置"),
     ("info", "关于"),
+    ("mouse", "鼠标与触控板"),
 ];
 // Host commands 14/108 exchange stable panel IDs, not visual positions.
 pub const MIXER_PANEL: usize = 2;

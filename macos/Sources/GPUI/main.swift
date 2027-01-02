@@ -507,7 +507,7 @@ final class GPUIHost: NSObject {
           send(17)
           send(12, 10)
         }
-        for (i, page) in [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2].enumerated() {
+        for (i, page) in [0, 1, 3, 4, 12, 5, 6, 7, 8, 9, 10, 11, 2].enumerated() {
           later(1.5 + Double(i) * 0.4) {
             log("verify page=\(page)")
             send(12, UInt32(page))
@@ -1175,7 +1175,7 @@ final class GPUIHost: NSObject {
       let newPage = Int(value)
       let changed = activeCenterPage != newPage
       activeCenterPage = newPage
-      if changed && (newPage == 7 || newPage == 3 || newPage == 4 || newPage == 10 || newPage == 11) {
+      if changed && [3, 4, 7, 10, 11, 12].contains(newPage) {
         MainActor.assumeIsolated { hardware?.schedule(source: .windowPresent) }
       }
     case 103:

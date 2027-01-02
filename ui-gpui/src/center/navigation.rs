@@ -4,7 +4,7 @@ use super::*;
 const GROUPS: [(&str, &str, &[usize]); 5] = [
     ("grid", "工作台", &[0, 1, 2]),
     ("wave", "音频路由", &[7]),
-    ("topology", "设备与协同", &[3, 4]),
+    ("topology", "设备与协同", &[3, 4, MOUSE_TRACKPAD]),
     ("transfer", "跨设备传输", &[5, 6]),
     ("settings", "设置", &[10, 8, 9, 11]),
 ];
@@ -289,16 +289,23 @@ impl Kit {
             self.track()
                 .h(ui(34.))
                 .flex_none()
-                .children(pages.iter().map(|&page| {
-                    self.segment(
-                        "subpages",
-                        &format!("subpage-{page}"),
-                        Page(page),
-                        self.m.page == page,
+                .children(pages.iter().filter_map(|&page| {
+                    if page == MOUSE_TRACKPAD
+                        && !live::prefs(preferences::Preferences::has_wheel).unwrap_or(false)
+                    {
+                        return None;
+                    }
+                    Some(
+                        self.segment(
+                            "subpages",
+                            &format!("subpage-{page}"),
+                            Page(page),
+                            self.m.page == page,
+                        )
+                        .flex_none()
+                        .px(ui(15.))
+                        .child(txt(NAV[page].1, 12.).font_weight(FontWeight::MEDIUM)),
                     )
-                    .flex_none()
-                    .px(ui(15.))
-                    .child(txt(NAV[page].1, 12.).font_weight(FontWeight::MEDIUM))
                 })),
         )
     }
@@ -307,7 +314,7 @@ impl Kit {
             return Toast("已刷新");
         }
         match self.m.page {
-            9..=11 => preferences::pref("pref.refresh", 0),
+            9..=11 | MOUSE_TRACKPAD => preferences::pref("pref.refresh", 0),
             7 => Device(live::Op::Setting(0, "audio.rescan", 0)),
             3..=6 => Device(live::Op::Setting(0, "peer.scan", 0)),
             _ => Device(live::Op::Refresh),
@@ -391,7 +398,7 @@ impl Kit {
             2 if !live::has_layout() => Some("暂未收到屏幕排列信息"),
             3..=6 if live::peers(|_| ()).is_none() => Some("暂未收到设备协同信息"),
             7 if s.snapshot.audio.is_none() => Some("暂未收到音频设备信息"),
-            9..=11 if live::prefs(|_| ()).is_none() => Some("正在读取设置"),
+            9..=11 | MOUSE_TRACKPAD if live::prefs(|_| ()).is_none() => Some("正在读取设置"),
             _ => None,
         })
         .flatten();
@@ -409,6 +416,7 @@ impl Kit {
                 2 => self.layout(inside, height),
                 3 => self.collaboration(),
                 4 => self.kvm(),
+                MOUSE_TRACKPAD => self.mouse_trackpad(),
                 5 | 6 => self.history_feed(false),
                 7 => mixer.as_ref().map_or_else(
                     || self.sheet().child(txt("暂未收到音频设备信息", 14.)),
@@ -530,8 +538,8 @@ impl Kit {
 #[cfg(test)]
 mod tests {
     use super::{
-        GROUPS, INSPECTOR_MARGIN, INSPECTOR_WIDTH, LayoutTab, Model, NAV, Page, Sidebar,
-        ToggleInspector, content_width, section,
+        GROUPS, INSPECTOR_MARGIN, INSPECTOR_WIDTH, LayoutTab, MOUSE_TRACKPAD, Model, NAV, Page,
+        Sidebar, ToggleInspector, content_width, section,
     };
 
     #[test]
@@ -580,6 +588,16 @@ mod tests {
         m.apply(Page(7));
         m.apply(ToggleInspector);
         assert_eq!(m.page, 7);
+    }
+
+    #[test]
+    fn mouse_and_trackpad_share_the_devices_sidebar_entry() {
+        let mut m = Model::default();
+        m.apply(Page(MOUSE_TRACKPAD));
+        assert_eq!(m.page, MOUSE_TRACKPAD);
+        assert_eq!(section(m.page), section(3));
+        assert_eq!(section(m.page), section(4));
+        assert_ne!(section(m.page), section(10));
     }
 
     #[test]
