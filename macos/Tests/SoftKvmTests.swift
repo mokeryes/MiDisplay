@@ -7598,6 +7598,8 @@ func runSoftKvmTests() {
         event.flags = []
         event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: -1)
         event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -1.25)
+        // CoreGraphics 修改 DeltaAxis1 会联动覆写 FixedPt/PointDeltaAxis1，需在之后恢复像素增量。
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: -12)
         event.setIntegerValueField(.scrollWheelEventScrollCount, value: 7)
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2)
         let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
