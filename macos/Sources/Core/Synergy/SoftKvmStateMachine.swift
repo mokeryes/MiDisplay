@@ -4399,6 +4399,28 @@ struct SoftKvmEdgeGlowState: Equatable, Sendable {
     let seamId: String?
     let alpha: Double
     let perpendicularDistancePt: Double
+    var progress: Double = 0.0
+
+    var previewPacket: KvmEdgeGlowPacket {
+        guard isVisible, let seam, alpha.isFinite, alpha > 0, progress.isFinite else { return .hidden }
+        return KvmEdgeGlowPacket(
+            source: seam.localDisplay.displayKey, target: seam.peerDisplay.displayKey,
+            edge: seam.localEdge, alpha: UInt8(max(1, (min(1, alpha) * 255).rounded())),
+            progress: UInt16((max(0, min(1, progress)) * 65535).rounded())
+        )
+    }
+
+    static func mirrored(_ packet: KvmEdgeGlowPacket, on seams: [SoftKvmResolvedSeam]) -> Self {
+        guard packet.alpha > 0, let seam = seams.first(where: {
+            $0.localEdge == packet.edge.opposite && $0.localDisplay.displayKey == packet.target
+            && $0.peerDisplay.displayKey == packet.source
+        }) else { return .hidden }
+        return Self(
+            isVisible: true, seam: seam, seamId: SoftKvmEdgeGlowEvaluator.seamId(for: seam),
+            alpha: Double(packet.alpha) * 0.57 / 255, perpendicularDistancePt: 0,
+            progress: Double(packet.progress) / 65535
+        )
+    }
 
     static let hidden = SoftKvmEdgeGlowState(
         isVisible: false,
@@ -4454,7 +4476,7 @@ enum SoftKvmEdgeGlowEvaluator {
                 edge: seam.localEdge
             )
             // 仅响应位于当前屏幕一侧（含 2pt 贴边容差）的光标，避免相邻屏对侧误亮
-            guard inwardDist >= -2.0 else { continue }
+            guard inwardDist >= -2.0, inwardDist <= exitDistancePt else { continue }
             let perpDist = max(0.0, inwardDist)
 
             let parallelCoord: Double
@@ -4485,12 +4507,17 @@ enum SoftKvmEdgeGlowEvaluator {
             return .hidden
         }
         let alpha = smoothstepAlpha(forDistancePt: winner.dist)
+        let seam = winner.seam
+        let position = Double(seam.localEdge.isVerticalBoundary ? cursor.y : cursor.x)
+        let start = min(seam.localSeamStartPt, seam.localSeamEndPt)
+        let span = abs(seam.localSeamEndPt - seam.localSeamStartPt)
         return SoftKvmEdgeGlowState(
             isVisible: true,
             seam: winner.seam,
             seamId: winner.id,
             alpha: alpha,
-            perpendicularDistancePt: winner.dist
+            perpendicularDistancePt: winner.dist,
+            progress: span > 0 ? min(1, max(0, (position - start) / span)) : 0
         )
     }
 }

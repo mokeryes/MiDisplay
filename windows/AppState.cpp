@@ -10326,17 +10326,20 @@ void AppState::StartPeerLink()
         uint16_t streamId,
         std::vector<uint8_t> const& payload,
         uint64_t session) {
-        // Phase 4 Soft KVM (0x30..0x34) 直接进入低延迟输入引擎，避免 0x32 高频鼠标/键盘帧经托盘 UI 队列排队抖动
+        // Soft KVM 直接进入低延迟输入引擎，避免 0x32 高频鼠标/键盘帧经托盘 UI 队列排队抖动
         if (msgType == PeerProtocol::PeerMessageType::KvmCrossEnter
             || msgType == PeerProtocol::PeerMessageType::KvmCrossLeave
             || msgType == PeerProtocol::PeerMessageType::KvmInputBatch
             || msgType == PeerProtocol::PeerMessageType::KvmKeyUpSweep
+            || msgType == PeerProtocol::PeerMessageType::KvmEdgeGlow
             || msgType == PeerProtocol::PeerMessageType::KvmControlSync)
         {
             if (auto self = weakSelf.lock())
             {
                 if (self->m_softKvm)
                 {
+                    if (msgType == PeerProtocol::PeerMessageType::KvmEdgeGlow
+                        && (!self->m_peerLink || !self->m_peerLink->IsCurrentSession(false, session))) return;
                     self->m_softKvm->HandleControlMessage(msgType, payload);
                 }
             }
@@ -15456,6 +15459,7 @@ Calibration::OverlayScene AppState::BuildCalibrationOverlayScene(
     }
     auto resolution = PeerLayout::ResolveAllWorkspaceSeams(layout, localTopo, m_peerTopology);
     scene.seams = resolution.seams;
+    scene.CacheSeamEdges(layout);
     for (auto const& seam : resolution.seams)
     {
         if (seam.axis == PeerLayout::WorkspaceSeamAxis::Vertical)
@@ -16495,7 +16499,6 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
     m_calibrationDraggingSeamId.clear();
     m_calibrationDraggingDeltaMm = 0.0;
 
-    bool layoutCommitted = false;
     if (!seamId.empty() && std::isfinite(finalDeltaMm) && std::fabs(finalDeltaMm) > 0.05)
     {
         auto nextLayout = PeerLayout::ApplySeamTangentDelta(
@@ -16519,8 +16522,6 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
             m_peerConfig.unifiedLayout,
             &m_peerConfig.rememberedDisplayOrigins,
             &m_physicalTopology);
-        layoutCommitted = true;
-
         // 松手分级提交：
         // - 含同机多屏原点变化：调用 CCD 会话级提交 (saveToDatabase=false) + 4000ms 防回环；
         // - 对端主机多屏投影原点变化：计算 peerIntraChanged 传入 SendPeerLayoutIfConnected(peerIntraChanged)；
@@ -16539,9 +16540,9 @@ void AppState::HandleCalibrationSeamDragEnd(std::string const& seamId, double fi
     }
 
     RefreshCalibrationOverlayAndKvm();
-    if (layoutCommitted && m_peerLink && m_peerState.controlConnected)
+    if (m_calibrationActive && !seamId.empty() && m_peerLink && m_peerState.controlConnected)
     {
-        // 在 0x11 之后立即补发一帧新坐标系下的 0x15 光标位置，保证松手静止时对端辅助线 0px 无缝衔接
+        // 有布局变化时排在 0x11 之后。零位移松手也绕过 16ms 节流，避免对端聚光停留在拖动态。
         std::optional<PeerLayout::Point2D> postCommitMm;
         {
             std::lock_guard<std::mutex> lk(m_calibrationCursorMutex);

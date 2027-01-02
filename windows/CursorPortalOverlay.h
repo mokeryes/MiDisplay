@@ -1,7 +1,7 @@
 #pragma once
 
-// MiDisplay Wave 4 Toggle 模式 Direct2D 点击穿透视觉反馈（运行于托盘进程，零 IPC）：
-// 1. 窄带近边冰川青辉光（UpdateEdgeGlow）：仅在鼠标逼近活跃跨机重叠边（28→4 DIP smoothstep）时按需淡入，
+// MiDisplay Toggle 模式点击穿透视觉反馈（运行于托盘进程）：
+// 1. 跨机接缝双侧预亮（UpdateEdgeGlow）：仅在鼠标逼近活跃跨机重叠边（28→4 DIP smoothstep）时按需淡入，
 //    离区 ~140ms 平滑淡出至 0 后立即 SW_HIDE 零合成开销，彻底移除常态跟手药丸与常驻边缘条；
 // 2. 方案 #2/#4 跨设备拖拽武装浮标 ShowArmedDrag：Smoked Obsidian 胶囊 + 10 类 16×16 纯 Direct2D 几何矢量图标
 //    （Multi 附带等宽 ×N 角标，零蓝色、零 Emoji），锚定光标右上方并保证含 shadowPad 整矩形距光标热点 >= 12 DIP 净空；
@@ -136,6 +136,8 @@ namespace SoftKvm
         float alpha{ 0.0f };
         std::string seamId;
         PortalEdgeSeam seam{};
+        // 光斑中心与 seamStartLogical 同坐标系，竖缝取屏幕 Y，横缝取屏幕 X。
+        double centerLogical{ 0.0 };
 
         bool operator==(EdgeGlowVisual const&) const = default;
     };
@@ -191,12 +193,16 @@ namespace SoftKvm
 
         struct SeamSurfaceSlot
         {
-            LayeredSurface surface{};
+            LayeredSurface rail{};
+            LayeredSurface spot{};
             PortalEdgeSeam renderedSeam{};
             double renderedScale{ 0.0 };
-            int renderedX{ 0 };
-            int renderedY{ 0 };
-            bool hasRenderedSnapshot{ false };
+            double centerLogical{ 0.0 };
+            int railX{ 0 };
+            int railY{ 0 };
+            int spotX{ 0 };
+            int spotY{ 0 };
+            RECT spotCrop{};
         };
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -221,16 +227,11 @@ namespace SoftKvm
             float left,
             float top,
             ID2D1Brush* strokeBrush) const;
-        bool RenderSeamBitmap(
-            LayeredSurface& surface,
-            PortalEdgeSeam const& seam,
-            double scale,
-            int& outX,
-            int& outY,
-            int& outW,
-            int& outH);
+        bool RenderSeamBitmaps(PortalEdgeSeam const& seam, double scale);
+        bool PresentSeam(double center, uint8_t alpha, bool refresh);
         void HideAllSeams();
-        bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255, bool forceTopmost = false);
+        bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255,
+                            bool forceTopmost = false, RECT const* crop = nullptr);
         void HideSurface(LayeredSurface& surface);
 
         static UINT QueryDpiAtPoint(int x, int y) noexcept;
@@ -245,7 +246,6 @@ namespace SoftKvm
         LayeredSurface m_toast{};
 
         PortalVisualState m_visual{};
-        EdgeGlowVisual m_edgeGlow{};
         uint8_t m_glowCurrentAlpha{ 0 };
         uint8_t m_glowFadeStartAlpha{ 0 };
         ULONGLONG m_glowFadeStartTickMs{ 0 };

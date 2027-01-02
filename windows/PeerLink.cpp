@@ -1086,7 +1086,19 @@ namespace PeerLink
             bool chIsBulk = false;
             bool attempted = false;
             {
-                std::lock_guard<std::mutex> lock(ch->sendLock);
+                std::unique_lock<std::mutex> lock(ch->sendLock, std::defer_lock);
+                if (msgType == PeerProtocol::PeerMessageType::KvmEdgeGlow)
+                {
+                    // Decorative frames have no queue. Yield to input, audio or a
+                    // congested socket before assigning a sequence number.
+                    if (!lock.try_lock() || ch->sock == INVALID_SOCKET) return false;
+                    WSAPOLLFD fd{ ch->sock, POLLWRNORM, 0 };
+                    if (WSAPoll(&fd, 1, 0) != 1 || !(fd.revents & POLLWRNORM)) return false;
+                }
+                else
+                {
+                    lock.lock();
+                }
                 if (ch->sock == INVALID_SOCKET) return false;
                 chGen = ch->generation;
                 chIsBulk = ch->isBulk;
@@ -1224,6 +1236,9 @@ namespace PeerLink
                     if (hdr.msgType == PeerProtocol::PeerMessageType::DisplayIdentify
                         && (isBulk || hdr.flags || hdr.streamId || payload.empty()
                             || payload.size() > DisplayIdentify::kMaxPayload)) continue;
+                    if (hdr.msgType == PeerProtocol::PeerMessageType::KvmEdgeGlow
+                        && (isBulk || hdr.flags || hdr.streamId || payload.size() < 8
+                            || payload.size() > 8 + 2 * 255)) continue;
 
                     if (!isBulk && hdr.msgType == PeerProtocol::PeerMessageType::KvmClockSync)
                     {

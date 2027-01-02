@@ -1080,7 +1080,18 @@ final class PeerChannelSession {
         payload: Data
     ) -> Bool {
         guard !isClosed else { return false }
-        sendLock.lock()
+        if rawMsgType == PeerMessageType.kvmEdgeGlow.rawValue {
+            // A visual preview is expendable. Do not queue behind input,
+            // and do not wait for room on a congested Control socket.
+            guard sendLock.try() else { return false }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard Darwin.poll(&pfd, 1, 0) == 1, pfd.revents & Int16(POLLOUT) != 0 else {
+                sendLock.unlock()
+                return false
+            }
+        } else {
+            sendLock.lock()
+        }
         defer { sendLock.unlock() }
         guard !isClosed else { return false }
         let seq = sendSeq
@@ -1735,6 +1746,14 @@ final class PeerConnectionEngine {
         stateLock.unlock()
         guard let session else { return false }
         return session.sendJSON(msgType: msgType, flags: flags, streamId: streamId, value: value)
+    }
+
+    func sendEdgeGlow(_ packet: KvmEdgeGlowPacket, requiringGeneration generation: UInt64) {
+        stateLock.lock()
+        let session = generation != 0 && controlSessionGeneration == generation ? controlSession : nil
+        stateLock.unlock()
+        guard let session, let payload = packet.encode() else { return }
+        _ = session.send(msgType: .kvmEdgeGlow, payload: payload)
     }
 
     /// 能力协商仅对当前已认证会话有效，不向尚未交换 Hello 的替代会话发送新消息。

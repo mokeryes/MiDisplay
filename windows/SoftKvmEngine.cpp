@@ -19,6 +19,7 @@
 #include <utility>
 
 #ifdef _WIN32
+#include "EdgeGlowWorker.h"
 #include "AppLogger.h"
 #include "Util.h"
 #include "WinDragSessionMonitor.h"
@@ -40,7 +41,6 @@ namespace SoftKvm
         constexpr UINT kMsgFlushOutbound = WM_APP + 215;
         constexpr UINT kMsgFlushCalibrationEvents = WM_APP + 216;
         constexpr UINT kMsgDragProbeReady = WM_APP + 217;
-        constexpr UINT kMsgUpdateEdgeGlow = WM_APP + 218;
         constexpr UINT kMsgShowCrossingToast = WM_APP + 219;
         constexpr UINT kMsgProcessRelayedHooks = WM_APP + 220;
         constexpr UINT kMsgSyncServicePolicy = WM_APP + 221;
@@ -142,12 +142,6 @@ namespace SoftKvm
                 if (d < minDist) minDist = d;
             }
             return minDist;
-        }
-
-        uint8_t QuantizeEdgeGlowAlpha(EdgeGlowEvaluation const& eval) noexcept
-        {
-            if (!eval.visible || eval.alpha <= 0.001f) return 0;
-            return static_cast<uint8_t>(std::clamp(std::lround(static_cast<double>(eval.alpha) * 255.0), 1L, 255L));
         }
 
         struct CrossingToastRequest
@@ -1022,7 +1016,7 @@ namespace SoftKvm
         std::vector<ResolvedCrossingGeometry> sharedCrossGeometries;
         std::atomic<uint64_t> atomicSeamCacheVersion{ 0 };
 
-        // 仅 injectThread 访问的 1000Hz 快路径光标估计、接缝快照与窄带辉光量化去重状态
+        // Only injectThread owns this cursor estimate and geometry snapshot.
         uint64_t injectCachedSeamVersion{ 0 };
         std::vector<ResolvedCrossingGeometry> injectCachedGeometries;
         bool injectHasEstCursor{ false };
@@ -1030,22 +1024,7 @@ namespace SoftKvm
         double injectEstCursorY{ 0.0 };
         uint32_t injectFastPathFrames{ 0 };
         double injectFastPathAccumDist{ 0.0 };
-        std::string injectPrevGlowSeamId;
-        bool injectLastGlowVisible{ false };
-        uint8_t injectLastGlowQuantAlpha{ 0 };
-        std::string injectLastGlowSeamId;
-
-        // 主控端 ArmedLocal 窄带辉光量化去重状态（仅 hookThread 访问）
-        std::string controllerPrevGlowSeamId;
-        bool controllerLastGlowVisible{ false };
-        uint8_t controllerLastGlowQuantAlpha{ 0 };
-        std::string controllerLastGlowSeamId;
-
-        // 叶子锁 edgeGlowPostMutex / toastPostMutex：向 hookThread 传递窄带辉光与 Liquid Glass 悬浮胶囊请求
-        std::mutex edgeGlowPostMutex;
-        EdgeGlowVisual pendingEdgeGlow{};
-        bool pendingEdgeGlowImmediateHide{ false };
-        bool pendingEdgeGlowDirty{ false };
+        Glow::Worker edgeGlow;
 
         std::mutex toastPostMutex;
         std::optional<CrossingToastRequest> pendingToastRequest;
@@ -2569,40 +2548,9 @@ namespace SoftKvm
         {
             std::lock_guard<std::mutex> lk(seamCacheMutex);
             sharedCrossGeometries = sm.Geometries();
+            edgeGlow.SetGeometry(sharedCrossGeometries);
             atomicSeamCacheVersion.fetch_add(1, std::memory_order_release);
             PostSyncServicePolicy();
-        }
-
-        void PostEdgeGlowToHookThread(EdgeGlowVisual const& glow, bool immediateHide)
-        {
-            bool shouldPost = false;
-            {
-                std::lock_guard<std::mutex> lk(edgeGlowPostMutex);
-                pendingEdgeGlow = glow;
-                pendingEdgeGlowImmediateHide = immediateHide;
-                if (!pendingEdgeGlowDirty)
-                {
-                    pendingEdgeGlowDirty = true;
-                    shouldPost = true;
-                }
-            }
-            if (shouldPost)
-            {
-                HWND target = postTargetHwnd.load(std::memory_order_acquire);
-                if (target)
-                {
-                    if (PostMessageW(target, kMsgUpdateEdgeGlow, 0, 0) == FALSE)
-                    {
-                        std::lock_guard<std::mutex> lk(edgeGlowPostMutex);
-                        pendingEdgeGlowDirty = false;
-                    }
-                }
-                else
-                {
-                    std::lock_guard<std::mutex> lk(edgeGlowPostMutex);
-                    pendingEdgeGlowDirty = false;
-                }
-            }
         }
 
         void PostCrossingToastToHookThread(CrossingToastRequest req)
@@ -3420,9 +3368,10 @@ namespace SoftKvm
             }
         }
 
-        void SyncStateAtomicsLocked() noexcept
+        void SyncStateAtomicsLocked(StateMachineEffects const* effects = nullptr) noexcept
         {
             KvmState const st = sm.State();
+            edgeGlow.SetMode(Glow::CurrentMode(sm, calibrationActiveFlag), effects);
             atomicState.store(static_cast<int>(st), std::memory_order_release);
             bool const curCrossingActive = sm.IsCrossingToggleActive();
             bool const curLockedOnScreen = sm.IsCursorLockedOnScreen();
@@ -3696,10 +3645,6 @@ namespace SoftKvm
             if (cur == KvmState::ControlledByPeer || cur == KvmState::ArmedLocal)
             {
                 RefreshSeamCacheLocked();
-            }
-            if (cur != KvmState::ArmedLocal && cur != KvmState::ControlledByPeer)
-            {
-                PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/true);
             }
             QueueAsyncLogLocked(
                 MiDisplay::LogLevel::Info,
@@ -4003,7 +3948,7 @@ namespace SoftKvm
             bool deferNetworkSend = false,
             bool callerAppliesLockOnWorkerThread = false)
         {
-            SyncStateAtomicsLocked();
+            SyncStateAtomicsLocked(&fx);
 
             if (fx.inheritedLeaseOwnerHostId.has_value())
             {
@@ -4210,10 +4155,6 @@ namespace SoftKvm
                     PeerProtocol::PeerMessageType::KvmControlSync,
                     SerializeKvmControlSync(normalizeOutboundCrossingSync(*fx.sendCrossingModeSync)));
             }
-            if (fx.crossingActiveChanged.has_value() && !(*fx.crossingActiveChanged))
-            {
-                PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/true);
-            }
             if (fx.notifyCrossing.has_value() && fx.notifyCrossing->kind != CrossingNotificationKind::None)
             {
                 KvmState const curState = sm.State();
@@ -4333,14 +4274,6 @@ namespace SoftKvm
             {
                 CompleteDeferredCursorUnlockOnWorkerThread(/*timedOut=*/false, MonotonicNowMs());
             }
-            if (prev != KvmState::PooledRemoteFocus && sm.State() != KvmState::PooledLocalFocus)
-            {
-                controllerLastGlowVisible = false;
-                controllerLastGlowQuantAlpha = 0;
-                controllerLastGlowSeamId.clear();
-                controllerPrevGlowSeamId.clear();
-                PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/true);
-            }
             return true;
         }
 
@@ -4406,22 +4339,6 @@ namespace SoftKvm
                 injectHasEstCursor = false;
                 injectFastPathFrames = 0;
                 injectFastPathAccumDist = 0.0;
-                if (injectLastGlowVisible)
-                {
-                    injectLastGlowVisible = false;
-                    injectLastGlowQuantAlpha = 0;
-                    injectLastGlowSeamId.clear();
-                    injectPrevGlowSeamId.clear();
-                    PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/true);
-                }
-            }
-            else if (!armedOnRemote && injectLastGlowVisible)
-            {
-                injectLastGlowVisible = false;
-                injectLastGlowQuantAlpha = 0;
-                injectLastGlowSeamId.clear();
-                injectPrevGlowSeamId.clear();
-                PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/true);
             }
             if (!calActive || !isControlledNow
                 || (remoteSeamDrag.active && (remoteSeamDrag.sessionId != activeControlledSid || remoteSeamDrag.calGen != calGen)))
@@ -5091,14 +5008,7 @@ namespace SoftKvm
 
                     if (takeLockFreeFastPath)
                     {
-                        if (injectLastGlowVisible)
-                        {
-                            injectLastGlowVisible = false;
-                            injectLastGlowQuantAlpha = 0;
-                            injectLastGlowSeamId.clear();
-                            injectPrevGlowSeamId.clear();
-                            PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/false);
-                        }
+                        edgeGlow.Leave();
                         break;
                     }
 
@@ -5130,29 +5040,7 @@ namespace SoftKvm
                             }
                             else if (armedOnRemote)
                             {
-                                // 窄带近边辉光判定（零 stateMutex，量化去重防 1000Hz PostMessage 刷屏）
-                                auto const eval = SoftKvm::EvaluateEdgeGlow(
-                                    static_cast<double>(cur.x),
-                                    static_cast<double>(cur.y),
-                                    injectCachedGeometries,
-                                    true,
-                                    injectPrevGlowSeamId);
-                                uint8_t const qAlpha = QuantizeEdgeGlowAlpha(eval);
-                                bool const glowChanged = (eval.visible != injectLastGlowVisible)
-                                    || (eval.visible && (eval.seamId != injectLastGlowSeamId || qAlpha != injectLastGlowQuantAlpha));
-                                if (glowChanged)
-                                {
-                                    injectLastGlowVisible = eval.visible;
-                                    injectLastGlowQuantAlpha = qAlpha;
-                                    injectLastGlowSeamId = eval.visible ? eval.seamId : std::string{};
-                                    injectPrevGlowSeamId = injectLastGlowSeamId;
-                                    EdgeGlowVisual gv{};
-                                    gv.visible = eval.visible;
-                                    gv.alpha = eval.alpha;
-                                    gv.seamId = eval.seamId;
-                                    gv.seam = eval.seam;
-                                    PostEdgeGlowToHookThread(gv, /*immediateHide=*/false);
-                                }
+                                edgeGlow.Move(cur.x, cur.y);
                             }
                             if (PostHaloMoveToHookThread(cur.x, cur.y))
                             {
@@ -5307,14 +5195,6 @@ namespace SoftKvm
                                             nextState = sm.State();
                                             activeControlledSid = IsLocalFocusReceivableState(nextState) ? sm.ActiveSessionId() : 0;
                                             armedOnRemote = sm.IsEffectiveCrossingOpen();
-                                            if (injectLastGlowVisible)
-                                            {
-                                                injectLastGlowVisible = false;
-                                                injectLastGlowQuantAlpha = 0;
-                                                injectLastGlowSeamId.clear();
-                                                injectPrevGlowSeamId.clear();
-                                                PostEdgeGlowToHookThread(EdgeGlowVisual{}, /*immediateHide=*/true);
-                                            }
                                         }
                                     }
                                 }
@@ -6409,7 +6289,6 @@ namespace SoftKvm
                     };
                     RemoteVolumeDispatch remoteVolumeEv{};
                     std::function<void(uint32_t, bool, bool)> remoteVolumeCb;
-                    bool hideGlowAfterLock = false;
                     uint64_t nowMs = MonotonicNowMs();
                     bool extended = (kb.flags & LLKHF_EXTENDED) != 0;
                     UINT vk = kb.vkCode;
@@ -6526,14 +6405,6 @@ namespace SoftKvm
                                             auto fx = self->sm.ToggleCursorLock(self->CanonicalNowMsLocked());
                                             self->ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                                             self->OnSessionTransitionLocked(prev, self->sm.State());
-                                            if (!self->sm.IsEffectiveCrossingOpen())
-                                            {
-                                                self->controllerLastGlowVisible = false;
-                                                self->controllerLastGlowQuantAlpha = 0;
-                                                self->controllerLastGlowSeamId.clear();
-                                                self->controllerPrevGlowSeamId.clear();
-                                                hideGlowAfterLock = true;
-                                            }
                                         }
                                         else
                                         {
@@ -6543,14 +6414,6 @@ namespace SoftKvm
                                             if (self->sm.State() == KvmState::PooledRemoteFocus)
                                             {
                                                 self->ScheduleAsyncFlushLocked(/*forceKeepalive=*/true);
-                                            }
-                                            else if (self->sm.State() != KvmState::PooledLocalFocus)
-                                            {
-                                                self->controllerLastGlowVisible = false;
-                                                self->controllerLastGlowQuantAlpha = 0;
-                                                self->controllerLastGlowSeamId.clear();
-                                                self->controllerPrevGlowSeamId.clear();
-                                                hideGlowAfterLock = true;
                                             }
                                         }
                                     }
@@ -6843,10 +6706,6 @@ namespace SoftKvm
                     }
 
                     self->SyncCursorShieldAndClipOnWorkerThreadUnlocked();
-                    if (hideGlowAfterLock)
-                    {
-                        self->overlay.HideEdgeGlowImmediately();
-                    }
 
                     if (!mergeInjectOps.empty())
                     {
@@ -6928,7 +6787,6 @@ namespace SoftKvm
                 bool stateChanged = false;
                 KvmState nextState = KvmState::Locked;
                 std::optional<POINT> deferredHaloPt;
-                std::optional<std::pair<EdgeGlowVisual, bool>> deferredGlow;
                 uint64_t nowMs = MonotonicNowMs();
                 uint64_t nowUs = MonotonicNowUs();
 
@@ -7362,12 +7220,6 @@ namespace SoftKvm
                                                 + "," + std::to_string(static_cast<int32_t>(std::lround(fx.sendCrossEnter->entryY))) + ")"
                                                 + " target=" + fx.sendCrossEnter->targetDisplayKey);
                                         }
-                                        self->controllerLastGlowVisible = false;
-                                        self->controllerLastGlowQuantAlpha = 0;
-                                        self->controllerLastGlowSeamId.clear();
-                                        self->controllerPrevGlowSeamId.clear();
-                                        deferredGlow = std::make_pair(EdgeGlowVisual{}, true);
-
                                         if (carryingFiles)
                                         {
                                             self->PromoteCrossedDragIfReadyLocked(
@@ -7403,27 +7255,7 @@ namespace SoftKvm
                                     }
                                     else if (self->sm.State() == KvmState::PooledLocalFocus && !calActive)
                                     {
-                                        auto const eval = self->sm.EvaluateEdgeGlow(
-                                            static_cast<double>(ms.pt.x),
-                                            static_cast<double>(ms.pt.y),
-                                            self->controllerPrevGlowSeamId);
-                                        uint8_t const qAlpha = QuantizeEdgeGlowAlpha(eval);
-                                        bool const glowChanged = (eval.visible != self->controllerLastGlowVisible)
-                                            || (eval.visible && (eval.seamId != self->controllerLastGlowSeamId
-                                                || qAlpha != self->controllerLastGlowQuantAlpha));
-                                        if (glowChanged)
-                                        {
-                                            self->controllerLastGlowVisible = eval.visible;
-                                            self->controllerLastGlowQuantAlpha = qAlpha;
-                                            self->controllerLastGlowSeamId = eval.visible ? eval.seamId : std::string{};
-                                            self->controllerPrevGlowSeamId = self->controllerLastGlowSeamId;
-                                            EdgeGlowVisual gv{};
-                                            gv.visible = eval.visible;
-                                            gv.alpha = eval.alpha;
-                                            gv.seamId = eval.seamId;
-                                            gv.seam = eval.seam;
-                                            deferredGlow = std::make_pair(std::move(gv), false);
-                                        }
+                                        self->edgeGlow.Move(ms.pt.x, ms.pt.y);
                                     }
                                 }
                             }
@@ -7673,18 +7505,6 @@ namespace SoftKvm
                 {
                     self->overlay.MoveHaloToCursor(deferredHaloPt->x, deferredHaloPt->y);
                 }
-                if (deferredGlow.has_value())
-                {
-                    if (deferredGlow->second)
-                    {
-                        self->overlay.HideEdgeGlowImmediately();
-                    }
-                    else
-                    {
-                        self->overlay.UpdateEdgeGlow(deferredGlow->first, /*immediateHide=*/false);
-                    }
-                }
-
                 if (stateChanged && self->callbacks.onStateChanged)
                 {
                     self->callbacks.onStateChanged(nextState);
@@ -7767,7 +7587,6 @@ namespace SoftKvm
             std::function<void(uint32_t, bool, bool)> relayedVolumeCb;
             std::vector<std::pair<uint16_t, bool>> passthroughVkKeys;
             std::optional<POINT> deferredHaloPt;
-            std::optional<std::pair<EdgeGlowVisual, bool>> deferredGlow;
 
             // Phase 3 Rust core-rs 协同引擎：在获取 stateMutex 之前先喂入本地钩子事件（避免与 on_inject_ready 形成锁环）
             if (IsRustCoreActive())
@@ -7809,14 +7628,6 @@ namespace SoftKvm
                             auto fx = sm.ToggleCursorLock(CanonicalNowMsLocked());
                             ExecuteEffectsLocked(fx, /*deferNetworkSend=*/true);
                             OnSessionTransitionLocked(prev, sm.State());
-                            if (!sm.IsEffectiveCrossingOpen())
-                            {
-                                controllerLastGlowVisible = false;
-                                controllerLastGlowQuantAlpha = 0;
-                                controllerLastGlowSeamId.clear();
-                                controllerPrevGlowSeamId.clear();
-                                deferredGlow = std::make_pair(EdgeGlowVisual{}, true);
-                            }
                         }
                         else
                         {
@@ -7826,14 +7637,6 @@ namespace SoftKvm
                             if (sm.State() == KvmState::PooledRemoteFocus)
                             {
                                 ScheduleAsyncFlushLocked(/*forceKeepalive=*/true);
-                            }
-                            else if (sm.State() != KvmState::PooledLocalFocus)
-                            {
-                                controllerLastGlowVisible = false;
-                                controllerLastGlowQuantAlpha = 0;
-                                controllerLastGlowSeamId.clear();
-                                controllerPrevGlowSeamId.clear();
-                                deferredGlow = std::make_pair(EdgeGlowVisual{}, true);
                             }
                         }
                         policyMayHaveChanged = true;
@@ -8275,12 +8078,6 @@ namespace SoftKvm
                                                 + "," + std::to_string(static_cast<int32_t>(std::lround(fx.sendCrossEnter->entryY))) + ")"
                                                 + " target=" + fx.sendCrossEnter->targetDisplayKey);
                                         }
-                                        controllerLastGlowVisible = false;
-                                        controllerLastGlowQuantAlpha = 0;
-                                        controllerLastGlowSeamId.clear();
-                                        controllerPrevGlowSeamId.clear();
-                                        deferredGlow = std::make_pair(EdgeGlowVisual{}, true);
-
                                         if (carryingFiles)
                                         {
                                             PromoteCrossedDragIfReadyLocked(
@@ -8316,27 +8113,7 @@ namespace SoftKvm
                                     }
                                     else if (sm.State() == KvmState::PooledLocalFocus && !calActive)
                                     {
-                                        auto const eval = sm.EvaluateEdgeGlow(
-                                            static_cast<double>(pt.x),
-                                            static_cast<double>(pt.y),
-                                            controllerPrevGlowSeamId);
-                                        uint8_t const qAlpha = QuantizeEdgeGlowAlpha(eval);
-                                        bool const glowChanged = (eval.visible != controllerLastGlowVisible)
-                                            || (eval.visible && (eval.seamId != controllerLastGlowSeamId
-                                                || qAlpha != controllerLastGlowQuantAlpha));
-                                        if (glowChanged)
-                                        {
-                                            controllerLastGlowVisible = eval.visible;
-                                            controllerLastGlowQuantAlpha = qAlpha;
-                                            controllerLastGlowSeamId = eval.visible ? eval.seamId : std::string{};
-                                            controllerPrevGlowSeamId = controllerLastGlowSeamId;
-                                            EdgeGlowVisual gv{};
-                                            gv.visible = eval.visible;
-                                            gv.alpha = eval.alpha;
-                                            gv.seamId = eval.seamId;
-                                            gv.seam = eval.seam;
-                                            deferredGlow = std::make_pair(std::move(gv), false);
-                                        }
+                                        edgeGlow.Move(pt.x, pt.y);
                                     }
                                 }
                             }
@@ -8797,18 +8574,6 @@ namespace SoftKvm
             {
                 overlay.MoveHaloToCursor(deferredHaloPt->x, deferredHaloPt->y);
             }
-            if (deferredGlow.has_value())
-            {
-                if (deferredGlow->second)
-                {
-                    overlay.HideEdgeGlowImmediately();
-                }
-                else
-                {
-                    overlay.UpdateEdgeGlow(deferredGlow->first, /*immediateHide=*/false);
-                }
-            }
-
             if (!mergeInjectOps.empty())
             {
                 EnqueueRemoteInjectBatch(mergeInjectOps);
@@ -8946,26 +8711,6 @@ namespace SoftKvm
                     // Toggle 模式无常态跟手药丸：仅在拖拽徽标激活时点亮 haloVisibleHint，确保 1000Hz 无锁快路径零干扰
                     self->haloVisibleHint.store(false, std::memory_order_release);
                     self->overlay.UpdateVisual(vis, cur.x, cur.y);
-                }
-                return 0;
-            }
-            case kMsgUpdateEdgeGlow:
-            {
-                EdgeGlowVisual gv{};
-                bool immediateHide = false;
-                {
-                    std::lock_guard<std::mutex> lk(self->edgeGlowPostMutex);
-                    gv = self->pendingEdgeGlow;
-                    immediateHide = self->pendingEdgeGlowImmediateHide;
-                    self->pendingEdgeGlowDirty = false;
-                }
-                if (self->atomicCalibrationActive.load(std::memory_order_acquire))
-                {
-                    self->overlay.HideEdgeGlowImmediately();
-                }
-                else
-                {
-                    self->overlay.UpdateEdgeGlow(gv, immediateHide);
                 }
                 return 0;
             }
@@ -10485,7 +10230,7 @@ namespace SoftKvm
         }
         try
         {
-            // Thread 2：独立 injectThread（不装钩子、不跑消息泵）；Thread 3：纯净 hookThread
+            m_impl->edgeGlow.Start(m_impl->callbacks.sendControlBinary);
             m_impl->injectThread = std::thread([this] { m_impl->InjectLoop(); });
             m_impl->workerThread = std::thread([this] { m_impl->WorkerLoop(); });
 
@@ -10509,6 +10254,7 @@ namespace SoftKvm
         }
         catch (...)
         {
+            m_impl->edgeGlow.Stop();
             m_impl->inputServiceClient.Stop();
             m_impl->dragMonitor.Stop();
             if (m_impl->workerThread.joinable())
@@ -10542,6 +10288,7 @@ namespace SoftKvm
     void Engine::Stop()
     {
         if (!m_impl) return;
+        m_impl->edgeGlow.Stop();
         Impl::OutboundNetworkBatch out{};
         {
             std::lock_guard lock(m_impl->stateMutex);
@@ -11020,6 +10767,11 @@ namespace SoftKvm
         std::vector<uint8_t> const& payload)
     {
         if (!m_impl) return;
+        if (msgType == PeerProtocol::PeerMessageType::KvmEdgeGlow)
+        {
+            m_impl->edgeGlow.Receive(payload);
+            return;
+        }
         uint64_t const recvNowUs = MonotonicNowUs();
         uint64_t nowMs = MonotonicNowMs();
 

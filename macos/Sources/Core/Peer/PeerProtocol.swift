@@ -72,13 +72,14 @@ enum PeerMessageType: UInt8, Codable, CaseIterable, Equatable, Hashable, Sendabl
     case dragSessionSync = 0x2B
     case dragDropCommit = 0x2C
 
-    // Phase 4: Symmetric Soft KVM & USB HID Input Transport (0x30..0x35)
+    // Phase 4: Symmetric Soft KVM & USB HID Input Transport (0x30..0x36)
     case kvmCrossEnter = 0x30
     case kvmCrossLeave = 0x31
     case kvmInputBatch = 0x32
     case kvmKeyUpSweep = 0x33
     case kvmControlSync = 0x34
     case kvmClockSync = 0x35
+    case kvmEdgeGlow = 0x36
 
     // Phase 5: Cross-Device Audio Mixer Control Plane (0x40..0x46)
     case audioSessionHello = 0x40
@@ -694,6 +695,62 @@ struct PeerHeartbeatPacket: Codable, Equatable, Sendable {
         self.t1MonoUs = t1MonoUs
         self.t2MonoUs = t2MonoUs
         self.t3MonoUs = t3MonoUs
+    }
+}
+
+// 0x36 is visual feedback only. Progress is measured along the shared
+// overlap, never in either computer's absolute desktop coordinates.
+struct KvmEdgeGlowPacket: Equatable, Sendable {
+    let source: String
+    let target: String
+    let edge: PeerScreenEdge
+    let alpha: UInt8
+    let progress: UInt16
+
+    static let hidden = KvmEdgeGlowPacket(source: "", target: "", edge: .right, alpha: 0, progress: 0)
+    static let clearFrame = Data([1, 0, 0, 0, 0, 0, 0, 0])
+
+    func encode() -> Data? {
+        if alpha == 0 { return self == Self.hidden ? Self.clearFrame : nil }
+        guard let a = UInt8(exactly: source.utf8.count), a > 0,
+              let b = UInt8(exactly: target.utf8.count), b > 0,
+              !source.utf8.contains(0), !target.utf8.contains(0) else { return nil }
+        let edgeTag: UInt8
+        switch edge {
+        case .right: edgeTag = 0
+        case .left: edgeTag = 1
+        case .top: edgeTag = 2
+        case .bottom: edgeTag = 3
+        }
+        var data = Data([1, alpha, edgeTag, 0])
+        appendBE16(progress, to: &data)
+        data.append(a)
+        data.append(b)
+        data.append(contentsOf: source.utf8)
+        data.append(contentsOf: target.utf8)
+        return data
+    }
+
+    static func decode(_ data: Data) -> Self? {
+        guard (8...518).contains(data.count) else { return nil }
+        let i = data.startIndex
+        guard data[i] == 1, data[i + 3] == 0 else { return nil }
+        let alpha = data[i + 1]
+        if alpha == 0 { return data == clearFrame ? .hidden : nil }
+        let edge: PeerScreenEdge
+        switch data[i + 2] {
+        case 0: edge = .right
+        case 1: edge = .left
+        case 2: edge = .top
+        case 3: edge = .bottom
+        default: return nil
+        }
+        let a = Int(data[i + 6]), b = Int(data[i + 7])
+        guard a > 0, b > 0, data.count == 8 + a + b,
+              !data.dropFirst(8).contains(0),
+              let source = String(data: data[(i + 8)..<(i + 8 + a)], encoding: .utf8),
+              let target = String(data: data[(i + 8 + a)...], encoding: .utf8) else { return nil }
+        return Self(source: source, target: target, edge: edge, alpha: alpha, progress: readBE16(data, offset: 4))
     }
 }
 
@@ -2102,6 +2159,54 @@ struct WorkspaceSeamDescriptor: Equatable, Identifiable, Sendable {
 
     var id: String { seamId }
     var overlapLengthMm: Double { max(0.0, overlapEndMm - overlapStartMm) }
+}
+
+// Precompute the two physical edges once per layout. A bezel gap must
+// not make one side of the same calibration mark dimmer than the other.
+struct CalibrationFocusBand {
+    let seam: WorkspaceSeamDescriptor
+    let anchorMm: Double
+    let targetMm: Double
+
+    init?(seam: WorkspaceSeamDescriptor, layout: UnifiedWorkspaceLayout) {
+        guard let a = layout.displays.first(where: {
+            $0.hostId == seam.anchorHostId && $0.displayKey == seam.anchorDisplayKey
+        }), let b = layout.displays.first(where: {
+            $0.hostId == seam.targetHostId && $0.displayKey == seam.targetDisplayKey
+        }) else { return nil }
+        func coordinate(_ p: UnifiedDisplayPlacement, _ edge: PeerScreenEdge) -> Double {
+            switch edge {
+            case .left: return p.xMm
+            case .right: return p.maxXMm
+            case .top: return p.yMm
+            case .bottom: return p.maxYMm
+            }
+        }
+        self.seam = seam
+        anchorMm = coordinate(a, seam.anchorEdge)
+        targetMm = coordinate(b, seam.targetEdge)
+    }
+
+    static func nearest(in bands: [Self], cursorMm: CGPoint, dragging: Bool,
+                        selected: String?) -> (id: String, alpha: Double)? {
+        guard cursorMm.x.isFinite, cursorMm.y.isFinite else { return nil }
+        var best: (id: String, alpha: Double)?
+        var limit = 28.0
+        for band in bands {
+            let seam = band.seam
+            let vertical = seam.axis == .vertical
+            let tangent = Double(vertical ? cursorMm.y : cursorMm.x)
+            guard tangent >= seam.overlapStartMm - 0.5, tangent <= seam.overlapEndMm + 0.5 else { continue }
+            if seam.seamId == selected { return (seam.seamId, 1) }
+            let normal = Double(vertical ? cursorMm.x : cursorMm.y)
+            let distance = min(abs(normal - band.anchorMm), abs(normal - band.targetMm))
+            if distance >= limit { continue }
+            limit = distance
+            let t = min(1, (28 - distance) / 20)
+            best = (seam.seamId, dragging ? 1 : t * t * (3 - 2 * t))
+        }
+        return best
+    }
 }
 
 struct DisplayEdgeSegment: Equatable, Sendable {

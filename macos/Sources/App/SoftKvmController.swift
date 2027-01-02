@@ -444,7 +444,21 @@ final class SoftKvmController: ObservableObject {
     private nonisolated(unsafe) var lastDispatchedGlowVisible: Bool = false
     private nonisolated(unsafe) var lastDispatchedGlowSeamId: String? = nil
     private nonisolated(unsafe) var lastDispatchedGlowAlphaBucket: Int = -1
+    private nonisolated(unsafe) var lastGlowPosition: Double = -1
+    private nonisolated(unsafe) var glowLanding: (seamId: String, farthest: Double)?
+    private nonisolated(unsafe) var glowFrameCutoff: UInt64 = 0
+    private typealias PendingGlowOverlay = (mode: SoftKvmOverlayMode, cursor: CGPoint, departingTo: String?)
+    private nonisolated(unsafe) var pendingGlow: (sample: SoftKvmEdgeGlowState, generation: UInt64)?
     private nonisolated(unsafe) var edgeGlowDispatchGeneration: UInt64 = 0
+    private let glowQueue = DispatchQueue(label: "com.midisplay.edge-glow", qos: .utility)
+    private var outboundGlow: KvmEdgeGlowPacket = .hidden
+    private var outboundGlowGeneration: UInt64 = 0
+    private var glowSendInFlight = false
+    private var glowSendScheduled = false
+    private var lastGlowSend: UInt64 = 0
+    private var glowPulse: DispatchSourceTimer?
+    private var glowExpiry: DispatchSourceTimer?
+    private nonisolated(unsafe) var previewSeams: [SoftKvmResolvedSeam] = []
 
     private final class OutboundKeepalivePumpBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -1520,6 +1534,9 @@ final class SoftKvmController: ObservableObject {
         let pId = peerHostId
         let pOs = peerOsTag
         let connected = peerLink.isConnected
+        // Resolve even an empty result once, outside the tap lock. Neither
+        // physical moves nor injected mouse batches should rebuild topology.
+        let seams = connected ? SoftKvmStateMachine.resolveActiveSeams(context: ctx) : []
         let peerSupportsRaw = peerLink.isPeerRawUnscaledMouseDeltaSupported
         let passBrightness = shouldPassThroughCrossedBrightnessFunctionKeys()
         let directAppKit = calibrationController?.usesDirectAppKitCapture ?? false
@@ -1528,6 +1545,12 @@ final class SoftKvmController: ObservableObject {
         let epochOffset = canonicalEpoch - localEpoch
         withTapStateLock {
             cachedKvmContext = ctx
+            if previewSeams != seams {
+                previewSeams = seams
+                glowLanding = nil
+                lastDispatchedGlowAlphaBucket = -1
+                edgeGlowDispatchGeneration &+= 1
+            }
             cachedPeerHostId = pId
             cachedPeerOsTag = pOs
             cachedPeerIsConnected = connected
@@ -1793,6 +1816,7 @@ final class SoftKvmController: ObservableObject {
         calibrationEscPendingUpFallbackWorkItem = nil
         calibrationAbortReevalWorkItem?.cancel()
         calibrationAbortReevalWorkItem = nil
+        resetAndHideEdgeGlow(fromEventTap: false, immediateHide: true)
         overlay.hideAll()
         refreshCachedKvmContext()
         setCalibrationFreeCrossActive(asDriver)
@@ -1969,14 +1993,22 @@ final class SoftKvmController: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
         distributedObservers.removeAll()
+        resetAndHideEdgeGlow(fromEventTap: false, immediateHide: true)
         overlay.hideAll()
         // 退出兜底：无论状态机当前何态，强制恢复鼠标耦合与可见性
         restoreLocalCursorSafely(warpTo: nil)
     }
 
-    // MARK: - 协议通道挂载（Control 0x30..0x34）
+    // MARK: - 协议通道挂载（Control 0x30..0x36）
 
     private func wirePeerControlHandlers() {
+        peerLink.connection.registerSessionControlHandler(for: .kvmEdgeGlow) { [weak self] _, payload, generation in
+            guard let sample = KvmEdgeGlowPacket.decode(payload) else { return }
+            let received = DispatchTime.now()
+            DispatchQueue.main.async { [weak self] in
+                self?.receiveGlow(sample, generation: generation, received: received)
+            }
+        }
         // 严格 FIFO 主线程派发（B1）：与 ClipboardSyncController 的 0x2B/0x2C 共用 DispatchQueue.main.async，
         // 保证同一 TCP Control 连接上的 0x2B/0x31、0x2B/0x30、0x32/0x2C 严格按字节流顺序执行，彻底消除竞态乱序。
         peerLink.connection.registerControlHandler(for: .kvmCrossEnter) { [weak self] _, payload in
@@ -4852,7 +4884,7 @@ final class SoftKvmController: ObservableObject {
             }
         }
 
-        var deferredOverlay: (mode: SoftKvmOverlayMode, cursor: CGPoint)?
+        var deferredOverlay: PendingGlowOverlay?
         var deferredHudEvents: [SoftKvmEffect] = []
         var capturedAnchor: CGPoint?
         var capturedCrossEnterPayload: KvmCrossEnterPayload?
@@ -4862,10 +4894,7 @@ final class SoftKvmController: ObservableObject {
             case .updateOverlay(let mode):
                 if isCalibrationSessionActive {
                     cachedActiveSeams = []
-                    lastDispatchedGlowVisible = false
-                    lastDispatchedGlowSeamId = nil
-                    lastDispatchedGlowAlphaBucket = 0
-                    edgeGlowDispatchGeneration &+= 1
+                    invalidateGlowSample()
                     break
                 }
                 switch mode {
@@ -4873,13 +4902,10 @@ final class SoftKvmController: ObservableObject {
                     cachedActiveSeams = seams
                 case .hidden, .blockedNoPeerDisplay:
                     cachedActiveSeams = []
-                    lastDispatchedGlowVisible = false
-                    lastDispatchedGlowSeamId = nil
-                    lastDispatchedGlowAlphaBucket = 0
-                    edgeGlowDispatchGeneration &+= 1
+                    invalidateGlowSample()
                 }
                 let cursor = lastLocalCursorPoint != .zero ? lastLocalCursorPoint : currentCursorCGPointOffMain()
-                deferredOverlay = (mode, cursor)
+                deferredOverlay = (mode, cursor, Self.glowDeparture(effects, from: oldState, pool: oldPoolMode))
 
             case .captureLocalInput(let anchorCenter):
                 capturedAnchor = anchorCenter
@@ -5059,7 +5085,7 @@ final class SoftKvmController: ObservableObject {
         enteredCrossed: Bool,
         exitedCrossed: Bool,
         didExitLocalFocus: Bool,
-        deferredOverlay: (mode: SoftKvmOverlayMode, cursor: CGPoint)?,
+        deferredOverlay: PendingGlowOverlay?,
         deferredHudEvents: [SoftKvmEffect],
         poolModeChangeLog: String?,
         enterSnapshot: CrossedEntrySnapshot?,
@@ -5155,18 +5181,21 @@ final class SoftKvmController: ObservableObject {
             exitLogsToEmit.append(contentsOf: finalizeCrossedTelemetry(exitingSessionId: oldState.activeSessionId))
         }
 
-        if let pending = deferredOverlay {
+        if let pending = deferredOverlay,
+           pending.departingTo == nil || withTapStateLock({ stateMachine.state == newState }) {
             overlayApplyGeneration &+= 1
             if case .hidden = pending.mode, !overlay.hasVisiblePanels, !overlay.hasActiveDragBadge {
                 overlay.apply(mode: .hidden, cursorCGPoint: nil)
             } else {
-                overlay.apply(mode: pending.mode, cursorCGPoint: pending.cursor)
+                overlay.apply(mode: pending.mode, cursorCGPoint: pending.cursor, departingTo: pending.departingTo)
             }
             withTapStateLock { cachedOverlayHasActiveDragBadge = overlay.hasActiveDragBadge }
             if case .armedLocal = pending.mode {
                 updateEdgeGlow(for: pending.cursor, fromEventTap: false, immediateHide: false)
             } else if case .armedRemoteReturn = pending.mode {
                 updateEdgeGlow(for: pending.cursor, fromEventTap: false, immediateHide: false)
+            } else {
+                clearGlowRelay()
             }
         }
 
@@ -5881,6 +5910,9 @@ final class SoftKvmController: ObservableObject {
         remoteLeftMouseDownInjectedToOs = false
         controlledDragOriginCGPoint = nil
 
+        if wasRemoteFocus && didRestoreCursorInLock {
+            finishGlowArrival(on: payload.targetDisplayKey, at: CGPoint(x: payload.entryX, y: payload.entryY))
+        }
         applyEffects(effects)
 
         if wasRemoteFocus && leavingSessionId != 0 {
@@ -6061,6 +6093,9 @@ final class SoftKvmController: ObservableObject {
         if didRestoreInLock {
             cursorReassertWorkItem?.cancel()
             cursorReassertWorkItem = nil
+            if payload.reason == "edge_return" && !rawPayloadContainsSecureDesktopUac {
+                finishGlowArrival(on: payload.returnDisplayKey, at: rawReturn)
+            }
         }
         applyEffects(effects)
 
@@ -6746,7 +6781,7 @@ final class SoftKvmController: ObservableObject {
                     if overlay.hasActiveDragBadge {
                         overlay.updateCursorPosition(cgPoint: nextPos)
                     }
-                    updateEdgeGlow(for: nextPos, fromEventTap: false, immediateHide: false)
+                    withTapStateLock { updateEdgeGlowOffMain(for: nextPos, immediateHide: false) }
                 }
             }
 
@@ -7162,7 +7197,7 @@ final class SoftKvmController: ObservableObject {
             exitTelemetryLogs.append(contentsOf: finalizeCrossedTelemetry(exitingSessionId: oldState.activeSessionId))
         }
 
-        var deferredOverlay: (mode: SoftKvmOverlayMode, cursor: CGPoint)?
+        var deferredOverlay: PendingGlowOverlay?
         var deferredHudEvents: [SoftKvmEffect] = []
         var capturedAnchorCenter: CGPoint?
         var capturedCrossEnterPayload: KvmCrossEnterPayload?
@@ -7209,15 +7244,8 @@ final class SoftKvmController: ObservableObject {
                     cachedActiveSeams = seams
                 case .hidden, .blockedNoPeerDisplay:
                     cachedActiveSeams = []
-                    if fromEventTap {
-                        // 由尾部 Tier-1 的 deferredOverlay.apply 一次性熄灭，避免额外派发冗余 DispatchQueue.main.async
-                        lastDispatchedGlowVisible = false
-                        lastDispatchedGlowSeamId = nil
-                        lastDispatchedGlowAlphaBucket = 0
-                        edgeGlowDispatchGeneration &+= 1
-                    } else {
-                        resetAndHideEdgeGlow(fromEventTap: false, immediateHide: true)
-                    }
+                    withTapStateLock { invalidateGlowSample() }
+                    if !fromEventTap { clearGlowRelay() }
                 }
                 let cursor: CGPoint
                 if isPeerLeaseHoldingLocalCursor || stateMachine.state.isControlledByPeer {
@@ -7225,11 +7253,12 @@ final class SoftKvmController: ObservableObject {
                 } else {
                     cursor = lastLocalCursorPoint != .zero ? lastLocalCursorPoint : currentCursorCGPoint()
                 }
+                let departure = Self.glowDeparture(effects, from: oldState, pool: oldPoolMode)
                 if fromEventTap {
-                    deferredOverlay = (mode, cursor)
+                    deferredOverlay = (mode, cursor, departure)
                 } else {
                     overlayApplyGeneration &+= 1
-                    overlay.apply(mode: mode, cursorCGPoint: cursor)
+                    overlay.apply(mode: mode, cursorCGPoint: cursor, departingTo: departure)
                     if case .armedLocal = mode {
                         updateEdgeGlow(for: cursor, fromEventTap: false, immediateHide: false)
                     } else if case .armedRemoteReturn = mode {
@@ -7478,12 +7507,14 @@ final class SoftKvmController: ObservableObject {
                     if case .hidden = pending.mode, !self.overlay.hasVisiblePanels, !self.overlay.hasActiveDragBadge {
                         self.overlay.apply(mode: .hidden, cursorCGPoint: nil)
                     } else {
-                        self.overlay.apply(mode: pending.mode, cursorCGPoint: pending.cursor)
+                        self.overlay.apply(mode: pending.mode, cursorCGPoint: pending.cursor, departingTo: pending.departingTo)
                     }
                     if case .armedLocal = pending.mode {
                         self.updateEdgeGlow(for: pending.cursor, fromEventTap: false, immediateHide: false)
                     } else if case .armedRemoteReturn = pending.mode {
                         self.updateEdgeGlow(for: pending.cursor, fromEventTap: false, immediateHide: false)
+                    } else {
+                        self.clearGlowRelay()
                     }
                 }
                 self.reconcileActiveSessionTimers(deferActivityAssertion: enteredCrossed)
@@ -8853,129 +8884,238 @@ final class SoftKvmController: ObservableObject {
         }
     }
 
-    nonisolated private func updateEdgeGlowOffMain(for cursor: CGPoint, immediateHide: Bool) {
-        let isGlowAllowed: Bool
-        if isCalibrationSessionActive {
-            isGlowAllowed = false
-        } else if stateMachine.state.isPooledLocalFocus {
-            isGlowAllowed = stateMachine.isEdgeGlowAllowed
-        } else {
-            isGlowAllowed = false
+    // 0x30 is also used for a focus handoff to the middle of a display.
+    // Only actual edge transfers may fade an existing preview.
+    nonisolated private static func glowDeparture(_ effects: [SoftKvmEffect], from oldState: SoftKvmState,
+                                                 pool: SoftKvmPoolMode) -> String? {
+        guard oldState.isPooledLocalFocus, pool != .pooledCursorLocked else { return nil }
+        var target: String?
+        for effect in effects {
+            switch effect {
+            case .sendCrossEnter(let p) where pool == .pooledOpen: target = p.targetDisplayKey
+            // A legacy v1 edge return has no v2 pool ledger.
+            case .sendCrossLeave(let p) where p.reason == "edge_return": target = p.returnDisplayKey
+            case .sendControlSync(let p) where p.action == KvmControlSyncPayload.actionSwitchFocusHandoff:
+                return nil
+            default: break
+            }
         }
+        return target
+    }
 
-        if isGlowAllowed && cachedActiveSeams.isEmpty, let ctx = cachedKvmContext {
-            cachedActiveSeams = SoftKvmStateMachine.resolveActiveSeams(context: ctx)
+    nonisolated private func invalidateGlowSample() {
+        glowLanding = nil
+        glowFrameCutoff = DispatchTime.now().uptimeNanoseconds
+        lastDispatchedGlowVisible = false
+        lastDispatchedGlowSeamId = nil
+        lastDispatchedGlowAlphaBucket = 0
+        edgeGlowDispatchGeneration &+= 1
+    }
+
+    // Called after cursor restoration. Even if the preview packet was lost,
+    // landing a few points inside a seam must not start a new outgoing one.
+    private func finishGlowArrival(on displayKey: String, at entry: CGPoint) {
+        let seamId: String? = withTapStateLock {
+            guard !isCalibrationSessionActive, cachedPeerIsConnected,
+                  lastObservedPoolMode == .pooledOpen, stateMachine.ledger.poolMode == .pooledOpen,
+                  stateMachine.state.isPooledLocalFocus else { return nil }
+            let hit = SoftKvmEdgeGlowEvaluator.evaluate(cursor: entry, seams: previewSeams, isGlowAllowed: true)
+            guard let id = hit.seamId, let seam = hit.seam, seam.localDisplay.displayKey == displayKey else { return nil }
+            let landed = SoftKvmEntryBounceGuard.inwardNormalDistance(
+                cursor: lastLocalCursorPoint, display: seam.localDisplay, edge: seam.localEdge
+            )
+            guard landed >= 0, landed < SoftKvmEdgeGlowEvaluator.enterDistancePt else { return nil }
+            invalidateGlowSample()
+            glowLanding = (id, landed)
+            return id
         }
+        guard let seamId else { return }
+        clearGlowRelay()
+        overlay.finishArrivalGlow(on: seamId)
+    }
 
-        let evaluated = SoftKvmEdgeGlowEvaluator.evaluate(
-            cursor: cursor,
-            seams: cachedActiveSeams,
-            isGlowAllowed: isGlowAllowed,
+    // Runs under the existing tap lock. No network work, window updates
+    // or queue waits are allowed here. At most one UI dispatch is pending.
+    nonisolated private func sampleGlow(_ cursor: CGPoint) -> SoftKvmEdgeGlowState? {
+        let allowed = cachedPeerIsConnected && !isCalibrationSessionActive && stateMachine.state.isPooledLocalFocus
+            && stateMachine.isEdgeGlowAllowed
+        let hit = SoftKvmEdgeGlowEvaluator.evaluate(
+            cursor: cursor, seams: cachedActiveSeams.isEmpty ? previewSeams : cachedActiveSeams, isGlowAllowed: allowed,
             activeSeamId: lastDispatchedGlowSeamId
         )
-
-        let alphaBucket = evaluated.isVisible ? Int((evaluated.alpha / 0.02).rounded()) : 0
-        let changed = (evaluated.isVisible != lastDispatchedGlowVisible)
-            || (evaluated.seamId != lastDispatchedGlowSeamId)
-            || (alphaBucket != lastDispatchedGlowAlphaBucket)
-            || (immediateHide && lastDispatchedGlowVisible)
-        guard changed else { return }
-
-        lastDispatchedGlowVisible = evaluated.isVisible
-        lastDispatchedGlowSeamId = evaluated.seamId
-        lastDispatchedGlowAlphaBucket = alphaBucket
-
-        let quantizedAlpha = evaluated.isVisible ? min(1.0, max(0.0, Double(alphaBucket) * 0.02)) : 0.0
-        let quantizedGlow = SoftKvmEdgeGlowState(
-            isVisible: evaluated.isVisible && quantizedAlpha > 0.001,
-            seam: evaluated.seam,
-            seamId: evaluated.seamId,
-            alpha: quantizedAlpha,
-            perpendicularDistancePt: evaluated.perpendicularDistancePt
-        )
-
+        if let landing = glowLanding {
+            let d = hit.perpendicularDistancePt
+            if hit.seamId == landing.seamId && d < SoftKvmEdgeGlowEvaluator.enterDistancePt
+                && d > landing.farthest - 2 {
+                if d > landing.farthest { glowLanding = (landing.seamId, d) }
+                return nil
+            }
+            glowLanding = nil
+        }
+        let alpha = hit.isVisible ? Int((hit.alpha * 50).rounded()) : 0
+        let position = hit.seam.map { (hit.progress * abs($0.localSeamEndPt - $0.localSeamStartPt)).rounded() } ?? -1
+        guard hit.isVisible != lastDispatchedGlowVisible || hit.seamId != lastDispatchedGlowSeamId
+                || alpha != lastDispatchedGlowAlphaBucket || (alpha > 0 && position != lastGlowPosition) else { return nil }
+        lastDispatchedGlowVisible = hit.isVisible
+        lastDispatchedGlowSeamId = hit.seamId
+        lastDispatchedGlowAlphaBucket = alpha
+        lastGlowPosition = position
         edgeGlowDispatchGeneration &+= 1
-        let expectedGen = edgeGlowDispatchGeneration
+        guard alpha > 0 else { return .hidden }
+        return SoftKvmEdgeGlowState(
+            isVisible: true, seam: hit.seam, seamId: hit.seamId, alpha: Double(alpha) / 50,
+            perpendicularDistancePt: hit.perpendicularDistancePt, progress: hit.progress
+        )
+    }
+
+    nonisolated private func updateEdgeGlowOffMain(for cursor: CGPoint, immediateHide: Bool) {
+        guard let sample = sampleGlow(cursor) else { return }
+        let scheduled = pendingGlow != nil
+        pendingGlow = (sample, edgeGlowDispatchGeneration)
+        guard !scheduled else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.withTapStateLock({ self.edgeGlowDispatchGeneration == expectedGen }) else { return }
-            self.overlay.applyEdgeGlow(quantizedGlow, immediateHide: immediateHide)
+            guard let self else { return }
+            let latest: SoftKvmEdgeGlowState? = self.withTapStateLock {
+                defer { self.pendingGlow = nil }
+                guard let pending = self.pendingGlow,
+                      pending.generation == self.edgeGlowDispatchGeneration else { return nil }
+                return pending.sample
+            }
+            if let latest { self.presentLocalGlow(latest, immediateHide: immediateHide) }
         }
     }
 
     private func updateEdgeGlow(for cursor: CGPoint, fromEventTap: Bool, immediateHide: Bool) {
-        let ctx = buildContext()
-        let result: (glow: SoftKvmEdgeGlowState, expectedGen: UInt64)? = withTapStateLock {
-            let isGlowAllowed: Bool
-            if isCalibrationSessionActive {
-                isGlowAllowed = false
-            } else if stateMachine.state.isPooledLocalFocus {
-                isGlowAllowed = stateMachine.isEdgeGlowAllowed
-            } else {
-                isGlowAllowed = false
-            }
-
-            if isGlowAllowed && cachedActiveSeams.isEmpty {
-                cachedActiveSeams = SoftKvmStateMachine.resolveActiveSeams(context: ctx)
-            }
-
-            let evaluated = SoftKvmEdgeGlowEvaluator.evaluate(
-                cursor: cursor,
-                seams: cachedActiveSeams,
-                isGlowAllowed: isGlowAllowed,
-                activeSeamId: lastDispatchedGlowSeamId
-            )
-
-            let alphaBucket = evaluated.isVisible ? Int((evaluated.alpha / 0.02).rounded()) : 0
-            let changed = (evaluated.isVisible != lastDispatchedGlowVisible)
-                || (evaluated.seamId != lastDispatchedGlowSeamId)
-                || (alphaBucket != lastDispatchedGlowAlphaBucket)
-                || (immediateHide && lastDispatchedGlowVisible)
-            guard changed else { return nil }
-
-            lastDispatchedGlowVisible = evaluated.isVisible
-            lastDispatchedGlowSeamId = evaluated.seamId
-            lastDispatchedGlowAlphaBucket = alphaBucket
-
-            let quantizedAlpha = evaluated.isVisible ? min(1.0, max(0.0, Double(alphaBucket) * 0.02)) : 0.0
-            let quantizedGlow = SoftKvmEdgeGlowState(
-                isVisible: evaluated.isVisible && quantizedAlpha > 0.001,
-                seam: evaluated.seam,
-                seamId: evaluated.seamId,
-                alpha: quantizedAlpha,
-                perpendicularDistancePt: evaluated.perpendicularDistancePt
-            )
-
-            edgeGlowDispatchGeneration &+= 1
-            return (quantizedGlow, edgeGlowDispatchGeneration)
-        }
-        guard let result else { return }
         if fromEventTap {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.withTapStateLock({ self.edgeGlowDispatchGeneration == result.expectedGen }) else { return }
-                self.overlay.applyEdgeGlow(result.glow, immediateHide: immediateHide)
-            }
-        } else {
-            overlay.applyEdgeGlow(result.glow, immediateHide: immediateHide)
+            withTapStateLock { updateEdgeGlowOffMain(for: cursor, immediateHide: immediateHide) }
+            return
+        }
+        if glowExpiry != nil && withTapStateLock({ stateMachine.state.isPooledLocalFocus }) {
+            clearGlowRelay()
+            overlay.applyEdgeGlow(.hidden, immediateHide: true)
+        }
+        if let sample = withTapStateLock({ sampleGlow(cursor) }) {
+            presentLocalGlow(sample, immediateHide: immediateHide)
         }
     }
 
-    private func resetAndHideEdgeGlow(fromEventTap: Bool, immediateHide: Bool) {
-        let (wasVisible, expectedGen): (Bool, UInt64) = withTapStateLock {
-            let was = lastDispatchedGlowVisible
-            lastDispatchedGlowVisible = false
-            lastDispatchedGlowSeamId = nil
-            lastDispatchedGlowAlphaBucket = 0
-            edgeGlowDispatchGeneration &+= 1
-            return (was, edgeGlowDispatchGeneration)
+    private func presentLocalGlow(_ sample: SoftKvmEdgeGlowState, immediateHide: Bool) {
+        glowExpiry?.cancel()
+        glowExpiry = nil
+        overlay.applyEdgeGlow(sample, immediateHide: immediateHide)
+        scheduleGlow(sample.previewPacket)
+    }
+
+    // One main-queue timer coalesces updates at 60 Hz, renewing stationary
+    // highlights at 150 ms. Encoding and socket writes stay off the input
+    // pump and the event tap. A slow receiver cannot build a frame queue.
+    private func scheduleGlow(_ packet: KvmEdgeGlowPacket) {
+        if packet.alpha == 0 && outboundGlow.alpha == 0 { return }
+        if packet.alpha > 0 {
+            outboundGlowGeneration = peerConnection.activeControlSessionGeneration
         }
-        guard wasVisible || !fromEventTap else { return }
+        outboundGlow = packet
+        if glowPulse == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.flushGlow() }
+            }
+            glowPulse = timer
+            timer.resume()
+        }
+        if !glowSendScheduled {
+            glowSendScheduled = true
+            let deadline = DispatchTime(uptimeNanoseconds: lastGlowSend &+ 16_666_667)
+            glowPulse?.schedule(deadline: max(deadline, .now()))
+        }
+    }
+
+    private func flushGlow() {
+        guard let timer = glowPulse else { return }
+        if glowSendInFlight {
+            timer.schedule(deadline: .now() + .milliseconds(17))
+            return
+        }
+        let generation = outboundGlowGeneration
+        let allowed = withTapStateLock {
+            !isCalibrationSessionActive && stateMachine.state.isPooledLocalFocus
+                && stateMachine.ledger.poolMode == .pooledOpen
+        }
+        let packet: KvmEdgeGlowPacket = allowed ? outboundGlow : .hidden
+        let current = generation != 0 && generation == peerConnection.activeControlSessionGeneration
+        glowSendScheduled = false
+        if packet.alpha == 0 || !current {
+            timer.cancel()
+            glowPulse = nil
+            outboundGlow = .hidden
+            outboundGlowGeneration = 0
+        } else {
+            timer.schedule(deadline: .now() + .milliseconds(150))
+        }
+        guard current else { return }
+        glowSendInFlight = true
+        lastGlowSend = DispatchTime.now().uptimeNanoseconds
+        glowQueue.async { [weak self, peerConnection] in
+            peerConnection.sendEdgeGlow(packet, requiringGeneration: generation)
+            DispatchQueue.main.async { [weak self] in self?.glowSendInFlight = false }
+        }
+    }
+
+    private func clearGlowRelay() {
+        scheduleGlow(.hidden)
+        glowExpiry?.cancel()
+        glowExpiry = nil
+    }
+
+    private func receiveGlow(_ packet: KvmEdgeGlowPacket, generation: UInt64, received: DispatchTime) {
+        let expiration = received + .milliseconds(450)
+        guard generation == peerConnection.activeControlSessionGeneration, expiration > .now() else { return }
+        let seams: [SoftKvmResolvedSeam]? = withTapStateLock {
+            guard received.uptimeNanoseconds >= glowFrameCutoff,
+                  !isCalibrationSessionActive, stateMachine.state.isPooledRemoteFocus,
+                  stateMachine.ledger.poolMode == .pooledOpen else { return nil }
+            return previewSeams
+        }
+        guard let seams else { return }
+        let glow = SoftKvmEdgeGlowState.mirrored(packet, on: seams)
+        guard glow.isVisible else {
+            if glowExpiry != nil {
+                glowExpiry?.cancel()
+                glowExpiry = nil
+                overlay.applyEdgeGlow(.hidden)
+            }
+            return
+        }
+        // Render directly. A reflected packet must never echo to its sender.
+        overlay.applyEdgeGlow(glow)
+        if glowExpiry == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.glowExpiry?.cancel()
+                    self.glowExpiry = nil
+                    self.overlay.applyEdgeGlow(.hidden, immediateHide: true)
+                }
+            }
+            glowExpiry = timer
+            timer.resume()
+        }
+        glowExpiry?.schedule(deadline: expiration)
+    }
+
+    private func resetAndHideEdgeGlow(fromEventTap: Bool, immediateHide: Bool) {
+        let expectedGen = withTapStateLock {
+            invalidateGlowSample()
+            return edgeGlowDispatchGeneration
+        }
         if fromEventTap {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.withTapStateLock({ self.edgeGlowDispatchGeneration == expectedGen }) else { return }
-                self.overlay.applyEdgeGlow(.hidden, immediateHide: immediateHide)
+                self.presentLocalGlow(.hidden, immediateHide: immediateHide)
             }
         } else {
-            overlay.applyEdgeGlow(.hidden, immediateHide: immediateHide)
+            presentLocalGlow(.hidden, immediateHide: immediateHide)
         }
     }
 

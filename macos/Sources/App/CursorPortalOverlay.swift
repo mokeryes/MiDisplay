@@ -542,23 +542,93 @@ private final class CursorPortalHaloView: NSView {
     }
 }
 
-// MARK: - 2. 方案 C 冰川青可穿越门户边轨（46pt 面板深度：38pt 4-stop 指数内晕 + 5pt 主轨 + 1.5pt 冰白亮芯 + 19pt T-stops；零刻度/零滑块/零赤陶）
+// Both overlays slide three small compositor layers over a stationary strip.
+// Only the strip's frame and opacity change on a new sample; neither the
+// desktop-length ruler nor the window backing image follows the pointer.
+@MainActor
+final class EdgeSpotlight {
+    enum Style { case portal, calibration, dragging }
 
-private final class EdgePortalSeamView: NSView {
-    struct RenderState: Equatable {
-        var edge: PeerScreenEdge = .right
-        var seamStartOffset: CGFloat = 0.0
-        var seamEndOffset: CGFloat = 0.0
+    private let clip = CALayer()
+    private let halo = CAGradientLayer()
+    private let filament = CAGradientLayer()
+    private let tip = CALayer()
+    private let rail = CAGradientLayer()
+    private var lastEdge: PeerScreenEdge?
+
+    init() {
+        let jade = NSColor(srgbRed: 0.21, green: 0.92, blue: 0.75, alpha: 1)
+        let ice = NSColor(srgbRed: 0.94, green: 1, blue: 0.99, alpha: 1)
+        let clear = jade.withAlphaComponent(0).cgColor
+        clip.masksToBounds = true
+        halo.type = .radial
+        halo.startPoint = CGPoint(x: 0.5, y: 0.5)
+        halo.endPoint = CGPoint(x: 1, y: 1)
+        halo.colors = [0.85, 0.45, 0.13, 0.0].map { jade.withAlphaComponent($0).cgColor }
+        halo.locations = [0, 0.2, 0.52, 1]
+        filament.colors = [clear, jade.cgColor, ice.cgColor, ice.cgColor, jade.cgColor, clear]
+        filament.locations = [0, 0.28, 0.47, 0.53, 0.72, 1]
+        rail.colors = [clear, jade.cgColor, jade.cgColor, clear]
+        rail.locations = [0, 0.08, 0.92, 1]
+        rail.opacity = 0.24
+        tip.backgroundColor = ice.cgColor
+        tip.cornerRadius = 1.5
+        clip.addSublayer(rail)
+        clip.addSublayer(halo)
+        clip.addSublayer(filament)
+        clip.addSublayer(tip)
     }
 
-    var renderState = RenderState() {
-        didSet {
-            if renderState != oldValue {
-                needsDisplay = true
+    func hide() {
+        guard clip.opacity != 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clip.opacity = 0
+        CATransaction.commit()
+    }
+
+    func show(in view: NSView, edge: PeerScreenEdge, start: CGFloat, end: CGFloat,
+              position: CGFloat, intensity: Double, style: Style) {
+        guard let host = view.layer, end > start, intensity > 0 else { hide(); return }
+        let vertical = edge.isVerticalBoundary
+        let far = edge == .right || edge == .bottom
+        let extent = vertical ? view.bounds.width : view.bounds.height
+        let span = end - start
+        let t = min(span, max(0, position - start)).rounded()
+        let depth: CGFloat = style == .portal ? 46 : (style == .dragging ? 47 : 76)
+        let length: CGFloat = style == .portal ? 168 : (style == .dragging ? 90 : 184)
+        let core: CGFloat = style == .portal ? 112 : (style == .dragging ? 62 : 126)
+        let thickness: CGFloat = style == .dragging ? 2 : 3
+        func rect(_ inset: CGFloat, _ center: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
+            let n = far ? extent - inset - width : inset
+            let p = center - height / 2
+            return vertical ? CGRect(x: n, y: p, width: width, height: height)
+                            : CGRect(x: p, y: n, width: height, height: width)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if clip.superlayer !== host { host.addSublayer(clip) }
+        clip.frame = rect(0, (start + end) / 2, extent, span)
+        if lastEdge != edge {
+            lastEdge = edge
+            let axis = vertical ? CGPoint(x: 0, y: 1) : CGPoint(x: 1, y: 0)
+            for strip in [filament, rail] {
+                strip.startPoint = .zero
+                strip.endPoint = axis
             }
         }
+        rail.isHidden = style != .portal
+        rail.frame = rect(0, span / 2, 1, span)
+        halo.frame = rect(-depth, t, depth * 2, length)
+        filament.frame = rect(0, t, thickness, core)
+        tip.frame = style == .portal ? rect(0, t, 4, 8) : rect(0, t, 18, 3)
+        clip.opacity = Float(min(1, intensity))
     }
+}
 
+private final class EdgePortalSeamView: NSView {
+    private let spotlight = EdgeSpotlight()
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
 
@@ -574,181 +644,9 @@ private final class EdgePortalSeamView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    // 方案 C 常态冰川青 1:1 对齐几何常量
-    private static let tealGlowDepth: CGFloat = 38.0
-    private static let tealRailThickness: CGFloat = 5.0
-    private static let tealCoreThickness: CGFloat = 1.5
-    private static let tStopExtraLen: CGFloat = 14.0 // 总内伸 5.0 + 14.0 = 19.0pt
-    private static let tStopCapHalf: CGFloat = 3.5
-
-    // 方案 C 常态冰川青色板 Token
-    private static let tealGlow0 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.46)
-    private static let tealGlow1 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.14)
-    private static let tealGlow2 = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.035)
-    private static let tealGlowClear = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.0)
-    private static let tealRailNormal = NSColor(srgbRed: 42.0 / 255.0, green: 168.0 / 255.0, blue: 154.0 / 255.0, alpha: 0.96)
-    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94)
-    private static let tStopDarkBacking = NSColor(srgbRed: 12.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.55)
-    private static let tStopBright = NSColor(srgbRed: 94.0 / 255.0, green: 234.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.clear(bounds)
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-
-        let edge = renderState.edge
-        let span = edge.isVerticalBoundary ? bounds.height : bounds.width
-        let start = max(0.0, min(span, renderState.seamStartOffset))
-        let end = max(start, min(span, renderState.seamEndOffset))
-        let length = end - start
-        guard length > 0.5 else { return }
-
-        // 1. 4-stop 指数感高斯内晕（深度 38.0pt，#2AA89A，stops 0.00→0.46, 0.32→0.14, 0.70→0.035, 1.00→0.00）
-        let glowRect = segmentRect(edge: edge, start: start, length: length, depth: Self.tealGlowDepth)
-        if let space = CGColorSpace(name: CGColorSpace.sRGB),
-           let gradient = CGGradient(
-               colorsSpace: space,
-               colors: [Self.tealGlow0.cgColor, Self.tealGlow1.cgColor, Self.tealGlow2.cgColor, Self.tealGlowClear.cgColor] as CFArray,
-               locations: [0.0, 0.32, 0.70, 1.0]
-           ) {
-            let (gradStart, gradEnd) = gradientPoints(for: edge, in: glowRect)
-            ctx.saveGState()
-            ctx.clip(to: glowRect)
-            ctx.drawLinearGradient(gradient, start: gradStart, end: gradEnd, options: [])
-            ctx.restoreGState()
-        }
-
-        // 2. 冰川青主轨（深度 5.0pt，#2AA89A @ 0.96）
-        let railRect = segmentRect(edge: edge, start: start, length: length, depth: Self.tealRailThickness)
-        ctx.setFillColor(Self.tealRailNormal.cgColor)
-        ctx.fill(railRect)
-
-        // 3. 中央光学冰白亮芯（深度 1.5pt，居中 inset = 1.75pt，#ECFEFF @ 0.94）
-        let coreRect = centeredFilamentRect(
-            edge: edge,
-            start: start,
-            length: length,
-            railDepth: Self.tealRailThickness,
-            coreDepth: Self.tealCoreThickness
-        )
-        ctx.setFillColor(Self.iceCoreNormal.cgColor)
-        ctx.fill(coreRect)
-
-        // 4. 建筑制图 T 形端点止点（5.0 + 14.0 = 19.0pt 内伸主干 + 内端 ±3.5pt 横帽；先 3.2pt 暗衬底再 1.5pt 亮冰川青）
-        drawArchitecturalTStops(in: ctx, edge: edge, start: start, end: end)
-    }
-
-    private func segmentRect(edge: PeerScreenEdge, start: CGFloat, length: CGFloat, depth: CGFloat) -> CGRect {
-        let clampedDepth = min(depth, edge.isVerticalBoundary ? bounds.width : bounds.height)
-        switch edge {
-        case .left:
-            return CGRect(x: 0, y: start, width: clampedDepth, height: length)
-        case .right:
-            return CGRect(x: bounds.width - clampedDepth, y: start, width: clampedDepth, height: length)
-        case .top:
-            return CGRect(x: start, y: 0, width: length, height: clampedDepth)
-        case .bottom:
-            return CGRect(x: start, y: bounds.height - clampedDepth, width: length, height: clampedDepth)
-        }
-    }
-
-    private func centeredFilamentRect(
-        edge: PeerScreenEdge,
-        start: CGFloat,
-        length: CGFloat,
-        railDepth: CGFloat,
-        coreDepth: CGFloat
-    ) -> CGRect {
-        let inset = (railDepth - coreDepth) * 0.5
-        switch edge {
-        case .left:
-            return CGRect(x: inset, y: start, width: coreDepth, height: length)
-        case .right:
-            return CGRect(x: bounds.width - inset - coreDepth, y: start, width: coreDepth, height: length)
-        case .top:
-            return CGRect(x: start, y: inset, width: length, height: coreDepth)
-        case .bottom:
-            return CGRect(x: start, y: bounds.height - inset - coreDepth, width: length, height: coreDepth)
-        }
-    }
-
-    private func gradientPoints(for edge: PeerScreenEdge, in rect: CGRect) -> (CGPoint, CGPoint) {
-        switch edge {
-        case .left:
-            return (CGPoint(x: rect.minX, y: rect.midY), CGPoint(x: rect.maxX, y: rect.midY))
-        case .right:
-            return (CGPoint(x: rect.maxX, y: rect.midY), CGPoint(x: rect.minX, y: rect.midY))
-        case .top:
-            return (CGPoint(x: rect.midX, y: rect.minY), CGPoint(x: rect.midX, y: rect.maxY))
-        case .bottom:
-            return (CGPoint(x: rect.midX, y: rect.maxY), CGPoint(x: rect.midX, y: rect.minY))
-        }
-    }
-
-    private func drawArchitecturalTStops(in ctx: CGContext, edge: PeerScreenEdge, start: CGFloat, end: CGFloat) {
-        let w = bounds.width
-        let h = bounds.height
-        let availableDepth = edge.isVerticalBoundary ? w : h
-        let totalReach = min(Self.tealRailThickness + Self.tStopExtraLen, max(1.0, availableDepth - 1.0))
-        let capHalf = Self.tStopCapHalf
-        let span = edge.isVerticalBoundary ? h : w
-        let endpoints: [CGFloat] = [
-            max(1.5, min(span - 1.5, start)),
-            max(1.5, min(span - 1.5, end)),
-        ]
-
-        ctx.saveGState()
-        ctx.setLineCap(.butt)
-
-        for pos in endpoints {
-            let stemStart: CGPoint
-            let stemEnd: CGPoint
-            let capStart: CGPoint
-            let capEnd: CGPoint
-            switch edge {
-            case .left:
-                stemStart = CGPoint(x: 0, y: pos)
-                stemEnd = CGPoint(x: totalReach, y: pos)
-                capStart = CGPoint(x: totalReach, y: max(1.0, pos - capHalf))
-                capEnd = CGPoint(x: totalReach, y: min(h - 1.0, pos + capHalf))
-            case .right:
-                stemStart = CGPoint(x: w, y: pos)
-                stemEnd = CGPoint(x: w - totalReach, y: pos)
-                capStart = CGPoint(x: w - totalReach, y: max(1.0, pos - capHalf))
-                capEnd = CGPoint(x: w - totalReach, y: min(h - 1.0, pos + capHalf))
-            case .top:
-                stemStart = CGPoint(x: pos, y: 0)
-                stemEnd = CGPoint(x: pos, y: totalReach)
-                capStart = CGPoint(x: max(1.0, pos - capHalf), y: totalReach)
-                capEnd = CGPoint(x: min(w - 1.0, pos + capHalf), y: totalReach)
-            case .bottom:
-                stemStart = CGPoint(x: pos, y: h)
-                stemEnd = CGPoint(x: pos, y: h - totalReach)
-                capStart = CGPoint(x: max(1.0, pos - capHalf), y: h - totalReach)
-                capEnd = CGPoint(x: min(w - 1.0, pos + capHalf), y: h - totalReach)
-            }
-
-            // 暗衬底 3.2pt (#0C0E12 @ 0.55)
-            ctx.setStrokeColor(Self.tStopDarkBacking.cgColor)
-            ctx.setLineWidth(3.2)
-            ctx.move(to: stemStart)
-            ctx.addLine(to: stemEnd)
-            ctx.move(to: capStart)
-            ctx.addLine(to: capEnd)
-            ctx.strokePath()
-
-            // 亮冰川青 1.5pt (#5EEAD4 @ 1.0)
-            ctx.setStrokeColor(Self.tStopBright.cgColor)
-            ctx.setLineWidth(1.5)
-            ctx.move(to: stemStart)
-            ctx.addLine(to: stemEnd)
-            ctx.move(to: capStart)
-            ctx.addLine(to: capEnd)
-            ctx.strokePath()
-        }
-
-        ctx.restoreGState()
+    func highlight(edge: PeerScreenEdge, start: CGFloat, end: CGFloat, progress: Double) {
+        spotlight.show(in: self, edge: edge, start: start, end: end,
+                       position: start + CGFloat(progress) * (end - start), intensity: 1, style: .portal)
     }
 }
 
@@ -866,8 +764,8 @@ final class CursorPortalOverlayController {
         renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
-    /// 根据状态机输出更新视觉模式（常态不显示光标药丸与全亮边缘条；切入 `.hidden` 时瞬间熄灭近边辉光无拖影且跳过 NSScreen IPC）。
-    func apply(mode: SoftKvmOverlayMode, cursorCGPoint: CGPoint? = nil) {
+    /// 只有已确认的跨缝才保留上次光斑原位淡出。其他关闭路径立即清除。
+    func apply(mode: SoftKvmOverlayMode, cursorCGPoint: CGPoint? = nil, departingTo peerKey: String? = nil) {
         currentMode = mode
         switch mode {
         case .hidden:
@@ -876,7 +774,8 @@ final class CursorPortalOverlayController {
                 glowFadeGeneration &+= 1
                 return
             }
-            applyEdgeGlow(.hidden, immediateHide: true)
+            let fade = peerKey != nil && (!currentGlowState.isVisible || currentGlowState.seam?.peerDisplay.displayKey == peerKey)
+            applyEdgeGlow(.hidden, immediateHide: !fade)
         case .blockedNoPeerDisplay:
             applyEdgeGlow(.hidden, immediateHide: true)
         case .armedLocal, .armedRemoteReturn:
@@ -885,47 +784,45 @@ final class CursorPortalOverlayController {
         renderDragBadge(cursorCGPoint: cursorCGPoint)
     }
 
+    func finishArrivalGlow(on seamId: String) {
+        guard currentGlowState.isVisible else { return }
+        applyEdgeGlow(.hidden, immediateHide: currentGlowState.seamId != seamId)
+    }
+
     /// 窄带近边辉光按需更新：
     /// - `glow.isVisible == true`：仅点亮当前接近的那一条跨设备接缝，按 smoothstep `alpha` 平滑更新 `panel.alphaValue`；
     /// - `glow.isVisible == false`：`immediateHide == true`（过光门/切关闭）时瞬间 `orderOut(nil)` 无拖影；
     ///   常规离区时以约 `140ms` 平滑淡出至 `0` 并在 completion 立即 `orderOut(nil)`，非感应带内保持 `orderOut` 零合成开销。
     func applyEdgeGlow(_ glow: SoftKvmEdgeGlowState, immediateHide: Bool = false) {
         if glow.isVisible, let seam = glow.seam, glow.alpha > 0.001 {
+            let wasHidden = !currentGlowState.isVisible
             glowFadeGeneration &+= 1
             currentGlowState = glow
             ensureEdgeGlowPanel()
             guard let panel = edgeGlowPanel, let view = edgeGlowView else { return }
 
             let (cocoaRect, seamStartOffset, seamEndOffset) = computeEdgeSeamGeometry(for: seam)
-            let nextRenderState = EdgePortalSeamView.RenderState(
-                edge: seam.localEdge,
-                seamStartOffset: seamStartOffset,
-                seamEndOffset: seamEndOffset
-            )
             let frameChanged = !framesNearlyEqual(panel.frame, cocoaRect)
-            let stateChanged = view.renderState != nextRenderState
             if frameChanged {
                 panel.setFrame(cocoaRect, display: false)
                 view.frame = NSRect(origin: .zero, size: cocoaRect.size)
             }
-            if stateChanged {
-                view.renderState = nextRenderState
-            }
-            if frameChanged || stateChanged || !panel.isVisible {
-                view.needsDisplay = true
-            }
+            view.highlight(edge: seam.localEdge, start: seamStartOffset, end: seamEndOffset, progress: glow.progress)
 
             let targetAlpha = CGFloat(min(max(glow.alpha, 0.0), 1.0))
-            NSAnimationContext.beginGrouping()
-            NSAnimationContext.current.duration = 0
-            panel.animator().alphaValue = targetAlpha
-            NSAnimationContext.endGrouping()
-            panel.alphaValue = targetAlpha
-            panel.orderFrontRegardless()
+            if wasHidden || panel.alphaValue != targetAlpha || !panel.isVisible {
+                NSAnimationContext.beginGrouping()
+                NSAnimationContext.current.duration = 0
+                panel.animator().alphaValue = targetAlpha
+                NSAnimationContext.endGrouping()
+                panel.alphaValue = targetAlpha
+            }
+            if !panel.isVisible { panel.orderFrontRegardless() }
             return
         }
 
-        // 离区或强制熄灭
+        // 避免重复隐藏帧重启动画。快速折返会递增 generation，取消旧的 orderOut。
+        if !immediateHide && !currentGlowState.isVisible { return }
         let wasVisible = edgeGlowPanel?.isVisible == true
         currentGlowState = .hidden
         glowFadeGeneration &+= 1

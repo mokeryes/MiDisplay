@@ -1791,6 +1791,70 @@ namespace
         }
     }
 
+    // 双侧聚光在混合 DPI、不同屏幕高度和物理边框间隙下都与准线共用一个中心。
+    void TestCalibrationSpotlightGeometry()
+    {
+        using namespace Calibration;
+        PeerProtocol::UnifiedWorkspaceLayout layout{};
+        layout.displays = {
+            { "a", "windows", "", "center", "", 0, "", false, true, 0, 600, 300, 2400, 1200, 0, 0, "" },
+            { "b", "macos", "", "side", "", 0, "", false, true, 0, 400, 200, 1600, 800, 615, 50, "" },
+            { "a", "windows", "", "upper", "", 0, "", false, false, 0, 600, 300, 2400, 1200, 0, -300, "" },
+        };
+        auto resolution = PeerLayout::ResolveAllWorkspaceSeams(layout, {}, std::nullopt);
+        OverlayScene scene{};
+        scene.active = true;
+        scene.seams = resolution.seams;
+        scene.CacheSeamEdges(layout);
+        EXPECT_EQ(scene.seams.size(), 2u);
+        auto display = [&](size_t index, ScreenRectPx bounds, double scale) {
+            LocalDisplayCalibrationSurfaceSpec d{};
+            d.placement = layout.displays[index];
+            d.hostId = d.placement.hostId;
+            d.displayKey = d.placement.displayKey;
+            d.dpiScale = scale;
+            d.boundsPx = bounds;
+            d.border = *resolution.FindBorder(d.hostId, d.displayKey);
+            return d;
+        };
+        auto main = display(0, { 0, 0, 2400, 1200 }, 1.75);
+        auto side = display(1, { 2400, 200, 4000, 1000 }, 1.0);
+        auto upper = display(2, { 0, -1200, 2400, 0 }, 1.5);
+        auto focus = ResolveSeamSpotlight(scene, { 582, 100 });
+        EXPECT_TRUE(focus.seam && focus.seam->axis == PeerLayout::WorkspaceSeamAxis::Vertical);
+        EXPECT_NEAR(focus.strength, 0.5, 1e-6);
+        EXPECT_NEAR(ResolveSeamSpotlight(scene, { 633, 100 }).strength, 0.5, 1e-6);
+        EXPECT_NEAR(ResolveSeamSpotlight(scene, { 598, 100 }).strength, 1.0, 1e-6);
+        EXPECT_TRUE(!ResolveSeamSpotlight(scene, { 572, 100 }).seam);
+        EXPECT_TRUE(ResolveSeamSpotlight(scene, { 599, 250.49 }).seam);
+        EXPECT_TRUE(!ResolveSeamSpotlight(scene, { 599, 250.51 }).seam);
+        EXPECT_TRUE(!ResolveSeamSpotlight(scene, { 599, 251 }).seam);
+        auto a = ComputeSpotlightPlacement(main, *focus.seam, 201, false);
+        auto b = ComputeSpotlightPlacement(side, *focus.seam, 201, false);
+        EXPECT_TRUE(a && b);
+        EXPECT_EQ(a->x + a->width, main.boundsPx.right);
+        EXPECT_EQ(b->x, side.boundsPx.left);
+        EXPECT_EQ(a->y, 200);
+        EXPECT_EQ(a->y + a->height / 2 - a->source.top, 201);
+        EXPECT_EQ(b->y + b->height / 2 - b->source.top, 201);
+        EXPECT_TRUE(!ComputeSpotlightPlacement(upper, *focus.seam, 201, false));
+        auto narrow = ComputeSpotlightPlacement(side, *focus.seam, 999, true);
+        EXPECT_TRUE(narrow && narrow->height < b->height && narrow->width < b->width);
+        EXPECT_EQ(narrow->y + narrow->source.Height(), side.boundsPx.bottom);
+        auto horizontal = ResolveSeamSpotlight(scene, { 500, -2 });
+        EXPECT_TRUE(horizontal.seam && horizontal.seam->axis == PeerLayout::WorkspaceSeamAxis::Horizontal);
+        auto top = ComputeSpotlightPlacement(main, *horizontal.seam, 2000, false);
+        auto bottom = ComputeSpotlightPlacement(upper, *horizontal.seam, 2000, false);
+        EXPECT_TRUE(top && bottom);
+        EXPECT_EQ(top->y, 0);
+        EXPECT_EQ(bottom->y + bottom->height, 0);
+        EXPECT_EQ(top->x + top->width / 2, bottom->x + bottom->width / 2);
+        scene.draggingSeamId = focus.seam->seamId;
+        EXPECT_TRUE(!ResolveSeamSpotlight(scene, { 500, -2 }).seam);
+        scene.active = false;
+        EXPECT_TRUE(!ResolveSeamSpotlight(scene, { 598, 100 }).seam);
+    }
+
     // 20. 复合蓝边抓取热区：核心轨 32 DIP ∪ 中点手柄 64×104 DIP，32..76 DIP 非手柄外围淡晕区绝不误拦截
     void TestScreenCalibrationHotzoneCompositeCoreRailAndHandle()
     {
@@ -4065,6 +4129,7 @@ int main()
     RunTest("ApplySeamTangentDelta_CrossHostRigidBodyPreservesIntraHostSpacing", TestApplySeamTangentDeltaCrossHostRigidBodyPreservesIntraHostSpacing);
     RunTest("SingleRootSeamSubtree_SandwichChainAndCycle", TestSingleRootSeamSubtreeSandwichChainAndCycle);
     RunTest("ScreenCalibrationHotzone_CompositeCoreRailAndHandle", TestScreenCalibrationHotzoneCompositeCoreRailAndHandle);
+    RunTest("CalibrationSpotlight_PhysicalGap_Dpi_Clipping_Drag", TestCalibrationSpotlightGeometry);
     RunTest("SmartMonitorId JSON Codec & RememberedDisplayOrigins Persistence", TestSmartMonitorIdAndRememberedOriginsCodec);
     RunTest("Phantom Display Pruning (0 Active) + XMI27B3 SmartMonitorId Dedup + RememberedOrigins Restore", TestPhantomDisplayPruningSmartIdDedupAndRememberedOrigins);
     RunTest("OffHost Layout Guard Preserves Calibrated Peer & 3-Screen Round-Trip Seams", TestOffHostLayoutGuardPreservesCalibratedPeerAndThreeScreenRoundTrip);

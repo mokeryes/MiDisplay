@@ -26,6 +26,8 @@ namespace Calibration
         constexpr UINT kMsgSyncScene = WM_APP + 240;
         constexpr UINT kMsgMoveGuides = WM_APP + 241;
         constexpr UINT kMsgShutdown = WM_APP + 242;
+        constexpr UINT_PTR kSpotlightFadeTimer = 1;
+        constexpr float kSeamRailDip = 2.0f;
 
         // 发起端顶部 Smoked Obsidian Liquid Glass 双色图例一体化「完成」轻浮层尺寸（DIP）
         constexpr float kDonePillShadowPadDip = 12.0f;
@@ -76,16 +78,17 @@ namespace Calibration
         // 拖动单轴蓝缝时聚焦对应校准轴辅助线（横缝→仅显示竖直铅垂线，竖缝→仅显示水平准线）；非拖动保持原样
         void ResolveActiveGuideAxes(
             OverlayScene const& scene,
+            std::string_view dragId,
             bool& showHorizGuide,
             bool& showVertGuide) noexcept
         {
             showHorizGuide = scene.hasVerticalBlueSeam;
             showVertGuide = scene.hasHorizontalBlueSeam;
-            if (!scene.draggingSeamId.empty())
+            if (!dragId.empty())
             {
                 for (auto const& seam : scene.seams)
                 {
-                    if (seam.seamId == scene.draggingSeamId)
+                    if (seam.seamId == dragId)
                     {
                         showHorizGuide = (seam.axis == PeerLayout::WorkspaceSeamAxis::Vertical);
                         showVertGuide = (seam.axis == PeerLayout::WorkspaceSeamAxis::Horizontal);
@@ -222,8 +225,8 @@ namespace Calibration
         {
             if (!rt || !factory || capScale <= 0.05f) return;
 
-            float const tangentLen = (highlighted ? 102.0f : 94.0f) * capScale;
-            float const depth = (highlighted ? 40.0f : 36.0f) * capScale;
+            float const tangentLen = (highlighted ? 70.0f : 64.0f) * capScale;
+            float const depth = (highlighted ? 32.0f : 29.0f) * capScale;
             float const pillW = vertical ? depth : tangentLen;
             float const pillH = vertical ? tangentLen : depth;
             D2D1_RECT_F const pr = D2D1::RectF(
@@ -232,7 +235,7 @@ namespace Calibration
                 cx + pillW * 0.5f,
                 cy + pillH * 0.5f);
             float const r = (std::min)(pillW, pillH) * 0.5f;
-            float const borderW = (highlighted ? 2.0f : 1.5f) * capScale;
+            float const borderW = (highlighted ? 1.5f : 1.0f) * capScale;
             float const innerRimW = 1.0f * capScale;
 
             // 1. 柔和外阴影
@@ -250,7 +253,7 @@ namespace Calibration
                 rt->FillRoundedRectangle(D2D1::RoundedRect(sr, r + sPad * 0.5f, r + sPad * 0.5f), shadowBrush.Get());
             }
 
-            // 2. 熏黑曜石底 (#131518 @ 0.88 / 0.95) + 冰川青外描边 (1.5 / 2.0 DIP) + 内缘 1.0 DIP 镜面亮丝 (#FFFFFF @ 0.18)
+            // 2. 熏黑曜石底 + 冰川青外描边 + 内缘镜面亮丝
             ComPtr<ID2D1SolidColorBrush> bgBrush;
             ComPtr<ID2D1SolidColorBrush> rimBrush;
             ComPtr<ID2D1SolidColorBrush> specBrush;
@@ -309,10 +312,10 @@ namespace Calibration
                 highlighted ? ColorGlacierBright(0.96f) : ColorGlacierTeal(0.88f),
                 &knurlBrush);
 
-            float const chevronStrokeW = 2.2f * capScale;
-            float const chevronApexOffset = (highlighted ? 29.5f : 28.0f) * capScale; // 激活态向外舒张 1.5 DIP
-            float const chevronWingDepth = 5.5f * capScale;
-            float const chevronHalfSpread = 6.0f * capScale;
+            float const chevronStrokeW = 1.6f * capScale;
+            float const chevronApexOffset = (highlighted ? 18.5f : 17.0f) * capScale;
+            float const chevronWingDepth = 4.0f * capScale;
+            float const chevronHalfSpread = 4.5f * capScale;
 
             float const knurlHalfLen = 6.0f * capScale; // 总长 12 DIP
             float const knurlSpacing = 4.5f * capScale;
@@ -799,6 +802,10 @@ namespace Calibration
             self->ApplyCursorGuidesOnUiThread();
             return 0;
         }
+        case WM_TIMER:
+            if (wParam == kSpotlightFadeTimer)
+                self->ApplyCursorGuidesOnUiThread();
+            return 0;
         case kMsgShutdown:
         {
             self->HideAllOnUiThread();
@@ -883,6 +890,7 @@ namespace Calibration
             for (auto& e : kv.second.edges) DestroySurface(e);
             DestroySurface(kv.second.horizGuide);
             DestroySurface(kv.second.vertGuide);
+            DestroySurface(kv.second.spotlight.sprite);
         }
         m_screenPool.clear();
         if (m_donePill.hwnd)
@@ -1012,15 +1020,16 @@ namespace Calibration
         ReleaseSurfaceBitmap(surface);
     }
 
-    bool ScreenCalibrationOverlay::PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha)
+    bool ScreenCalibrationOverlay::PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha, ScreenRectPx source)
     {
         if (!surface.hwnd || !surface.memDc || surface.width <= 0 || surface.height <= 0)
         {
             return false;
         }
         POINT dstPos{ x, y };
-        SIZE wndSize{ surface.width, surface.height };
-        POINT srcPos{ 0, 0 };
+        if (source.IsEmpty()) source = { 0, 0, surface.width, surface.height };
+        SIZE wndSize{ source.Width(), source.Height() };
+        POINT srcPos{ source.left, source.top };
         BLENDFUNCTION blend{};
         blend.BlendOp = AC_SRC_OVER;
         blend.SourceConstantAlpha = alpha;
@@ -1107,12 +1116,16 @@ namespace Calibration
     void ScreenCalibrationOverlay::HideAllOnUiThread()
     {
         m_activeScene.active = false;
+        if (auto cmd = m_atomicCmdHwnd.load()) KillTimer(cmd, kSpotlightFadeTimer);
+        m_spotlightReleasedAt = 0;
+        m_spotlightDragId.clear();
         for (auto& kv : m_screenPool)
         {
             for (auto& e : kv.second.edges) HideSurface(e);
             for (auto& snap : kv.second.edgeSnapshots) snap = {};
             HideSurface(kv.second.horizGuide);
             HideSurface(kv.second.vertGuide);
+            HideSurface(kv.second.spotlight.sprite);
         }
         m_doneHover = false;
         m_donePressed = false;
@@ -1149,30 +1162,12 @@ namespace Calibration
                 for (auto& snap : kv.second.edgeSnapshots) snap = {};
                 HideSurface(kv.second.horizGuide);
                 HideSurface(kv.second.vertGuide);
+                HideSurface(kv.second.spotlight.sprite);
             }
         }
 
-        // 2. 为每块活跃屏渲染 4 条 76 DIP 红/蓝光晕窄条（逐边脏检查跳过未变化边）+ 预生成 4 DIP 辅助线位图池
-        constexpr std::array<PeerLayout::AdjacencyEdge, 4> kEdges = {
-            PeerLayout::AdjacencyEdge::Left,
-            PeerLayout::AdjacencyEdge::Right,
-            PeerLayout::AdjacencyEdge::Top,
-            PeerLayout::AdjacencyEdge::Bottom,
-        };
-        for (auto const& disp : scene.displays)
-        {
-            if (disp.gdiDeviceName.empty() || disp.boundsPx.IsEmpty())
-            {
-                continue;
-            }
-            auto& pool = m_screenPool[disp.gdiDeviceName];
-            for (auto edge : kEdges)
-            {
-                size_t const idx = EdgeToIndex(edge);
-                RenderEdgeStripOnUiThread(pool.edges[idx], pool.edgeSnapshots[idx], disp, edge, scene);
-            }
-            EnsureGuideBitmapsOnUiThread(pool, disp);
-        }
+        // 2. 先绘制标尺和准线，再将读数与完成按钮置于其上。
+        ApplyCursorGuidesOnUiThread(/*refreshRulers=*/true);
 
         // 3. 拖动时的毫米偏移读数胶囊
         RenderDragBadgeOnUiThread(scene);
@@ -1188,9 +1183,6 @@ namespace Calibration
             m_donePillSnapshot = {};
             PublishDonePillRects(ScreenRectPx{}, ScreenRectPx{});
         }
-
-        // 5. 同步当前光标位置的辅助线
-        ApplyCursorGuidesOnUiThread();
     }
 
     void ScreenCalibrationOverlay::RenderEdgeStripOnUiThread(
@@ -1245,9 +1237,9 @@ namespace Calibration
             {
                 edgeHoveredSeamId = scene.hoveredSeamId;
             }
-            if (!scene.draggingSeamId.empty() && *seg.seamId == scene.draggingSeamId)
+            if (!m_spotlightDragId.empty() && *seg.seamId == m_spotlightDragId)
             {
-                edgeDraggingSeamId = scene.draggingSeamId;
+                edgeDraggingSeamId = m_spotlightDragId;
             }
         }
         EdgeStripRenderSnapshot nextSnap{};
@@ -1309,124 +1301,59 @@ namespace Calibration
                 if (eDip - sDip < 0.5f) continue;
 
                 bool const isTealSeam = seg.isBlueSeam;
-                bool const isHovered = isTealSeam && seg.seamId.has_value() && !scene.hoveredSeamId.empty() && (*seg.seamId == scene.hoveredSeamId);
-                bool const isDragging = isTealSeam && seg.seamId.has_value() && !scene.draggingSeamId.empty() && (*seg.seamId == scene.draggingSeamId);
-                bool const highlighted = isHovered || isDragging;
-
-                float const glowReachDip = isTealSeam ? (highlighted ? 46.0f : 38.0f) : 16.0f;
-                float const railWidthDip = isTealSeam ? (highlighted ? 7.0f : 5.0f) : 3.0f;
-                float const coreWidthDip = isTealSeam ? (highlighted ? 1.8f : 1.5f) : 0.0f;
+                float const glowReachDip = isTealSeam ? 9.0f : 16.0f;
+                float const railWidthDip = isTealSeam ? kSeamRailDip : 3.0f;
 
                 D2D1_RECT_F glowRect{};
                 D2D1_RECT_F railRect{};
-                D2D1_RECT_F coreRect{};
                 D2D1_POINT_2F gradStart{};
                 D2D1_POINT_2F gradEnd{};
 
-                float const coreInsetFromEdge = (railWidthDip - coreWidthDip) * 0.5f;
                 switch (edge)
                 {
                 case PeerLayout::AdjacencyEdge::Left:
                     glowRect = D2D1::RectF(0.0f, sDip, glowReachDip, eDip);
                     railRect = D2D1::RectF(0.0f, sDip, railWidthDip, eDip);
-                    coreRect = D2D1::RectF(coreInsetFromEdge, sDip, coreInsetFromEdge + coreWidthDip, eDip);
                     gradStart = D2D1::Point2F(0.0f, sDip);
                     gradEnd = D2D1::Point2F(glowReachDip, sDip);
                     break;
                 case PeerLayout::AdjacencyEdge::Right:
                     glowRect = D2D1::RectF(thickDip - glowReachDip, sDip, thickDip, eDip);
                     railRect = D2D1::RectF(thickDip - railWidthDip, sDip, thickDip, eDip);
-                    coreRect = D2D1::RectF(thickDip - coreInsetFromEdge - coreWidthDip, sDip, thickDip - coreInsetFromEdge, eDip);
                     gradStart = D2D1::Point2F(thickDip, sDip);
                     gradEnd = D2D1::Point2F(thickDip - glowReachDip, sDip);
                     break;
                 case PeerLayout::AdjacencyEdge::Top:
                     glowRect = D2D1::RectF(sDip, 0.0f, eDip, glowReachDip);
                     railRect = D2D1::RectF(sDip, 0.0f, eDip, railWidthDip);
-                    coreRect = D2D1::RectF(sDip, coreInsetFromEdge, eDip, coreInsetFromEdge + coreWidthDip);
                     gradStart = D2D1::Point2F(sDip, 0.0f);
                     gradEnd = D2D1::Point2F(sDip, glowReachDip);
                     break;
                 case PeerLayout::AdjacencyEdge::Bottom:
                     glowRect = D2D1::RectF(sDip, thickDip - glowReachDip, eDip, thickDip);
                     railRect = D2D1::RectF(sDip, thickDip - railWidthDip, eDip, thickDip);
-                    coreRect = D2D1::RectF(sDip, thickDip - coreInsetFromEdge - coreWidthDip, eDip, thickDip - coreInsetFromEdge);
                     gradStart = D2D1::Point2F(sDip, thickDip);
                     gradEnd = D2D1::Point2F(sDip, thickDip - glowReachDip);
                     break;
                 }
 
-                // 1. 内晕渐变
-                if (isTealSeam)
+                // 整段仅保留细轨和淡晕。冰白亮芯随准线局部显示。
+                D2D1_GRADIENT_STOP stops[2] = {
+                    { 0.0f, isTealSeam ? ColorGlacierTeal(0.16f) : ColorTerracotta(0.22f) },
+                    { 1.0f, isTealSeam ? ColorGlacierTeal(0.00f) : ColorTerracotta(0.00f) },
+                };
+                ComPtr<ID2D1GradientStopCollection> coll;
+                ComPtr<ID2D1LinearGradientBrush> gradBrush;
+                if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 2, &coll))
+                    && SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(gradStart, gradEnd), coll.Get(), &gradBrush)))
                 {
-                    D2D1_GRADIENT_STOP stops[4]{};
-                    if (highlighted)
-                    {
-                        stops[0] = { 0.00f, ColorGlacierTeal(0.58f) };
-                        stops[1] = { 0.28f, ColorGlacierTeal(0.24f) };
-                        stops[2] = { 0.65f, ColorGlacierTeal(0.06f) };
-                        stops[3] = { 1.00f, ColorGlacierTeal(0.00f) };
-                    }
-                    else
-                    {
-                        stops[0] = { 0.00f, ColorGlacierTeal(0.46f) };
-                        stops[1] = { 0.32f, ColorGlacierTeal(0.14f) };
-                        stops[2] = { 0.70f, ColorGlacierTeal(0.035f) };
-                        stops[3] = { 1.00f, ColorGlacierTeal(0.00f) };
-                    }
-                    ComPtr<ID2D1GradientStopCollection> coll;
-                    ComPtr<ID2D1LinearGradientBrush> gradBrush;
-                    if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 4, &coll))
-                        && SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(gradStart, gradEnd),
-                            coll.Get(),
-                            &gradBrush)))
-                    {
-                        m_dcTarget->FillRectangle(glowRect, gradBrush.Get());
-                    }
+                    m_dcTarget->FillRectangle(glowRect, gradBrush.Get());
                 }
-                else
-                {
-                    D2D1_GRADIENT_STOP stops[2] = {
-                        { 0.00f, ColorTerracotta(0.22f) },
-                        { 1.00f, ColorTerracotta(0.00f) },
-                    };
-                    ComPtr<ID2D1GradientStopCollection> coll;
-                    ComPtr<ID2D1LinearGradientBrush> gradBrush;
-                    if (SUCCEEDED(m_dcTarget->CreateGradientStopCollection(stops, 2, &coll))
-                        && SUCCEEDED(m_dcTarget->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(gradStart, gradEnd),
-                            coll.Get(),
-                            &gradBrush)))
-                    {
-                        m_dcTarget->FillRectangle(glowRect, gradBrush.Get());
-                    }
-                }
-
-                // 2. 主轨实边（赤陶 3.0 DIP / 冰川青 5.0 或 7.0 DIP）
                 ComPtr<ID2D1SolidColorBrush> railBrush;
                 m_dcTarget->CreateSolidColorBrush(
-                    isTealSeam
-                        ? (highlighted ? ColorGlacierBright(1.00f) : ColorGlacierTeal(0.96f))
-                        : ColorTerracotta(0.72f),
-                    &railBrush);
-                if (railBrush)
-                {
-                    m_dcTarget->FillRectangle(railRect, railBrush.Get());
-                }
-
-                // 3. 冰川青光轨中央光学冰白亮芯 (#ECFEFF)
-                if (coreWidthDip > 0.1f)
-                {
-                    ComPtr<ID2D1SolidColorBrush> coreBrush;
-                    m_dcTarget->CreateSolidColorBrush(
-                        ColorIceCore(highlighted ? 0.98f : 0.94f),
-                        &coreBrush);
-                    if (coreBrush)
-                    {
-                        m_dcTarget->FillRectangle(coreRect, coreBrush.Get());
-                    }
-                }
+                    isTealSeam ? ColorGlacierBright(0.64f) : ColorTerracotta(0.72f), &railBrush);
+                if (railBrush) m_dcTarget->FillRectangle(railRect, railBrush.Get());
             }
 
             if (pushedMiterLayer)
@@ -1488,10 +1415,9 @@ namespace Calibration
                 float const eDip = std::clamp(static_cast<float>(seg.endLogical / scale), 0.0f, spanDip);
                 if (eDip - sDip < 2.0f) continue;
 
-                bool const isHovered = seg.seamId.has_value() && !scene.hoveredSeamId.empty() && (*seg.seamId == scene.hoveredSeamId);
-                bool const isDragging = seg.seamId.has_value() && !scene.draggingSeamId.empty() && (*seg.seamId == scene.draggingSeamId);
-                bool const highlighted = isHovered || isDragging;
-                float const railW = highlighted ? 7.0f : 5.0f;
+                bool const highlighted = seg.seamId &&
+                    (*seg.seamId == scene.hoveredSeamId || *seg.seamId == m_spotlightDragId);
+                float const railW = kSeamRailDip;
 
                 // 物理世界单向对齐毫米刻度（worldMm = worldOriginMm + localDip * mmPerDip）
                 if (hasValidMm && mmPerDip > 1e-6 && std::isfinite(mmPerDip))
@@ -1671,25 +1597,19 @@ namespace Calibration
                 }
             }
 
-            // 2.4 熏黑曜石游标滑块手柄（距外边内缩 10 DIP，94×36 / 102×40，完整落在 64×104 复合热区内）
+            // 视觉尺寸收窄，保留原来的 64 × 104 DIP 复合热区。拖动期间隐藏当前手柄，避免遮挡准线。
             for (auto const& seg : segments)
             {
-                if (!seg.isBlueSeam) continue;
+                if (!seg.isBlueSeam || (seg.seamId && *seg.seamId == m_spotlightDragId)) continue;
                 float const sDip = std::clamp(static_cast<float>(seg.startLogical / scale), 0.0f, spanDip);
                 float const eDip = std::clamp(static_cast<float>(seg.endLogical / scale), 0.0f, spanDip);
                 float const segLenDip = eDip - sDip;
                 if (segLenDip < static_cast<float>(kBlueHandleVisibleMinDip)) continue;
 
-                bool const isHovered = seg.seamId.has_value() && !scene.hoveredSeamId.empty() && (*seg.seamId == scene.hoveredSeamId);
-                bool const isDragging = seg.seamId.has_value() && !scene.draggingSeamId.empty() && (*seg.seamId == scene.draggingSeamId);
-                bool const highlighted = isHovered || isDragging;
-
-                float const capScale = (segLenDip >= static_cast<float>(kBlueHandleFullSeamMinDip))
-                    ? 1.0f
-                    : (segLenDip / static_cast<float>(kBlueHandleFullSeamMinDip));
-                float const depth = (highlighted ? 40.0f : 36.0f) * capScale;
-                float const tangentLen = (highlighted ? 102.0f : 94.0f) * capScale;
-                float const centerFromEdge = 10.0f * capScale + depth * 0.5f; // 常态 28.0 DIP，悬停 30.0 DIP
+                bool const highlighted = seg.seamId && *seg.seamId == scene.hoveredSeamId;
+                float const capScale = (std::min)(1.0f, segLenDip / static_cast<float>(kBlueHandleFullSeamMinDip));
+                float const tangentLen = (highlighted ? 70.0f : 64.0f) * capScale;
+                float const centerFromEdge = 26.0f * capScale;
                 float const minMid = (std::min)(spanDip * 0.5f, tangentLen * 0.5f + 2.0f);
                 float const maxMid = (std::max)(minMid, spanDip - minMid);
                 float const midSpan = std::clamp((sDip + eDip) * 0.5f, minMid, maxMid);
@@ -1746,9 +1666,9 @@ namespace Calibration
 
         bool showHorizGuide = false;
         bool showVertGuide = false;
-        ResolveActiveGuideAxes(m_activeScene, showHorizGuide, showVertGuide);
+        ResolveActiveGuideAxes(m_activeScene, m_spotlightDragId, showHorizGuide, showVertGuide);
 
-        bool const emphasized = !m_activeScene.draggingSeamId.empty();
+        bool const emphasized = !m_spotlightDragId.empty();
         bool const dimsChanged = (pool.lastGuideW != dispW || pool.lastGuideH != dispH
             || pool.lastGuideThicknessPx != guidePx || std::fabs(pool.lastScale - scale) > 1e-3
             || pool.lastGuideEmphasized != emphasized);
@@ -1894,67 +1814,170 @@ namespace Calibration
         }
     }
 
-    void ScreenCalibrationOverlay::ApplyCursorGuidesOnUiThread()
+    void ScreenCalibrationOverlay::ShowSpotlight(
+        SpotlightSurface& spot, LocalDisplayCalibrationSurfaceSpec const& disp,
+        SeamSpotlight focus, int guideCenterPx, bool narrow)
     {
-        if (!m_activeScene.active)
+        auto& surface = spot.sprite;
+        auto const pos = ComputeSpotlightPlacement(disp, *focus.seam, guideCenterPx, narrow);
+        auto const alpha = static_cast<uint8_t>(std::lround(std::round(focus.strength * 32.0) * (255.0 / 32.0)));
+        if (!pos || !alpha)
         {
+            if (surface.visible) HideSurface(surface);
             return;
         }
-        double curXMm = 0.0;
-        double curYMm = 0.0;
-        bool visible = false;
+
+        // 只在方向、DPI 或拖动态改变时生成一次预乘 BGRA 小贴图。等亮度移动直接复用 DWM 位图。
+        if (spot.edge != pos->edge || spot.narrow != narrow || !surface.bitmapUploaded
+            || surface.width != pos->width || surface.height != pos->height)
+        {
+            if (!EnsureSurfaceWindow(surface, kPassiveWindowClass, false, nullptr)
+                || !EnsureSurfaceBitmap(surface, pos->width, pos->height))
+            {
+                HideSurface(surface);
+                return;
+            }
+            bool const vertical = focus.seam->axis == PeerLayout::WorkspaceSeamAxis::Vertical;
+            bool const flip = pos->edge == PeerLayout::AdjacencyEdge::Right || pos->edge == PeerLayout::AdjacencyEdge::Bottom;
+            int const span = vertical ? pos->height : pos->width;
+            int const depth = vertical ? pos->width : pos->height;
+            float const scale = static_cast<float>(disp.dpiScale > 0.1 ? disp.dpiScale : 1.0);
+            auto* bits = static_cast<uint32_t*>(surface.bits);
+            auto unit = [](float v) { return std::clamp(v, 0.0f, 1.0f); };
+            for (int j = 0; j < span; ++j)
+            {
+                float const offset = std::abs((j + 0.5f) - span * 0.5f) / scale;
+                float const dy = offset / (narrow ? 45.0f : 92.0f);
+                float const filament = unit((1.0f - offset / (narrow ? 31.0f : 63.0f)) * 1.5f);
+                float const guide = unit((1.5f - offset) * scale + 0.5f);
+                for (int k = 0; k < depth; ++k)
+                {
+                    float const inward = (k + 0.5f) / scale;
+                    float const dx = inward / (narrow ? 47.0f : 76.0f);
+                    float const falloff = unit(1.0f - std::sqrt(dx * dx + dy * dy));
+                    float const glow = 0.61f * falloff * falloff * falloff;
+                    float const rail = filament * unit(((narrow ? 2.0f : 3.0f) - inward) * scale + 0.5f);
+                    float const white = (std::max)(guide * unit((18.0f - inward) * scale + 0.5f),
+                                                    rail * unit(1.0f - offset / 9.0f));
+                    float const jade = (1.0f - white) * (rail + glow * (1.0f - rail));
+                    auto channel = [=](float green, float ice) {
+                        return static_cast<uint32_t>(green * jade + ice * white + 0.5f);
+                    };
+                    int const n = flip ? depth - 1 - k : k;
+                    bits[vertical ? j * depth + n : n * span + j] =
+                        (channel(255, 255) << 24) | (channel(71, 242) << 16) | (channel(231, 255) << 8) | channel(196, 252);
+                }
+            }
+            spot.narrow = narrow;
+            spot.edge = pos->edge;
+            surface.bitmapUploaded = false;
+        }
+        if (surface.bitmapUploaded && alpha == spot.alpha && pos->source == spot.source)
+        {
+            MoveGuideSurfaceFast(surface, pos->x, pos->y);
+        }
+        else if (PresentSurface(surface, pos->x, pos->y, alpha, pos->source))
+        {
+            spot.source = pos->source;
+            spot.alpha = alpha;
+        }
+        else
+        {
+            HideSurface(surface);
+        }
+    }
+
+    void ScreenCalibrationOverlay::ApplyCursorGuidesOnUiThread(bool refreshRulers)
+    {
+        if (!m_activeScene.active) return;
+        PeerLayout::Point2D cursorMm{};
+        bool visible, dragging;
         {
             std::lock_guard<std::mutex> lk(m_cursorMutex);
-            curXMm = m_cursorXMm;
-            curYMm = m_cursorYMm;
+            cursorMm = { m_cursorXMm, m_cursorYMm };
             visible = m_cursorVisible;
+            dragging = m_cursorDragging || !m_activeScene.draggingSeamId.empty();
+        }
+
+        auto focus = visible ? ResolveSeamSpotlight(m_activeScene, cursorMm) : SeamSpotlight{};
+        auto const now = GetTickCount64();
+        auto const cmd = m_atomicCmdHwnd.load();
+        std::string_view nextDragId;
+        if (dragging && visible)
+        {
+            nextDragId = m_activeScene.draggingSeamId;
+            if (nextDragId.empty() && focus.seam) nextDragId = focus.seam->seamId;
+            focus.strength = 1.0;
+        }
+
+        // 松开后保持准线 300ms，再用 160ms 淡出。下一次移动或拖动立即接管，不延迟任何输入。
+        bool const moved = std::abs(cursorMm.x - m_releaseCursorMm.x) > 0.5
+            || std::abs(cursorMm.y - m_releaseCursorMm.y) > 0.5;
+        if (m_spotlightReleasedAt && (moved || dragging || !visible))
+        {
+            if (cmd) KillTimer(cmd, kSpotlightFadeTimer);
+            m_spotlightReleasedAt = 0;
+        }
+        else if (!m_spotlightReleasedAt && !dragging && visible && !m_spotlightDragId.empty() && cmd
+                 && SetTimer(cmd, kSpotlightFadeTimer, 16, nullptr))
+        {
+            m_releaseCursorMm = cursorMm;
+            m_spotlightReleasedAt = now;
+        }
+        if (m_spotlightReleasedAt)
+        {
+            auto const elapsed = now - m_spotlightReleasedAt;
+            if (elapsed < 460)
+            {
+                nextDragId = m_spotlightDragId;
+                focus.strength = (std::min)(1.0, (460.0 - elapsed) / 160.0);
+            }
+            else
+            {
+                if (!m_spotlightDragId.empty() && cmd) KillTimer(cmd, kSpotlightFadeTimer);
+                focus = {};
+            }
+        }
+        if (nextDragId != m_spotlightDragId)
+        {
+            m_spotlightDragId = nextDragId;
+            refreshRulers = true;
         }
 
         bool showHorizGuide = false;
         bool showVertGuide = false;
-        ResolveActiveGuideAxes(m_activeScene, showHorizGuide, showVertGuide);
-
-        PeerLayout::Point2D cursorMm{ curXMm, curYMm };
+        ResolveActiveGuideAxes(m_activeScene, m_spotlightDragId, showHorizGuide, showVertGuide);
         for (auto const& disp : m_activeScene.displays)
         {
-            auto it = m_screenPool.find(disp.gdiDeviceName);
-            if (it == m_screenPool.end()) continue;
-            auto& pool = it->second;
-            int const guidePx = (std::max)(4, pool.lastGuideThicknessPx > 0 ? pool.lastGuideThicknessPx : 4);
-
+            if (disp.gdiDeviceName.empty() || disp.boundsPx.IsEmpty()) continue;
+            auto& pool = m_screenPool[disp.gdiDeviceName];
+            if (refreshRulers)
+            {
+                for (auto edge : { PeerLayout::AdjacencyEdge::Left, PeerLayout::AdjacencyEdge::Right,
+                                   PeerLayout::AdjacencyEdge::Top, PeerLayout::AdjacencyEdge::Bottom })
+                {
+                    size_t const idx = EdgeToIndex(edge);
+                    RenderEdgeStripOnUiThread(pool.edges[idx], pool.edgeSnapshots[idx], disp, edge, m_activeScene);
+                }
+                EnsureGuideBitmapsOnUiThread(pool, disp);
+            }
+            int const guidePx = (std::max)(4, pool.lastGuideThicknessPx);
+            std::optional<int> targetY, targetX;
             if (visible && showHorizGuide)
-            {
-                auto targetY = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Vertical);
-                if (targetY.has_value())
-                {
-                    MoveGuideSurfaceFast(pool.horizGuide, disp.boundsPx.left, *targetY);
-                }
-                else
-                {
-                    HideSurface(pool.horizGuide);
-                }
-            }
-            else
-            {
-                HideSurface(pool.horizGuide);
-            }
-
+                targetY = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Vertical);
             if (visible && showVertGuide)
-            {
-                auto targetX = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Horizontal);
-                if (targetX.has_value())
-                {
-                    MoveGuideSurfaceFast(pool.vertGuide, *targetX, disp.boundsPx.top);
-                }
-                else
-                {
-                    HideSurface(pool.vertGuide);
-                }
-            }
-            else
-            {
-                HideSurface(pool.vertGuide);
-            }
+                targetX = ComputeGuideLinePositionPx(disp, cursorMm, guidePx, PeerLayout::WorkspaceSeamAxis::Horizontal);
+
+            auto const center = focus.seam && focus.seam->axis == PeerLayout::WorkspaceSeamAxis::Vertical ? targetY : targetX;
+            if (focus.seam && center)
+                ShowSpotlight(pool.spotlight, disp, focus, *center + guidePx / 2, !m_spotlightDragId.empty());
+            else if (pool.spotlight.sprite.visible)
+                HideSurface(pool.spotlight.sprite);
+
+            if (targetY) MoveGuideSurfaceFast(pool.horizGuide, disp.boundsPx.left, *targetY);
+            else if (pool.horizGuide.visible) HideSurface(pool.horizGuide);
+            if (targetX) MoveGuideSurfaceFast(pool.vertGuide, *targetX, disp.boundsPx.top);
+            else if (pool.vertGuide.visible) HideSurface(pool.vertGuide);
         }
     }
 

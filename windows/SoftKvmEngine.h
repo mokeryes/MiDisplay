@@ -1,7 +1,8 @@
 #pragma once
 
 // MiDisplay Wave 4 Win32 Soft KVM 运行时引擎（纯 Toggle 跨屏模式 + 三档自适应回报率 + 1000Hz 无锁快路径）：
-// - 专用低延迟输入/钩子线程（WH_KEYBOARD_LL + WH_MOUSE_LL + CursorPortalOverlay 窄带辉光/Liquid Glass 胶囊 + 动态回报率合并 + 100ms 保活 + 1500ms 看门狗）
+// - 专用低延迟输入/钩子线程（WH_KEYBOARD_LL + WH_MOUSE_LL + 动态回报率合并 + 100ms 保活 + 1500ms 看门狗）
+// - 独立辉光线程合并最新坐标、绘制接缝并向对端发送预亮提示
 // - 自注入回环免疫：所有 SendInput 严格标记 dwExtraInfo = 0x4D494453 ("MIDS")，低级钩子无条件忽略
 // - ClipCursor 锚定锁与退出/崩溃/锁屏/休眠零残余解锁保障（EmergencyUnlockCursorAtomic）
 // - 管理员窗口操控增强（TokenElevation 查询 + 系统输入服务 MiDisplayInputService 与原生 COM 防火墙规则查询/放行）

@@ -4731,6 +4731,55 @@ func runSoftKvmTests() {
         try kvmExpect(shortSeam.crossingHitPoint(from: CGPoint(x: 2550, y: 505), to: CGPoint(x: 2559.5, y: 505), delta: CGVector(dx: 10, dy: 0)) != nil)
     }
 
+    test("双侧预亮 0x36 大端进度、UTF-8 键长、严格隐藏帧与畸形报文") {
+        try kvmExpectEqual(PeerMessageType.kvmEdgeGlow.rawValue, 0x36)
+        let windows = KvmEdgeGlowPacket(source: "win-1", target: "mac-1", edge: .right, alpha: 255, progress: 32768)
+        let vector = Data([1, 255, 0, 0, 128, 0, 5, 5]) + Data("win-1mac-1".utf8)
+        try kvmExpectEqual(windows.encode(), vector)
+        let slice = (Data([0, 0]) + vector).dropFirst(2)
+        try kvmExpectEqual(KvmEdgeGlowPacket.decode(slice), windows)
+        let packet = KvmEdgeGlowPacket(source: "M", target: "屏", edge: .top, alpha: 127, progress: 0x1234)
+        let wire = Data([1, 127, 2, 0, 0x12, 0x34, 1, 3, 0x4d, 0xe5, 0xb1, 0x8f])
+        try kvmExpectEqual(packet.encode(), wire)
+        try kvmExpectEqual(KvmEdgeGlowPacket.decode(wire), packet)
+        let clear = Data([1, 0, 0, 0, 0, 0, 0, 0])
+        try kvmExpectEqual(KvmEdgeGlowPacket.hidden.encode(), clear)
+        try kvmExpectEqual(KvmEdgeGlowPacket.decode(clear), .hidden)
+        try kvmExpect(KvmEdgeGlowPacket.decode(wire.dropLast()) == nil)
+        try kvmExpect(KvmEdgeGlowPacket.decode(clear + Data([0])) == nil)
+        for (index, value) in [(0, 2), (1, 0), (2, 4), (3, 1), (6, 0), (7, 2), (8, 0), (9, 255)] {
+            var invalid = wire
+            invalid[index] = UInt8(value)
+            try kvmExpect(KvmEdgeGlowPacket.decode(invalid) == nil)
+        }
+        let oversized = KvmEdgeGlowPacket(source: String(repeating: "屏", count: 86), target: "B",
+                                          edge: .left, alpha: 255, progress: 65535)
+        try kvmExpect(oversized.encode() == nil)
+    }
+
+    test("校准聚光按两侧物理屏边计算，避开无重叠区并在拖动时锁定") {
+        let layout = UnifiedWorkspaceLayout(updatedAtMs: 2000, updatedByHostId: "MAC", displays: [
+            UnifiedDisplayPlacement(hostId: "MAC", hostOs: "macos", hostName: "Mac", displayKey: "A",
+                name: "A", isBuiltin: false, isPrimary: true, widthMm: 500, heightMm: 300,
+                logicalW: 2000, logicalH: 1200, xMm: 0, yMm: 0),
+            UnifiedDisplayPlacement(hostId: "WIN", hostOs: "windows", hostName: "Win", displayKey: "B",
+                name: "B", isBuiltin: false, isPrimary: true, widthMm: 600, heightMm: 200,
+                logicalW: 1800, logicalH: 600, xMm: 510, yMm: 50)
+        ])
+        let resolution = PeerLayoutEngine.resolveAllWorkspaceSeams(layout: layout, localTopology: nil, peerTopology: nil)
+        let bands = resolution.seams.compactMap { CalibrationFocusBand(seam: $0, layout: layout) }
+        try kvmExpectEqual(bands.count, 1)
+        func alpha(_ x: CGFloat, _ y: CGFloat, dragging: Bool = false) -> Double {
+            CalibrationFocusBand.nearest(in: bands, cursorMm: CGPoint(x: x, y: y), dragging: dragging,
+                                         selected: dragging ? bands.first?.seam.seamId : nil)?.alpha ?? 0
+        }
+        try kvmExpectNear(alpha(482, 100), 0.5, tolerance: 1e-6)
+        try kvmExpectNear(alpha(528, 100), 0.5, tolerance: 1e-6)
+        try kvmExpectEqual(alpha(500, 20), 0)
+        try kvmExpectEqual(alpha(470, 100), 0)
+        try kvmExpectEqual(alpha(470, 100, dragging: true), 1)
+    }
+
     test("纯函数窄带近边辉光判定器（28→4pt smoothstep、4pt 滞回、±8pt 平行段、关闭/锁定恒为 0、多接缝仅亮最近一条）") {
         let macDisp = makeDisplay(key: "mac-1", name: "Mac", boundsX: 0, boundsY: 0, boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
         let winRight = makeDisplay(key: "win-right", name: "Win Right", boundsW: 2560, boundsH: 1440, widthMm: 597, heightMm: 336)
@@ -4759,6 +4808,22 @@ func runSoftKvmTests() {
         try kvmExpectEqual(d4.isVisible, true)
         try kvmExpectEqual(d4.seamId, rightId)
         try kvmExpectNear(d4.alpha, 1.0, tolerance: 1e-6)
+        let reversed = SoftKvmResolvedSeam(
+            localDisplay: winRight, peerDisplay: macDisp,
+            localEdge: .left, localSeamStartPt: -350, localSeamEndPt: 1850,
+            localIsAnchor: false, edgeOnAnchor: .right, offsetMm: 0, overlapLengthMm: 233
+        )
+        let preview = d4.previewPacket
+        try kvmExpectEqual(preview.progress, 32768)
+        let reflected = SoftKvmEdgeGlowState.mirrored(preview, on: [rightSeam, reversed])
+        try kvmExpectEqual(reflected.seam, reversed)
+        try kvmExpectNear(reflected.alpha, 0.57, tolerance: 1e-6)
+        try kvmExpectNear(reflected.progress, 0.5, tolerance: 1.0 / 65535)
+        try kvmExpectEqual(SoftKvmEdgeGlowState.mirrored(preview, on: [rightSeam]), .hidden)
+        let wrongEdge = KvmEdgeGlowPacket(source: "mac-1", target: "win-right", edge: .bottom, alpha: 255, progress: 0)
+        try kvmExpectEqual(SoftKvmEdgeGlowState.mirrored(wrongEdge, on: [reversed]), .hidden)
+        let horizontal = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2140, y: 1438), seams: [bottomSeam], isGlowAllowed: true)
+        try kvmExpectNear(horizontal.progress, 0.25, tolerance: 1e-6)
 
         let d16 = SoftKvmEdgeGlowEvaluator.evaluate(cursor: CGPoint(x: 2544, y: 700), seams: [rightSeam], isGlowAllowed: true)
         try kvmExpectEqual(d16.isVisible, true)

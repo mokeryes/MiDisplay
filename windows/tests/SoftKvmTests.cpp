@@ -1,4 +1,5 @@
 #include "CursorPortalOverlay.h"
+#include "EdgeGlowPreview.h"
 #include "HidKeyMap.h"
 #include "InputServiceProtocol.h"
 #include "LocalSeamWarp.h"
@@ -4404,12 +4405,99 @@ namespace
         f.macSm.OnRemoteControlSync(*onFx.sendControlSync, 2000);
         EXPECT_TRUE(f.winSm.EvaluateEdgeGlow(1915.0, 540.0).visible);
         auto crossFx = f.winSm.OnLocalCursorAt(1919.0, 540.0, 10, 0, 2010, 2010);
-        EXPECT_TRUE(!f.winSm.EvaluateEdgeGlow(1915.0, 540.0).visible); // CrossedToPeer 原端辉光瞬间熄灭
-        f.macSm.OnRemoteCrossEnter(*crossFx.sendCrossEnter, 2010);
-        EXPECT_TRUE(f.macSm.EvaluateEdgeGlow(6.0, 720.0).visible);       // 被控端激活态落入 6 DIP 亮起
+        EXPECT_TRUE(crossFx.crossedSeam);
+        EXPECT_TRUE(!f.winSm.EvaluateEdgeGlow(1915.0, 540.0).visible); // 停止采样，保留最后一帧做淡出
+        auto const arrivalFx = f.macSm.OnRemoteCrossEnter(*crossFx.sendCrossEnter, 2010);
+        EXPECT_TRUE(arrivalFx.crossedSeam && arrivalFx.warpLocalCursor.has_value());
+        EXPECT_TRUE(f.macSm.EvaluateEdgeGlow(6.0, 720.0).visible);       // 落点在预亮区内，由视觉线程防止重亮
         auto lockFx = f.winSm.ToggleCrossingMode(2050);
         f.macSm.OnRemoteControlSync(*lockFx.sendControlSync, 2050);
         EXPECT_TRUE(!f.macSm.EvaluateEdgeGlow(6.0, 720.0).visible);      // 被控端锁定态贴边绝不亮起
+    }
+
+    void TestGlowLanding()
+    {
+        using namespace SoftKvm::Glow;
+        DualHostTestFixture f;
+        auto at = [&](double inward) {
+            return SoftKvm::EvaluateEdgeGlow(1919 - inward, 540, f.winSm.Geometries(), true);
+        };
+        Landing stop{ at(6).seamId, 6 };
+        EXPECT_TRUE(stop.Suppress(at(6)));
+        EXPECT_TRUE(stop.Suppress(at(13)));
+        EXPECT_TRUE(stop.Suppress(at(12)));
+        EXPECT_TRUE(!stop.Suppress(at(11))); // deliberately turned back
+        EXPECT_TRUE(!stop.Suppress(at(12)));
+        stop = { at(6).seamId, 6 };
+        EXPECT_TRUE(!stop.Suppress(at(28)));
+        EXPECT_TRUE(!stop.Suppress(at(7)));
+        stop = { "other", 6 };
+        EXPECT_TRUE(!stop.Suppress(at(7)));
+    }
+
+    void TestDualEdgeGlow()
+    {
+        using namespace SoftKvm::Glow;
+        DualHostTestFixture f;
+        EXPECT_EQ(CurrentMode(f.winSm, false), Mode::Off);
+        auto enabled = f.winSm.ToggleCrossingMode(2000);
+        f.macSm.OnRemoteControlSync(*enabled.sendControlSync, 2000);
+        EXPECT_EQ(CurrentMode(f.winSm, false), Mode::Local);
+        EXPECT_EQ(CurrentMode(f.macSm, false), Mode::Peer);
+        EXPECT_EQ(CurrentMode(f.winSm, true), Mode::Off);
+
+        auto const& win = f.winSm.Geometries();
+        auto const& mac = f.macSm.Geometries();
+        auto glow = f.winSm.EvaluateEdgeGlow(1919, 540);
+        auto bytes = Encode(glow, win);
+        std::vector<uint8_t> const wire{ 1, 255, 0, 0, 128, 0, 5, 5, 'w','i','n','-','1', 'm','a','c','-','1' };
+        EXPECT_EQ(bytes, wire);
+        auto preview = Decode(bytes, mac);
+        EXPECT_TRUE(preview && preview->visible);
+        EXPECT_NEAR(preview->centerLogical, 720, 0.02);
+        EXPECT_NEAR(preview->alpha, 0.57, 1e-5);
+        EXPECT_TRUE(!Decode(bytes, win));
+        EXPECT_TRUE(!Decode(bytes, {}));
+        auto badKeys = win;
+        badKeys[glow.seamIndex].localDisplay.displayKey[0] = '\0';
+        EXPECT_TRUE(Encode(glow, badKeys).empty());
+        for (size_t i : { 0, 1, 2, 3, 6, 7, 9, 16 })
+        {
+            auto invalid = bytes;
+            invalid[i] = i == 1 ? 0 : 99;
+            EXPECT_TRUE(!Decode(invalid, mac));
+        }
+        bytes.pop_back();
+        EXPECT_TRUE(!Decode(bytes, mac));
+        auto hidden = Decode(Encode({}, {}), mac);
+        EXPECT_TRUE(hidden && !hidden->visible);
+
+        // Horizontal partial seam, different origins and DPI. Clamp the
+        // 8px hysteresis band to the actual overlap on both displays.
+        auto top = f.winSm.Geometry(), bottom = f.macSm.Geometry();
+        top.localExitEdge = PeerLayout::AdjacencyEdge::Top;
+        bottom.localExitEdge = PeerLayout::AdjacencyEdge::Bottom;
+        top.localIsAnchor = true;
+        bottom.localIsAnchor = false;
+        top.seam.anchorStartLogical = 200;
+        top.seam.anchorEndLogical = 600;
+        bottom.seam.peerStartLogical = -800;
+        bottom.seam.peerEndLogical = 0;
+        for (double x : { 192., 300., 600., 608. })
+        {
+            auto source = SoftKvm::EvaluateEdgeGlow(x, 2, { top }, true);
+            auto mapped = Decode(Encode(source, { top }), { bottom });
+            EXPECT_TRUE(mapped && mapped->visible);
+            EXPECT_NEAR(mapped->centerLogical, -800 + 2 * (std::clamp(x, 200., 600.) - 200), 0.02);
+        }
+        auto cross = f.winSm.OnLocalCursorAt(1919, 540, 10, 0, 2010, 2010);
+        f.macSm.OnRemoteCrossEnter(*cross.sendCrossEnter, 2010);
+        EXPECT_EQ(CurrentMode(f.winSm, false), Mode::Peer);
+        EXPECT_EQ(CurrentMode(f.macSm, false), Mode::Local);
+        f.winSm.ToggleCursorLock(2020);
+        EXPECT_EQ(CurrentMode(f.winSm, false), Mode::Off);
+        f.macSm.OnAbortOrDisconnect("disconnect");
+        EXPECT_EQ(CurrentMode(f.macSm, false), Mode::Off);
     }
 
     // 52. 全自动三档回报率决策器（有线直通/无线起步/慢升30s冷却/快降/150ms停顿切档/极端即时降档）+ Coalescer 热更新位移守恒
@@ -9912,6 +10000,8 @@ int main()
     RunTest("P0-E2: Slow-hook recovery queue collapse preserves keys & attenuates moves", TestSlowHookRecoveryQueueCollapseStrategy);
     RunTest("Toggle 7-transition state machine (peer lock/unlock, 3xEsc, disconnect) & 0x34 codec", TestToggleStateMachineSevenTransitionsAndControlSyncCodec);
     RunTest("12 DIP corner deadzone & narrow-band edge glow smoothstep/hysteresis/nearest", TestCornerDeadzoneAndNarrowBandEdgeGlow);
+    RunTest("Dual edge glow wire, reverse mapping and focus gates", TestDualEdgeGlow);
+    RunTest("Seam fade suppresses arrival, allows reversal, exit and a different seam", TestGlowLanding);
     RunTest("AdaptivePollingRateController (3 tiers, 30s cooldown, 150ms idle, extreme) & Coalescer hot-swap", TestAdaptivePollingRateControllerAndCoalescerHotSwap);
     RunTest("LocalSeamWarp::IsSuppressedBySoftKvm(ArmedLocal) == false & cross-seam yield", TestLocalSeamWarpNotSuppressedInArmedLocal);
     RunTest("M7: Explicit peerOs deterministically controls homogeneous/heterogeneous modifier map", TestExplicitPeerOsDeterminesModifierPassthrough);

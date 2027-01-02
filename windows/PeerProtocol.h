@@ -124,6 +124,7 @@ namespace PeerProtocol
         KvmKeyUpSweep = 0x33,
         KvmControlSync = 0x34,
         KvmClockSync = 0x35,
+        KvmEdgeGlow = 0x36, // Optional display hint. Never carries input or transfers focus.
 
         // Phase 5: 跨设备三栏音频混合器控制面
         AudioSessionHello = 0x40,

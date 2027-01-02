@@ -5549,6 +5549,19 @@ namespace SoftKvm
         return static_cast<float>(t * t * (3.0 - 2.0 * t));
     }
 
+    inline PortalEdgeSeam PortalSeamFor(ResolvedCrossingGeometry const& g) noexcept
+    {
+        return {
+            g.localExitEdge,
+            static_cast<int32_t>(std::lround(g.localDisplay.boundsX)),
+            static_cast<int32_t>(std::lround(g.localDisplay.boundsY)),
+            static_cast<int32_t>(std::lround(g.localDisplay.boundsW)),
+            static_cast<int32_t>(std::lround(g.localDisplay.boundsH)),
+            (std::min)(g.LocalSeamStart(), g.LocalSeamEnd()),
+            (std::max)(g.LocalSeamStart(), g.LocalSeamEnd())
+        };
+    }
+
     struct EdgeGlowEvaluation
     {
         bool visible{ false };
@@ -5557,6 +5570,7 @@ namespace SoftKvm
         size_t seamIndex{ static_cast<size_t>(-1) };
         PortalEdgeSeam seam{};
         double perpendicularDistance{ 0.0 };
+        double centerLogical{ 0.0 };
 
         bool operator==(EdgeGlowEvaluation const&) const = default;
     };
@@ -5633,13 +5647,10 @@ namespace SoftKvm
         out.seamId = std::move(bestId);
         out.seamIndex = bestIdx;
         out.perpendicularDistance = bestPerp;
-        out.seam.edge = best.localExitEdge;
-        out.seam.displayBoundsX = static_cast<int32_t>(std::lround(best.localDisplay.boundsX));
-        out.seam.displayBoundsY = static_cast<int32_t>(std::lround(best.localDisplay.boundsY));
-        out.seam.displayBoundsW = static_cast<int32_t>(std::lround(best.localDisplay.boundsW));
-        out.seam.displayBoundsH = static_cast<int32_t>(std::lround(best.localDisplay.boundsH));
-        out.seam.seamStartLogical = (std::min)(best.LocalSeamStart(), best.LocalSeamEnd());
-        out.seam.seamEndLogical = (std::max)(best.LocalSeamStart(), best.LocalSeamEnd());
+        out.seam = PortalSeamFor(best);
+        bool const vertical = best.localExitEdge == PeerLayout::AdjacencyEdge::Left
+            || best.localExitEdge == PeerLayout::AdjacencyEdge::Right;
+        out.centerLogical = std::clamp(vertical ? cursorY : cursorX, out.seam.seamStartLogical, out.seam.seamEndLogical);
         return out;
     }
 
@@ -5717,6 +5728,9 @@ namespace SoftKvm
         std::optional<std::string> inheritedLeaseOwnerHostId;
         std::optional<uint8_t> inheritedHeldButtonsMask;
         bool glareRejectedRemoteEnter{ false };
+        // A focus handoff to the centre of a display can also send 0x30.
+        // Only a physical crossing should fade the seam glow on both sides.
+        bool crossedSeam{ false };
     };
 
     inline bool EqualsAsciiTrimLower(std::string_view raw, std::string_view lowerTarget) noexcept
@@ -6613,6 +6627,7 @@ namespace SoftKvm
 
                     fx.runLocalKeyUpSweep = true;
                     fx.sendCrossEnter = std::move(enter);
+                    fx.crossedSeam = true;
                     fx.setLocalCursorLocked = true;
                     fx.hideAndParkLocalCursor = true;
                     fx.parkSourceDisplay = geom.localDisplay;
@@ -6736,6 +6751,7 @@ namespace SoftKvm
 
                         fx.runLocalKeyUpSweep = true;
                         fx.sendCrossLeave = std::move(leave);
+                        fx.crossedSeam = true;
                         SetVisual(fx, MakeHiddenVisual());
                         returned = true;
                         break;
@@ -7035,6 +7051,7 @@ namespace SoftKvm
             m_lastEntryX = entryX;
             m_lastEntryY = entryY;
             fx.warpLocalCursor = std::make_pair(entryX, entryY);
+            fx.crossedSeam = wasRemoteFocus;
             fx.inheritedLeaseOwnerHostId = msg.leaseOwnerHostId;
             fx.inheritedHeldButtonsMask = msg.heldButtonsMask;
             if (IsEffectiveCrossingOpen() && m_geometry.valid)
@@ -7081,6 +7098,7 @@ namespace SoftKvm
                 fx.setLocalCursorLocked = false;
                 fx.hideAndParkLocalCursor = false;
                 fx.warpLocalCursor = std::make_pair(returnX, returnY);
+                fx.crossedSeam = msg.reason == "edge_return";
                 fx.inheritedLeaseOwnerHostId = msg.leaseOwnerHostId;
                 fx.inheritedHeldButtonsMask = msg.heldButtonsMask;
 

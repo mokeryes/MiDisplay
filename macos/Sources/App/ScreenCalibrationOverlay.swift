@@ -81,6 +81,25 @@ private final class CalibrationInteractivePillPanel: NSPanel {
 // MARK: - 1. 单边 76pt 哑光赤陶丝 / 冰川青光轨（45°斜接防混色）+ 物理世界对齐标尺 + T 形端点止点 + 曜石游标滑块视图（isFlipped = true）
 
 private final class CalibrationEdgeStripView: NSView {
+    private var spotlight: EdgeSpotlight?
+    private var remoteDragSeamId: String? {
+        didSet { if remoteDragSeamId != oldValue { needsDisplay = true } }
+    }
+
+    func updateSpotlight(seamId: String?, position: CGFloat, intensity: Double, dragging: Bool) {
+        guard let seamId, intensity > 0,
+              let segment = renderState.segments.first(where: { $0.isBlueSeam && $0.seamId == seamId }) else {
+            if remoteDragSeamId != nil { remoteDragSeamId = nil }
+            spotlight?.hide()
+            return
+        }
+        if spotlight == nil { spotlight = EdgeSpotlight() }
+        remoteDragSeamId = dragging ? seamId : nil
+        spotlight?.show(in: self, edge: renderState.edge,
+                        start: CGFloat(segment.startLogical), end: CGFloat(segment.endLogical),
+                        position: position, intensity: intensity, style: dragging ? .dragging : .calibration)
+    }
+
     struct RenderState: Equatable {
         var edge: PeerScreenEdge = .right
         var segments: [DisplayEdgeSegment] = []
@@ -278,14 +297,14 @@ private final class CalibrationEdgeStripView: NSView {
     private static let cornerBracketArm: CGFloat = 9.0
     private static let cornerBracketLineWidth: CGFloat = 1.15
 
-    private static let tealRailThickness: CGFloat = 5.0
-    private static let tealCoreThickness: CGFloat = 1.5
-    private static let tealHaloKeylineThickness: CGFloat = 1.5
-    private static let tealGlowDepth: CGFloat = 38.0
+    private static let tealRailThickness: CGFloat = 2.0
+    private static let tealCoreThickness: CGFloat = 0.5
+    private static let tealHaloKeylineThickness: CGFloat = 0.5
+    private static let tealGlowDepth: CGFloat = 8.0
 
-    private static let tealActiveRailThickness: CGFloat = 7.0
-    private static let tealActiveCoreThickness: CGFloat = 1.8
-    private static let tealActiveGlowDepth: CGFloat = 46.0
+    private static let tealActiveRailThickness: CGFloat = 2.0
+    private static let tealActiveCoreThickness: CGFloat = 0.5
+    private static let tealActiveGlowDepth: CGFloat = 10.0
 
     private static let badgeEdgeInset: CGFloat = 10.0
     private static let badgeFullSegmentMinPt: CGFloat = 96.0
@@ -298,20 +317,20 @@ private final class CalibrationEdgeStripView: NSView {
     private static let terracottaGlowClear = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.0)
     private static let terracottaBracket = NSColor(srgbRed: 166.0 / 255.0, green: 107.0 / 255.0, blue: 96.0 / 255.0, alpha: 0.56)
 
-    private static let tealRailNormal = calibrationAccent(false, 0.96)
-    private static let tealRailActive = calibrationAccent(true, 1.0)
+    private static let tealRailNormal = calibrationAccent(false, 0.58)
+    private static let tealRailActive = calibrationAccent(true, 0.72)
     private static let tealHaloKeyline = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.45)
-    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.94)
-    private static let iceCoreActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.98)
+    private static let iceCoreNormal = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.22)
+    private static let iceCoreActive = NSColor(srgbRed: 236.0 / 255.0, green: 254.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.29)
 
-    private static let tealGlow0 = calibrationAccent(false, 0.46)
-    private static let tealGlow1 = calibrationAccent(false, 0.14)
-    private static let tealGlow2 = calibrationAccent(false, 0.035)
+    private static let tealGlow0 = calibrationAccent(false, 0.16)
+    private static let tealGlow1 = calibrationAccent(false, 0.06)
+    private static let tealGlow2 = calibrationAccent(false, 0.015)
     private static let tealGlowClear = calibrationAccent(false, 0.0)
 
-    private static let tealActiveGlow0 = calibrationAccent(false, 0.58)
-    private static let tealActiveGlow1 = calibrationAccent(false, 0.24)
-    private static let tealActiveGlow2 = calibrationAccent(false, 0.06)
+    private static let tealActiveGlow0 = calibrationAccent(false, 0.19)
+    private static let tealActiveGlow1 = calibrationAccent(false, 0.075)
+    private static let tealActiveGlow2 = calibrationAccent(false, 0.025)
 
     // 标尺与 T 形止点色板
     private static let rulerDarkBacking = NSColor(srgbRed: 8.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.55)
@@ -467,13 +486,13 @@ private final class CalibrationEdgeStripView: NSView {
             )
 
             // 熏黑曜石游标滑块手柄
-            if length >= Self.badgeMinSegmentPt {
+            if !isDragging, remoteDragSeamId == nil || remoteDragSeamId != seg.seamId, length >= Self.badgeMinSegmentPt {
                 let scale: CGFloat = length >= Self.badgeFullSegmentMinPt ? 1.0 : (length / Self.badgeFullSegmentMinPt)
                 drawVernierDragHandle(
                     in: ctx,
                     edge: edge,
                     midpoint: (start + end) * 0.5,
-                    scale: scale,
+                    scale: scale * 0.75,
                     highlighted: isActive
                 )
             }
@@ -820,7 +839,7 @@ private final class CalibrationEdgeStripView: NSView {
         ctx.restoreGState()
     }
 
-    /// 熏黑曜石游标滑块手柄（长轴 94/102pt × 短轴 36/40pt，内缩 10pt，双翼纤细 chevron + 3 道防滑滚花短线）
+    /// 缩小可见手柄，保留原来的命中范围。
     private func drawVernierDragHandle(
         in ctx: CGContext,
         edge: PeerScreenEdge,
@@ -1436,6 +1455,7 @@ final class ScreenCalibrationOverlayController {
 
         func hideAll() {
             for (_, pair) in panels {
+                pair.view.updateSpotlight(seamId: nil, position: 0, intensity: 0, dragging: false)
                 pair.view.directCaptureEnabled = false
                 pair.panel.ignoresMouseEvents = true
                 pair.panel.acceptsMouseMovedEvents = false
@@ -1507,6 +1527,7 @@ final class ScreenCalibrationOverlayController {
     private var currentLayout: UnifiedWorkspaceLayout?
     private var currentPlacementsByKey: [String: UnifiedDisplayPlacement] = [:]
     private var currentResolution: WorkspaceSeamResolution = WorkspaceSeamResolution(seams: [], borders: [])
+    private var focusBands: [CalibrationFocusBand] = []
     private var hoveredSeamId: String?
     private var draggingSeamId: String?
 
@@ -1582,6 +1603,7 @@ final class ScreenCalibrationOverlayController {
         self.currentLocalDisplays = localDisplays.filter(\.isActive)
         self.currentLayout = layout
         self.currentResolution = resolution
+        focusBands = resolution.seams.compactMap { CalibrationFocusBand(seam: $0, layout: layout) }
         self.hoveredSeamId = hoveredSeamId
         self.draggingSeamId = draggingSeamId
 
@@ -1745,6 +1767,8 @@ final class ScreenCalibrationOverlayController {
 
         let lineThick = Self.guideLineThicknessPt
         let halfThick = lineThick * 0.5
+        let focus = CalibrationFocusBand.nearest(in: focusBands, cursorMm: cursorMm,
+                                                 dragging: dragging, selected: dragging ? draggingSeamId : nil)
 
         for disp in currentLocalDisplays {
             guard let placement = currentPlacementsByKey[disp.displayKey] else {
@@ -1763,6 +1787,17 @@ final class ScreenCalibrationOverlayController {
                 placement: placement,
                 pointMm: cursorMm
             )
+            // Do not invalidate the full ruler when the cursor moves. The
+            // local and remote guides use this same physical projection.
+            if let border = borderPools[disp.displayKey] {
+                for (edge, entry) in border.panels {
+                    let position = edge.isVerticalBoundary
+                        ? logicalPt.y - CGFloat(disp.boundsY)
+                        : logicalPt.x - CGFloat(disp.boundsX)
+                    entry.view.updateSpotlight(seamId: focus?.id, position: position,
+                                               intensity: focus?.alpha ?? 0, dragging: dragging)
+                }
+            }
 
             // 存在竖向蓝缝 -> 显示跨屏水平辅助线（仅当物理 Y 落在该屏垂直物理区间内时显示）
             let withinY = Double(cursorMm.y) >= placement.yMm - 0.5 && Double(cursorMm.y) <= placement.maxYMm + 0.5
@@ -1927,6 +1962,11 @@ final class ScreenCalibrationOverlayController {
     // MARK: - 内部面板定位与坐标转换
 
     private func hideAllGuides() {
+        for pool in borderPools.values {
+            for entry in pool.panels.values {
+                entry.view.updateSpotlight(seamId: nil, position: 0, intensity: 0, dragging: false)
+            }
+        }
         for (_, pool) in guidePools {
             pool.hideAll()
         }

@@ -136,6 +136,8 @@
     <ClInclude Include="Config.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="CursorPortalOverlay.h" />
+    <ClInclude Include="EdgeGlowPreview.h" />
+    <ClInclude Include="EdgeGlowWorker.h" />
     <ClInclude Include="DdcMonitor.h" />
     <ClInclude Include="DdcProtocol.h" />
     <ClInclude Include="Device.h" />

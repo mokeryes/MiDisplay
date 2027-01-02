@@ -6,7 +6,8 @@
 //    Pass 2 四角 L 形折角标 + 物理世界单向对齐毫米标尺 + 建筑制图 T 形止点 + 熏黑曜石游标滑块手柄
 // 2. 每屏池化 4 DIP 跨屏平行光学准线穿透细条（双衬底暗边 + 1.2 DIP 光学冰白丝）：收到物理毫米光标后仅调用
 //    SetWindowPos(..., SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW)，0 位图重绘、120/160Hz 零卡顿
-// 3. 发起端顶部 Smoked Obsidian Liquid Glass 双色图例一体化「完成」轻浮层（仅 localHostId == initiatorHostId 显示），
+// 3. 每屏至多一块局部聚光贴图，跟随物理准线并按接缝实际重叠段裁切。所有显隐与移动均在浮层线程执行。
+// 4. 发起端顶部 Smoked Obsidian Liquid Glass 双色图例一体化「完成」轻浮层（仅 localHostId == initiatorHostId 显示），
 //    距物理顶边 >= 84 DIP 且距工作区顶边 >= 24 DIP，暴露无锁 GetDonePillScreenRect() 与 HitTestDoneButtonScreenPx() 供钩子放行与 UIPI 兜底。
 
 #include "PeerLayout.h"
@@ -20,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -99,7 +101,68 @@ namespace Calibration
         std::string hoveredSeamId;
         std::string draggingSeamId;
         double draggingDeltaMm{ 0.0 };
+        // 与 seams 一一对应。缓存两侧物理边位置，避免热路径拷贝或查找完整布局。
+        struct SeamEdgesMm { double anchor; double target; };
+        std::vector<SeamEdgesMm> seamEdgesMm;
+
+        void CacheSeamEdges(PeerProtocol::UnifiedWorkspaceLayout const& layout)
+        {
+            auto coordinate = [&](std::string const& host, std::string const& key, PeerLayout::AdjacencyEdge edge) {
+                for (auto const& d : layout.displays)
+                {
+                    if (d.hostId != host || d.displayKey != key) continue;
+                    switch (edge)
+                    {
+                    case PeerLayout::AdjacencyEdge::Left: return d.xMm;
+                    case PeerLayout::AdjacencyEdge::Right: return d.RightMm();
+                    case PeerLayout::AdjacencyEdge::Top: return d.yMm;
+                    case PeerLayout::AdjacencyEdge::Bottom: return d.BottomMm();
+                    }
+                }
+                return std::numeric_limits<double>::quiet_NaN();
+            };
+            seamEdgesMm.clear();
+            seamEdgesMm.reserve(seams.size());
+            for (auto const& s : seams)
+                seamEdgesMm.push_back({ coordinate(s.anchorHostId, s.anchorDisplayKey, s.anchorEdge),
+                                        coordinate(s.targetHostId, s.targetDisplayKey, s.targetEdge) });
+        }
     };
+
+    struct SeamSpotlight
+    {
+        PeerLayout::WorkspaceSeamDescriptor const* seam{ nullptr };
+        double strength{ 0.0 };
+    };
+
+    // 双端使用同一物理坐标与同一段重叠范围。取离指针更近的一侧，消除边框间隙和混合 DPI 对亮度的影响。
+    inline SeamSpotlight ResolveSeamSpotlight(OverlayScene const& scene, PeerLayout::Point2D cursorMm) noexcept
+    {
+        SeamSpotlight result{};
+        if (!scene.active || !std::isfinite(cursorMm.x) || !std::isfinite(cursorMm.y)) return result;
+        double nearest = 28.0;
+        for (size_t i = 0; i < scene.seams.size() && i < scene.seamEdgesMm.size(); ++i)
+        {
+            auto const& s = scene.seams[i];
+            auto const& edges = scene.seamEdgesMm[i];
+            bool const vertical = s.axis == PeerLayout::WorkspaceSeamAxis::Vertical;
+            double const t = vertical ? cursorMm.y : cursorMm.x;
+            double const n = vertical ? cursorMm.x : cursorMm.y;
+            if (t < s.overlapStartMm - 0.5 || t > s.overlapEndMm + 0.5) continue;
+            if (!scene.draggingSeamId.empty())
+            {
+                if (scene.draggingSeamId == s.seamId) return { &s, 1.0 };
+                continue;
+            }
+            double const d = (std::min)(std::abs(n - edges.anchor), std::abs(n - edges.target));
+            if (!std::isfinite(d) || d > nearest || (d == nearest && scene.hoveredSeamId != s.seamId))
+                continue;
+            nearest = d;
+            double const f = std::clamp((28.0 - d) / 20.0, 0.0, 1.0);
+            result = { &s, f * f * (3.0 - 2.0 * f) };
+        }
+        return result;
+    }
 
     struct BlueSeamHitResult
     {
@@ -440,6 +503,56 @@ namespace Calibration
         }
     }
 
+    struct SpotlightPlacement
+    {
+        PeerLayout::AdjacencyEdge edge{};
+        int x{}, y{};
+        int width{}, height{};
+        ScreenRectPx source{};
+    };
+
+    // 亮芯以准线的像素中心为基准。靠近重叠段端点时只裁剪位图，不挪动中心或覆盖相邻接缝。
+    inline std::optional<SpotlightPlacement> ComputeSpotlightPlacement(
+        LocalDisplayCalibrationSurfaceSpec const& disp, PeerLayout::WorkspaceSeamDescriptor const& seam,
+        int guideCenterPx, bool narrow) noexcept
+    {
+        bool const anchor = disp.hostId == seam.anchorHostId && disp.displayKey == seam.anchorDisplayKey;
+        if (!anchor && (disp.hostId != seam.targetHostId || disp.displayKey != seam.targetDisplayKey))
+            return std::nullopt;
+        auto const edge = anchor ? seam.anchorEdge : seam.targetEdge;
+        auto const& b = disp.boundsPx;
+        bool const vertical = seam.axis == PeerLayout::WorkspaceSeamAxis::Vertical;
+        int const extent = vertical ? b.Height() : b.Width();
+        int const center = guideCenterPx - (vertical ? b.top : b.left);
+        if (b.IsEmpty() || center < 0 || center >= extent) return std::nullopt;
+        for (auto const& seg : disp.border.SegmentsFor(edge))
+        {
+            if (!seg.isBlueSeam || !seg.seamId || *seg.seamId != seam.seamId) continue;
+            int const lo = std::clamp(static_cast<int>(std::lround(seg.startLogical)), 0, extent);
+            int const hi = std::clamp(static_cast<int>(std::lround(seg.endLogical)), 0, extent);
+            if (hi <= lo) continue;
+            double const spanMm = vertical ? disp.placement.heightMm : disp.placement.widthMm;
+            int const tolerance = static_cast<int>(std::ceil(0.5 * extent / (std::max)(1.0, spanMm)));
+            if (center < lo - tolerance || center > hi + tolerance) continue;
+            double const scale = disp.dpiScale > 0.1 ? disp.dpiScale : 1.0;
+            int const depth = (std::min)(static_cast<int>(std::lround((narrow ? 47 : 76) * scale)),
+                                         vertical ? b.Width() : b.Height());
+            int const half = static_cast<int>(std::lround((narrow ? 45 : 92) * scale));
+            int const start = center - half;
+            int const from = (std::max)(0, lo - start);
+            int const to = (std::min)(half * 2, hi - start);
+            if (to <= from) continue;
+            if (vertical)
+            {
+                int const x = edge == PeerLayout::AdjacencyEdge::Left ? b.left : b.right - depth;
+                return SpotlightPlacement{ edge, x, b.top + start + from, depth, half * 2, { 0, from, depth, to } };
+            }
+            int const y = edge == PeerLayout::AdjacencyEdge::Top ? b.top : b.bottom - depth;
+            return SpotlightPlacement{ edge, b.left + start + from, y, half * 2, depth, { from, 0, to, depth } };
+        }
+        return std::nullopt;
+    }
+
     // 格式化拖动时的毫米偏移读数（例如 "+18 mm" / "-12 mm" / "0 mm"）
     inline std::wstring FormatDeltaMmBadgeText(double deltaMm)
     {
@@ -549,12 +662,22 @@ namespace Calibration
             }
         };
 
+        struct SpotlightSurface
+        {
+            LayeredSurface sprite{};
+            PeerLayout::AdjacencyEdge edge{};
+            bool narrow{ false };
+            ScreenRectPx source{};
+            uint8_t alpha{ 0 };
+        };
+
         struct DisplaySurfacePool
         {
             std::array<LayeredSurface, 4> edges{}; // 0=Left, 1=Right, 2=Top, 3=Bottom
             std::array<EdgeStripRenderSnapshot, 4> edgeSnapshots{};
             LayeredSurface horizGuide{};
             LayeredSurface vertGuide{};
+            SpotlightSurface spotlight{};
             int lastGuideW{ 0 };
             int lastGuideH{ 0 };
             int lastGuideThicknessPx{ 0 };
@@ -576,13 +699,15 @@ namespace Calibration
         bool EnsureSurfaceBitmap(LayeredSurface& surface, int pixelWidth, int pixelHeight);
         void ReleaseSurfaceBitmap(LayeredSurface& surface);
         void DestroySurface(LayeredSurface& surface);
-        bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255);
+        bool PresentSurface(LayeredSurface& surface, int x, int y, uint8_t alpha = 255, ScreenRectPx source = {});
         void MoveGuideSurfaceFast(LayeredSurface& surface, int x, int y);
         void HideSurface(LayeredSurface& surface);
 
         void ApplySceneOnUiThread(OverlayScene const& scene);
         void HideAllOnUiThread();
-        void ApplyCursorGuidesOnUiThread();
+        void ApplyCursorGuidesOnUiThread(bool refreshRulers = false);
+        void ShowSpotlight(SpotlightSurface& spot, LocalDisplayCalibrationSurfaceSpec const& disp,
+            SeamSpotlight focus, int guideCenterPx, bool narrow);
 
         void RenderEdgeStripOnUiThread(
             LayeredSurface& surface,
@@ -642,6 +767,9 @@ namespace Calibration
         Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
 
         OverlayScene m_activeScene{};
+        std::string m_spotlightDragId;
+        ULONGLONG m_spotlightReleasedAt{ 0 };
+        PeerLayout::Point2D m_releaseCursorMm{};
         std::unordered_map<std::wstring, DisplaySurfacePool> m_screenPool;
         LayeredSurface m_donePill{};
         DonePillRenderSnapshot m_donePillSnapshot{};

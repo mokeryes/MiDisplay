@@ -9,7 +9,7 @@
 > **四大工程红线（Mission 6 全员 Worker 强制遵守）**
 > 1. **$0 零付费稳定签名与零内核驱动底线**：严禁引入需付费 Apple Developer ID Kext / DriverKit 或 Windows EV 内核签名的虚拟 HID 驱动；macOS 维持 [`build.sh`](../build.sh) 分层稳定签名（锚定 `subject.OU` 的 Designated Requirement，不含 `cdhash`，确保「设备控制和数据访问」TCC 权限覆盖升级免重授）；Windows 复用现有 `LocalSystem + TokenUIAccess=1` 的 `MiDisplayInputService`（[`windows/service/InputHelperRuntime.cpp`](../windows/service/InputHelperRuntime.cpp)）穿透高权管理员窗口、UAC 安全桌面与 `Winlogon` 锁屏。
 > 2. **无 Xcode 纯 `swiftc` 与 Windows 纯头文件 C++20 宿主机单测直编**：macOS 维持 `-target arm64-apple-macos13.0` 与 `x86_64-apple-macos13.0` 通用二进制直编，所有新增时钟校准、租约仲裁与按键定序算法必须落入 `macos/Sources/Core/` 以通过 [`test.sh`](../test.sh) 无硬件确定性回归；Windows 侧纯协议与状态机逻辑必须保持零 Win32 耦合（或 `#ifdef _WIN32` 隔离），支持在 macOS/Linux 宿主机直接通过 `clang++ -std=c++20 -Iwindows` 编译运行 `windows/tests/SoftKvmTests.cpp` 与 `windows/tests/InputServiceTests.cpp`。
-> 3. **协议频段隔离与向后兼容**：TCP Control `49528` 上的操作码 `0x40–0x46` 及 UDP `49530` 已分配给跨设备音频混合器（见 [`docs/AUDIO_MIXER_SPEC.md`](AUDIO_MIXER_SPEC.md)）；本规格书所有新增/扩展线协议严格收敛在 **`0x01–0x02`（可选微秒时标 JSON 键）与 `0x30–0x35`（新增 `0x35 KvmClockSync` 25B 二进制乒乓帧 + `0x32` 按 `kvmSymVer >= 2` 协商启用的时标尾部）**，确保与并行分支零协议号冲突且对旧版客户端 `100%` 向后兼容。
+> 3. **协议频段隔离与向后兼容**：TCP Control `49528` 上的操作码 `0x40–0x46` 及 UDP `49530` 已分配给跨设备音频混合器（见 [`docs/AUDIO_MIXER_SPEC.md`](AUDIO_MIXER_SPEC.md)）；本规格书所有新增/扩展线协议严格收敛在 **`0x01–0x02`（可选微秒时标 JSON 键）与 `0x30–0x36`（新增 `0x35 KvmClockSync` 25B 二进制乒乓帧、可选 `0x36 KvmEdgeGlow` 接缝预亮提示与 `0x32` 按 `kvmSymVer >= 2` 协商启用的时标尾部）**，确保与并行分支零协议号冲突且对旧版客户端 `100%` 向后兼容。
 > 4. **Liquid Glass 单色视觉铁律**：严格遵循 [`DESIGN.md`](../DESIGN.md) 双层分离原则；全局禁用 `#0071E3` / `#007AFF` 蓝色与一切 Emoji，托盘 `↔` 闪烁箭头、N2 悬浮胶囊通知与设置页控件保持纯单色墨黑/钛灰与 `≤ 2%` `Jade`（`#1A9E6F`）在线信号点。
 
 ---
@@ -434,13 +434,13 @@ injectedOsState  : BitSet256 (当前已向本机 OS 维持在 Down 态的逻辑�
 
 ## 5. 线协议扩展与跨语言黄金测试向量（Golden Test Vectors）
 
-所有 Soft KVM 线协议报文承载于 `PeerLink` **TCP Control 通道（端口 `49528`，`TCP_NODELAY = 1`，`IPTOS_LOWDELAY`）** 的 **12 字节大端明文帧头（`PeerFrameHeader` / `PlainFrame`）** 之内（注：`0x40–0x46` 已由跨设备音频混合器占用，Soft KVM 严格使用 `0x01–0x02` 与 `0x30–0x35`）：
+所有 Soft KVM 线协议报文承载于 `PeerLink` **TCP Control 通道（端口 `49528`，`TCP_NODELAY = 1`，`IPTOS_LOWDELAY`）** 的 **12 字节大端明文帧头（`PeerFrameHeader` / `PlainFrame`）** 之内（注：`0x40–0x46` 已由跨设备音频混合器占用，Soft KVM 严格使用 `0x01–0x02` 与 `0x30–0x36`）：
 
 ```text
 12-Byte PeerFrameHeader (Big-Endian, Verified in PeerProtocol.swift:544 & PeerProtocol.h:741):
 Offset  Size   Type        Field        Value for Soft KVM Control Frames
 0..3    4 B    uint32_be   payloadLen   Byte length of payload following this 12-byte header
-4       1 B    uint8       msgType      0x01..0x02 or 0x30..0x35
+4       1 B    uint8       msgType      0x01..0x02 or 0x30..0x36
 5       1 B    uint8       flags        0x00
 6..7    2 B    uint16_be   streamId     0x0000 (Control stream)
 8..11   4 B    uint32_be   seqLow32     Monotonic per-channel frame counter (1..UInt32.max)
@@ -458,8 +458,9 @@ Offset  Size   Type        Field        Value for Soft KVM Control Frames
 | **`0x33`** | `.kvmKeyUpSweep` / `KvmKeyUpSweep` | UTF-8 JSON | 不变 | 通知对端立即释放远端源已按下的全部键与非拖拽鼠标键 |
 | **`0x34`** | `.kvmControlSync` / `KvmControlSync` | UTF-8 JSON | 扩展可选键与 Action | 对称 LWW Toggle / Cursor Lock 同步（`crossing_mode_sync`）、租约归属广播（`motion_lease_sync`）、权威回报率广播（`polling_rate_sync`）、紧急退出（`emergency_reclaim`）、切源焦点移交（`switch_focus_handoff`） |
 | **`0x35`** | `.kvmClockSync` / `KvmClockSync` | **Big-Endian Binary (`25 B`)** | **v2 新增** | 微秒级四时间戳乒乓时钟校准（仅在 `peerSupportsSymmetricV2 == true` 后发送；未知 `msgType` 在旧端亦安全跳过不掉线） |
+| **`0x36`** | `.kvmEdgeGlow` / `KvmEdgeGlow` | 大端二进制，8–518 字节 | 可选，旧端忽略 | 仅提示对侧预亮位置和强度，独立于输入、焦点移交和校准光标 |
 
-### 5.2 二进制报文精确字节布局（`0x35` 与 `0x32 v2`）
+### 5.2 二进制报文精确字节布局（`0x35`、`0x36` 与 `0x32 v2`）
 
 #### 5.2.1 `0x35 KvmClockSync`（定长 `25` 字节大端二进制负载）
 ```text
@@ -515,6 +516,14 @@ Offset  Size   Type        Field        Description
 仅在对端本次连接已声明支持，且发送源确实取得未缩放硬件增量时，发送方才置 `0x0040`。例如同时声明租约且带同步时标时，标志为 `0x0078`，同条件旧式移动为 `0x0038`。不改变报文长度。同批次内不得混用两种移动单位。Windows 当前以系统光标差分发送，继续保留旧格式。接收端按标志逐批判断，只有相对移动参与缩放。旧式增量、按钮、滚轮与绝对定位保持原值。
 
 Windows 在注入线程用双精度分轴保留舍入余量，在倍率或会话改变、绝对定位、切回旧式增量、静止 250 ms 后重置。GPUI 快照的 `mouse_speed` 和 `source_mouse_speed` 为 25–200 的百分数，命令为 `Op::Setting(0, "peer.mouse_speed", value)`。例如源标记 0.6875 对应 69，默认倍率 100 仍独立于该标记。
+
+#### 5.2.3 `0x36 KvmEdgeGlow` 接缝预亮
+
+使用 Control 通道，`flags = streamId = 0`。负载依次为版本号（1）、强度（1–255）、出口方向（右 0、左 1、上 2、下 3）、保留位（0）、重叠区内的位置（大端 UInt16，0–65535）、源和目标显示器键的 UTF-8 字节数（各 1–255），最后按顺序写入两个键。除位置和键外，各字段均占一个字节。熄灭帧固定为 `01 00 00 00 00 00 00 00`。
+
+仅在允许跨屏且未校准时，光标所在端发送最新位置。每秒最多约 60 帧，停留时每 150 ms 刷新一次，发送忙时可丢弃，无需确认。对端按反向显示器对和入口方向匹配实际接缝，映射到自己的重叠区，以来源强度的 57% 显示，不回传。
+
+跨过接缝时，两端辉光从最后的位置和强度原地淡出约 140 ms，指针立即移交。落地后继续向屏内移动时保持熄灭，离开 28 DIP 感应区、切换到其他接缝或向接缝折返至少 2 DIP 后恢复预亮。超时 450 ms、非跨缝的焦点切换、锁定或断线时立即清除。校准聚光沿用 `0x15` 的物理坐标。
 
 ### 5.3 JSON 控制报文扩展规范（`0x34` / `0x30` / `0x01–0x02`）
 
