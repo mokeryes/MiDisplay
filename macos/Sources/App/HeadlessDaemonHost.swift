@@ -264,6 +264,8 @@ final class HeadlessDaemonHost: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.prohibited)
+        VolumeHUDController.shared.isHeadlessEngineMode = true
+        InputSwitchHUD.shared.isHeadlessEngineMode = true
 
         let headlessPrompt = HeadlessEngineUiPromptDelegate()
         let appState = AppState(

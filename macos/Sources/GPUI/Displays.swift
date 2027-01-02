@@ -172,13 +172,7 @@ import Combine
   var lockObservers = [NSObjectProtocol]()
   var lastAudio: Audio?
   var lastCollaboration: Collaboration?
-  var clips = [HistoryItem]()
-  var finished = [TransferProgressSnapshot]()
-  var transferPreviews = [String: ClipboardPreview]()
-  var historySubscription: AnyCancellable?
-  var pastedClocks = [String: UInt64]()
-  var historyOwner: String?
-  var historyStart = ProcessInfo.processInfo.systemUptime
+  var lastHistoryOwnerGeneration: UInt64 = 0
   var recording: NSObjectProtocol?
   var recordingHint = ""
   var lastOverflow = false
@@ -235,6 +229,15 @@ import Combine
     state.onDismissQuickPanel = { host.outside() }
     state.onRequestGracefulQuit = { send(6) }
     state.onNotifyUser = { [weak self] kind, title, detail, page in
+      self?.notify(kind, title, detail, page: page)
+    }
+    VolumeHUDController.shared.onPresentExternalHud = { [weak self] label, percent, isVolume, isMuted, targetDisplayId, detail in
+      self?.presentLevel(label, percent, isVolume, isMuted, targetDisplayId, detail: detail)
+    }
+    VolumeHUDController.shared.onDismissExternalHud = { [weak self] in
+      self?.dismissLevel()
+    }
+    InputSwitchHUD.shared.onPresentExternalNotice = { [weak self] kind, title, detail, page in
       self?.notify(kind, title, detail, page: page)
     }
     state.clipboardSync.onOpenFilesPanel = { host.openCenterPage(6) }
@@ -838,12 +841,10 @@ import Combine
     state.stopBleDiscovery()
     signals.forEach { $0.cancel() }
     observers.removeAll()
-    historySubscription = nil
+    VolumeHUDController.shared.onPresentExternalHud = nil
+    VolumeHUDController.shared.onDismissExternalHud = nil
+    InputSwitchHUD.shared.onPresentExternalNotice = nil
     lastCollaboration = nil
-    pastedClocks.removeAll()
-    clips.removeAll()
-    finished.removeAll()
-    transferPreviews.removeAll()
     jobs.values.forEach { $0.cancel() }
     state.restoreSystemDisplaysBeforeExit()
     AppLogger.shared.flush()

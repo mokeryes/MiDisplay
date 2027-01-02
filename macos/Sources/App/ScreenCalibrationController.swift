@@ -69,7 +69,9 @@ final class ScreenCalibrationController: ObservableObject {
     private func reportLayoutFailure() {
         AppLogger.shared.warning("屏幕排列未能确认，需要重新核对", category: .peer)
         DispatchQueue.main.async {
-            hardware?.notify(2, "屏幕排列需要核对", "显示器连接已变化或系统未接受写入", page: 2)
+            MainActor.assumeIsolated {
+                AppState.current?.onNotifyUser?(2, "屏幕排列需要核对", "显示器连接已变化或系统未接受写入", 2)
+            }
         }
     }
 

@@ -2,13 +2,6 @@ import AppKit
 import Combine
 
 extension DisplaySession {
-  struct HistoryItem {
-    let id: UInt32, text: String?, png: Data?, time: Date
-    let title: String, source: String, kind: String, host: Int
-    // Only an incoming file offer has a clock. Never retain its capability in a history item.
-    let clock: UInt64?
-    var preview: ClipboardPreview?
-  }
   struct PeerRow: Encodable, Equatable {
     let id: UInt32, title: String, detail: String, host: Int, link: String, actions: [String]
     var enabled: Bool?
@@ -35,124 +28,17 @@ extension DisplaySession {
   }
 
   func bindCollaboration() {
-    let c = state.clipboardSync
+    // History items (10), completed transfer archive (20), and 4 KiB JPEG thumbnails
+    // are owned by `state.clipboardSync.historyStore` inside the Engine so headless runs
+    // preserve full history across UI disconnects/restarts.
     syncOwner()
-    c.receivedContent = { [weak self] text, png in
-      if let text { self?.remember("text", title: text, text: text) }
-      else if let png { self?.remember("image", title: "图片", png: png) }
-    }
-    c.sharedCopyForHistory = { [weak self] payload in
-      switch payload {
-      case .plainText(let text): self?.remember("text", title: text, local: true, text: text)
-      case .pngImage(let data): self?.remember("image", title: "图片", local: true, png: data)
-      case .fileURLs(let urls):
-        guard let first = urls.first else { return }
-        let name = Self.fileName(first.lastPathComponent)
-        let kind = ClipboardPreview.fileKind(name, folder: first.hasDirectoryPath, count: urls.count)
-        self?.remember(
-          kind, title: urls.count > 1 ? "\(name) 等 \(urls.count) 个项目" : name, local: true,
-          file: urls.count == 1 ? first : nil)
-      }
-    }
-    c.receivedIndexForHistory = { [weak self] index in
-      guard let self, !index.cleared, let first = index.items.first,
-        index.originHostId == self.state.peerLink.connectedPeerHostId else { return }
-      self.remember(
-        ClipboardPreview.fileKind(first.name, folder: first.isDir, count: index.itemCount),
-        title: Self.fileName(index.primaryDisplayTitle), clock: index.clock)
-    }
-    c.filePasteForHistory = { [weak self] transfer, clock in
-      guard let self, self.clips.contains(where: { $0.clock == clock }) else { return }
-      self.pastedClocks[transfer] = clock
-    }
-    // Terminal transfers can disappear before the panel reopens. Observe their normal
-    // progress stream, without requesting a file just to obtain a preview.
-    historySubscription = c.$transfers.sink { [weak self] in self?.archiveTransfers($0) }
-  }
-
-  private static func fileName(_ value: String) -> String {
-    let name = value.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last
-    return name.map(String.init) ?? "文件"
-  }
-
-  private func remember(
-    _ kind: String, title: String, local: Bool = false, text: String? = nil, png: Data? = nil,
-    file: URL? = nil, clock: UInt64? = nil
-  ) {
-    let p = state.peerLink
-    guard !stopped, state.clipboardSync.isEnabled, let peer = p.pairedPeer,
-      p.connectedPeerHostId == peer.peerHostId
-    else { return }
-    syncOwner()
-    let source = local ? p.localHostName : (p.connectedPeerHostName ?? peer.peerHostName)
-    let windows = (p.connectedPeerOs ?? peer.peerOs).lowercased() == "windows"
-    let host = local || !windows ? 1 : 0
-    // Larger copies still have a source and preview. Only retain a payload
-    // when it fits the existing per-item limit for the Copy action.
-    let reusable = (text?.utf8.count ?? png?.count ?? 0) <= ClipboardPreview.payloadLimit
-    var item = HistoryItem(
-      id: next, text: reusable ? text : nil, png: reusable ? png : nil, time: Date(),
-      title: String(title.unicodeScalars.prefix(96)),
-      source: String(source.unicodeScalars.prefix(96)), kind: kind, host: host, clock: clock)
-    if let input = png.map(ClipboardPreview.Source.png) ?? file.map(ClipboardPreview.Source.file) {
-      item.preview = ClipboardPreview(input, kind: kind) { [weak self] in self?.schedule() }
-    }
-    clips.insert(item, at: 0)
-    next += 1
-    clips = Array(clips.prefix(10))
-    prunePreviews()
-    schedule()
-  }
-
-  private func archiveTransfers(_ snapshots: [TransferProgressSnapshot]) {
-    guard !stopped else { return }
-    syncOwner()
-    guard historyOwner != nil, state.clipboardSync.isEnabled else { return }
-    var changed = false
-    for t in snapshots where t.phase.isTerminal && t.startedAtUptime >= historyStart {
-      guard !finished.contains(where: { $0.transferId == t.transferId }) else { continue }
-      changed = true
-      finished.append(t)
-      let clock = pastedClocks.removeValue(forKey: t.transferId)
-      guard t.phase == .completed, t.direction == .receiving, t.itemCount == 1,
-        t.finalizedURLs.count == 1, let file = t.finalizedURLs.first else { continue }
-      let kind = ClipboardPreview.fileKind(file.lastPathComponent, folder: file.hasDirectoryPath, count: 1)
-      let preview = ClipboardPreview(.file(file), kind: kind) { [weak self] in self?.schedule() }
-      transferPreviews[t.transferId] = preview
-      if let clock, let i = clips.firstIndex(where: { $0.clock == clock }) {
-        clips[i].preview = preview
-      }
-    }
-    guard changed else { return }
-    finished = Array(finished.sorted { $0.startedAtUptime > $1.startedAtUptime }.prefix(20))
-    prunePreviews()
-  }
-
-  private func prunePreviews() {
-    // Each entry can own at most one 4 KiB thumbnail. Keep at most ten, sharing
-    // a completed download's thumbnail between its offer and transfer row.
-    var kept = Set(clips.compactMap { $0.preview?.mediaID })
-    var current = [String: ClipboardPreview]()
-    for t in finished {
-      guard let preview = transferPreviews[t.transferId] else { continue }
-      if let key = preview.mediaID {
-        guard kept.count < 10 || kept.contains(key) else { continue }
-        kept.insert(key)
-      }
-      current[t.transferId] = preview
-    }
-    transferPreviews = current
   }
 
   func syncOwner() {
-    let owner = state.clipboardSync.isEnabled ? state.peerLink.pairedPeer?.peerHostId : nil
-    guard historyOwner != owner else { return }
-    clips.removeAll()
-    finished.removeAll()
-    transferPreviews.removeAll()
-    pastedClocks.removeAll()
-    historyStart = ProcessInfo.processInfo.systemUptime
-    historyOwner = owner
+    state.clipboardSync.syncHistoryOwner()
+    let gen = state.clipboardSync.historyStore.ownerGeneration
+    guard lastHistoryOwnerGeneration != gen else { return }
+    lastHistoryOwnerGeneration = gen
     // Even with every window hidden, drop any cached rendering of the previous owner.
     lastCollaboration?.clipboard.removeAll()
     lastCollaboration?.transfers.removeAll()
@@ -273,7 +159,9 @@ extension DisplaySession {
       row("directory", "默认接收目录", c.displayDefaultPasteDirectoryPath, ["open", "choose"])
     ]
     guard c.isEnabled, !locked, let peer = p.pairedPeer else { return model }
-    var budget = 40 * 1024
+    let store = c.historyStore
+    let clips = store.clipboardItems
+    var budget = TransferAndClipboardHistoryStore.maxSnapshotThumbnailBudgetBytes
     func decorate(_ entry: inout PeerRow, _ kind: String, _ time: Date?, _ preview: ClipboardPreview?) {
       entry.kind = preview?.kind ?? kind
       if let time { entry.stamp = UInt64(max(0, time.timeIntervalSince1970)) }
@@ -284,31 +172,30 @@ extension DisplaySession {
     }
     let remote = p.connectedPeerHostName ?? peer.peerHostName
     let remoteOS = (p.connectedPeerOs ?? peer.peerOs).lowercased() == "windows" ? "windows" : "macos"
-    var pendingID: UInt32?
+    var pendingEntryId: String?
     if let files = c.armedRemoteFileIndex, !files.cleared, files.originHostId == owner,
       let first = files.items.first
     {
-      let clip = clips.first { $0.clock == files.clock }
-      pendingID = clip?.id
+      let clip = store.clipboardItem(forOfferClock: files.clock)
+      pendingEntryId = clip?.entryId
       var detail = clip?.source ?? remote
       if let clip { detail += " · " + clip.time.formatted(date: .omitted, time: .shortened) }
       var item = row(
-        "index/\(files.token)", Self.fileName(files.primaryDisplayTitle), detail + " · 待粘贴",
-        ["discard", "paste"], remoteOS)
+        "index/\(files.token)", TransferAndClipboardHistoryStore.sanitizedFileName(files.primaryDisplayTitle),
+        detail + " · 待粘贴", ["discard", "paste"], remoteOS)
       let kind = ClipboardPreview.fileKind(first.name, folder: first.isDir, count: files.itemCount)
       decorate(&item, kind, clip?.time, clip?.preview)
       model.sharing.append(item)
     }
-    for clip in clips where clip.id != pendingID {
+    for clip in clips where clip.entryId != pendingEntryId {
       var item = PeerRow(
-        id: clip.id, title: clip.title,
+        id: peerID("clip/" + clip.entryId), title: clip.title,
         detail: clip.source + " · " + clip.time.formatted(date: .omitted, time: .shortened),
-        host: clip.host, link: "", actions: clip.text != nil || clip.png != nil ? ["copy"] : [])
+        host: clip.host, link: "", actions: clip.canCopy ? ["copy"] : [])
       decorate(&item, clip.kind, clip.time, clip.preview)
       model.clipboard.append(item)
     }
-    let ongoing = c.transfers.filter { $0.phase.isOngoing && $0.startedAtUptime >= historyStart }
-    let transfers = (ongoing + finished).prefix(40)
+    let transfers = store.combinedTransfers(liveTransfers: c.transfers, includeFinished: true).prefix(40)
     let local = transfers.contains { $0.direction == .sending } ? p.localHostName : ""
     for t in transfers {
       let sending = t.direction == .sending
@@ -331,7 +218,7 @@ extension DisplaySession {
       case .cancelled: info.append("已取消")
       }
       if t.isDropFallbackToDefault { info.append("已回退到默认目录") }
-      var name = Self.fileName(t.title)
+      var name = TransferAndClipboardHistoryStore.sanitizedFileName(t.title)
       if t.totalFiles > 1 || t.itemCount > 1 {
         let total = max(t.totalFiles, t.itemCount)
         name += " (\(min(t.completedFiles, total))/\(total))"
@@ -341,7 +228,7 @@ extension DisplaySession {
         sending ? "macos" : remoteOS)
       if t.phase.isOngoing { item.progress = t.percentageInt }
       let kind = ClipboardPreview.fileKind(t.title, folder: t.totalFiles > 1, count: t.itemCount)
-      decorate(&item, kind, started, transferPreviews[t.transferId])
+      decorate(&item, kind, started, store.preview(forTransferId: t.transferId))
       model.transfers.append(item)
     }
     return model
@@ -469,36 +356,31 @@ extension DisplaySession {
     case "sync": c.isEnabled.toggle()
     case "paste", "discard":
       guard c.isEnabled, !locked, let files = c.armedRemoteFileIndex,
-        files.originHostId == historyOwner, peerHandles["index/\(files.token)"] == id
+        files.originHostId == c.historyStore.ownerHostId, peerHandles["index/\(files.token)"] == id
       else { return false }
       if op == "paste" { c.pasteArmedFilesToDefaultDirectory() }
       else { c.clearArmedRemoteFiles() }
     case "open": c.openDefaultPasteDirectory()
     case "choose": c.chooseDefaultPasteDirectory()
     case "clear":
-      clips.removeAll()
-      pastedClocks.removeAll()
+      c.clearClipboardHistory()
     case "copy":
-      guard c.isEnabled, !locked, let a = clips.first(where: { $0.id == id }),
-        a.text != nil || a.png != nil else { return false }
-      c.copyReceived(a.text, a.png)
+      guard c.isEnabled, !locked,
+        let a = c.historyStore.clipboardItems.first(where: { peerHandles["clip/" + $0.entryId] == id }),
+        a.canCopy else { return false }
+      _ = c.copyHistoryItem(entryId: a.entryId)
     case "pause", "resume", "cancel", "dismiss", "reveal":
-      guard let t = (c.transfers + finished).first(where: { peerID("file/" + $0.transferId) == id })
+      let allTransfers = c.historyStore.combinedTransfers(liveTransfers: c.transfers, includeFinished: true)
+      guard let t = allTransfers.first(where: { peerHandles["file/" + $0.transferId] == id })
       else { return false }
       switch op {
       case "pause": c.pauseTransfer(transferId: t.transferId)
       case "resume": c.resumeTransfer(transferId: t.transferId)
       case "cancel": c.cancelTransfer(transferId: t.transferId)
       case "dismiss":
-        c.dismissTransfer(transferId: t.transferId)
-        finished.removeAll { $0.transferId == t.transferId }
-        transferPreviews[t.transferId] = nil
+        c.dismissTransfer(transferId: t.transferId, removeFromArchive: true)
       default:
-        if !t.finalizedURLs.isEmpty {
-          NSWorkspace.shared.activateFileViewerSelecting(t.finalizedURLs)
-        } else if let url = t.destinationURL {
-          NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
+        _ = c.revealCompletedFilesInFinder(transferId: t.transferId)
       }
     default: return false
     }

@@ -158,6 +158,12 @@ private struct VolumeHUDView: View {
 final class VolumeHUDController {
     static let shared = VolumeHUDController()
 
+    /// 供外部 UI 宿主（Phase 1 GPUI `DisplaySession` 或 Phase 2 JSON-RPC 事件总线）接管常规亮度/音量 HUD。
+    var onPresentExternalHud: ((_ label: String, _ percent: Int, _ isVolume: Bool, _ isMuted: Bool, _ targetDisplayId: CGDirectDisplayID?, _ detail: String?) -> Void)?
+    var onDismissExternalHud: (() -> Void)?
+    /// 纯无头引擎模式下禁止自行创建交互/HUD `NSPanel`，仅在注入 `onPresentExternalHud` 时转发至已连 GUI。
+    var isHeadlessEngineMode: Bool = false
+
     private let model = VolumeHUDModel()
     private var panel: HUDPanel?
     private var hideWorkItem: DispatchWorkItem?
@@ -246,7 +252,10 @@ final class VolumeHUDController {
     }
 
     func hideImmediately() {
-        if let hardware { hardware.dismissLevel(); return }
+        if let onDismissExternalHud {
+            onDismissExternalHud()
+            return
+        }
         fadeGeneration &+= 1
         hideWorkItem?.cancel()
         hideWorkItem = nil
@@ -258,14 +267,14 @@ final class VolumeHUDController {
         autoHide: Bool = true,
         autoHideDelay: TimeInterval = 1.15
     ) {
-        if let hardware {
+        if let onPresentExternalHud {
             let hold = model.mode == .brightnessHoldToOff
             let label = hold ? "\(model.holdRemainingSeconds) 秒后熄屏" : model.monitorName
             let percent = hold ? Int(model.holdProgress * 100) : model.value * 100 / max(1, model.maxValue)
-            hardware.presentLevel(label, percent, model.mode == .volume, model.isMuted, targetDisplayId, detail: nil)
+            onPresentExternalHud(label, percent, model.mode == .volume, model.isMuted, targetDisplayId, nil)
             return
         }
-        guard Config.showScreenHudOverlay else { return }
+        guard !isHeadlessEngineMode, Config.showScreenHudOverlay else { return }
         let panel = ensurePanel()
         position(panel, targetDisplayId: targetDisplayId)
 

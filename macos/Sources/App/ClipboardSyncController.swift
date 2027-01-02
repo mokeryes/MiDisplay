@@ -26,6 +26,7 @@ final class ClipboardSyncController: ObservableObject {
                 rustBridge?.setClipboardSyncEnabled(isEnabled)
             }
             if !isEnabled { clearPresentedFileIndex() }
+            syncHistoryOwner()
             restartPasteboardPolling(refresh: true)
             reconcileCmdVInterception()
             AppLogger.shared.info("双机剪贴板与跨机文件粘贴同步已\(isEnabled ? "开启" : "关闭")", category: .peer)
@@ -42,6 +43,7 @@ final class ClipboardSyncController: ObservableObject {
     @Published private(set) var armedRemoteFileIndex: RemoteFileIndexPayload?
     @Published private(set) var transfers: [TransferProgressSnapshot] = []
     @Published private(set) var activeTransfer: TransferProgressSnapshot?
+    @Published private(set) var historyRevision: UInt64 = 0
     @Published private(set) var isMenuBarTransferIndicatorActive: Bool = false
     @Published private(set) var menuBarTransferProgress: Double?
     @Published private(set) var transferEngineBackend: TransferEngineBackend
@@ -89,8 +91,12 @@ final class ClipboardSyncController: ObservableObject {
 
     let engine: ClipboardSyncEngine
     let rustBridge: RustClipboardFileBridge?
+    /// 引擎归属的剪贴板历史（10 条）、传输完成归档（20 条）与 4 KiB JPEG 缩略图元数据存储（跨 GUI 启停持久留存）
+    let historyStore = TransferAndClipboardHistoryStore()
     private unowned let peerLink: PeerLinkController
     private let capsuleController = TransferCapsuleController()
+    private var peerOwnerCancellable: AnyCancellable?
+    private var isStopped = false
     private var activeInboundDragSession: DragSessionSyncPayload?
     private var rustTransferNumericIds: [String: UInt64] = [:]
     private var nextRustTransferNumericId: UInt64 = 1
@@ -188,6 +194,11 @@ final class ClipboardSyncController: ObservableObject {
             self.pollPasteboardIfNeeded()
         }
 
+        historyStore.onChange = { [weak self] in
+            self?.historyRevision &+= 1
+        }
+        syncHistoryOwner()
+
         wireEngineCallbacks()
         wireCapsuleCallbacks()
         wirePeerLinkObservers()
@@ -217,12 +228,16 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     func stop() {
+        isStopped = true
+        peerOwnerCancellable?.cancel()
+        peerOwnerCancellable = nil
         peerLink.onClipboardSessionChanged = nil
         peerLink.onPeerClipboardClock = nil
         peerLink.clipboardClockProvider = nil
         stopPasteboardPolling()
         remoteImageApplyGeneration &+= 1
         engine.isEnabled = false
+        historyStore.resetAll()
         replayRearmWorkItem?.cancel()
         replayRearmWorkItem = nil
         for (_, work) in autoFadeWorkItems {
@@ -238,6 +253,68 @@ final class ClipboardSyncController: ObservableObject {
         clearInboundDragSession()
         rustBridge?.clearRemoteFileIndex()
         rustBridge?.revokeDrag(dragId: nil)
+    }
+
+    // MARK: - 引擎归属剪贴板历史（10 条）与传输归档（20 条）访问 API（CLI / RPC / GUI 共用）
+
+    private var currentHistoryPeerContext: ClipboardHistoryPeerContext {
+        ClipboardHistoryPeerContext(
+            isEnabled: isEnabled && !isStopped,
+            localHostId: peerLink.localHostId,
+            localHostName: peerLink.localHostName,
+            pairedPeerHostId: peerLink.pairedPeer?.peerHostId,
+            pairedPeerHostName: peerLink.pairedPeer?.peerHostName,
+            pairedPeerOs: peerLink.pairedPeer?.peerOs,
+            connectedPeerHostId: peerLink.connectedPeerHostId,
+            connectedPeerHostName: peerLink.connectedPeerHostName,
+            connectedPeerOs: peerLink.connectedPeerOs
+        )
+    }
+
+    func syncHistoryOwner() {
+        _ = historyStore.syncOwner(
+            isEnabled: isEnabled && !isStopped,
+            pairedPeerHostId: peerLink.pairedPeer?.peerHostId
+        )
+    }
+
+    func clearClipboardHistory() {
+        syncHistoryOwner()
+        historyStore.clearClipboardHistory()
+    }
+
+    @discardableResult
+    func copyHistoryItem(entryId: String) -> Bool {
+        syncHistoryOwner()
+        guard isEnabled, !isStopped,
+              let item = historyStore.clipboardItem(byEntryId: entryId),
+              item.canCopy else {
+            return false
+        }
+        copyReceived(item.text, item.png)
+        return true
+    }
+
+    func clipboardHistoryMetadata(
+        limit: Int? = nil,
+        includeThumbnails: Bool = true
+    ) -> [ClipboardHistoryEntryMetadata] {
+        syncHistoryOwner()
+        guard isEnabled, !isStopped else { return [] }
+        return historyStore.clipboardHistoryMetadata(limit: limit, includeThumbnails: includeThumbnails)
+    }
+
+    func transferHistoryMetadata(
+        includeFinished: Bool = true,
+        includeThumbnails: Bool = true
+    ) -> [TransferHistoryEntryMetadata] {
+        syncHistoryOwner()
+        guard isEnabled, !isStopped else { return [] }
+        return historyStore.transferHistoryMetadata(
+            liveTransfers: transfers,
+            includeFinished: includeFinished,
+            includeThumbnails: includeThumbnails
+        )
     }
 
     // MARK: - TransferEngineV3 灰度切换与对端协议协商
@@ -556,12 +633,16 @@ final class ClipboardSyncController: ObservableObject {
     // MARK: - 用户操作 API（供宿主控制中心与胶囊浮层调用）
 
     func pasteArmedFilesToDefaultDirectory() {
+        pasteArmedFiles(to: nil)
+    }
+
+    func pasteArmedFiles(to customDirectoryURL: URL?) {
         guard let idx = armedRemoteFileIndex else { return }
         if !canAcceptNewReceiveTransfer() {
             resurfaceCapsuleForCapacityLimit()
             return
         }
-        let destURL = defaultPasteDirectoryURL
+        let destURL = customDirectoryURL ?? defaultPasteDirectoryURL
         try? FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
         if !peerLink.isBulkConnected && peerLink.isConnected {
             peerLink.connection.ensureBulkConnected(timeoutMs: 1800) { [weak self] ready in
@@ -622,8 +703,11 @@ final class ClipboardSyncController: ObservableObject {
         }
     }
 
-    func dismissTransfer(transferId: String) {
+    func dismissTransfer(transferId: String, removeFromArchive: Bool = true) {
         removeTransferFromUI(transferId: transferId)
+        if removeFromArchive {
+            _ = historyStore.dismissTransfer(transferId: transferId)
+        }
     }
 
     func dismissFinishedTransfer() {
@@ -642,15 +726,21 @@ final class ClipboardSyncController: ObservableObject {
         rebuildPublishedTransfersAndSyncUI()
     }
 
-    func revealCompletedFilesInFinder(transferId: String) {
-        guard let snap = transfersById[transferId] ?? transfers.first(where: { $0.transferId == transferId }) else {
-            return
+    @discardableResult
+    func revealCompletedFilesInFinder(transferId: String) -> Bool {
+        guard let snap = transfersById[transferId]
+            ?? transfers.first(where: { $0.transferId == transferId })
+            ?? historyStore.finishedTransfer(byId: transferId) else {
+            return false
         }
         if !snap.finalizedURLs.isEmpty {
             NSWorkspace.shared.activateFileViewerSelecting(snap.finalizedURLs)
+            return true
         } else if let dir = snap.destinationURL {
-            NSWorkspace.shared.open(dir)
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+            return true
         }
+        return false
     }
 
     func revealCompletedFilesInFinder() {
@@ -698,7 +788,7 @@ final class ClipboardSyncController: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.canApplyRemoteContent, self.engine.isCurrentRevision(revision) else { return }
                 self.applyRemoteTextToPasteboard(text)
-                self.receivedContent?(text, nil)
+                self.historyStore.recordReceivedText(text, context: self.currentHistoryPeerContext)
             }
         }
 
@@ -710,7 +800,7 @@ final class ClipboardSyncController: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.canApplyRemoteContent, self.engine.isCurrentRevision(revision) else { return }
                     self.applyRemoteImageToPasteboard(pngData, preencodedTiffData: tiffData)
-                    self.receivedContent?(nil, pngData)
+                    self.historyStore.recordReceivedImage(pngData, context: self.currentHistoryPeerContext)
                 }
             }
         }
@@ -728,7 +818,9 @@ final class ClipboardSyncController: ObservableObject {
                 }
                 self.syncRemoteFileIndexToSystemPasteboard(index)
                 self.reconcileCmdVInterception()
-                if let index { self.receivedIndexForHistory?(index) }
+                if let index {
+                    self.historyStore.recordReceivedFileIndex(index, context: self.currentHistoryPeerContext)
+                }
             }
         }
 
@@ -756,7 +848,7 @@ final class ClipboardSyncController: ObservableObject {
             self?.revealCompletedFilesInFinder(transferId: transferId)
         }
         capsuleController.onDismiss = { [weak self] transferId in
-            self?.dismissTransfer(transferId: transferId)
+            self?.dismissTransfer(transferId: transferId, removeFromArchive: false)
         }
         capsuleController.onOpenPanel = { [weak self] in
             self?.onOpenFilesPanel?()
@@ -764,6 +856,14 @@ final class ClipboardSyncController: ObservableObject {
     }
 
     private func wirePeerLinkObservers() {
+        peerOwnerCancellable = peerLink.$pairedPeer.sink { [weak self] peer in
+            guard let self else { return }
+            _ = self.historyStore.syncOwner(
+                isEnabled: self.isEnabled && !self.isStopped,
+                pairedPeerHostId: peer?.peerHostId
+            )
+        }
+
         peerLink.onClipboardSessionChanged = { [weak self] connected in
             guard let self else { return }
             if connected && self.pollingSession != 0 {
@@ -775,6 +875,7 @@ final class ClipboardSyncController: ObservableObject {
                 self.clearInboundDragSession()
                 self.rustBridge?.revokeDrag(dragId: nil)
             }
+            self.syncHistoryOwner()
             self.restartPasteboardPolling(refresh: false)
             self.reconcileCmdVInterception()
         }
@@ -879,7 +980,7 @@ final class ClipboardSyncController: ObservableObject {
         }
         lastObservedChangeCount = changeCount
         if engine.handleLocalCopy(changeCount: changeCount, pasteboardTypes: pasteboardTypes, payload: payload) {
-            sharedCopyForHistory?(payload)
+            historyStore.recordLocalCopy(payload, context: currentHistoryPeerContext)
         }
     }
 
@@ -1025,11 +1126,6 @@ final class ClipboardSyncController: ObservableObject {
     // MARK: - 远端内容写入本地剪贴板（标记自写防回环）
 
     var onOpenFilesPanel: (() -> Void)?
-    var receivedContent: ((String?, Data?) -> Void)?
-    // View-only notifications, after the engine's privacy, ownership and revision checks.
-    var sharedCopyForHistory: ((LocalClipboardPayload) -> Void)?
-    var receivedIndexForHistory: ((RemoteFileIndexPayload) -> Void)?
-    var filePasteForHistory: ((_ transferID: String, _ clock: UInt64) -> Void)?
     func copyReceived(_ text: String?, _ png: Data?) {
         if let text {
             applyRemoteTextToPasteboard(text)
@@ -1262,7 +1358,9 @@ final class ClipboardSyncController: ObservableObject {
         ) else {
             return
         }
-        if !isDragDrop { filePasteForHistory?(transferId, index.clock) }
+        if !isDragDrop {
+            historyStore.recordFilePaste(transferId: transferId, offerClock: index.clock)
+        }
         pendingPullContexts[transferId] = PendingPullContext(
             transferId: transferId,
             targetKind: targetKind,
@@ -1394,6 +1492,7 @@ final class ClipboardSyncController: ObservableObject {
             terminatedTransferIds[id] = now
             removeTransferSummaryFromRust(transferId: id)
             pendingPullContexts.removeValue(forKey: id)
+            historyStore.discardPastedClock(forTransferId: id)
             removeTransferFromUI(transferId: id)
         }
     }
@@ -1470,6 +1569,11 @@ final class ClipboardSyncController: ObservableObject {
 
         transfers = sorted
         activeTransfer = sorted.first
+        _ = historyStore.archiveTransfers(
+            sorted,
+            isEnabled: isEnabled && !isStopped,
+            pairedPeerHostId: peerLink.pairedPeer?.peerHostId
+        )
 
         if sorted.isEmpty || !uiPromptDelegate.shouldPresentInteractiveOverlayPanels() {
             capsuleController.hide()

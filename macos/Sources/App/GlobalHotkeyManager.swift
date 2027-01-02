@@ -163,6 +163,11 @@ private struct InputSwitchHUDView: View {
 final class InputSwitchHUD {
     static let shared = InputSwitchHUD()
 
+    /// 供外部 UI 宿主（Phase 1 GPUI `DisplaySession` 或 Phase 2 JSON-RPC 事件总线）接管输入切换/跨屏横幅通知。
+    var onPresentExternalNotice: ((_ kind: Int, _ title: String, _ detail: String, _ page: Int) -> Void)?
+    /// 纯无头引擎模式下禁止自行创建 `InputSwitchHUDPanel`，仅在注入 `onPresentExternalNotice` 时转发至已连 GUI。
+    var isHeadlessEngineMode: Bool = false
+
     private struct ContentSignature: Equatable {
         let iconMode: InputSwitchHUDModel.IconMode
         let title: String
@@ -262,14 +267,15 @@ final class InputSwitchHUD {
         duration: TimeInterval,
         targetDisplayId: CGDirectDisplayID?
     ) {
-        if let hardware {
+        if let onPresentExternalNotice {
             if case .kvmBidirectionalArrow = iconMode {
-                hardware.notify(1, title, subtitle ?? "", page: 4)
+                onPresentExternalNotice(1, title, subtitle ?? "", 4)
             } else {
-                hardware.notify(2, title, subtitle ?? "", page: 1)
+                onPresentExternalNotice(2, title, subtitle ?? "", 1)
             }
             return
         }
+        guard !isHeadlessEngineMode else { return }
         let normalizedSubtitle = subtitle.flatMap { $0.isEmpty ? nil : $0 }
         let signature = ContentSignature(
             iconMode: iconMode,
