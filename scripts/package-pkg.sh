@@ -33,16 +33,20 @@ cat > "$SCRIPTS_DIR/preinstall" <<'SCRIPT'
 #!/bin/zsh
 set -u
 
+pkill -TERM -x MiDisplayUI 2>/dev/null || true
 pkill -TERM -x MiDisplay 2>/dev/null || true
 pkill -TERM -x MonitorSwitch 2>/dev/null || true
 
 for _ in {1..25}; do
-  if ! pgrep -x MiDisplay >/dev/null 2>&1 && ! pgrep -x MonitorSwitch >/dev/null 2>&1; then
+  if ! pgrep -x MiDisplay >/dev/null 2>&1 && ! pgrep -x MiDisplayUI >/dev/null 2>&1 && ! pgrep -x MonitorSwitch >/dev/null 2>&1; then
     break
   fi
   sleep 0.2
 done
 
+if pgrep -x MiDisplayUI >/dev/null 2>&1; then
+  pkill -KILL -x MiDisplayUI 2>/dev/null || true
+fi
 if pgrep -x MiDisplay >/dev/null 2>&1; then
   pkill -KILL -x MiDisplay 2>/dev/null || true
   sleep 0.2
@@ -59,6 +63,12 @@ set -u
 
 APP_DEST="/Applications/MiDisplay.app"
 xattr -dr com.apple.quarantine "$APP_DEST" 2>/dev/null || true
+
+# 更新 PATH 软链（应用内免提权更新替换 MiDisplay.app 后 CLI 自动同步升级）
+if [[ -x "$APP_DEST/Contents/MacOS/midisplay-cli" ]]; then
+  mkdir -p /usr/local/bin 2>/dev/null || true
+  ln -sf "$APP_DEST/Contents/MacOS/midisplay-cli" /usr/local/bin/midisplay 2>/dev/null || true
+fi
 
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then

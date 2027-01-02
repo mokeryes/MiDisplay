@@ -1364,6 +1364,16 @@ final class MacControlRpcDispatcher {
             guard !trimmedName.isEmpty, trimmedName.count <= 16 else {
                 return .failure(.invalidParams("Display name must be 1..16 characters"))
             }
+            if target.lowercased().hasPrefix("topo:") {
+                let res = backend.renameDisplay(targetId: target, name: trimmedName)
+                if case .success = res {
+                    emitEvent(topic: "display", kind: "display.renamed", structural: false, payload: .object([
+                        "display_id": .string(target),
+                        "name": .string(trimmedName),
+                    ]))
+                }
+                return res
+            }
             return resolveSingle(target).flatMap { disp in
                 let res = backend.renameDisplay(targetId: disp.id, name: trimmedName)
                 if case .success = res {

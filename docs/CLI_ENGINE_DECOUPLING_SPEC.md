@@ -65,7 +65,7 @@ MiDisplay.app/
     │                                           # CFBundleExecutable=MiDisplay, midisplay:// URL scheme
     ├── MacOS/
     │   ├── MiDisplay                           # 通用二进制 (arm64+x86_64)：无头服务引擎，仅链接 libmidisplay_core.a
-    │   └── midisplay                           # 通用二进制 (arm64+x86_64)：纯 Rust CLI 客户端（不链接 core-rs / GPUI）
+    │   └── midisplay-cli                       # 通用二进制 (arm64+x86_64)：纯 Rust CLI 客户端（规避 APFS 大小写不敏感与 MiDisplay 冲突；软链为 midisplay）
     ├── Helpers/
     │   └── MiDisplayUI.app/                    # 独立 GPUI 图形界面包（独立 Bundle ID: com.midisplay.ui）
     │       └── Contents/
@@ -85,7 +85,7 @@ MiDisplay.app/
 ```
 
 - **CLI `PATH` 软链策略**：
-  - `.pkg` 安装包 `postinstall`（以 `root` 执行）：确保 `/usr/local/bin` 目录存在并创建/更新软链 `/usr/local/bin/midisplay -> /Applications/MiDisplay.app/Contents/MacOS/midisplay`。
+  - `.pkg` 安装包 `postinstall`（以 `root` 执行）：确保 `/usr/local/bin` 目录存在并创建/更新软链 `/usr/local/bin/midisplay -> /Applications/MiDisplay.app/Contents/MacOS/midisplay-cli`。
   - 无特权环境（`./install.sh` 或用户手动运行 `midisplay daemon install-cli`）：按优先级尝试写入软链：
     1. `/usr/local/bin/midisplay`（若可写）；
     2. `/opt/homebrew/bin/midisplay`（若目录存在、可写且位于 `PATH`）；
@@ -95,9 +95,9 @@ MiDisplay.app/
   1. 独立签名 `Contents/Helpers/MiDisplayUI.app/Contents/Frameworks/libMiDisplayGallery.dylib`；
   2. 独立签名 `Contents/Helpers/MiDisplayUI.app`（使用其独立 Bundle ID `com.midisplay.ui` 写入锚定 `subject.OU` 的 DR，不含 `cdhash`）；
   3. 独立签名 `Contents/Resources/adb`；
-  4. 独立签名 `Contents/MacOS/midisplay`；
+  4. 独立签名 `Contents/MacOS/midisplay-cli`；
   5. 最后签名外层 `MiDisplay.app`（保留 `identifier "com.midisplay.app"` 与锚定 `subject.OU` 的 DR，不含 `cdhash`）。
-  - 签名后必须验证：`codesign --verify --deep --strict build/MiDisplay.app`、`codesign -dr - build/MiDisplay.app` 无 `cdhash`，且对 `MiDisplay`、`midisplay`、`MiDisplayUI` 三个 Mach-O 均验证 `lipo -archs` 包含 `arm64` 与 `x86_64`。
+  - 签名后必须验证：`codesign --verify --deep --strict build/MiDisplay.app`、`codesign -dr - build/MiDisplay.app` 无 `cdhash`，且对 `MiDisplay`、`midisplay-cli`、`MiDisplayUI` 三个 Mach-O 均验证 `lipo -archs` 包含 `arm64` 与 `x86_64`。
 
 #### 1.2.2 Windows 目录布局（`{localappdata}\Programs\MiDisplay`）
 

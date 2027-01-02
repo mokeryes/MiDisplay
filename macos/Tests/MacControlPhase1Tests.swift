@@ -629,63 +629,26 @@ func runMacControlPhase1Tests() {
         try mcExpect(!redactedText.contains("0123456789abcdef0123456789abcdef"), "redacted export must never contain private key")
     }
 
-    check("LegacyAppearanceBits & LegacyUiDefaultsMirror: appearance-v1 位域与别名/端口映射双向无损") {
-        let suiteName = "com.midisplay.test.mirror.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.theme", value: "soft", to: defaults)
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.appearance", value: "dark", to: defaults)
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.emboss_depth", value: 64, to: defaults)
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_audio_mixer", value: false, to: defaults)
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.notify_files", value: false, to: defaults)
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.show_hud", value: false, to: defaults)
-        LegacyUiDefaultsMirror.mirrorDisplayAlias(displayToken: "UUID-1", alias: "左主屏", to: defaults)
-        LegacyUiDefaultsMirror.mirrorPortHostOverride(displayToken: "UUID-1", portCode: "29", host: "mac", to: defaults)
-        LegacyUiDefaultsMirror.mirrorPortHostOverride(displayToken: "UUID-1", portCode: "23", host: "win", to: defaults)
-
-        let raw = UInt32(defaults.integer(forKey: LegacyMacConfigExporter.appearanceV1Key))
-        let bits = LegacyAppearanceBits(rawValue: raw)
-        try mcExpectEqual(bits?.softTheme, true)
-        try mcExpectEqual(bits?.darkAppearance, true)
-        try mcExpectEqual(bits?.embossDepth, 64)
-        try mcExpectEqual(bits?.showAudioMixer, false)
-        try mcExpectEqual(defaults.object(forKey: LegacyMacConfigExporter.gpuiFilesKey) as? Bool, false)
-        try mcExpectEqual(defaults.object(forKey: LegacyMacConfigExporter.gpuiHudKey) as? Bool, false)
-        try mcExpectEqual((defaults.dictionary(forKey: LegacyMacConfigExporter.displayAliasesKey) as? [String: String])?["UUID-1"], "左主屏")
-        let portMaps = defaults.dictionary(forKey: LegacyMacConfigExporter.displayPortMapsKey) as? [String: [String: Int]]
-        try mcExpectEqual(portMaps?["UUID-1"]?["29"], 1)
-        try mcExpectEqual(portMaps?["UUID-1"]?["23"], 0)
-
-        // 部分 UI 键更新绝不覆盖已有 appearance-v1 的其他位（含 reducedMotion 位 13）
+    check("LegacyAppearanceBits: appearance-v1 位域编解码双向无损（只读旧配置迁移用）") {
         let seeded = LegacyAppearanceBits(
             embossDepth: 77,
             softTheme: true,
             darkAppearance: true,
             showPictureControls: true,
-            showAudioMixer: true,
+            showAudioMixer: false,
             showDisplayPower: false,
             showTopologyRebuild: true,
             reducedMotion: true
         )
-        defaults.set(Int(seeded.encodedRawValue), forKey: LegacyMacConfigExporter.appearanceV1Key)
-        LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_audio_mixer", value: false, to: defaults)
-        let afterPartial = LegacyAppearanceBits(rawValue: UInt32(defaults.integer(forKey: LegacyMacConfigExporter.appearanceV1Key)))
-        try mcExpectEqual(afterPartial?.embossDepth, 77)
-        try mcExpectEqual(afterPartial?.softTheme, true)
-        try mcExpectEqual(afterPartial?.darkAppearance, true)
-        try mcExpectEqual(afterPartial?.showDisplayPower, false)
-        try mcExpectEqual(afterPartial?.showAudioMixer, false)
-        try mcExpectEqual(afterPartial?.reducedMotion, true)
-
-        // 将单端口设为 "auto" 仅移除该端口键，保留同屏其他端口覆盖；全部清除后才删除屏幕键
-        LegacyUiDefaultsMirror.mirrorPortHostOverride(displayToken: "UUID-1", portCode: "23", host: "auto", to: defaults)
-        let afterSingleReset = defaults.dictionary(forKey: LegacyMacConfigExporter.displayPortMapsKey) as? [String: [String: Int]]
-        try mcExpectEqual(afterSingleReset?["UUID-1"]?["29"], 1)
-        try mcExpectEqual(afterSingleReset?["UUID-1"]?["23"], nil)
-        LegacyUiDefaultsMirror.mirrorPortHostOverride(displayToken: "UUID-1", portCode: "29", host: "auto", to: defaults)
-        let afterAllReset = defaults.dictionary(forKey: LegacyMacConfigExporter.displayPortMapsKey) as? [String: [String: Int]]
-        try mcExpect(afterAllReset?["UUID-1"] == nil, "display entry should be removed only when last override is cleared")
+        let decoded = LegacyAppearanceBits(rawValue: seeded.encodedRawValue)
+        try mcExpectEqual(decoded?.embossDepth, 77)
+        try mcExpectEqual(decoded?.softTheme, true)
+        try mcExpectEqual(decoded?.darkAppearance, true)
+        try mcExpectEqual(decoded?.showPictureControls, true)
+        try mcExpectEqual(decoded?.showAudioMixer, false)
+        try mcExpectEqual(decoded?.showDisplayPower, false)
+        try mcExpectEqual(decoded?.showTopologyRebuild, true)
+        try mcExpectEqual(decoded?.reducedMotion, true)
     }
 
     // MARK: 4. Phase 1 JSON-RPC 2.0 分发与选择器解析

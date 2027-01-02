@@ -109,77 +109,33 @@ final class AppStateControlBackend: MacControlBackend {
                 if isolated { defaults.set(dock, forKey: LegacyMacConfigExporter.showDockIconKey) }
                 else if state.showDockIcon != dock { state.showDockIcon = dock }
             }
-            if let theme = ui["theme"]?.stringValue {
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.theme", value: theme, to: defaults)
-            }
-            if let appearance = ui["appearance"]?.stringValue {
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.appearance", value: appearance, to: defaults)
-            }
-            if let depth = ui["emboss_depth"]?.intValue {
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.emboss_depth", value: depth, to: defaults)
-            }
             if let hud = ui["show_hud"]?.boolValue {
                 if !isolated && state.showScreenHudOverlay != hud { state.showScreenHudOverlay = hud }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.show_hud", value: hud, to: defaults)
             }
             if let osd = ui["show_monitor_volume_osd"]?.boolValue {
                 if isolated { defaults.set(osd, forKey: Config.showMonitorVolumeOsdKey) }
                 else if state.showMonitorVolumeOsd != osd { state.showMonitorVolumeOsd = osd }
             }
-            if let nf = ui["notify_files"]?.boolValue {
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.notify_files", value: nf, to: defaults)
-            }
-            if let nd = ui["notify_devices"]?.boolValue {
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.notify_devices", value: nd, to: defaults)
-            }
             if let panel = ui["panel"]?.objectValue {
-                if let pic = panel["show_picture_controls"]?.boolValue {
-                    if !isolated && state.showPictureControlsInPanel != pic { state.showPictureControlsInPanel = pic }
-                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_picture_controls", value: pic, to: defaults)
+                if let pic = panel["show_picture_controls"]?.boolValue, !isolated, state.showPictureControlsInPanel != pic {
+                    state.showPictureControlsInPanel = pic
                 }
-                if let pwr = panel["show_display_power"]?.boolValue {
-                    if !isolated && state.showDisplayPowerInPanel != pwr { state.showDisplayPowerInPanel = pwr }
-                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_display_power", value: pwr, to: defaults)
+                if let pwr = panel["show_display_power"]?.boolValue, !isolated, state.showDisplayPowerInPanel != pwr {
+                    state.showDisplayPowerInPanel = pwr
                 }
-                if let topo = panel["show_topology_rebuild"]?.boolValue {
-                    if !isolated && state.showTopologyRebuildInPanel != topo { state.showTopologyRebuildInPanel = topo }
-                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_topology_rebuild", value: topo, to: defaults)
+                if let topo = panel["show_topology_rebuild"]?.boolValue, !isolated, state.showTopologyRebuildInPanel != topo {
+                    state.showTopologyRebuildInPanel = topo
                 }
-                if let mix = panel["show_audio_mixer"]?.boolValue {
-                    if !isolated && state.showAudioMixerInPanel != mix { state.showAudioMixerInPanel = mix }
-                    LegacyUiDefaultsMirror.mirrorUiSetting(key: "ui.panel.show_audio_mixer", value: mix, to: defaults)
+                if let mix = panel["show_audio_mixer"]?.boolValue, !isolated, state.showAudioMixerInPanel != mix {
+                    state.showAudioMixerInPanel = mix
                 }
             }
         }
 
-        if let displays = cfg["displays"]?.objectValue {
-            if let sync = displays["sync_input_switch"]?.boolValue {
-                if isolated { defaults.set(sync, forKey: InputHotkeyStore.syncPanelKey) }
-                else if state.syncInputSwitchInPanel != sync { state.syncInputSwitchInPanel = sync }
-            }
-            if let aliasesObj = displays["aliases"]?.objectValue {
-                var aliasMap: [String: String] = [:]
-                for (k, v) in aliasesObj {
-                    if let s = v.stringValue, !s.isEmpty { aliasMap[k] = s }
-                }
-                defaults.set(aliasMap, forKey: LegacyMacConfigExporter.displayAliasesKey)
-            }
-            if let overridesObj = displays["port_host_overrides"]?.objectValue {
-                var portMap: [String: [String: Int]] = [:]
-                for (dispKey, innerVal) in overridesObj {
-                    guard let innerObj = innerVal.objectValue else { continue }
-                    var encoded: [String: Int] = [:]
-                    for (portCode, hostVal) in innerObj {
-                        switch hostVal.stringValue?.lowercased() {
-                        case "mac": encoded[portCode] = 1
-                        case "win": encoded[portCode] = 0
-                        default: break
-                        }
-                    }
-                    if !encoded.isEmpty { portMap[dispKey] = encoded }
-                }
-                defaults.set(portMap, forKey: LegacyMacConfigExporter.displayPortMapsKey)
-            }
+        if let displays = cfg["displays"]?.objectValue,
+           let sync = displays["sync_input_switch"]?.boolValue {
+            if isolated { defaults.set(sync, forKey: InputHotkeyStore.syncPanelKey) }
+            else if state.syncInputSwitchInPanel != sync { state.syncInputSwitchInPanel = sync }
         }
 
         if let layout = cfg["layout"]?.objectValue,
@@ -443,31 +399,18 @@ final class AppStateControlBackend: MacControlBackend {
                 if isolated { defaults.set(false, forKey: LegacyMacConfigExporter.showDockIconKey) } else { state.showDockIcon = false }
             case "ui.show_hud":
                 if !isolated { state.showScreenHudOverlay = true }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
             case "ui.show_monitor_volume_osd":
                 if isolated { defaults.set(false, forKey: Config.showMonitorVolumeOsdKey) } else { state.showMonitorVolumeOsd = false }
-            case "ui.notify_files":
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
-            case "ui.notify_devices":
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
-            case "ui.theme":
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: "glass", to: defaults)
-            case "ui.appearance":
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: "light", to: defaults)
-            case "ui.emboss_depth":
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: 50, to: defaults)
+            case "ui.notify_files", "ui.notify_devices", "ui.theme", "ui.appearance", "ui.emboss_depth":
+                break
             case "ui.panel.show_picture_controls":
                 if !isolated { state.showPictureControlsInPanel = true }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
             case "ui.panel.show_display_power":
                 if !isolated { state.showDisplayPowerInPanel = true }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
             case "ui.panel.show_topology_rebuild":
                 if !isolated { state.showTopologyRebuildInPanel = true }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
             case "ui.panel.show_audio_mixer":
                 if !isolated { state.showAudioMixerInPanel = true }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: true, to: defaults)
             case "displays.sync_input_switch":
                 if isolated { defaults.set(false, forKey: InputHotkeyStore.syncPanelKey) } else { state.syncInputSwitchInPanel = false }
             case "layout.local_seam_warp":
@@ -1064,6 +1007,38 @@ final class AppStateControlBackend: MacControlBackend {
     }
 
     func renameDisplay(targetId: String, name: String) -> Result<AnyCodableValue, MacControlRpcError> {
+        if targetId.lowercased().hasPrefix("topo:") {
+            let activeLocalPhysicalCount = state.systemDisplays.filter { $0.isPhysical && $0.isActive }.count
+            let resolved = state.peerLink.resolvedPhysicalTopology(activeLocalPhysicalCount: activeLocalPhysicalCount)
+            let rawKey = String(targetId.dropFirst(5))
+            guard let mon = resolved.monitors.first(where: {
+                $0.stableKey == rawKey || "topo:\($0.stableKey)" == targetId
+            }) else {
+                return .failure(.notFound("Topology monitor '\(targetId)' not found"))
+            }
+            if mon.merged {
+                guard state.peerLink.renameSharedMonitor(mon, name: name) else {
+                    return .failure(.invalidParams("Failed to rename shared topology monitor '\(targetId)'"))
+                }
+            }
+            if let localKey = mon.localDisplayKey,
+               let disp = state.systemDisplays.first(where: {
+                   $0.stableSettingsKey == localKey || $0.displayUUID?.caseInsensitiveCompare(localKey) == .orderedSame
+               }) {
+                let token = disp.displayUUID ?? disp.stableSettingsKey
+                if let smart = state.resolvedMonitor(for: disp.id) {
+                    var profile = smart.profile
+                    profile.name = name
+                    state.updateMonitor(profile)
+                } else if let ext = state.externalController(forDisplayId: disp.id) {
+                    ext.setCustomName(name)
+                }
+                persistDisplayAliasToConfig(displayToken: token, alias: name)
+            } else if !mon.merged {
+                return .failure(.notFound("Topology monitor '\(targetId)' has no local display binding to rename"))
+            }
+            return .success(.object(["display_id": .string(targetId), "name": .string(name)]))
+        }
         if let smart = findSmartController(byStableId: targetId) {
             var profile = smart.profile
             profile.name = name
@@ -1077,8 +1052,15 @@ final class AppStateControlBackend: MacControlBackend {
         if let ext = state.externalController(forDisplayId: disp.id) {
             ext.setCustomName(name)
         }
-        LegacyUiDefaultsMirror.mirrorDisplayAlias(displayToken: token, alias: name, to: defaults)
+        persistDisplayAliasToConfig(displayToken: token, alias: name)
         return .success(.object(["display_id": .string(targetId), "name": .string(name)]))
+    }
+
+    private func persistDisplayAliasToConfig(displayToken: String, alias: String) {
+        guard let bridge = controlBridge else { return }
+        if let data = try? JSONEncoder().encode(["displays.aliases.\(displayToken)": alias]) {
+            _ = bridge.configSetJson(entriesJson: data, dryRun: false)
+        }
     }
 
     func setDisplayPortHost(targetId: String, port: String, host: String) -> Result<AnyCodableValue, MacControlRpcError> {
@@ -1086,12 +1068,18 @@ final class AppStateControlBackend: MacControlBackend {
             return .failure(.notFound("Display '\(targetId)' not found"))
         }
         let token = disp.displayUUID ?? disp.stableSettingsKey
-        LegacyUiDefaultsMirror.mirrorPortHostOverride(
-            displayToken: token,
-            portCode: port,
-            host: host,
-            to: defaults
-        )
+        if let bridge = controlBridge {
+            let cfgKey = "displays.port_host_overrides.\(token).\(port)"
+            if host == "mac" || host == "win" {
+                if let data = try? JSONEncoder().encode([cfgKey: host]) {
+                    _ = bridge.configSetJson(entriesJson: data, dryRun: false)
+                }
+            } else {
+                if let data = try? JSONEncoder().encode([cfgKey]) {
+                    _ = bridge.configUnsetJson(keysJson: data)
+                }
+            }
+        }
         return .success(.object([
             "display_id": .string(targetId),
             "port": .string(port),
@@ -1266,35 +1254,30 @@ final class AppStateControlBackend: MacControlBackend {
                 if isolated { defaults.set(b, forKey: LegacyMacConfigExporter.showDockIconKey) } else { state.showDockIcon = b }
             }
         case "ui.theme", "ui.appearance", "ui.emboss_depth", "ui.notify_files", "ui.notify_devices":
-            LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: value.foundationValue, to: defaults)
+            break
         case "ui.show_hud":
-            if let b = value.boolValue {
-                if !isolated { state.showScreenHudOverlay = b }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: b, to: defaults)
+            if let b = value.boolValue, !isolated {
+                state.showScreenHudOverlay = b
             }
         case "ui.show_monitor_volume_osd":
             if let b = value.boolValue {
                 if isolated { defaults.set(b, forKey: Config.showMonitorVolumeOsdKey) } else { state.showMonitorVolumeOsd = b }
             }
         case "ui.panel.show_picture_controls":
-            if let b = value.boolValue {
-                if !isolated { state.showPictureControlsInPanel = b }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: b, to: defaults)
+            if let b = value.boolValue, !isolated {
+                state.showPictureControlsInPanel = b
             }
         case "ui.panel.show_display_power":
-            if let b = value.boolValue {
-                if !isolated { state.showDisplayPowerInPanel = b }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: b, to: defaults)
+            if let b = value.boolValue, !isolated {
+                state.showDisplayPowerInPanel = b
             }
         case "ui.panel.show_topology_rebuild":
-            if let b = value.boolValue {
-                if !isolated { state.showTopologyRebuildInPanel = b }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: b, to: defaults)
+            if let b = value.boolValue, !isolated {
+                state.showTopologyRebuildInPanel = b
             }
         case "ui.panel.show_audio_mixer":
-            if let b = value.boolValue {
-                if !isolated { state.showAudioMixerInPanel = b }
-                LegacyUiDefaultsMirror.mirrorUiSetting(key: key, value: b, to: defaults)
+            if let b = value.boolValue, !isolated {
+                state.showAudioMixerInPanel = b
             }
         case "displays.sync_input_switch":
             if let b = value.boolValue {

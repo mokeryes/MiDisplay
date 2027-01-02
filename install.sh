@@ -11,19 +11,23 @@ LEGACY_DEST="/Applications/MonitorSwitch.app"
 # 始终重新构建，避免 build/ 里残留旧产物时跳过更新
 ./build.sh
 
-# 优雅通知正在运行的实例退出（触发 Displays.swift SIGTERM -> send(6) 恢复软关闭显示器）
+# 优雅通知正在运行的实例退出（先停薄 UI 再停引擎以恢复软关闭显示器）
+pkill -TERM -x MiDisplayUI 2>/dev/null || true
 pkill -TERM -x MiDisplay 2>/dev/null || true
 pkill -TERM -x MonitorSwitch 2>/dev/null || true
 
 # 轮询等待旧进程真正退出（最长 5 秒）
 for _ in {1..25}; do
-  if ! pgrep -x MiDisplay >/dev/null 2>&1 && ! pgrep -x MonitorSwitch >/dev/null 2>&1; then
+  if ! pgrep -x MiDisplay >/dev/null 2>&1 && ! pgrep -x MiDisplayUI >/dev/null 2>&1 && ! pgrep -x MonitorSwitch >/dev/null 2>&1; then
     break
   fi
   sleep 0.2
 done
 
 # 若超时仍未退出则补发一次 SIGKILL 避免文件占用
+if pgrep -x MiDisplayUI >/dev/null 2>&1; then
+  pkill -KILL -x MiDisplayUI 2>/dev/null || true
+fi
 if pgrep -x MiDisplay >/dev/null 2>&1; then
   pkill -KILL -x MiDisplay 2>/dev/null || true
   sleep 0.2
@@ -80,6 +84,11 @@ if pgrep -x MiDisplay >/dev/null 2>&1; then
 fi
 
 open "$DEST"
+
+# 按 §1.2.1 优先级免提权安装/更新 midisplay CLI 软链
+if [[ -x "$DEST/Contents/MacOS/midisplay-cli" ]]; then
+  "$DEST/Contents/MacOS/midisplay-cli" daemon install-cli >/dev/null 2>&1 || true
+fi
 
 if codesign -dr - "$DEST" 2>&1 | grep -Fq 'cdhash'; then
   echo "⚠️ 已覆盖安装并启动: $DEST（当前为 ad-hoc 签名；运行 ./scripts/setup-signing.sh local-cert 后可永久免重授权）"

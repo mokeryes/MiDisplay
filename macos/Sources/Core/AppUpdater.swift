@@ -259,6 +259,7 @@ enum AppUpdater {
         set -euo pipefail
 
         OLD_PID=\(pid)
+        pkill -TERM -x MiDisplayUI 2>/dev/null || true
         for _ in {1..50}; do
           if ! kill -0 "$OLD_PID" 2>/dev/null; then
             break
@@ -270,6 +271,7 @@ enum AppUpdater {
           kill -TERM "$OLD_PID" 2>/dev/null || true
           sleep 1
         fi
+        pkill -KILL -x MiDisplayUI 2>/dev/null || true
 
         \(replaceBlock)
 

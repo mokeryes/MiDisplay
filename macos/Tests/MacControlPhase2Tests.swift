@@ -167,7 +167,10 @@ private final class Phase2MockBackend: MacControlBackend {
         return .success(.object(["hz": .int(Int64(hz))]))
     }
     func identifyDisplay(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .success(.object(["ok": .bool(true)])) }
-    func renameDisplay(targetId: String, name: String) -> Result<AnyCodableValue, MacControlRpcError> { .success(.object(["name": .string(name)])) }
+    func renameDisplay(targetId: String, name: String) -> Result<AnyCodableValue, MacControlRpcError> {
+        recordedCalls.append("display.rename:\(targetId):\(name)")
+        return .success(.object(["display_id": .string(targetId), "name": .string(name)]))
+    }
     func setDisplayPortHost(targetId: String, port: String, host: String) -> Result<AnyCodableValue, MacControlRpcError> { .success(.object(["ok": .bool(true)])) }
     func setDisplayBackend(targetId: String, backend: String) -> Result<AnyCodableValue, MacControlRpcError> { .success(.object(["ok": .bool(true)])) }
     func setDisplayInches(targetId: String, inches: Double?) -> Result<AnyCodableValue, MacControlRpcError> { .success(.object(["ok": .bool(true)])) }
@@ -473,6 +476,11 @@ private final class Phase2MockBackend: MacControlBackend {
     func clipboardHistory(limit: Int?) -> Result<AnyCodableValue, MacControlRpcError> {
         recordedCalls.append("clipboard.history")
         return .success(.object(["items": .array([]), "count": .int(0)]))
+    }
+
+    func clipboardOpenPasteDir(path: String?) -> Result<AnyCodableValue, MacControlRpcError> {
+        recordedCalls.append("clipboard.open_paste_dir:\(path ?? "default")")
+        return .success(.object(["opened": .bool(true), "path": .string(path ?? defaultPasteDir)]))
     }
 
     func agentSetOff(reason: String?) -> Result<AnyCodableValue, MacControlRpcError> {
@@ -831,6 +839,42 @@ func runMacControlPhase2Tests() {
         }
         try p2ExpectEqual(try p2DecodeObject(pasteBytes)["dest_dir"]?.stringValue, "/tmp/one-shot-drop")
         try p2ExpectEqual(backend.defaultPasteDir, "/Users/tester/Downloads", "one-shot dest_dir must not mutate default")
+
+        // clipboard.open_paste_dir: human allowed, agent fail-closed denied
+        let openDirHuman = dispatcher.dispatchMethod(
+            method: "clipboard.open_paste_dir",
+            paramsData: Data("{\"path\":\"/tmp/inbox\"}".utf8),
+            channel: .control,
+            effectiveActor: .human
+        )
+        guard case .result(let openDirBytes) = openDirHuman else {
+            throw MacControlPhase2Failure(description: "Human clipboard.open_paste_dir failed")
+        }
+        try p2ExpectEqual(try p2DecodeObject(openDirBytes)["path"]?.stringValue, "/tmp/inbox")
+
+        let openDirAgent = dispatcher.dispatchMethod(
+            method: "clipboard.open_paste_dir",
+            paramsData: Data("{}".utf8),
+            channel: .agent,
+            effectiveActor: .agent
+        )
+        guard case .rpcError(let openDirErr) = openDirAgent else {
+            throw MacControlPhase2Failure(description: "Agent clipboard.open_paste_dir must be denied")
+        }
+        try p2ExpectEqual(try p2DecodeObject(openDirErr)["data"]?.objectValue?["code"]?.stringValue, "AGENT_GATE_DENIED")
+
+        // display.rename supports topo:... monitor IDs directly (gpui-ipc TOPOLOGY_HANDLE_FLAG interop)
+        let topoRenameRes = dispatcher.dispatchMethod(
+            method: "display.rename",
+            paramsData: Data("{\"target\":\"topo:grp:1\",\"name\":\"工作主屏\"}".utf8),
+            channel: .control,
+            effectiveActor: .human
+        )
+        guard case .result(let topoRenameBytes) = topoRenameRes else {
+            throw MacControlPhase2Failure(description: "topo:... display.rename failed")
+        }
+        try p2ExpectEqual(try p2DecodeObject(topoRenameBytes)["display_id"]?.stringValue, "topo:grp:1")
+        try p2Expect(backend.recordedCalls.contains("display.rename:topo:grp:1:工作主屏"), "topo rename must reach backend")
 
         // display.set_mode parses string mode_id ("3840x2160@hidpi")
         let modeRes = dispatcher.dispatchMethod(

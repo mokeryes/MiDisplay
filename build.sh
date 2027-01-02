@@ -1,10 +1,14 @@
 #!/bin/zsh
-# 构建 MiDisplay.app（默认通用二进制；ARCHS=arm64 ./build.sh 可只构建单一架构）
-# 签名策略（优先级从高到低，避免 ad-hoc 导致 macOS「设备控制和数据访问/辅助功能」权限每次更新失效）：
+# 构建 MiDisplay.app 双进程解耦架构（默认 arm64 + x86_64 通用二进制；ARCHS=arm64 ./build.sh 可只构建单一架构）：
+#   - Contents/MacOS/MiDisplay                  纯后台引擎（LSUIElement=true，仅链接 libmidisplay_core.a，零 GPUI / 零 Metal）
+#   - Contents/MacOS/midisplay-cli              Rust CLI 命令行工具（universal，规避 APFS 大小写不敏感与 MiDisplay 冲突；软链为 midisplay）
+#   - Contents/Helpers/MiDisplayUI.app          独立薄 UI 进程（com.midisplay.ui，仅链接 libmidisplay_gpui.a + libMiDisplayGallery.dylib，零 core-rs）
+#
+# 签名策略（严格由内向外 5 步独立签名，严禁 --deep 与 -r 混用，避免 ad-hoc 导致 TCC 权限失效）：
 #   1. 环境变量 CODESIGN_IDENTITY 指定证书（名称或 40 位 SHA-1 指纹，显式传 "-" 则强制 ad-hoc）
 #   2. 本机有效的 "Developer ID Application" 证书
 #   3. 本机有效的自签名证书 "MiDisplay Dev"（兼容旧名 "MonitorSwitch Dev"）
-#   4. 本机最新有效的 "Apple Development:" 证书（按 SHA-1 精确匹配，规避同名过期证书冲突）
+#   4. 本机最新有效的 "Apple Development:" 证书（按 SHA-1 精确匹配，显式锚定 subject.OU，零 cdhash）
 #   5. 回退为 ad-hoc 签名（-）并打印警告
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -16,8 +20,14 @@ if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
 fi
 
 APP=build/MiDisplay.app
+UI_APP="$APP/Contents/Helpers/MiDisplayUI.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p \
+  "$APP/Contents/MacOS" \
+  "$APP/Contents/Resources" \
+  "$UI_APP/Contents/MacOS" \
+  "$UI_APP/Contents/Frameworks" \
+  "$UI_APP/Contents/Resources"
 
 SDK_ARGS=()
 if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLineTools && \
@@ -30,30 +40,69 @@ if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLin
 fi
 
 ROOT_DIR="$PWD"
-# A separately signed runtime lets macOS 13 keep the GPUI renderer without
-# resolving symbols from newer SDKs. Missing dependencies are build errors.
-GALLERY_LIB="$(ARCHS="${ARCHS:-arm64 x86_64}" "$ROOT_DIR/macos/Gallery/build.sh")"
-mkdir -p "$APP/Contents/Frameworks"
-cp "$GALLERY_LIB" "$APP/Contents/Frameworks/libMiDisplayGallery.dylib"
-# 通用二进制（Apple Silicon + Intel）。只想快速出本机架构时可用 ARCHS=arm64 ./build.sh
-ARCHS="${ARCHS:-arm64 x86_64}" "${ROOT_DIR}/scripts/build-rust-mac-bundle.sh"
-ARCHS=(${=ARCHS:-arm64 x86_64})
+ARCHS_STR="${ARCHS:-arm64 x86_64}"
+ARCHS=(${=ARCHS_STR})
+
+# 1. 构建并内置原生控件渲染动态库到 MiDisplayUI.app/Contents/Frameworks/（对齐 ui-gpui/src/gallery.rs:88-96）
+GALLERY_LIB="$(ARCHS="$ARCHS_STR" "$ROOT_DIR/macos/Gallery/build.sh")"
+cp "$GALLERY_LIB" "$UI_APP/Contents/Frameworks/libMiDisplayGallery.dylib"
+
+# 2. 分别构建三个隔离的通用 Rust 产物：libmidisplay_core.a / midisplay CLI / libmidisplay_gpui.a
+ARCHS="$ARCHS_STR" "${ROOT_DIR}/scripts/build-rust-core-macos.sh"
+ARCHS="$ARCHS_STR" "${ROOT_DIR}/scripts/build-rust-cli-macos.sh"
+ARCHS="$ARCHS_STR" "${ROOT_DIR}/scripts/build-rust-gpui-macos.sh"
+
+# 3. 编译纯后台服务引擎 MiDisplay.app/Contents/MacOS/MiDisplay（零 ui-gpui、零 Metal、零 probe.h）
 CORE_SOURCES=("${(@f)$(find macos/Sources/Core -name '*.swift' | sort)}")
 APP_SOURCES=("${(@f)$(find macos/Sources/App -name '*.swift' | sort)}")
-GPUI_SOURCES=("${(@f)$(find macos/Sources/GPUI -name '*.swift' | sort)}")
+ENGINE_SOURCES=("${(@f)$(find macos/Sources/Engine -name '*.swift' | sort)}")
+UIHOST_SOURCES=("${(@f)$(find macos/Sources/UIHost -name '*.swift' | sort)}")
+
 SLICE_DIR="$(mktemp -d build/slices.XXXXXX)"
 trap 'rm -rf "$SLICE_DIR"' EXIT
-SLICES=()
+
+ENGINE_SLICES=()
+UI_SLICES=()
+
 for arch in "${ARCHS[@]}"; do
+  echo "⚙️ 编译 MiDisplay Engine (${arch})..."
   swiftc -O -whole-module-optimization -swift-version 5 \
     -module-name MiDisplay \
     "${SDK_ARGS[@]}" \
     -target "${arch}-apple-macos13.0" \
     -I "${ROOT_DIR}/third_party/webrtc_aec3/include" \
     -I "${ROOT_DIR}/core-rs/include" \
-    -import-objc-header "${ROOT_DIR}/macos/Sources/GPUI/midisplay_mac_bridge.h" \
-    -L "${ROOT_DIR}/build/rust-mac" \
-    -lmidisplay_mac \
+    -L "${ROOT_DIR}/build/rust-core" \
+    -lmidisplay_core \
+    -lc++ \
+    -framework ApplicationServices \
+    -framework CoreVideo \
+    -framework Carbon \
+    -framework AppKit \
+    -framework CoreText \
+    -framework Security \
+    -framework UserNotifications \
+    -framework QuartzCore \
+    -framework CoreGraphics \
+    -framework UniformTypeIdentifiers \
+    -framework CoreBluetooth \
+    -framework CoreAudio \
+    -framework AudioToolbox \
+    -framework IOKit \
+    "${CORE_SOURCES[@]}" \
+    "${APP_SOURCES[@]}" \
+    "${ENGINE_SOURCES[@]}" \
+    -o "$SLICE_DIR/MiDisplay-$arch"
+  ENGINE_SLICES+=("$SLICE_DIR/MiDisplay-$arch")
+
+  echo "⚙️ 编译 MiDisplayUI Thin Host (${arch})..."
+  swiftc -O -whole-module-optimization -swift-version 5 \
+    -module-name MiDisplayUI \
+    "${SDK_ARGS[@]}" \
+    -target "${arch}-apple-macos13.0" \
+    -import-objc-header "${ROOT_DIR}/macos/Sources/UIHost/midisplay_ui_bridge.h" \
+    -L "${ROOT_DIR}/build/rust-gpui" \
+    -lmidisplay_gpui \
     -lc++ -liconv \
     -framework ApplicationServices \
     -framework CoreVideo \
@@ -66,14 +115,56 @@ for arch in "${ARCHS[@]}"; do
     -framework CoreGraphics \
     -framework UniformTypeIdentifiers \
     -framework Metal \
-    "${CORE_SOURCES[@]}" \
-    "${APP_SOURCES[@]}" \
-    "${GPUI_SOURCES[@]}" \
-    -o "$SLICE_DIR/MiDisplay-$arch"
-  SLICES+=("$SLICE_DIR/MiDisplay-$arch")
+    -framework IOSurface \
+    "${UIHOST_SOURCES[@]}" \
+    "${ROOT_DIR}/macos/Sources/App/MenuBarIcon.swift" \
+    -o "$SLICE_DIR/MiDisplayUI-$arch"
+  UI_SLICES+=("$SLICE_DIR/MiDisplayUI-$arch")
 done
-lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/MiDisplay"
 
+if (( ${#ENGINE_SLICES[@]} > 1 )); then
+  lipo -create "${ENGINE_SLICES[@]}" -output "$APP/Contents/MacOS/MiDisplay"
+  lipo -create "${UI_SLICES[@]}" -output "$UI_APP/Contents/MacOS/MiDisplayUI"
+else
+  cp "${ENGINE_SLICES[1]}" "$APP/Contents/MacOS/MiDisplay"
+  cp "${UI_SLICES[1]}" "$UI_APP/Contents/MacOS/MiDisplayUI"
+fi
+chmod 755 "$APP/Contents/MacOS/MiDisplay" "$UI_APP/Contents/MacOS/MiDisplayUI"
+
+# 4. 内置通用架构 Rust CLI 到 MiDisplay.app/Contents/MacOS/midisplay-cli
+#    （macOS 默认 APFS 大小写不敏感，必须与主引擎 MiDisplay 区分文件名，外部通过软链 midisplay -> midisplay-cli 暴露）
+cp "${ROOT_DIR}/build/rust-cli/midisplay" "$APP/Contents/MacOS/midisplay-cli"
+chmod 755 "$APP/Contents/MacOS/midisplay-cli"
+
+# 5. 强断言二进制符号、inode 独立性与框架隔离（防止 APFS 覆盖或引擎/GUI 耦合回退）
+ENGINE_INODE="$(stat -f '%i' "$APP/Contents/MacOS/MiDisplay")"
+CLI_INODE="$(stat -f '%i' "$APP/Contents/MacOS/midisplay-cli")"
+if [[ "$ENGINE_INODE" == "$CLI_INODE" ]]; then
+  echo "❌ MiDisplay 与 midisplay-cli 指向同一 inode（大小写冲突覆盖）！" >&2
+  exit 1
+fi
+for arch in "${ARCHS[@]}"; do
+  if ! nm -gU -arch "$arch" "$APP/Contents/MacOS/MiDisplay" 2>/dev/null | grep -Eq ' _md_core_abi_version$'; then
+    echo "❌ MiDisplay Engine (${arch}) 缺失 _md_core_abi_version 符号！" >&2
+    exit 1
+  fi
+  if nm -gU -arch "$arch" "$APP/Contents/MacOS/MiDisplay" 2>/dev/null | grep -Eq ' _(md_run|md_ipc_)'; then
+    echo "❌ MiDisplay Engine (${arch}) 检测到 GPUI/IPC 符号泄漏！" >&2
+    exit 1
+  fi
+  if otool -L -arch "$arch" "$APP/Contents/MacOS/MiDisplay" | grep -Fq 'Metal.framework'; then
+    echo "❌ MiDisplay Engine (${arch}) 检测到 Metal.framework 链接泄漏！" >&2
+    exit 1
+  fi
+  if nm -gU -arch "$arch" "$UI_APP/Contents/MacOS/MiDisplayUI" 2>/dev/null | grep -Eq ' _(md_core_|md_control_)'; then
+    echo "❌ MiDisplayUI (${arch}) 检测到 core-rs 符号泄漏！" >&2
+    exit 1
+  fi
+done
+echo "✅ 引擎与薄 UI 符号/inode/框架隔离校验通过（MiDisplay 零 GPUI/Metal；MiDisplayUI 零 core-rs）"
+
+# 6. 写入主包 Info.plist（LSUIElement=true，后台服务引擎零 Dock 占用）
+GIT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -88,7 +179,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
-    <key>LSUIElement</key><false/>
+    <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>CFBundleURLTypes</key>
@@ -113,16 +204,41 @@ PLIST
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
-GIT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
 /usr/libexec/PlistBuddy -c "Add :MiDisplayGitCommit string $GIT_SHA" "$APP/Contents/Info.plist"
+
+# 7. 写入独立薄 UI 子包 Info.plist（com.midisplay.ui，LSUIElement=true）
+cat > "$UI_APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>MiDisplayUI</string>
+    <key>CFBundleDisplayName</key><string>MiDisplay</string>
+    <key>CFBundleIdentifier</key><string>com.midisplay.ui</string>
+    <key>CFBundleExecutable</key><string>MiDisplayUI</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$UI_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$UI_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :MiDisplayGitCommit string $GIT_SHA" "$UI_APP/Contents/Info.plist"
 
 # 图标（如缺失则自动用零依赖脚本重新生成 Assets/AppIcon.icns）
 if [ ! -f Assets/AppIcon.icns ] && [ -f macos/tools/make_icon.swift ]; then
   swift macos/tools/make_icon.swift
 fi
 if [ -f Assets/AppIcon.icns ]; then
-  mkdir -p "$APP/Contents/Resources"
   cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+  cp Assets/AppIcon.icns "$UI_APP/Contents/Resources/AppIcon.icns"
 fi
 
 # 主仓库根路径（Worktree 下兜底查找主仓 android/build 产物，避免漏打 APK/JAR）
@@ -135,13 +251,10 @@ fi
 # 设备端工具（寄存器直写来自 Mimonitor_Toolbox/MIT；音量直写与 HPD 原子租约为本项目自研）
 for jar in MtkDirectTool VolDirectTool HpdDirectTool; do
   if [ -f "android/build/${jar}.jar" ]; then
-    mkdir -p "$APP/Contents/Resources"
     cp "android/build/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
   elif [ -f "Assets/${jar}.jar" ]; then
-    mkdir -p "$APP/Contents/Resources"
     cp "Assets/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
   elif [[ -n "$MAIN_REPO_ROOT" && -f "${MAIN_REPO_ROOT}/android/build/${jar}.jar" ]]; then
-    mkdir -p "$APP/Contents/Resources"
     cp "${MAIN_REPO_ROOT}/android/build/${jar}.jar" "$APP/Contents/Resources/${jar}.jar"
   elif [ "$jar" = "HpdDirectTool" ]; then
     echo "⚠️ 未找到 android/build/HpdDirectTool.jar 或 Assets/HpdDirectTool.jar（可先运行 ./android/build-apk.sh 生成）"
@@ -171,7 +284,6 @@ elif [[ -n "$MAIN_REPO_ROOT" && -f "${MAIN_REPO_ROOT}/android/build/MonitorSwitc
 fi
 
 if [[ -n "$BLE_APK_SRC" ]]; then
-  mkdir -p "$APP/Contents/Resources"
   cp "$BLE_APK_SRC" "$APP/Contents/Resources/MiDisplayBLE.apk"
 else
   echo "⚠️ 未找到 android/build/MiDisplayBLE.apk，本次构建不含一键蓝牙配置所需的 APK（先运行 ./android/build-apk.sh 即可内置）"
@@ -199,8 +311,6 @@ else
   fi
 
   if [[ -n "$ADB_SRC" ]]; then
-    mkdir -p "$APP/Contents/Resources"
-    # cp -L 解引用软链接，确保打入包内的是真实 Mach-O 二进制而非失效软链
     cp -L "$ADB_SRC" "$APP/Contents/Resources/adb"
     chmod 755 "$APP/Contents/Resources/adb"
   else
@@ -209,7 +319,6 @@ else
 fi
 
 # 随包分发许可证与第三方开源声明（满足 libopus / webrtc_aec3 BSD-3-Clause 二进制分发条款）
-mkdir -p "$APP/Contents/Resources"
 for doc in LICENSE THIRD_PARTY_LICENSES.md; do
   if [ -f "$doc" ]; then
     cp "$doc" "$APP/Contents/Resources/$doc"
@@ -221,7 +330,6 @@ if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
   KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
 fi
 
-# 从 security find-identity -v -p codesigning 中按正则挑选第一个有效签名身份，输出 "SHA1|NAME"
 pick_valid_identity() {
   local pattern="$1"
   local identities_output=""
@@ -243,7 +351,6 @@ for line in sys.stdin:
 ' "$pattern"
 }
 
-# 读取指定 SHA-1 或名称证书的 OU 字段（仅 Apple Development 跨续期稳定 DR 使用）
 extract_cert_ou() {
   local identity="$1"
   local cert_query_args=()
@@ -298,7 +405,6 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
   if [[ "$SIGN_IDENTITY" == "-" ]]; then
     SIGN_LABEL="ad-hoc (-)"
   else
-    # 若显式传入证书名，尽量解析为唯一有效 SHA-1，避免同名过期证书触发 ambiguous 错误
     if [[ ! "$SIGN_IDENTITY" =~ '^[0-9A-Fa-f]{40}$' ]]; then
       RESOLVED="$(pick_valid_identity "^$(printf '%s' "$SIGN_IDENTITY" | sed 's/[][\.^$*+?(){}|/\\]/\\&/g')$")"
       if [[ -n "$RESOLVED" ]]; then
@@ -308,9 +414,7 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
         SIGN_LABEL="$SIGN_IDENTITY"
       fi
     else
-      RESOLVED="$(pick_valid_identity ".")"
       SIGN_LABEL="$SIGN_IDENTITY"
-      # 尝试反查人类可读标签用于日志展示
       LABEL_LOOKUP="$(
         if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
           security find-identity -v -p codesigning "$CODESIGN_KEYCHAIN" 2>/dev/null || true
@@ -342,37 +446,64 @@ else
   fi
 fi
 
-# 1. 先单独签名 Resources 内置的 Mach-O 可执行文件 adb（禁止与主包 --deep + -r 混用）
-if [[ -f "$APP/Contents/Resources/adb" ]]; then
-  codesign --force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/adb"
-fi
-
-# 2. 再签名主应用包：对 Apple Development 证书显式锚定 subject.OU，彻底不含 cdhash 且跨年度续期不掉权限
-codesign --force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP/Contents/Frameworks/libMiDisplayGallery.dylib"
-codesign --verify --strict "$APP/Contents/Frameworks/libMiDisplayGallery.dylib"
-APP_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_IDENTITY")
+CERT_OU=""
 if [[ "$SIGN_IDENTITY" != "-" && "$SIGN_LABEL" == Apple\ Development:* ]]; then
   CERT_OU="$(extract_cert_ou "$SIGN_IDENTITY")"
-  if [[ -n "$CERT_OU" ]]; then
-    APP_SIGN_ARGS+=(
-      -r="designated => identifier \"com.midisplay.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[subject.OU] = \"${CERT_OU}\""
-    )
-  fi
-elif [[ "$SIGN_IDENTITY" != "-" && "$SIGN_LABEL" == Developer\ ID\ Application:* ]]; then
-  APP_SIGN_ARGS+=(--options runtime --timestamp)
 fi
 
+EXTRA_DEV_ID_ARGS=()
+if [[ "$SIGN_IDENTITY" != "-" && "$SIGN_LABEL" == Developer\ ID\ Application:* ]]; then
+  EXTRA_DEV_ID_ARGS=(--options runtime --timestamp)
+fi
+
+# === 严格由内向外 5 步独立签名（Spec §1.2.1 & AGENTS.md §1，严禁 --deep 与 -r 混用）===
+
+# Step 1: 签名 MiDisplayUI.app 内置原生控件动态库
+codesign --force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY" \
+  "$UI_APP/Contents/Frameworks/libMiDisplayGallery.dylib"
+codesign --verify --strict "$UI_APP/Contents/Frameworks/libMiDisplayGallery.dylib"
+
+# Step 2: 签名独立薄 GUI 子包 Contents/Helpers/MiDisplayUI.app（显式锚定 com.midisplay.ui + subject.OU）
+UI_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY")
+if [[ -n "$CERT_OU" ]]; then
+  UI_SIGN_ARGS+=(
+    -r="designated => identifier \"com.midisplay.ui\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[subject.OU] = \"${CERT_OU}\""
+  )
+fi
+codesign "${UI_SIGN_ARGS[@]}" "$UI_APP"
+codesign --verify --deep --strict "$UI_APP"
+
+# Step 3: 单独签名 Resources 内置 adb
+if [[ -f "$APP/Contents/Resources/adb" ]]; then
+  codesign --force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY" \
+    "$APP/Contents/Resources/adb"
+fi
+
+# Step 4: 单独签名通用 CLI 二进制 Contents/MacOS/midisplay-cli
+codesign --force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY" \
+  "$APP/Contents/MacOS/midisplay-cli"
+
+# Step 5: 签名主服务引擎包 MiDisplay.app（显式锚定 com.midisplay.app + subject.OU，零 cdhash）
+APP_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}" "${EXTRA_DEV_ID_ARGS[@]}" --sign "$SIGN_IDENTITY")
+if [[ -n "$CERT_OU" ]]; then
+  APP_SIGN_ARGS+=(
+    -r="designated => identifier \"com.midisplay.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[subject.OU] = \"${CERT_OU}\""
+  )
+fi
 codesign "${APP_SIGN_ARGS[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 
 DR_LINE="$(codesign -dr - "$APP" 2>&1 | grep -E '^(# )?designated =>' | head -n 1 || true)"
+UI_DR_LINE="$(codesign -dr - "$UI_APP" 2>&1 | grep -E '^(# )?designated =>' | head -n 1 || true)"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
   echo "⚠️ 本次回退使用 ad-hoc (-) 签名，macOS「设备控制和数据访问（辅助功能）」权限在更新后会失效。"
   echo "   免费永久解决：运行 ./scripts/setup-signing.sh local-cert 创建 10 年本机签名证书。"
 else
   echo "🔐 代码签名: $SIGN_LABEL (${SIGN_IDENTITY})"
-  if [[ -n "$DR_LINE" ]]; then
-    echo "   ${DR_LINE#\# }"
-  fi
+  [[ -n "$DR_LINE" ]] && echo "   App: ${DR_LINE#\# }"
+  [[ -n "$UI_DR_LINE" ]] && echo "   UI:  ${UI_DR_LINE#\# }"
 fi
 echo "✅ 构建完成: $PWD/$APP（版本: $VERSION，签名: $SIGN_LABEL）"
+echo "   - MiDisplay:     $(lipo -archs "$APP/Contents/MacOS/MiDisplay")"
+echo "   - midisplay-cli: $(lipo -archs "$APP/Contents/MacOS/midisplay-cli")"
+echo "   - MiDisplayUI:   $(lipo -archs "$UI_APP/Contents/MacOS/MiDisplayUI")"

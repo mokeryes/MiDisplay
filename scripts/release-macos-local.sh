@@ -299,7 +299,19 @@ fi
 
 APP_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/MiDisplay")"
 [[ " $APP_ARCHS " == *" arm64 "* && " $APP_ARCHS " == *" x86_64 "* ]] || {
-  echo "❌ 主程序不是 arm64 + x86_64 通用二进制（实际: $APP_ARCHS）" >&2
+  echo "❌ 主引擎不是 arm64 + x86_64 通用二进制（实际: $APP_ARCHS）" >&2
+  exit 1
+}
+
+CLI_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/midisplay-cli")"
+[[ " $CLI_ARCHS " == *" arm64 "* && " $CLI_ARCHS " == *" x86_64 "* ]] || {
+  echo "❌ CLI 二进制不是 arm64 + x86_64 通用二进制（实际: $CLI_ARCHS）" >&2
+  exit 1
+}
+
+UI_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/Helpers/MiDisplayUI.app/Contents/MacOS/MiDisplayUI")"
+[[ " $UI_ARCHS " == *" arm64 "* && " $UI_ARCHS " == *" x86_64 "* ]] || {
+  echo "❌ 薄 UI 进程不是 arm64 + x86_64 通用二进制（实际: $UI_ARCHS）" >&2
   exit 1
 }
 

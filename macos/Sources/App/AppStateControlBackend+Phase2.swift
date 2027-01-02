@@ -278,8 +278,31 @@ extension AppStateControlBackend {
     // MARK: - Domain 3: Rich Displays Snapshot + Extended DDC / ADB / BLE / Handoff Ops
 
     private func buildRichDisplaySnapshots() -> ([MacDisplaySnapshot], Bool) {
-        let aliases = defaults.dictionary(forKey: LegacyMacConfigExporter.displayAliasesKey) as? [String: String] ?? [:]
-        let portMaps = defaults.dictionary(forKey: LegacyMacConfigExporter.displayPortMapsKey) as? [String: [String: Int]] ?? [:]
+        var aliases: [String: String] = [:]
+        var portMaps: [String: [String: Int]] = [:]
+        if let bridge = controlBridge,
+           let cfgData = bridge.configGetJson(key: "displays"),
+           let displaysObj = try? JSONDecoder().decode([String: AnyCodableValue].self, from: cfgData) {
+            if let aliasObj = displaysObj["aliases"]?.objectValue {
+                for (k, v) in aliasObj {
+                    if let s = v.stringValue, !s.isEmpty { aliases[k] = s }
+                }
+            }
+            if let overrideObj = displaysObj["port_host_overrides"]?.objectValue {
+                for (dispKey, innerVal) in overrideObj {
+                    guard let innerObj = innerVal.objectValue else { continue }
+                    var encoded: [String: Int] = [:]
+                    for (portCode, hostVal) in innerObj {
+                        switch hostVal.stringValue?.lowercased() {
+                        case "mac": encoded[portCode] = 1
+                        case "win": encoded[portCode] = 0
+                        default: break
+                        }
+                    }
+                    if !encoded.isEmpty { portMaps[dispKey] = encoded }
+                }
+            }
+        }
         let cursorId = cursorDisplayId()
         let selId = selectedDisplayId()
 
