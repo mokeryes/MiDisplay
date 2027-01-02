@@ -182,6 +182,7 @@ public:
     void SetAudioRouterExpanded(bool expanded);
     void SetAudioMicExpanded(bool expanded);
     void RescanVirtualMic();
+    bool SetAudioEndpointAcousticOffsetMs(std::string const& endpointGlobalId, double offsetMs);
     uint16_t GetLiveAudioMicLevelPermille() const;
     bool ShouldPollLiveAudioMicLevel() const;
     bool ShouldSendAudioMicLevelToPeer() const;
@@ -364,12 +365,14 @@ public:
     void SetClipboardSyncEnabled(bool enabled);
     void ReloadClipboardSyncPrefs();
     void PasteRemoteFilesToDefault();
+    void PasteRemoteFilesToDirectory(std::wstring const& destDir);
     void DismissRemoteFileIndex();
     void PauseFileTransfer(uint32_t slotId = 0);
     void ResumeFileTransfer(uint32_t slotId = 0);
     void CancelFileTransfer(uint32_t slotId = 0);
     void DismissTransferCapsule(uint32_t slotId = 0);
     std::vector<ClipboardAndFileSync::ClipboardHistorySummary> GetClipboardHistorySummaries() const;
+    std::vector<ClipboardSync::TransferSnapshot> GetTransferSnapshots() const;
     bool CopyClipboardHistoryEntry(uint32_t entryId);
     void ClearClipboardHistory();
     void SetClipboardHistoryChangedCallback(std::function<void()> cb);
@@ -399,6 +402,9 @@ public:
     void RefreshSystemMouseSpeed();
     void FlushMouseSpeedChanges(bool force = false);
     int KvmPollingRateHz() const noexcept;
+    std::string KvmActiveFocusHostId() const;
+    MiDisplay::Synergy::RustSynergyBridge* SynergyBridge() noexcept;
+    MiDisplay::Synergy::RustSynergyBridge const* SynergyBridge() const noexcept;
     std::wstring KvmPeerDisplayName() const;
     int ActiveTransferProgressPercent() const;
 

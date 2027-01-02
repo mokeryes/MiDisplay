@@ -13486,6 +13486,13 @@ std::vector<ClipboardAndFileSync::ClipboardHistorySummary> AppState::GetClipboar
         : std::vector<ClipboardAndFileSync::ClipboardHistorySummary>{};
 }
 
+std::vector<ClipboardSync::TransferSnapshot> AppState::GetTransferSnapshots() const
+{
+    return m_clipSync
+        ? m_clipSync->GetTransferSnapshots()
+        : std::vector<ClipboardSync::TransferSnapshot>{};
+}
+
 bool AppState::CopyClipboardHistoryEntry(uint32_t entryId)
 {
     return m_clipSync && m_clipSync->CopyClipboardHistoryEntry(entryId);
@@ -13507,6 +13514,15 @@ void AppState::SetClipboardHistoryChangedCallback(std::function<void()> cb)
 void AppState::PasteRemoteFilesToDefault()
 {
     if (m_clipSync) m_clipSync->TriggerPasteToDefaultFolder();
+}
+
+void AppState::PasteRemoteFilesToDirectory(std::wstring const& destDir)
+{
+    if (m_clipSync)
+    {
+        if (destDir.empty()) m_clipSync->TriggerPasteToDefaultFolder();
+        else m_clipSync->TriggerPasteToDirectory(destDir);
+    }
 }
 
 void AppState::DismissRemoteFileIndex()
@@ -14219,6 +14235,21 @@ bool AppState::KvmCanToggle() const noexcept
 int AppState::KvmPollingRateHz() const noexcept
 {
     return m_softKvm ? m_softKvm->EffectivePollingRateHz() : 0;
+}
+
+std::string AppState::KvmActiveFocusHostId() const
+{
+    return m_softKvm ? m_softKvm->ActiveFocusHostId() : std::string{};
+}
+
+MiDisplay::Synergy::RustSynergyBridge* AppState::SynergyBridge() noexcept
+{
+    return m_softKvm ? m_softKvm->SynergyBridge() : nullptr;
+}
+
+MiDisplay::Synergy::RustSynergyBridge const* AppState::SynergyBridge() const noexcept
+{
+    return m_softKvm ? m_softKvm->SynergyBridge() : nullptr;
 }
 
 std::wstring AppState::KvmPeerDisplayName() const
@@ -22000,6 +22031,19 @@ void AppState::ApplyPersistedAudioAcousticOffsets()
             (void)m_audioEngine->SetEndpointUserAcousticOffsetMs(endpointId, offsetMs);
         }
     }
+}
+
+bool AppState::SetAudioEndpointAcousticOffsetMs(std::string const& endpointGlobalId, double offsetMs)
+{
+    if (endpointGlobalId.empty() || !std::isfinite(offsetMs)) return false;
+    double const clamped = std::clamp(offsetMs, -Config::kMaxAudioEndpointAcousticOffsetMs, Config::kMaxAudioEndpointAcousticOffsetMs);
+    if (!Config::SetAudioEndpointAcousticOffsetMs(endpointGlobalId, clamped)) return false;
+    if (m_audioEngine)
+    {
+        (void)m_audioEngine->SetEndpointUserAcousticOffsetMs(endpointGlobalId, clamped);
+    }
+    Notify();
+    return true;
 }
 
 void AppState::ArmBluetoothMicTransitionGuardIfNeeded(std::string const& micGlobalId)

@@ -91,41 +91,8 @@ namespace MiDisplay
         bool isolated{ false };
     };
 
-    // Merge redacted ConfigV1 JSON (`ui` object) into existing GpuiPreferencesBits without
-    // clobbering untouched bits (such as `reducedMotion`).
-    inline Config::GpuiPreferencesBits MergeGpuiPreferencesFromConfigJson(
-        PeerProtocol::Json::Value const& configVal,
-        Config::GpuiPreferencesBits baseBits)
-    {
-        auto const* ui = configVal.Get("ui");
-        if (!ui || !ui->IsObject()) return baseBits;
-
-        if (auto const* theme = ui->Get("theme"); theme && theme->IsString())
-        {
-            baseBits.soft = (theme->AsString() == "soft");
-        }
-        if (auto const* app = ui->Get("appearance"); app && app->IsString())
-        {
-            if (app->AsString() == "dark") baseBits.dark = true;
-            else if (app->AsString() == "light") baseBits.dark = false;
-        }
-        if (auto const* depth = ui->Get("emboss_depth"); depth && depth->IsInt())
-        {
-            baseBits.embossDepth = static_cast<uint32_t>(std::clamp<int64_t>(depth->AsInt64(50), 0, 100));
-        }
-        if (auto const* panel = ui->Get("panel"); panel && panel->IsObject())
-        {
-            if (auto const* v = panel->Get("show_picture_controls"); v && v->IsBool())
-                baseBits.showPictureControls = v->AsBool();
-            if (auto const* v = panel->Get("show_audio_mixer"); v && v->IsBool())
-                baseBits.showAudioMixer = v->AsBool();
-            if (auto const* v = panel->Get("show_display_power"); v && v->IsBool())
-                baseBits.showDisplayPower = v->AsBool();
-            if (auto const* v = panel->Get("show_topology_rebuild"); v && v->IsBool())
-                baseBits.showTopologyRebuild = v->AsBool();
-        }
-        return baseBits;
-    }
+    // Engine-to-GUI directive delivery helper (`md_control_send_ui_directive`) &
+    // GUI session status query (`md_control_ui_status_json`) live on `RustControlHost`.
 
     // Helper implementing the exact `MdControlRpcDispatchFn` return convention:
     //   0 -> `outResponseJson` holds JSON-RPC result value
@@ -438,6 +405,87 @@ namespace MiDisplay
                 m_host,
                 monitorId.c_str(),
                 token.empty() ? nullptr : token.c_str()) == MD_OK;
+        }
+
+        std::optional<std::string> GetUiStatusJson(MdStatus* outStatus = nullptr) const
+        {
+            if (!m_host)
+            {
+                if (outStatus) *outStatus = MD_ERR_NOT_INITIALIZED;
+                return std::nullopt;
+            }
+            ScopedMdByteSlice slice;
+            MdStatus const st = md_control_ui_status_json(m_host, slice.OutPtr());
+            if (outStatus) *outStatus = st;
+            if (st != MD_OK || slice.Empty()) return std::nullopt;
+            return slice.ToString();
+        }
+
+        std::optional<ControlRpc::UiStatusInfo> GetUiStatus() const
+        {
+            auto raw = GetUiStatusJson();
+            if (!raw) return std::nullopt;
+            auto parsed = PeerProtocol::Json::Parse(*raw);
+            if (!parsed || !parsed->IsObject()) return std::nullopt;
+
+            ControlRpc::UiStatusInfo info{};
+            if (auto const* v = parsed->Get("connected"); v && v->IsBool())
+                info.connected = v->AsBool();
+            if (auto const* v = parsed->Get("active_page"); v && v->IsString())
+                info.activePage = v->AsString();
+            if (auto const* v = parsed->Get("open_windows"); v && v->IsArray())
+            {
+                for (auto const& item : *v->AsArray())
+                {
+                    if (item.IsString()) info.openWindows.push_back(item.AsString());
+                }
+            }
+            if (auto const* v = parsed->Get("clients"); v && v->IsArray())
+            {
+                for (auto const& item : *v->AsArray())
+                {
+                    if (!item.IsObject()) continue;
+                    ControlRpc::UiClientItem client{};
+                    if (auto const* pid = item.Get("pid"); pid && pid->IsInt())
+                        client.pid = static_cast<uint32_t>(std::max<int64_t>(0, pid->AsInt64(0)));
+                    if (auto const* ver = item.Get("client_version"); ver && ver->IsString())
+                        client.clientVersion = ver->AsString();
+                    if (auto const* ap = item.Get("active_page"); ap && ap->IsString())
+                        client.activePage = ap->AsString();
+                    if (auto const* ow = item.Get("open_windows"); ow && ow->IsArray())
+                    {
+                        for (auto const& w : *ow->AsArray())
+                        {
+                            if (w.IsString()) client.openWindows.push_back(w.AsString());
+                        }
+                    }
+                    if (info.pid == 0u && client.pid != 0u) info.pid = client.pid;
+                    info.clients.push_back(std::move(client));
+                }
+            }
+            return info;
+        }
+
+        MdStatus SendUiDirective(
+            std::string_view action,
+            std::string_view paramsJson = "{}",
+            std::string* outResultJson = nullptr) const
+        {
+            if (!m_host || action.empty()) return MD_ERR_NOT_INITIALIZED;
+            std::string const actionZ(action);
+            std::string_view const body = paramsJson.empty() ? std::string_view("{}") : paramsJson;
+            ScopedMdByteSlice slice;
+            MdStatus const st = md_control_send_ui_directive(
+                m_host,
+                actionZ.c_str(),
+                reinterpret_cast<uint8_t const*>(body.data()),
+                body.size(),
+                slice.OutPtr());
+            if (outResultJson)
+            {
+                *outResultJson = slice.ToString();
+            }
+            return st;
         }
 
     private:

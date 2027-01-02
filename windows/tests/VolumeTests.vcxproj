@@ -30,6 +30,7 @@
     <ClInclude Include="..\BleProtocol.h" />
     <ClInclude Include="..\LaunchOptions.h" />
     <ClInclude Include="..\LegacyRegistryExporter.h" />
+    <ClInclude Include="..\TransferAndClipboardHistory.h" />
     <ClInclude Include="..\ControlRpcDispatcher.h" />
     <ClCompile Include="VolumeTests.cpp" />
     <ClCompile Include="BleAndConfigTests.cpp" />
