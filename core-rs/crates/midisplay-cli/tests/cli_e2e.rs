@@ -71,6 +71,25 @@ fn offline_config_lifecycle_and_non_tty_safety() {
     assert_eq!(err_env["ok"], false);
     assert_eq!(err_env["code"], "ENGINE_NOT_RUNNING");
 
+    // 2b. Offline read-only / --dry-run / --check operations MUST NOT create config.toml!
+    let cfg_file = dir.join("config.toml");
+    assert!(!cfg_file.exists());
+    let (code, _, _) = run_cli(&dir, &["--json", "config", "get", "ui.theme"], &[]);
+    assert_eq!(code, 0);
+    assert!(!cfg_file.exists(), "offline config get must not create config.toml");
+
+    let (code, _, _) = run_cli(
+        &dir,
+        &["--json", "--dry-run", "config", "set", "ui.theme=soft"],
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert!(!cfg_file.exists(), "offline config set --dry-run must not create config.toml");
+
+    let (code, _, _) = run_cli(&dir, &["--json", "config", "migrate", "--check", "--from-legacy"], &[]);
+    assert_eq!(code, 0);
+    assert!(!cfg_file.exists(), "offline config migrate --check must not create config.toml");
+
     // 3. Offline config set + get + validate + export
     let (code, stdout, _) = run_cli(
         &dir,

@@ -309,10 +309,12 @@ impl StorageManager {
     }
 
     /// Immediately flushes any pending debounced `config.toml` write to disk.
+    /// Does nothing when no mutations are pending (`!guard.dirty`) so read-only / `--dry-run`
+    /// operations never materialize a default `config.toml` prematurely.
     pub fn flush_config_now(&self) -> io::Result<()> {
         let (lock, _) = &*self.inner;
         let mut guard = lock.lock().unwrap();
-        if !guard.dirty && self.paths.config_file.exists() {
+        if !guard.dirty {
             return Ok(());
         }
         let text = guard.doc.to_string();
@@ -919,6 +921,65 @@ mod tests {
             fs::read_to_string(&paths.config_file).unwrap(),
             broken,
             "engine must NEVER overwrite invalid user config.toml"
+        );
+    }
+
+    #[test]
+    fn offline_read_only_and_dry_run_never_create_config_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        assert!(!paths.config_file.exists());
+
+        // Offline config get
+        let val = StorageManager::with_offline_lock(paths.clone(), |mgr| {
+            mgr.config_get(Some("ui.theme"))
+        })
+        .unwrap();
+        assert_eq!(val, json!("glass"));
+        assert!(
+            !paths.config_file.exists(),
+            "offline config_get must not create config.toml"
+        );
+
+        // Offline config export
+        let exported =
+            StorageManager::with_offline_lock(paths.clone(), |mgr| mgr.export_config("toml"))
+                .unwrap();
+        assert!(exported.contains("schema_version = 1"));
+        assert!(
+            !paths.config_file.exists(),
+            "offline config_export must not create config.toml"
+        );
+
+        // Offline config set --dry-run
+        StorageManager::with_offline_lock(paths.clone(), |mgr| {
+            let mut edits = BTreeMap::new();
+            edits.insert("ui.theme".into(), json!("soft"));
+            let (cfg, _) = mgr.config_set(&edits, true, false)?;
+            assert_eq!(cfg.ui.theme, UiTheme::Soft);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !paths.config_file.exists(),
+            "offline config_set --dry-run must not create config.toml"
+        );
+
+        // Offline config migrate --check
+        let report = StorageManager::with_offline_lock(paths.clone(), |mgr| {
+            mgr.migrate_legacy(
+                LegacySource::WindowsRegistry,
+                &json!({ "DebugLogging": true }),
+                true,
+                false,
+            )
+        })
+        .unwrap();
+        assert!(report.would_migrate);
+        assert!(!report.migrated);
+        assert!(
+            !paths.config_file.exists(),
+            "offline config migrate --check must not create config.toml"
         );
     }
 }

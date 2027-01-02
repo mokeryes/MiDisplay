@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// Verified OS identity of an accepted local IPC peer.
@@ -75,6 +75,7 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
 mod imp {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::PathBuf;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -721,23 +722,23 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use windows_sys::Windows::Win32::Foundation::{
+    use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
         ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Windows::Win32::Security::Authorization::{
+    use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         SDDL_REVISION_1,
     };
-    use windows_sys::Windows::Win32::Security::Cryptography::{
+    use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Windows::Win32::Security::{
+    use windows_sys::Win32::Security::{
         GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY,
         TOKEN_USER,
     };
-    use windows_sys::Windows::Win32::Storage::FileSystem::{
+    use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, GetFileInformationByHandle, LockFileEx, MoveFileExW,
         ReadDirectoryChangesW, ReadFile, UnlockFileEx, WriteFile, BY_HANDLE_FILE_INFORMATION,
         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -746,15 +747,15 @@ mod imp {
         LOCKFILE_EXCLUSIVE_LOCK, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
         PIPE_ACCESS_DUPLEX,
     };
-    use windows_sys::Windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Windows::Win32::System::Pipes::{
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
         WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Windows::Win32::System::Threading::{
+    use windows_sys::Win32::System::Threading::{
         CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
-        CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS,
+        CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS, INFINITE,
     };
 
     fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -914,7 +915,7 @@ mod imp {
                 &in_blob,
                 std::ptr::null(),
                 std::ptr::null(),
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 std::ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out_blob,
@@ -1031,7 +1032,7 @@ mod imp {
                         &in_blob,
                         std::ptr::null_mut(),
                         std::ptr::null(),
-                        std::ptr::null_mut(),
+                        std::ptr::null(),
                         std::ptr::null(),
                         CRYPTPROTECT_UI_FORBIDDEN,
                         &mut out_blob,
@@ -1156,14 +1157,29 @@ mod imp {
     // SAFETY: Access is serialized by `IpcListener::pending_pipe`.
     unsafe impl Sync for PendingPipe {}
 
+    impl PendingPipe {
+        fn disarm_handles(&mut self) -> (HANDLE, HANDLE) {
+            let pipe = std::mem::replace(&mut self.pipe, 0);
+            let event = std::mem::replace(&mut self.event, 0);
+            (pipe, event)
+        }
+    }
+
     impl Drop for PendingPipe {
         fn drop(&mut self) {
-            // SAFETY: Cancel pending overlapped accept and close owned handles.
-            unsafe {
-                CancelIoEx(self.pipe, self.overlapped.as_mut());
-                DisconnectNamedPipe(self.pipe);
-                CloseHandle(self.pipe);
-                CloseHandle(self.event);
+            if self.pipe != 0 {
+                // SAFETY: Cancel pending overlapped accept and close owned pipe handle.
+                unsafe {
+                    CancelIoEx(self.pipe, self.overlapped.as_mut());
+                    DisconnectNamedPipe(self.pipe);
+                    CloseHandle(self.pipe);
+                }
+            }
+            if self.event != 0 {
+                // SAFETY: Close owned event handle.
+                unsafe {
+                    CloseHandle(self.event);
+                }
             }
         }
     }
@@ -1215,6 +1231,7 @@ mod imp {
             // SAFETY: Initiates overlapped accept on `pipe` backed by heap-stable `overlapped`.
             let ok = unsafe { ConnectNamedPipe(pipe, overlapped.as_mut()) };
             if ok == 0 {
+                // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_PIPE_CONNECTED {
                     // SAFETY: Client already connected synchronously; signal event.
@@ -1251,7 +1268,7 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
 
-            let finished = guard.take().unwrap();
+            let mut finished = guard.take().unwrap();
             let mut transferred = 0u32;
             // SAFETY: Event signaled; retrieve overlapped completion status.
             let ok = unsafe {
@@ -1262,9 +1279,8 @@ mod imp {
                     0,
                 )
             };
-            let pipe_handle = finished.pipe;
-            let ev_handle = finished.event;
-            std::mem::forget(finished);
+            let (pipe_handle, ev_handle) = finished.disarm_handles();
+            drop(finished); // Frees `overlapped: Box<OVERLAPPED>` cleanly without leaking.
             // SAFETY: Close per-accept event handle.
             unsafe { CloseHandle(ev_handle) };
 
@@ -1350,6 +1366,7 @@ mod imp {
                     let _ = s.set_read_timeout(Some(timeout));
                     return Ok(s);
                 }
+                // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_PIPE_BUSY {
                     let rem = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1422,6 +1439,7 @@ mod imp {
                 unsafe { CloseHandle(ev) };
                 return Ok(read_bytes as usize);
             }
+            // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE {
                 // SAFETY: Close event handle; broken pipe maps to clean EOF.
@@ -1439,7 +1457,7 @@ mod imp {
                 .lock()
                 .unwrap()
                 .map(|d| d.as_millis().min(u32::MAX as u128 - 1) as u32)
-                .unwrap_or(windows_sys::Windows::Win32::System::Threading::INFINITE);
+                .unwrap_or(INFINITE);
             let handles = [ev];
             // SAFETY: Wait on overlapped read completion event.
             let w = unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, wait_ms) };
@@ -1454,6 +1472,7 @@ mod imp {
             }
             // SAFETY: Retrieve completed overlapped read count.
             let res_ok = unsafe { GetOverlappedResult(self.handle.raw, &ov, &mut read_bytes, 1) };
+            // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
             let res_err = unsafe { GetLastError() };
             // SAFETY: Close event handle.
             unsafe { CloseHandle(ev) };
@@ -1497,6 +1516,7 @@ mod imp {
                 unsafe { CloseHandle(ev) };
                 return Ok(written as usize);
             }
+            // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 // SAFETY: Close event handle.
@@ -1505,6 +1525,7 @@ mod imp {
             }
             // SAFETY: Wait for overlapped write completion.
             let res_ok = unsafe { GetOverlappedResult(self.handle.raw, &ov, &mut written, 1) };
+            // SAFETY: `GetLastError` reads thread-local Win32 error code with no preconditions.
             let res_err = unsafe { GetLastError() };
             // SAFETY: Close event handle.
             unsafe { CloseHandle(ev) };

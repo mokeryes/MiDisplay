@@ -619,7 +619,20 @@ fn migrate_windows(
         .and_then(|v| v.as_object())
         .unwrap_or(root);
 
-    // 1. Smart monitors (`Monitors` or legacy single `DeviceAddress`)
+    // 0. Top-level extracted secrets object (`root["secrets"]["ble_tokens"]` emitted by LegacyRegistryExporter)
+    if let Some(Value::Object(sec_obj)) = root.get("secrets") {
+        if let Some(Value::Object(toks)) = sec_obj.get("ble_tokens") {
+            for (mon_id, tok_val) in toks {
+                if let Some(tok) = tok_val.as_str().filter(|s| !s.is_empty()) {
+                    secrets.ble_tokens.insert(mon_id.clone(), tok.to_owned());
+                    ctx.secrets_extracted += 1;
+                }
+            }
+        }
+    }
+
+    // 1. Smart monitors (`Monitors` — both flat Registry JSON and nested `LegacyRegistryExporter` format,
+    //    or legacy single `DeviceAddress` / `AdbAddress`)
     if let Some(raw_monitors) = reg.get("Monitors").and_then(decode_json_or_direct) {
         if let Some(arr) = raw_monitors.as_array() {
             let mut smart_list = Vec::new();
@@ -629,41 +642,84 @@ fn migrate_windows(
                     if id.is_empty() {
                         continue;
                     }
-                    if let Some(tok) = str_field(obj, &["bleToken", "BleToken", "token"])
+                    let adb_obj = obj.get("adb").and_then(|v| v.as_object());
+                    let ble_obj = obj
+                        .get("ble")
+                        .or_else(|| obj.get("bluetooth"))
+                        .and_then(|v| v.as_object());
+
+                    if let Some(tok) = ble_obj
+                        .and_then(|b| str_field(b, &["token", "bleToken", "ble_token"]))
+                        .or_else(|| str_field(obj, &["bleToken", "BleToken", "token"]))
                         .filter(|t| !t.is_empty())
                     {
                         secrets.ble_tokens.insert(id.clone(), tok);
                         ctx.secrets_extracted += 1;
+                    }
+                    if let Some(port) = obj
+                        .get("last_known_local_port")
+                        .or_else(|| obj.get("lastKnownLocalPort"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        state.last_known_local_ports.insert(id.clone(), port as u32);
                     }
                     smart_list.push(SmartMonitorConfig {
                         id,
                         name: str_field(obj, &["name", "Name"]).unwrap_or_default(),
                         linked_display_id: str_field(
                             obj,
-                            &["linkedDisplayId", "monitorDevicePath", "LinkedDisplayId"],
+                            &[
+                                "linked_display_id",
+                                "linkedDisplayId",
+                                "linkedDisplayKey",
+                                "monitorDevicePath",
+                                "LinkedDisplayId",
+                            ],
                         )
                         .unwrap_or_default(),
                         manual_display_override: bool_field(
                             obj,
-                            &["manualDisplayOverride", "ManualDisplayOverride"],
+                            &[
+                                "manual_display_override",
+                                "manualDisplayOverride",
+                                "ManualDisplayOverride",
+                            ],
                         )
                         .unwrap_or(false),
                         adb: SmartMonitorAdbConfig {
-                            enabled: bool_field(obj, &["adbEnabled", "AdbEnabled"]).unwrap_or(false),
+                            enabled: adb_obj
+                                .and_then(|a| bool_field(a, &["enabled"]))
+                                .or_else(|| bool_field(obj, &["adbEnabled", "AdbEnabled"]))
+                                .unwrap_or(false),
                             address: normalize_adb_address(
-                                &str_field(obj, &["adbAddress", "deviceAddress", "DeviceAddress"])
+                                &adb_obj
+                                    .and_then(|a| str_field(a, &["address", "host"]))
+                                    .or_else(|| {
+                                        str_field(obj, &["adbAddress", "deviceAddress", "DeviceAddress"])
+                                    })
                                     .unwrap_or_default(),
                             ),
                         },
                         ble: SmartMonitorBleConfig {
-                            enabled: bool_field(obj, &["bleEnabled", "BleEnabled"]).unwrap_or(false),
-                            device_id: str_field(obj, &["bleDeviceId", "deviceId"])
+                            enabled: ble_obj
+                                .and_then(|b| bool_field(b, &["enabled"]))
+                                .or_else(|| bool_field(obj, &["bleEnabled", "BleEnabled"]))
+                                .unwrap_or(false),
+                            device_id: ble_obj
+                                .and_then(|b| str_field(b, &["device_id", "deviceId"]))
+                                .or_else(|| str_field(obj, &["bleDeviceId", "deviceId"]))
                                 .unwrap_or_default(),
-                            peripheral_id: str_field(
-                                obj,
-                                &["bleAddress", "peripheralId", "BleAddress"],
-                            )
-                            .unwrap_or_default(),
+                            peripheral_id: ble_obj
+                                .and_then(|b| {
+                                    str_field(
+                                        b,
+                                        &["peripheral_id", "peripheralId", "bleAddress", "address"],
+                                    )
+                                })
+                                .or_else(|| {
+                                    str_field(obj, &["bleAddress", "peripheralId", "BleAddress"])
+                                })
+                                .unwrap_or_default(),
                         },
                     });
                 }
@@ -671,7 +727,10 @@ fn migrate_windows(
             cfg.displays.smart_monitors = smart_list;
             ctx.keys_mapped += 1;
         }
-    } else if let Some(addr) = get_str(reg, "DeviceAddress").filter(|s| !s.is_empty()) {
+    } else if let Some(addr) = get_str(reg, "DeviceAddress")
+        .or_else(|| get_str(reg, "AdbAddress"))
+        .filter(|s| !s.is_empty())
+    {
         cfg.displays.smart_monitors.push(SmartMonitorConfig {
             id: "legacy-win-monitor-1".to_owned(),
             name: String::new(),
@@ -799,12 +858,19 @@ fn migrate_windows(
         ctx.keys_mapped += 1;
     }
 
-    // 6. SoftKvmJson
+    // 6. SoftKvmJson & top-level CrossMouseSpeed map
     if let Some(Value::Object(kvm)) = reg.get("SoftKvmJson").and_then(decode_json_or_direct) {
         if let Some(v) = bool_field(&kvm, &["enabled", "softKvmEnabled"]) {
             cfg.kvm.enabled = v;
         }
-        if let Some(v) = bool_field(&kvm, &["switchFocusFollow", "switch_focus_follow"]) {
+        if let Some(v) = bool_field(
+            &kvm,
+            &[
+                "switchFocusFollow",
+                "switch_focus_follow",
+                "followFocusOnInputSwitch",
+            ],
+        ) {
             cfg.kvm.switch_focus_follow = v;
         }
         if let Some(v) = str_field(&kvm, &["toggleHotkey", "toggle_hotkey"]) {
@@ -818,6 +884,15 @@ fn migrate_windows(
                 if let Some(f) = v.as_f64() {
                     cfg.kvm.cross_mouse_speed.insert(k.clone(), f);
                 }
+            }
+        }
+        ctx.keys_mapped += 1;
+    }
+    if let Some(Value::Object(speeds)) = reg.get("CrossMouseSpeed").and_then(decode_json_or_direct)
+    {
+        for (k, v) in speeds {
+            if let Some(f) = v.as_f64() {
+                cfg.kvm.cross_mouse_speed.insert(k.clone(), f);
             }
         }
         ctx.keys_mapped += 1;
@@ -884,10 +959,18 @@ fn migrate_windows(
         ctx.keys_mapped += 1;
     }
     if let Some(Value::Object(hk)) = reg.get("HotkeysJson").and_then(decode_json_or_direct) {
-        if let Some(v) = str_field(&hk, &["volumeTarget", "volumeKeyTarget"]) {
+        if let Some(v) = hk
+            .get("volumeTarget")
+            .or_else(|| hk.get("volumeKeyTarget"))
+            .and_then(parse_hotkey_target_value)
+        {
             cfg.audio.volume_key_target = v;
         }
-        if let Some(v) = str_field(&hk, &["brightnessTarget", "brightnessKeyTarget"]) {
+        if let Some(v) = hk
+            .get("brightnessTarget")
+            .or_else(|| hk.get("brightnessKeyTarget"))
+            .and_then(parse_hotkey_target_value)
+        {
             cfg.hotkeys.brightness_key_target = v;
         }
         if let Some(v) = str_field(&hk, &["brightnessUp", "brightness_up"]) {
@@ -896,7 +979,11 @@ fn migrate_windows(
         if let Some(v) = str_field(&hk, &["brightnessDown", "brightness_down"]) {
             cfg.hotkeys.brightness_down = v;
         }
-        if let Some(v) = str_field(&hk, &["inputSwitchTarget", "input_switch_target"]) {
+        if let Some(v) = hk
+            .get("inputSwitchTarget")
+            .or_else(|| hk.get("input_switch_target"))
+            .and_then(parse_hotkey_target_value)
+        {
             cfg.hotkeys.input_switch_target = v;
         }
         if let Some(inputs) = hk.get("inputs").and_then(|v| v.as_object()) {
@@ -975,15 +1062,13 @@ fn migrate_windows(
         state.first_run_system_auth_prompted = v;
         ctx.keys_mapped += 1;
     }
-    if let Some(v) = reg.get("AudioMuteRecovery").and_then(decode_json_or_direct) {
-        state.recovery_wal.audio_mute_recovery = Some(v);
+    if let Some(v) = reg.get("AudioMuteRecovery") {
+        state.recovery_wal.audio_mute_recovery = Some(decode_json_or_direct(v).unwrap_or_else(|| v.clone()));
         ctx.keys_mapped += 1;
     }
-    if let Some(v) = reg
-        .get("AudioSessionMuteRecovery")
-        .and_then(decode_json_or_direct)
-    {
-        state.recovery_wal.audio_session_mute_recovery = Some(v);
+    if let Some(v) = reg.get("AudioSessionMuteRecovery") {
+        state.recovery_wal.audio_session_mute_recovery =
+            Some(decode_json_or_direct(v).unwrap_or_else(|| v.clone()));
         ctx.keys_mapped += 1;
     }
     if let Some(v) = get_str(reg, "AudioDefaultRenderRecoveryUid") {
@@ -1112,6 +1197,7 @@ fn migrate_external_displays_value(val: &Value, cfg: &mut ConfigV1, ctx: &mut Mi
                 let key = obj
                     .get("stable_id")
                     .or_else(|| obj.get("stableId"))
+                    .or_else(|| obj.get("displayKey"))
                     .or_else(|| obj.get("id"))
                     .and_then(|s| s.as_str())?;
                 Some((key, obj))
@@ -1125,12 +1211,21 @@ fn migrate_external_displays_value(val: &Value, cfg: &mut ConfigV1, ctx: &mut Mi
     };
 
     for (stable_id, obj) in items {
-        let backend_str = str_field(obj, &["brightnessBackend", "brightness_backend"])
-            .unwrap_or_else(|| "auto".to_owned());
-        let brightness_backend = match backend_str.to_ascii_lowercase().as_str() {
-            "gamma" => BrightnessBackend::Gamma,
-            "alpha" => BrightnessBackend::Alpha,
-            _ => BrightnessBackend::Auto,
+        let brightness_backend = if let Some(backend_str) =
+            str_field(obj, &["brightnessBackend", "brightness_backend"])
+        {
+            match backend_str.to_ascii_lowercase().as_str() {
+                "gamma" => BrightnessBackend::Gamma,
+                "alpha" => BrightnessBackend::Alpha,
+                _ => BrightnessBackend::Auto,
+            }
+        } else if bool_field(obj, &["forceAlphaOverlay", "force_alpha_overlay"]).unwrap_or(false) {
+            BrightnessBackend::Alpha
+        } else if bool_field(obj, &["forceSoftwareGamma", "force_software_gamma"]).unwrap_or(false)
+        {
+            BrightnessBackend::Gamma
+        } else {
+            BrightnessBackend::Auto
         };
         let ports = obj
             .get("ports")
@@ -1151,8 +1246,11 @@ fn migrate_external_displays_value(val: &Value, cfg: &mut ConfigV1, ctx: &mut Mi
 
         cfg.displays.external.push(ExternalDisplayConfig {
             stable_id: stable_id.to_owned(),
-            edid_hardware_id: str_field(obj, &["edidHardwareId", "edid_hardware_id"])
-                .unwrap_or_default(),
+            edid_hardware_id: str_field(
+                obj,
+                &["edidHardwareId", "edid_hardware_id", "edidKey", "hardwareId"],
+            )
+            .unwrap_or_default(),
             brightness_backend,
             ports,
         });
@@ -1168,12 +1266,21 @@ fn migrate_port_host_overrides_value(val: &Value, cfg: &mut ConfigV1, ctx: &mut 
         if let Some(ports_map) = ports_val.as_object() {
             let mut sub = BTreeMap::new();
             for (port, host_val) in ports_map {
-                if let Some(hs) = host_val.as_str() {
-                    let binding = match hs.to_ascii_lowercase().as_str() {
+                let binding_opt = if let Some(hs) = host_val.as_str() {
+                    Some(match hs.to_ascii_lowercase().as_str() {
                         "mac" | "macos" => PortHostBinding::Mac,
                         "win" | "windows" => PortHostBinding::Win,
                         _ => PortHostBinding::Auto,
-                    };
+                    })
+                } else {
+                    // Windows `PortHostOverridesJson` integer encoding: 0 = win, 1 = mac
+                    host_val.as_i64().map(|code| match code {
+                        0 => PortHostBinding::Win,
+                        1 => PortHostBinding::Mac,
+                        _ => PortHostBinding::Auto,
+                    })
+                };
+                if let Some(binding) = binding_opt {
                     sub.insert(port.clone(), binding);
                 }
             }
@@ -1183,6 +1290,28 @@ fn migrate_port_host_overrides_value(val: &Value, cfg: &mut ConfigV1, ctx: &mut 
         }
     }
     ctx.keys_mapped += 1;
+}
+
+fn parse_hotkey_target_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    if let Some(obj) = val.as_object() {
+        let mode = str_field(obj, &["mode", "kind", "target"])?.to_ascii_lowercase();
+        return match mode.as_str() {
+            "cursor" | "selected" | "all" => Some(mode),
+            "monitor" | "specific" => {
+                let mid = str_field(obj, &["monitorId", "monitor_id", "id"])?;
+                if mid.is_empty() {
+                    None
+                } else {
+                    Some(format!("monitor:{mid}"))
+                }
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 fn apply_ui_appearance_json(val: &Value, cfg: &mut ConfigV1) {
@@ -1209,6 +1338,18 @@ fn apply_ui_appearance_json(val: &Value, cfg: &mut ConfigV1) {
         .and_then(|v| v.as_u64())
     {
         cfg.ui.emboss_depth = depth.min(100) as u8;
+    }
+    if let Some(v) = bool_field(obj, &["show_picture_controls", "showPictureControls"]) {
+        cfg.ui.panel.show_picture_controls = v;
+    }
+    if let Some(v) = bool_field(obj, &["show_audio_mixer", "showAudioMixer"]) {
+        cfg.ui.panel.show_audio_mixer = v;
+    }
+    if let Some(v) = bool_field(obj, &["show_display_power", "showDisplayPower"]) {
+        cfg.ui.panel.show_display_power = v;
+    }
+    if let Some(v) = bool_field(obj, &["show_topology_rebuild", "showTopologyRebuild"]) {
+        cfg.ui.panel.show_topology_rebuild = v;
     }
 }
 
@@ -1430,6 +1571,112 @@ mod tests {
                 .audio_default_render_recovery_uid
                 .as_deref(),
             Some("endpoint-uid-1")
+        );
+    }
+
+    #[test]
+    fn windows_legacy_registry_exporter_full_contract_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        let mgr = StorageManager::open(paths).unwrap();
+
+        // Exact JSON structure produced by `windows/LegacyRegistryExporter.h`
+        let exported_snapshot = json!({
+            "schema_version": 1,
+            "source": "windows_registry",
+            "registry": {
+                "Monitors": [{
+                    "id": "win-nested-1",
+                    "name": "Xiaomi MiniLED",
+                    "linked_display_id": "disp:win:MONITOR_1",
+                    "manual_display_override": true,
+                    "last_known_local_port": 29,
+                    "adb": { "enabled": true, "address": "192.168.50.10" },
+                    "ble": { "enabled": true, "device_id": "aabbccdd", "peripheral_id": "AA:BB:CC:DD:EE:FF", "has_token": true }
+                }],
+                "ExternalDisplaysJson": [{
+                    "displayKey": "edid:DEL-41A0",
+                    "forceSoftwareGamma": true,
+                    "ports": [{ "opcode": 96, "code": 15, "label": "DP" }]
+                }],
+                "PortHostOverridesJson": {
+                    "edid:DEL-41A0": { "15": 0, "17": 1 }
+                },
+                "SoftKvmJson": {
+                    "enabled": true,
+                    "followFocusOnInputSwitch": true,
+                    "toggleHotkey": "Ctrl+Alt+K"
+                },
+                "CrossMouseSpeed": {
+                    "11223344.55667788": 1.35
+                },
+                "HotkeysJson": {
+                    "volumeTarget": { "mode": "monitor", "monitorId": "win-nested-1" },
+                    "brightnessTarget": { "mode": "cursor" },
+                    "inputSwitchTarget": { "mode": "all" }
+                },
+                "GpuiPreferences": {
+                    "theme": "soft",
+                    "appearance": "dark",
+                    "emboss_depth": 62,
+                    "show_display_power": false,
+                    "show_topology_rebuild": false
+                },
+                "AudioMuteRecovery": "tab\tseparated\traw_wal"
+            },
+            "secrets": {
+                "ble_tokens": {
+                    "win-nested-1": "NESTED_WIN_BLE_SECRET"
+                }
+            }
+        });
+
+        let report = mgr
+            .migrate_legacy(LegacySource::WindowsRegistry, &exported_snapshot, false, false)
+            .unwrap();
+        assert!(report.migrated);
+        assert_eq!(report.secrets_extracted, 1);
+        assert_eq!(
+            mgr.get_ble_token("win-nested-1").as_deref(),
+            Some("NESTED_WIN_BLE_SECRET")
+        );
+
+        let cfg = mgr.config_snapshot();
+        assert_eq!(cfg.displays.smart_monitors.len(), 1);
+        let sm = &cfg.displays.smart_monitors[0];
+        assert_eq!(sm.linked_display_id, "disp:win:MONITOR_1");
+        assert!(sm.manual_display_override);
+        assert_eq!(sm.adb.address, "192.168.50.10:5555");
+        assert_eq!(sm.ble.device_id, "AABBCCDD");
+        assert_eq!(sm.ble.peripheral_id, "AA:BB:CC:DD:EE:FF");
+
+        assert_eq!(cfg.displays.external.len(), 1);
+        assert_eq!(cfg.displays.external[0].stable_id, "edid:DEL-41A0");
+        assert_eq!(
+            cfg.displays.external[0].brightness_backend,
+            BrightnessBackend::Gamma
+        );
+
+        let port_map = &cfg.displays.port_host_overrides["edid:DEL-41A0"];
+        assert_eq!(port_map.get("15"), Some(&PortHostBinding::Win));
+        assert_eq!(port_map.get("17"), Some(&PortHostBinding::Mac));
+
+        assert!(cfg.kvm.switch_focus_follow);
+        assert_eq!(
+            cfg.kvm.cross_mouse_speed.get("11223344.55667788"),
+            Some(&1.35)
+        );
+        assert_eq!(cfg.audio.volume_key_target, "monitor:win-nested-1");
+        assert_eq!(cfg.hotkeys.brightness_key_target, "cursor");
+        assert_eq!(cfg.hotkeys.input_switch_target, "all");
+        assert!(!cfg.ui.panel.show_display_power);
+        assert!(!cfg.ui.panel.show_topology_rebuild);
+
+        let st = mgr.state_snapshot();
+        assert_eq!(st.last_known_local_ports.get("win-nested-1"), Some(&29));
+        assert_eq!(
+            st.recovery_wal.audio_mute_recovery,
+            Some(json!("tab\tseparated\traw_wal"))
         );
     }
 }

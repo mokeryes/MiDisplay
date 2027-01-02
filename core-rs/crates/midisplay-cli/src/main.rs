@@ -1215,9 +1215,10 @@ fn build_cli() -> Command {
                         .arg(
                             Arg::new("from-legacy")
                                 .long("from-legacy")
+                                .num_args(0..=1)
                                 .value_parser(clap::value_parser!(PathBuf))
                                 .value_name("JSON_FILE")
-                                .help("Path to exported legacy macOS/Windows JSON snapshot"),
+                                .help("Migrate from live legacy store (bare --from-legacy) or exported legacy JSON file"),
                         )
                         .arg(
                             Arg::new("source")
@@ -1423,5 +1424,41 @@ mod tests {
         assert_eq!(map["ui.theme"], json!("soft"));
         assert_eq!(map["ui.emboss_depth"], json!(64));
         assert_eq!(map["daemon.debug_logging"], json!(true));
+    }
+
+    #[test]
+    fn config_migrate_accepts_bare_and_path_from_legacy_forms() {
+        let m1 = build_cli()
+            .try_get_matches_from(["midisplay", "config", "migrate", "--from-legacy"])
+            .unwrap();
+        let (_, cfg1) = m1.subcommand().unwrap();
+        let (_, mig1) = cfg1.subcommand().unwrap();
+        assert!(mig1.get_one::<PathBuf>("from-legacy").is_none());
+
+        let m2 = build_cli()
+            .try_get_matches_from(["midisplay", "config", "migrate", "--from-legacy", "--force"])
+            .unwrap();
+        let (_, cfg2) = m2.subcommand().unwrap();
+        let (_, mig2) = cfg2.subcommand().unwrap();
+        assert!(mig2.get_one::<PathBuf>("from-legacy").is_none());
+        assert!(mig2.get_flag("force"));
+
+        let m3 = build_cli()
+            .try_get_matches_from([
+                "midisplay",
+                "config",
+                "migrate",
+                "--from-legacy",
+                "/tmp/snap.json",
+                "--force",
+            ])
+            .unwrap();
+        let (_, cfg3) = m3.subcommand().unwrap();
+        let (_, mig3) = cfg3.subcommand().unwrap();
+        assert_eq!(
+            mig3.get_one::<PathBuf>("from-legacy").map(PathBuf::as_path),
+            Some(std::path::Path::new("/tmp/snap.json"))
+        );
+        assert!(mig3.get_flag("force"));
     }
 }
