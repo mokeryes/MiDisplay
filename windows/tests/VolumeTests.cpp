@@ -173,6 +173,7 @@ namespace
     }
 }
 int RunBleAndConfigTests(bool verbose);
+int RunControlAndMigrationTests(bool verbose);
 
 int main()
 {
@@ -183,7 +184,8 @@ int main()
         TestHookLifecycle();
         TestQueue();
         RunBleAndConfigTests(false);
-        std::cout << "Volume key policy, acceleration, sync queue, BLE protocol and config tests passed.\n";
+        RunControlAndMigrationTests(false);
+        std::cout << "Volume key policy, acceleration, sync queue, BLE protocol, config, migration and control RPC tests passed.\n";
     }
     catch (std::exception const& error)
     {

@@ -9,13 +9,17 @@
 #include "BleProtocol.h"
 #include "ClipboardAndFileSync.h"
 #include "Config.h"
+#include "ControlRpcDispatcher.h"
 #include "Crash.h"
 #include "DdcProtocol.h"
 #include "Device.h"
 #include "GlobalHotkeys.h"
 #include "LanScanner.h"
+#include "LaunchOptions.h"
+#include "LegacyRegistryExporter.h"
 #include "Log.h"
 #include "RustAudioSyncBridge.h"
+#include "RustControlBridge.h"
 #include "ScreenIpBinding.h"
 #include "SoftKvmEngine.h"
 #include "SoftKvmProtocol.h"
@@ -42,6 +46,7 @@
 #include "transfer_history.hpp"
 
 #include <commctrl.h>
+#include <psapi.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
 
@@ -93,6 +98,10 @@ namespace
 
     bool ReadRegBool(wchar_t const* valueName, bool defaultValue) noexcept
     {
+        if (Config::IsIsolatedConfigDir())
+        {
+            return defaultValue;
+        }
         DWORD val = 0;
         DWORD sz = sizeof(val);
         if (RegGetValueW(HKEY_CURRENT_USER, kPrefsRegPath, valueName, RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS)
@@ -104,6 +113,10 @@ namespace
 
     void WriteRegBool(wchar_t const* valueName, bool value) noexcept
     {
+        if (Config::IsIsolatedConfigDir())
+        {
+            return;
+        }
         HKEY key = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, kPrefsRegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
         {
@@ -112,6 +125,27 @@ namespace
         DWORD dw = value ? 1u : 0u;
         RegSetValueExW(key, valueName, 0, REG_DWORD, reinterpret_cast<BYTE const*>(&dw), sizeof(dw));
         RegCloseKey(key);
+    }
+
+    uint64_t QueryProcessPrivateWorkingSetBytes() noexcept
+    {
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+        {
+            return static_cast<uint64_t>(pmc.WorkingSetSize);
+        }
+        return 0u;
+    }
+
+    LRESULT CALLBACK HeadlessHostWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (msg == WM_CLOSE || (msg == WM_ENDSESSION && wParam))
+        {
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     std::string TrimUtf8(std::string_view sv)
@@ -442,12 +476,13 @@ namespace
         HWND window{};
         std::vector<std::function<void()>> pending;
 
-        void Post(std::function<void()> callback)
+        bool Post(std::function<void()> callback)
         {
             std::lock_guard guard(lock);
-            if (!window) return;
-            if (pending.empty() && !PostMessageW(window, RunCallbacks, 0, 0)) return;
+            if (!window) return false;
+            if (pending.empty() && !PostMessageW(window, RunCallbacks, 0, 0)) return false;
             pending.push_back(std::move(callback));
+            return true;
         }
 
         void Drain()
@@ -471,6 +506,18 @@ namespace
     class TrayHost : public std::enable_shared_from_this<TrayHost>
     {
     public:
+        explicit TrayHost(MiDisplay::EngineLaunchOptions options = {})
+            : options_(std::move(options))
+            , daemonMode_(options_.daemonMode)
+            , startedAtMs_(GetTickCount64())
+        {
+        }
+
+        HWND HostWindow() const noexcept
+        {
+            return daemonMode_ ? headlessWindow_ : tray.Window();
+        }
+
         int Run()
         {
             hudEnabled_ = ReadRegBool(kPrefHudEnabledVal, true);
@@ -478,30 +525,48 @@ namespace
             devicesNoticeEnabled_ = ReadRegBool(kPrefDevicesNoticeVal, true);
 
             auto weakSelf = weak_from_this();
+            std::wstring const hostTitle = MiDisplay::LaunchOptions::BuildHostWindowTitleW(options_);
 
-            // Native Win32 tray context menu (no WinUI context menu handler)
-            if (!tray.Install([weakSelf] {
-                if (auto self = weakSelf.lock()) self->Show(View::TogglePanel);
-            }, [weakSelf](int command) {
-                auto self = weakSelf.lock();
-                if (!self) return;
-                switch (command)
+            if (daemonMode_)
+            {
+                // Headless --daemon mode: create minimal hidden Win32 message window only.
+                // Zero TrayIcon, zero Shell_NotifyIconW, zero GDI+, zero MiDisplayUI.exe, zero d3d11.dll.
+                if (!InstallHeadlessWindow(hostTitle)) return 1;
+            }
+            else
+            {
+                // Native Win32 tray context menu (no WinUI context menu handler)
+                if (!tray.Install([weakSelf] {
+                    if (auto self = weakSelf.lock()) self->Show(View::TogglePanel);
+                }, [weakSelf](int command) {
+                    auto self = weakSelf.lock();
+                    if (!self) return;
+                    switch (command)
+                    {
+                    case 1: self->Show(View::Panel); break;
+                    case 2: if (self->state) self->state->Refresh(); break;
+                    case 3: self->Show(View::Settings); break;
+                    case 4: PostQuitMessage(0); break;
+                    case 5: if (self->state) self->state->ToggleKvmCrossing(); break;
+                    case 6: if (self->state) self->state->ToggleKvmCursorLock(); break;
+                    case 7: if (self->state) self->state->FinishScreenCalibration(); break;
+                    }
+                })) return 1;
+                if (options_.HasIsolatedConfigDir() && tray.Window())
                 {
-                case 1: self->Show(View::Panel); break;
-                case 2: if (self->state) self->state->Refresh(); break;
-                case 3: self->Show(View::Settings); break;
-                case 4: PostQuitMessage(0); break;
-                case 5: if (self->state) self->state->ToggleKvmCrossing(); break;
-                case 6: if (self->state) self->state->ToggleKvmCursorLock(); break;
-                case 7: if (self->state) self->state->FinishScreenCalibration(); break;
+                    SetWindowTextW(tray.Window(), hostTitle.c_str());
                 }
-            })) return 1;
+            }
 
-            if (!SetWindowSubclass(tray.Window(), WindowProc, 1, reinterpret_cast<DWORD_PTR>(this))) return 1;
-            wtsRegistered_ = WTSRegisterSessionNotification(tray.Window(), NOTIFY_FOR_THIS_SESSION) != FALSE;
+            HWND const hostHwnd = HostWindow();
+            if (!hostHwnd) return 1;
+            if (!SetWindowSubclass(hostHwnd, WindowProc, 1, reinterpret_cast<DWORD_PTR>(this))) return 1;
+            wtsRegistered_ = WTSRegisterSessionNotification(hostHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
 
-            callbacks->window = tray.Window();
-            state = std::make_shared<AppState>([queue = callbacks](auto callback) { queue->Post(std::move(callback)); });
+            callbacks->window = hostHwnd;
+            InitializeControlHostAndMigrate();
+
+            state = std::make_shared<AppState>([queue = callbacks](auto callback) { (void)queue->Post(std::move(callback)); });
             state->AddChangeHandler([weakSelf] {
                 if (auto self = weakSelf.lock()) self->Changed();
             });
@@ -517,15 +582,16 @@ namespace
             };
             state->OnScheduleOffHostTimer = [weakSelf](std::optional<uint32_t> delayMs) {
                 auto self = weakSelf.lock();
-                if (!self || !self->tray.Window()) return;
+                HWND const wnd = self ? self->HostWindow() : nullptr;
+                if (!self || !wnd) return;
                 if (delayMs.has_value())
                 {
                     UINT elapse = std::max<UINT>(15u, static_cast<UINT>(std::min<uint32_t>(*delayMs, 60000u)));
-                    SetTimer(self->tray.Window(), OffHostDisconnectTimer, elapse, nullptr);
+                    SetTimer(wnd, OffHostDisconnectTimer, elapse, nullptr);
                 }
                 else
                 {
-                    KillTimer(self->tray.Window(), OffHostDisconnectTimer);
+                    KillTimer(wnd, OffHostDisconnectTimer);
                 }
             };
             state->OnMouseSpeedChanged = [weakSelf] {
@@ -533,25 +599,27 @@ namespace
             };
             state->OnMouseSpeedTimerNeeded = [weakSelf](bool active) {
                 auto self = weakSelf.lock();
-                if (!self || !self->tray.Window()) return false;
-                if (active) return SetTimer(self->tray.Window(), MouseSpeedTimer, 40, nullptr) != 0;
-                KillTimer(self->tray.Window(), MouseSpeedTimer);
+                HWND const wnd = self ? self->HostWindow() : nullptr;
+                if (!self || !wnd) return false;
+                if (active) return SetTimer(wnd, MouseSpeedTimer, 40, nullptr) != 0;
+                KillTimer(wnd, MouseSpeedTimer);
                 return true;
             };
             state->OnTransferTimerNeeded = [weakSelf](bool active) {
                 auto self = weakSelf.lock();
-                if (!self || !self->tray.Window()) return;
+                HWND const wnd = self ? self->HostWindow() : nullptr;
+                if (!self || !wnd) return;
                 if (active)
                 {
                     if (!self->transferTimerActive)
                     {
-                        SetTimer(self->tray.Window(), TransferTickTimer, 150, nullptr);
+                        SetTimer(wnd, TransferTickTimer, 150, nullptr);
                         self->transferTimerActive = true;
                     }
                 }
                 else if (self->transferTimerActive)
                 {
-                    KillTimer(self->tray.Window(), TransferTickTimer);
+                    KillTimer(wnd, TransferTickTimer);
                     self->transferTimerActive = false;
                 }
             };
@@ -559,15 +627,27 @@ namespace
                 if (auto self = weakSelf.lock()) self->QueuePublish();
             });
 
-            state->StartPeerLink();
-            state->StartAudioMixer();
-            state->StartClipboardAndFileSync(tray.Window());
+            if (options_.noLanBind)
+            {
+                Log::Line(L"LAN bind disabled (--no-lan-bind): skipping PeerLink and AudioMixer UDP/TCP listeners");
+            }
+            else
+            {
+                state->StartPeerLink();
+                state->StartAudioMixer();
+            }
+            state->StartClipboardAndFileSync(hostHwnd);
             state->StartSoftKvm();
             Config::DebugLoggingEnabled();
 
-            if (!Config::HasCaptureVolumeKeysPreference()) Config::SetCaptureVolumeKeys(true);
-            if (Config::EffectiveCaptureVolumeKeys() && !SetCapture(true))
+            if (!Config::IsIsolatedConfigDir() && !Config::HasCaptureVolumeKeysPreference())
+            {
+                Config::SetCaptureVolumeKeys(true);
+            }
+            if (!daemonMode_ && Config::EffectiveCaptureVolumeKeys() && !SetCapture(true))
                 Log::Line(L"Volume key listener could not start");
+            else if (daemonMode_ && Config::EffectiveCaptureVolumeKeys())
+                (void)SetCapture(true);
             state->SetCaptureVolumeKeys(capture);
 
             {
@@ -580,23 +660,28 @@ namespace
             StartHotkeys();
             RefreshBluetoothRadioAsync();
             RefreshCachedPhysicalDisplays();
+            InitializeControlRpcDispatcher();
+            StartControlHostIpc();
             Changed();
 
-            SetTimer(tray.Window(), PollTimer, 10000, nullptr);
-            if (!state->Configured()) SetTimer(tray.Window(), FirstRunTimer, 800, nullptr);
+            SetTimer(hostHwnd, PollTimer, 10000, nullptr);
+            if (!daemonMode_ && !state->Configured()) SetTimer(hostHwnd, FirstRunTimer, 800, nullptr);
             state->Refresh();
-            Log::Line(L"tray installed");
+            Log::Line(daemonMode_ ? L"headless daemon installed" : L"tray installed");
 
-            // Pre-start resident GPUI frontend (`MiDisplayUI.exe`) hidden for 0ms instant open.
-            if (!StartUi()) Log::Line(L"Resident GPUI process could not be pre-started");
+            if (!daemonMode_)
+            {
+                // Pre-start resident GPUI frontend (`MiDisplayUI.exe`) hidden for 0ms instant open.
+                if (!StartUi()) Log::Line(L"Resident GPUI process could not be pre-started");
 
-            if (PreviewEnabled(L"MIDISPLAY_NO_AUTO_HIDE") || PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE"))
-                Show(View::Panel);
-            if (PreviewEnabled(L"MIDISPLAY_PREVIEW_SETTINGS") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS"))
-                Show(View::Settings);
-            if (PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD") || PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD", L'2')
-                || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD", L'2'))
-                Show(View::PreviewHud);
+                if (PreviewEnabled(L"MIDISPLAY_NO_AUTO_HIDE") || PreviewEnabled(L"MONITORSWITCH_NO_AUTO_HIDE"))
+                    Show(View::Panel);
+                if (PreviewEnabled(L"MIDISPLAY_PREVIEW_SETTINGS") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_SETTINGS"))
+                    Show(View::Settings);
+                if (PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD") || PreviewEnabled(L"MIDISPLAY_PREVIEW_HUD", L'2')
+                    || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD") || PreviewEnabled(L"MONITORSWITCH_PREVIEW_HUD", L'2'))
+                    Show(View::PreviewHud);
+            }
 
             MSG msg{};
             while (GetMessageW(&msg, nullptr, 0, 0) > 0)
@@ -604,17 +689,31 @@ namespace
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            Log::Line(L"tray exiting");
+            Log::Line(daemonMode_ ? L"headless daemon exiting" : L"tray exiting");
+
+            shuttingDown_.store(true, std::memory_order_release);
+            // Close callback queue BEFORE stopping/destroying controlHost_ so any in-flight
+            // OnControlRpcDispatchStatic worker waiting on PendingRpcCall is immediately unblocked.
+            callbacks->Close();
+            if (controlHost_)
+            {
+                (void)controlHost_->StopIpc();
+                (void)controlHost_->ConfigFlush();
+            }
+            Config::AttachControlHost(nullptr);
+            controlHost_.reset();
+            controlRpc_.reset();
+            controlRpcHost_.reset();
 
             if (updateCancelFlag_) updateCancelFlag_->store(true);
             StopBleDiscovery();
-            if (tray.Window())
+            if (HWND const wnd = HostWindow())
             {
-                KillTimer(tray.Window(), AudioCalibrateTimer);
-                KillTimer(tray.Window(), AudioMicLevelTimer);
+                KillTimer(wnd, AudioCalibrateTimer);
+                KillTimer(wnd, AudioMicLevelTimer);
                 audioMicLevelTimerActive_ = false;
-                KillTimer(tray.Window(), HudAutoHideTimer);
-                KillTimer(tray.Window(), NoticeAutoHideTimer);
+                KillTimer(wnd, HudAutoHideTimer);
+                KillTimer(wnd, NoticeAutoHideTimer);
             }
             if (transferCapsule_)
             {
@@ -628,17 +727,23 @@ namespace
             }
             identifyHud_.reset();
 
-            callbacks->Close();
-            if (tray.Window())
+            if (HWND const wnd = HostWindow())
             {
                 if (wtsRegistered_)
                 {
-                    WTSUnRegisterSessionNotification(tray.Window());
+                    WTSUnRegisterSessionNotification(wnd);
                     wtsRegistered_ = false;
                 }
-                RemoveWindowSubclass(tray.Window(), WindowProc, 1);
+                RemoveWindowSubclass(wnd, WindowProc, 1);
             }
-            tray.Remove();
+            if (daemonMode_)
+            {
+                DestroyHeadlessWindow();
+            }
+            else
+            {
+                tray.Remove();
+            }
             if (child)
             {
                 TerminateProcess(child.get(), 0);
@@ -647,7 +752,7 @@ namespace
             }
 
             // 1. 优先恢复全部软断开显示器、Gamma/Alpha 遮罩与光标解锁（0~10ms 内完成）
-            if (state)
+            if (state && restoreDisplaysOnShutdown_)
             {
                 state->PrepareForShutdown();
             }
@@ -667,6 +772,1131 @@ namespace
         }
 
     private:
+        bool InstallHeadlessWindow(std::wstring const& title)
+        {
+            static bool headlessClassRegistered = false;
+            if (!headlessClassRegistered)
+            {
+                WNDCLASSEXW wc{};
+                wc.cbSize = sizeof(wc);
+                wc.lpfnWndProc = &HeadlessHostWindowProc;
+                wc.hInstance = GetModuleHandleW(nullptr);
+                wc.lpszClassName = kTrayWindowClass;
+                if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+                {
+                    return false;
+                }
+                headlessClassRegistered = true;
+            }
+            headlessWindow_ = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                kTrayWindowClass,
+                title.c_str(),
+                0, 0, 0, 0, 0,
+                nullptr,
+                nullptr,
+                GetModuleHandleW(nullptr),
+                nullptr);
+            return headlessWindow_ != nullptr;
+        }
+
+        void DestroyHeadlessWindow()
+        {
+            if (headlessWindow_ != nullptr)
+            {
+                DestroyWindow(headlessWindow_);
+                headlessWindow_ = nullptr;
+            }
+        }
+
+        // Phase 1 Windows host adapter for ControlRpcDispatcher (wired to md_control_* in Step B).
+        class WindowsControlEngineHost final : public MiDisplay::ControlRpc::IControlEngineHost
+        {
+        public:
+            explicit WindowsControlEngineHost(TrayHost& host) : m_host(host) {}
+
+            MiDisplay::ControlRpc::DaemonStatusInfo GetDaemonStatus() const override
+            {
+                MiDisplay::ControlRpc::DaemonStatusInfo info{};
+                info.pid = static_cast<uint32_t>(GetCurrentProcessId());
+                info.version = MIDISPLAY_VERSION_STR;
+                info.commit = MiDisplay::AppLogger::BuildGitCommit();
+                info.hostId = m_host.state ? m_host.state->LocalPeerHostId() : Config::HostId();
+                info.uptimeSeconds = static_cast<double>(GetTickCount64() - m_host.startedAtMs_) / 1000.0;
+                info.daemonMode = m_host.daemonMode_;
+                info.noLanBind = m_host.options_.noLanBind;
+                info.uiConnected = (m_host.child && m_host.endpoint != nullptr);
+                info.configPath = Util::WideToUtf8(Config::ConfigTomlPath());
+                info.statePath = Util::WideToUtf8(Config::StateJsonPath());
+                if (m_host.controlHost_)
+                {
+                    if (auto paths = m_host.controlHost_->GetPaths())
+                    {
+                        if (!paths->configFile.empty()) info.configPath = paths->configFile;
+                        if (!paths->stateFile.empty()) info.statePath = paths->stateFile;
+                        info.ipcPath = paths->controlEndpoint;
+                        info.agentIpcPath = paths->agentEndpoint;
+                    }
+                }
+                info.memoryRssBytes = QueryProcessPrivateWorkingSetBytes();
+                if (m_host.state)
+                {
+                    auto const diag = m_host.state->GetEngineDiagnostics();
+                    info.coreAbiVersion = diag.coreAbiVersion;
+                    info.audioRustV3 = diag.audioRustV3;
+                    info.kvmRustV3 = diag.kvmRustV3;
+                    info.transferRustV3 = diag.transferRustV3;
+                }
+                return info;
+            }
+
+            MiDisplay::ControlRpc::PermissionsInfo GetPermissions(bool refresh) override
+            {
+                if (refresh && m_host.state)
+                {
+                    m_host.RefreshBluetoothRadioAsync();
+                    m_host.state->RefreshSystemPermissionsAsync();
+                }
+                MiDisplay::ControlRpc::PermissionsInfo p{};
+                p.bluetoothReady = m_host.bluetoothRadioReady_;
+                p.launchAtLogin = Startup::IsEnabled().value_or(false);
+                if (m_host.state)
+                {
+                    auto const snap = m_host.state->Snapshot();
+                    p.firewallAllowed = snap.kvmFirewallAllowed;
+                    if (snap.kvmInputServiceUpdateState >= 2) p.inputServiceState = "update_available";
+                    else if (snap.kvmInputServiceInstalled) p.inputServiceState = "installed";
+                    else p.inputServiceState = "not_installed";
+                }
+                return p;
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome OpenPermissionSettings(std::string_view kind) override
+            {
+                using namespace MiDisplay::ControlRpc;
+                if (m_host.daemonMode_)
+                {
+                    return ActionOutcome::Fail(RpcError::Make(
+                        kErrGuiNotConnected, "GUI_NOT_CONNECTED",
+                        "Cannot open interactive OS settings dialog in headless --daemon mode"));
+                }
+                if (kind == "bluetooth")
+                {
+                    ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+                    return ActionOutcome::Ok();
+                }
+                if (kind == "login_approval")
+                {
+                    ShellExecuteW(nullptr, L"open", L"ms-settings:startupapps", nullptr, nullptr, SW_SHOWNORMAL);
+                    return ActionOutcome::Ok();
+                }
+                if (kind == "network" && m_host.state)
+                {
+                    m_host.state->AllowFirewallRules();
+                    return ActionOutcome::Ok();
+                }
+                if (kind == "input_service" && m_host.state)
+                {
+                    if (m_host.state->Snapshot().kvmInputServiceUpdateState >= 2) m_host.state->UpdateInputService();
+                    else m_host.state->SetInputServiceEnabled(true);
+                    return ActionOutcome::Ok();
+                }
+                return ActionOutcome::Fail(RpcError::Make(
+                    kErrSessionOrPlatform, "UNSUPPORTED_PLATFORM",
+                    "Unsupported permission kind on Windows: " + std::string(kind)));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome RequestShutdown(bool /*graceful*/, bool restoreDisplays) override
+            {
+                m_host.restoreDisplaysOnShutdown_ = restoreDisplays;
+                if (HWND const wnd = m_host.HostWindow())
+                {
+                    PostMessageW(wnd, WM_CLOSE, 0, 0);
+                }
+                else
+                {
+                    PostQuitMessage(0);
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome RequestRestart(bool /*graceful*/, bool restoreDisplays) override
+            {
+                m_host.restoreDisplaysOnShutdown_ = restoreDisplays;
+                if (HWND const wnd = m_host.HostWindow())
+                {
+                    PostMessageW(wnd, WM_CLOSE, 0, 0);
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            PeerProtocol::Json::Value GetConfigRedacted(std::optional<std::string_view> key) const override
+            {
+                if (m_host.controlHost_)
+                {
+                    if (auto raw = m_host.controlHost_->ConfigGetJson(key))
+                    {
+                        if (auto parsed = PeerProtocol::Json::Parse(*raw))
+                        {
+                            return *parsed;
+                        }
+                    }
+                }
+                using PeerProtocol::Json::Object;
+                using PeerProtocol::Json::Value;
+
+                Object daemonSec;
+                daemonSec["launch_at_login"] = Value(Startup::IsEnabled().value_or(false));
+                daemonSec["startup_mode"] = Value(m_host.daemonMode_ ? "headless" : "engine_and_tray");
+                daemonSec["debug_logging"] = Value(MiDisplay::AppLogger::Shared().IsDebugEnabled());
+
+                Object uiSec;
+                Config::GpuiPreferencesBits bits{};
+                if (auto rawPrefs = Config::ReadRawGpuiPreferences())
+                {
+                    if (auto decoded = Config::DecodeGpuiPreferences(*rawPrefs))
+                    {
+                        bits = *decoded;
+                    }
+                }
+                uiSec["theme"] = Value(bits.soft ? "soft" : "glass");
+                uiSec["appearance"] = Value(bits.dark ? "dark" : "light");
+                uiSec["emboss_depth"] = Value(static_cast<int64_t>(bits.embossDepth));
+                uiSec["show_hud"] = Value(m_host.hudEnabled_);
+                uiSec["show_monitor_volume_osd"] = Value(Config::ShowMonitorVolumeOsd().value_or(false));
+                uiSec["notify_files"] = Value(m_host.filesNoticeEnabled_);
+                uiSec["notify_devices"] = Value(m_host.devicesNoticeEnabled_);
+                Object panelSec;
+                panelSec["show_display_card"] = Value(Config::ShowDisplayCardInPanel());
+                panelSec["show_picture_controls"] = Value(Config::ShowPictureControlsInPanel());
+                panelSec["show_display_power"] = Value(bits.showDisplayPower);
+                panelSec["show_topology_rebuild"] = Value(bits.showTopologyRebuild);
+                panelSec["show_audio_mixer"] = Value(Config::ShowAudioMixerInPanel());
+                uiSec["panel"] = Value(std::move(panelSec));
+
+                Object dispSec;
+                dispSec["selected_id"] = Value(Config::SelectedMonitorId().value_or(""));
+                dispSec["sync_input_switch"] = Value(Config::SyncInputSwitch());
+                dispSec["off_host_auto_disconnect"] = Value(Config::OffHostAutoDisconnectEnabled());
+
+                Object layoutSec;
+                layoutSec["local_seam_warp"] = Value(Config::LocalSeamWarpEnabled());
+
+                Object clipSec;
+                clipSec["enabled"] = Value(Config::ClipboardSyncEnabled());
+                clipSec["default_paste_directory"] = Value(Util::WideToUtf8(Config::DefaultPasteDirectory()));
+
+                Object audioSec;
+                audioSec["capture_volume_keys"] = Value(Config::EffectiveCaptureVolumeKeys());
+                audioSec["volume_routing_mode"] = Value(
+                    Config::GetAudioVolumeRoutingMode() == AudioVolumeRoutingMode::AlwaysControlCursorMonitor
+                        ? "always_cursor_monitor" : "follow_active_output");
+                audioSec["auto_speaker_aec"] = Value(Config::AutoSpeakerAecEnabled());
+                audioSec["router_view_mode"] = Value(
+                    Config::LegacyExportDetail::RouterViewModeToName(static_cast<uint32_t>(Config::GetAudioRouterViewMode())));
+                audioSec["router_expanded"] = Value(Config::GetAudioRouterExpanded());
+                audioSec["mic_expanded"] = Value(Config::GetAudioMicExpanded());
+                audioSec["expanded_column"] = Value(
+                    Config::LegacyExportDetail::ExpandedColumnToName(Config::GetAudioExpandedColumn()));
+                audioSec["focused_output_id"] = Value(Config::GetAudioFocusedOutputId());
+
+                Object hkSec;
+                hkSec["capture_brightness_keys"] = Value(m_host.brightnessKeysEnabled_);
+
+                Object ovSec;
+                ovSec["audio_opus_fallback"] = Value(true);
+                ovSec["kvm_v3"] = Value(m_host.state ? m_host.state->KvmEngineV3Enabled() : true);
+                ovSec["transfer_v3"] = Value(true);
+
+                Object root;
+                root["schema_version"] = Value(1);
+                root["daemon"] = Value(std::move(daemonSec));
+                root["ui"] = Value(std::move(uiSec));
+                root["displays"] = Value(std::move(dispSec));
+                root["layout"] = Value(std::move(layoutSec));
+                root["clipboard"] = Value(std::move(clipSec));
+                root["audio"] = Value(std::move(audioSec));
+                root["hotkeys"] = Value(std::move(hkSec));
+                root["engine_overrides"] = Value(std::move(ovSec));
+
+                Value full(std::move(root));
+                if (!key.has_value() || key->empty()) return full;
+
+                Value const* cur = &full;
+                size_t pos = 0;
+                while (pos < key->size() && cur != nullptr)
+                {
+                    size_t const dot = key->find('.', pos);
+                    std::string part(dot == std::string_view::npos ? key->substr(pos) : key->substr(pos, dot - pos));
+                    cur = cur->Get(part);
+                    if (dot == std::string_view::npos) break;
+                    pos = dot + 1u;
+                }
+                return cur ? *cur : Value(nullptr);
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetConfigEntries(
+                std::map<std::string, PeerProtocol::Json::Value> const& entries,
+                bool dryRun) override
+            {
+                if (m_host.controlHost_)
+                {
+                    PeerProtocol::Json::Object obj;
+                    for (auto const& [k, v] : entries) obj[k] = v;
+                    std::string const jsonBody = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
+                    MdStatus st = MD_OK;
+                    if (!m_host.controlHost_->ConfigSetJson(jsonBody, dryRun, &st))
+                    {
+                        return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                            MiDisplay::ControlRpc::RpcError::Make(
+                                MiDisplay::ControlRpc::kErrInvalidParams,
+                                "INVALID_CONFIG",
+                                "md_control_config_set_json rejected update"));
+                    }
+                    if (!dryRun) (void)m_host.controlHost_->ConfigFlush();
+                }
+                if (dryRun) return MiDisplay::ControlRpc::ActionOutcome::Ok();
+                for (auto const& [k, v] : entries)
+                {
+                    if (k == "daemon.launch_at_login" && !Config::IsIsolatedConfigDir())
+                        Startup::SetEnabled(v.AsBool());
+                    else if (k == "daemon.debug_logging")
+                        Config::SetDebugLoggingEnabled(v.AsBool());
+                    else if (k == "ui.show_hud")
+                    {
+                        m_host.hudEnabled_ = v.AsBool(true);
+                        WriteRegBool(kPrefHudEnabledVal, m_host.hudEnabled_);
+                    }
+                    else if (k == "ui.show_monitor_volume_osd")
+                        Config::SetShowMonitorVolumeOsd(v.AsBool());
+                    else if (k == "ui.notify_files")
+                    {
+                        m_host.filesNoticeEnabled_ = v.AsBool(true);
+                        WriteRegBool(kPrefFilesNoticeVal, m_host.filesNoticeEnabled_);
+                    }
+                    else if (k == "ui.notify_devices")
+                    {
+                        m_host.devicesNoticeEnabled_ = v.AsBool(true);
+                        WriteRegBool(kPrefDevicesNoticeVal, m_host.devicesNoticeEnabled_);
+                    }
+                    else if (k == "ui.panel.show_display_card" && m_host.state)
+                        m_host.state->SetShowDisplayCard(v.AsBool(true));
+                    else if (k == "ui.panel.show_picture_controls" && m_host.state)
+                        m_host.state->SetShowPictureControls(v.AsBool(true));
+                    else if (k == "ui.panel.show_audio_mixer" && m_host.state)
+                        m_host.state->SetShowAudioMixerInPanel(v.AsBool(true));
+                    else if (k == "displays.sync_input_switch" && m_host.state)
+                        m_host.state->SetSyncInputSwitch(v.AsBool(false));
+                    else if (k == "displays.off_host_auto_disconnect")
+                    {
+                        Config::SetOffHostAutoDisconnectEnabled(v.AsBool(true));
+                        if (m_host.state) m_host.state->ReloadOffHostAutoDisconnectSetting();
+                    }
+                    else if (k == "layout.local_seam_warp" && m_host.state)
+                        m_host.state->SetLocalSeamWarpEnabled(v.AsBool(true));
+                    else if (k == "clipboard.enabled" && m_host.state)
+                        m_host.state->SetClipboardSyncEnabled(v.AsBool(true));
+                    else if (k == "clipboard.default_paste_directory")
+                    {
+                        Config::SetDefaultPasteDirectory(Util::Utf8ToWide(v.AsString()));
+                        if (m_host.state) m_host.state->ReloadClipboardSyncPrefs();
+                    }
+                    else if (k == "audio.capture_volume_keys")
+                    {
+                        Config::SetCaptureVolumeKeys(v.AsBool(true));
+                        m_host.SetCapture(v.AsBool(true));
+                    }
+                    else if (k == "audio.auto_speaker_aec" && m_host.state)
+                        m_host.state->SetAutoSpeakerAec(v.AsBool(true));
+                    else if (k == "hotkeys.capture_brightness_keys")
+                    {
+                        m_host.brightnessKeysEnabled_ = v.AsBool(true);
+                        WriteRegBool(kPrefBrightnessEnabledVal, m_host.brightnessKeysEnabled_);
+                        m_host.ApplyActiveHotkeys();
+                    }
+                    else if (k == "engine_overrides.kvm_v3" && m_host.state)
+                        m_host.state->SetKvmEngineV3Enabled(v.AsBool(true));
+                }
+                m_host.QueuePublish();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome UnsetConfigKeys(std::vector<std::string> const& keys) override
+            {
+                if (m_host.controlHost_)
+                {
+                    PeerProtocol::Json::Array arr;
+                    for (auto const& k : keys) arr.push_back(PeerProtocol::Json::Value(k));
+                    std::string const jsonBody = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(arr)));
+                    MdStatus st = MD_OK;
+                    if (!m_host.controlHost_->ConfigUnsetJson(jsonBody, &st))
+                    {
+                        return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                            MiDisplay::ControlRpc::RpcError::Make(
+                                MiDisplay::ControlRpc::kErrInvalidParams,
+                                "INVALID_CONFIG",
+                                "md_control_config_unset_json failed"));
+                    }
+                    (void)m_host.controlHost_->ConfigFlush();
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome ValidateConfig(std::optional<std::string_view> tomlText) const override
+            {
+                if (tomlText.has_value())
+                {
+                    MdStatus st = MD_OK;
+                    if (auto raw = MiDisplay::RustControlHost::ConfigValidateToml(*tomlText, &st))
+                    {
+                        if (auto parsed = PeerProtocol::Json::Parse(*raw); parsed && parsed->IsObject())
+                        {
+                            return MiDisplay::ControlRpc::ActionOutcome::Ok(*parsed->AsObject());
+                        }
+                    }
+                }
+                PeerProtocol::Json::Object res;
+                res["valid"] = PeerProtocol::Json::Value(true);
+                res["errors"] = PeerProtocol::Json::Value(PeerProtocol::Json::Array{});
+                return MiDisplay::ControlRpc::ActionOutcome::Ok(std::move(res));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome ReloadConfig() override
+            {
+                if (m_host.controlHost_)
+                {
+                    MdStatus st = MD_OK;
+                    if (!m_host.controlHost_->ConfigReload(&st))
+                    {
+                        return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                            MiDisplay::ControlRpc::RpcError::Make(
+                                MiDisplay::ControlRpc::kErrInvalidParams,
+                                "INVALID_CONFIG",
+                                "config.toml reload failed validation"));
+                    }
+                }
+                if (m_host.state) m_host.state->DeviceChanged();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome ExportConfig(std::string_view format) const override
+            {
+                PeerProtocol::Json::Object res;
+                res["format"] = PeerProtocol::Json::Value(std::string(format));
+                res["content"] = PeerProtocol::Json::Value(
+                    PeerProtocol::Json::Stringify(GetConfigRedacted(std::nullopt)));
+                return MiDisplay::ControlRpc::ActionOutcome::Ok(std::move(res));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome ImportConfig(
+                std::string_view, std::string_view, bool, bool) override
+            {
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ConfigMigrationInfo MigrateLegacyConfig(bool checkOnly, bool force) override
+            {
+                Config::Win32ReadOnlyLegacyRegistrySource source;
+                auto const snap = Config::ReadLegacyRegistrySnapshot(source);
+                MiDisplay::ControlRpc::ConfigMigrationInfo info{};
+                info.hasLegacyData = snap.hasLegacyData;
+                info.exportedKeyCount = snap.presentKeyCount;
+                info.legacyPreserved = true;
+                info.alreadyMigrated = Util::FileExists(Config::ConfigTomlPath());
+
+                std::string reportJson;
+                if (m_host.controlHost_
+                    && Config::MigrateLegacyRegistryViaControlHost(checkOnly, force, &reportJson))
+                {
+                    if (auto parsed = PeerProtocol::Json::Parse(reportJson); parsed && parsed->IsObject())
+                    {
+                        if (auto const* v = parsed->Get("already_migrated"); v && v->IsBool())
+                            info.alreadyMigrated = v->AsBool();
+                        if (auto const* v = parsed->Get("migrated"); v && v->IsBool())
+                            info.performedNow = v->AsBool();
+                        if (auto const* v = parsed->Get("keys_mapped"); v && v->IsInt())
+                            info.exportedKeyCount = static_cast<size_t>(v->AsInt64(0));
+                    }
+                    if (!checkOnly && info.performedNow)
+                    {
+                        m_host.SyncMirroredUiStateFromControlHost();
+                    }
+                }
+                return info;
+            }
+
+            Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const override
+            {
+                if (auto rawPrefs = Config::ReadRawGpuiPreferences())
+                {
+                    if (auto decoded = Config::DecodeGpuiPreferences(*rawPrefs))
+                    {
+                        return *decoded;
+                    }
+                }
+                Config::GpuiPreferencesBits bits{};
+                bits.showPictureControls = Config::ShowPictureControlsInPanel();
+                bits.showAudioMixer = Config::ShowAudioMixerInPanel();
+                return bits;
+            }
+
+            void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) override
+            {
+                (void)Config::MirrorGpuiPreferences(bits);
+            }
+
+            std::vector<MiDisplay::ControlRpc::DisplayDescriptor> ListDisplays() const override
+            {
+                std::vector<MiDisplay::ControlRpc::DisplayDescriptor> out;
+                if (!m_host.state) return out;
+                auto const snap = m_host.state->Snapshot();
+                auto const details = m_host.state->GetAllMonitorDetails();
+                auto const aliases = Config::LoadDisplayAliases();
+                auto const profiles = Config::LoadMonitors();
+
+                POINT cursorPt{};
+                bool const hasCursor = !m_host.sessionLocked_ && (GetCursorPos(&cursorPt) != FALSE);
+
+                std::unordered_map<std::string, Config::MonitorProfile const*> profById;
+                for (auto const& p : profiles) profById.emplace(p.id, &p);
+
+                std::unordered_map<int, AppState::MonitorDetailItem const*> detailBySlot;
+                for (auto const& d : details)
+                {
+                    if (d.slotIndex >= 0) detailBySlot.emplace(d.slotIndex, &d);
+                }
+
+                auto resolveChannelName = [&](TrayProtocol::MonitorTabItem const& m, bool isSelected) -> std::string {
+                    if (isSelected && snap.activeChannel != TrayProtocol::TransportChannel::None)
+                    {
+                        switch (snap.activeChannel)
+                        {
+                        case TrayProtocol::TransportChannel::Bluetooth: return "bluetooth";
+                        case TrayProtocol::TransportChannel::Adb: return "adb";
+                        case TrayProtocol::TransportChannel::Ddc: return "ddc";
+                        case TrayProtocol::TransportChannel::SoftwareGamma: return "gamma";
+                        case TrayProtocol::TransportChannel::BuiltinWmi: return "builtin_wmi";
+                        case TrayProtocol::TransportChannel::AlphaOverlay: return "alpha";
+                        default: break;
+                        }
+                    }
+                    if (m.bleOnline) return "bluetooth";
+                    if (m.adbOnline) return "adb";
+                    switch (m.controlTier)
+                    {
+                    case TrayProtocol::DisplayControlTier::Tier0BuiltinWmi: return "builtin_wmi";
+                    case TrayProtocol::DisplayControlTier::Tier2Ddc: return "ddc";
+                    case TrayProtocol::DisplayControlTier::Tier3SoftwareGamma: return "gamma";
+                    case TrayProtocol::DisplayControlTier::Tier4AlphaOverlay: return "alpha";
+                    default: return m.online ? "smart" : "none";
+                    }
+                };
+
+                std::unordered_set<std::string> emittedKeys;
+                int const monCount = (std::min)(snap.monitorCount, TrayProtocol::MaxMonitors);
+                for (int i = 0; i < monCount; ++i)
+                {
+                    auto const& m = snap.monitors[i];
+                    MiDisplay::ControlRpc::DisplayDescriptor dd{};
+                    std::string const stableKey = Util::WideToUtf8(m.stableKey);
+                    std::string const monId(m.id);
+                    bool const isSelected = (i == snap.selectedMonitor);
+                    dd.rawStableKey = stableKey;
+                    if (!stableKey.empty()) emittedKeys.insert(stableKey);
+                    dd.id = !stableKey.empty() ? ("disp:" + stableKey) : ("smart:" + monId);
+                    if (m.backend == TrayProtocol::DisplayBackend::Smart && !monId.empty())
+                    {
+                        dd.smartId = "smart:" + monId;
+                        dd.isSmart = true;
+                        if (auto it = profById.find(monId); it != profById.end())
+                        {
+                            dd.hasBleToken = !it->second->bleToken.empty();
+                        }
+                    }
+                    dd.isDdc = (m.backend == TrayProtocol::DisplayBackend::Ddc);
+                    dd.builtin = m.isBuiltin;
+                    dd.name = Util::WideToUtf8(m.name);
+                    if (auto it = aliases.find(stableKey); it != aliases.end()) dd.alias = it->second;
+                    dd.online = m.online;
+                    dd.poweredOn = !(m.isManualSoftDisconnected || m.isAutoSoftDisconnected);
+                    dd.isSelected = isSelected;
+                    dd.channel = resolveChannelName(m, isSelected);
+                    int const rawLight = (m.liveLight >= 0) ? m.liveLight : (isSelected ? snap.backlight : 0);
+                    dd.brightness = std::clamp(rawLight, 0, 100);
+                    if (isSelected)
+                    {
+                        dd.volume = std::clamp(snap.volume, 0, 100);
+                        dd.muted = snap.muted;
+                    }
+                    int const rawInput = (m.liveInput >= 0) ? m.liveInput : (isSelected ? snap.source : -1);
+                    if (rawInput >= 0) dd.activeSource = rawInput;
+                    dd.slotIndex = i;
+
+                    if (auto dit = detailBySlot.find(i); dit != detailBySlot.end())
+                    {
+                        dd.contrast = dit->second->contrast;
+                        dd.pictureMode = dit->second->pictureMode;
+                        dd.localDimming = dit->second->localDimming;
+                    }
+
+                    for (auto const& sysD : m_host.cachedDisplays_)
+                    {
+                        if (!stableKey.empty() && Util::WideToUtf8(sysD.stableKey) == stableKey)
+                        {
+                            dd.builtin = sysD.isBuiltin;
+                            dd.systemName = Util::WideToUtf8(sysD.friendlyName);
+                            dd.widthPx = sysD.bounds.Width();
+                            dd.heightPx = sysD.bounds.Height();
+                            dd.rotationDegrees = sysD.rotationDegrees;
+                            dd.refreshHz = sysD.refreshRateHz;
+                            if (hasCursor)
+                            {
+                                RECT rc{ sysD.bounds.left, sysD.bounds.top, sysD.bounds.right, sysD.bounds.bottom };
+                                dd.isCursorScreen = (PtInRect(&rc, cursorPt) != FALSE);
+                            }
+                            break;
+                        }
+                    }
+                    out.push_back(std::move(dd));
+                }
+
+                // Include any active OS display (e.g. builtin laptop panel) not represented in snap.monitors
+                for (auto const& sysD : m_host.cachedDisplays_)
+                {
+                    std::string const stableKey = Util::WideToUtf8(sysD.stableKey);
+                    if (stableKey.empty() || emittedKeys.contains(stableKey)) continue;
+                    MiDisplay::ControlRpc::DisplayDescriptor dd{};
+                    dd.id = "disp:" + stableKey;
+                    dd.rawStableKey = stableKey;
+                    dd.builtin = sysD.isBuiltin;
+                    dd.systemName = Util::WideToUtf8(sysD.friendlyName);
+                    dd.name = dd.systemName.empty() ? Util::WideToUtf8(sysD.gdiDeviceName) : dd.systemName;
+                    if (auto it = aliases.find(sysD.isBuiltin ? std::string("builtin") : stableKey); it != aliases.end())
+                    {
+                        dd.alias = it->second;
+                        dd.name = it->second;
+                    }
+                    dd.online = true;
+                    dd.poweredOn = true;
+                    dd.channel = sysD.isBuiltin ? "builtin_wmi" : "gamma";
+                    dd.widthPx = sysD.bounds.Width();
+                    dd.heightPx = sysD.bounds.Height();
+                    dd.rotationDegrees = sysD.rotationDegrees;
+                    dd.refreshHz = sysD.refreshRateHz;
+                    if (hasCursor)
+                    {
+                        RECT rc{ sysD.bounds.left, sysD.bounds.top, sysD.bounds.right, sysD.bounds.bottom };
+                        dd.isCursorScreen = (PtInRect(&rc, cursorPt) != FALSE);
+                    }
+                    out.push_back(std::move(dd));
+                }
+                return out;
+            }
+
+            std::string SelectedDisplayId() const override
+            {
+                auto const list = ListDisplays();
+                for (auto const& d : list)
+                {
+                    if (d.isSelected) return d.id;
+                }
+                return Config::SelectedMonitorId().value_or("");
+            }
+
+            bool IsSessionLocked() const override { return m_host.sessionLocked_; }
+            bool IsPeerControlConnected() const override
+            {
+                return m_host.state ? m_host.state->IsPeerControlConnected() : false;
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome RefreshDisplays(std::optional<std::string_view>) override
+            {
+                if (!m_host.state) return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
+                m_host.RefreshCachedPhysicalDisplays();
+                m_host.state->Refresh();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SelectDisplay(MiDisplay::ControlRpc::DisplayDescriptor const& target) override
+            {
+                if (!m_host.state || target.slotIndex < 0)
+                {
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                        MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrTargetResolution, "NOT_FOUND", "Display slot unavailable"));
+                }
+                m_host.state->SelectMonitor(target.slotIndex);
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayBrightness(MiDisplay::ControlRpc::DisplayDescriptor const& target, int value) override
+            {
+                if (!m_host.state) return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
+                if (target.builtin)
+                {
+                    m_host.state->SetBuiltinBrightness(value);
+                    return MiDisplay::ControlRpc::ActionOutcome::Ok();
+                }
+                if (target.slotIndex >= 0 && m_host.state->SetBrightnessForSlot(target.slotIndex, value))
+                {
+                    return MiDisplay::ControlRpc::ActionOutcome::Ok();
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Brightness write failed"));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayPower(MiDisplay::ControlRpc::DisplayDescriptor const& target, bool on) override
+            {
+                if (!m_host.state || target.rawStableKey.empty())
+                {
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                        MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Display key unavailable"));
+                }
+                auto const res = m_host.state->SetDisplaySoftDisconnectedByKey(Util::Utf8ToWide(target.rawStableKey), !on);
+                if (res == AppState::SoftDisconnectResult::Ok) return MiDisplay::ControlRpc::ActionOutcome::Ok();
+                if (res == AppState::SoftDisconnectResult::Protected)
+                {
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                        MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrConflict, "CONFLICT", "Protected last active display"));
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Power transition failed"));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome WakeAllDisplays() override
+            {
+                if (!m_host.state) return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
+                auto const snap = m_host.state->Snapshot();
+                for (int i = 0; i < snap.physicalDisplayCount && i < TrayProtocol::MaxMonitors; ++i)
+                {
+                    if (snap.physicalDisplays[i].isSoftDisconnected && snap.physicalDisplays[i].stableKey[0] != L'\0')
+                    {
+                        m_host.state->SetDisplaySoftDisconnectedByKey(snap.physicalDisplays[i].stableKey, false);
+                    }
+                }
+                if (m_host.state->CanRebuildDisplayTopology()) m_host.state->RebuildDisplayTopology();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayInput(
+                MiDisplay::ControlRpc::DisplayDescriptor const& target, uint32_t opcode, uint32_t inputCode, bool syncAll) override
+            {
+                if (!m_host.state || target.slotIndex < 0)
+                {
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                        MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Target does not support input switching"));
+                }
+                m_host.state->SelectMonitor(target.slotIndex);
+                if (syncAll)
+                {
+                    m_host.state->SwitchAllDisplaysInput(TrayProtocol::EncodeDdcInputCommandParam(static_cast<uint8_t>(opcode), static_cast<uint16_t>(inputCode)));
+                }
+                else if (target.isSmart)
+                {
+                    m_host.state->SwitchSource(static_cast<int>(inputCode));
+                }
+                else
+                {
+                    DdcProtocol::DdcInputPortSpec spec{};
+                    spec.vcpOpcode = static_cast<uint8_t>(opcode);
+                    spec.value = static_cast<uint16_t>(inputCode);
+                    m_host.state->SwitchDdcInput(spec);
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayPictureMode(MiDisplay::ControlRpc::DisplayDescriptor const& target, int modeIndex) override
+            {
+                if (!m_host.state || target.slotIndex < 0)
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Unavailable"));
+                m_host.state->SelectMonitor(target.slotIndex);
+                m_host.state->SetPictureMode(modeIndex);
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayLocalDimming(MiDisplay::ControlRpc::DisplayDescriptor const& target, int level) override
+            {
+                if (!m_host.state || target.slotIndex < 0)
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Unavailable"));
+                m_host.state->SelectMonitor(target.slotIndex);
+                m_host.state->SetLocalDimming(level);
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayContrast(MiDisplay::ControlRpc::DisplayDescriptor const& target, int value) override
+            {
+                if (!m_host.state || target.slotIndex < 0)
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "Unavailable"));
+                m_host.state->SelectMonitor(target.slotIndex);
+                m_host.state->SetContrast(value);
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayRotation(MiDisplay::ControlRpc::DisplayDescriptor const& target, int degrees) override
+            {
+                if (!m_host.state || target.builtin || target.rawStableKey.empty())
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInvalidParams, "INVALID_PARAMS", "Rotation unsupported for target"));
+                bool const ok = m_host.state->ApplyInspectorDisplayRotation(Util::Utf8ToWide(target.rawStableKey), degrees);
+                m_host.RefreshCachedPhysicalDisplays();
+                return ok ? MiDisplay::ControlRpc::ActionOutcome::Ok()
+                          : MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "ApplyInspectorDisplayRotation failed"));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayMode(
+                MiDisplay::ControlRpc::DisplayDescriptor const& target,
+                std::optional<uint32_t> modeId, std::optional<int>, std::optional<int>, std::optional<bool>) override
+            {
+                if (!m_host.state || target.rawStableKey.empty() || !modeId.has_value())
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInvalidParams, "INVALID_PARAMS", "mode_id and active display key required"));
+                bool const ok = m_host.state->ApplyInspectorDisplayMode(Util::Utf8ToWide(target.rawStableKey), *modeId);
+                m_host.RefreshCachedPhysicalDisplays();
+                return ok ? MiDisplay::ControlRpc::ActionOutcome::Ok()
+                          : MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "ApplyInspectorDisplayMode failed"));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayRefreshRate(MiDisplay::ControlRpc::DisplayDescriptor const& target, int hz) override
+            {
+                if (!m_host.state || target.rawStableKey.empty())
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInvalidParams, "INVALID_PARAMS", "Active display key required"));
+                bool const ok = m_host.state->ApplyInspectorDisplayRefreshRate(Util::Utf8ToWide(target.rawStableKey), hz);
+                m_host.RefreshCachedPhysicalDisplays();
+                return ok ? MiDisplay::ControlRpc::ActionOutcome::Ok()
+                          : MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "ApplyInspectorDisplayRefreshRate failed"));
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome IdentifyDisplays(
+                std::vector<MiDisplay::ControlRpc::DisplayDescriptor> const& targets,
+                std::vector<std::tuple<std::string, uint32_t, std::string>> const&) override
+            {
+                if (!m_host.state) return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
+                if (targets.size() == 1u && targets.front().slotIndex >= 0)
+                {
+                    m_host.state->IdentifyMonitor(targets.front().slotIndex);
+                }
+                else
+                {
+                    m_host.state->IdentifyMonitor(-1);
+                }
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome RenameDisplay(MiDisplay::ControlRpc::DisplayDescriptor const& target, std::string_view name) override
+            {
+                auto aliases = Config::LoadDisplayAliases();
+                std::string const key = target.builtin ? std::string("builtin")
+                    : (!target.rawStableKey.empty() ? target.rawStableKey : target.id);
+                aliases[key] = std::string(name);
+                if (!Config::SaveDisplayAliases(aliases))
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInternalError, "INTERNAL_ERROR", "Failed to persist display alias"));
+                m_host.QueuePublish();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SetDisplayPortHost(
+                MiDisplay::ControlRpc::DisplayDescriptor const& target, uint32_t portCode, std::string_view host) override
+            {
+                std::string const key = !target.rawStableKey.empty() ? target.rawStableKey : target.id;
+                auto overrides = Config::LoadPortHostOverrides();
+                if (host == "auto")
+                {
+                    if (auto it = overrides.find(key); it != overrides.end())
+                    {
+                        it->second.erase(portCode);
+                        if (it->second.empty())
+                        {
+                            overrides.erase(it);
+                        }
+                    }
+                }
+                else
+                {
+                    overrides[key][portCode] = (host == "mac") ? 1 : 0;
+                }
+                Config::SavePortHostOverrides(overrides);
+                m_host.QueuePublish();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome SwapDisplayBindings(
+                MiDisplay::ControlRpc::DisplayDescriptor const&, MiDisplay::ControlRpc::DisplayDescriptor const&) override
+            {
+                if (!m_host.state || !m_host.state->CanSwapDisplayBindings())
+                    return MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrConflict, "CONFLICT", "Cannot swap display bindings"));
+                m_host.state->SwapDisplayBindings();
+                return MiDisplay::ControlRpc::ActionOutcome::Ok();
+            }
+
+            MiDisplay::ControlRpc::ActionOutcome RebuildDisplayTopology(
+                std::optional<MiDisplay::ControlRpc::DisplayDescriptor> const&, bool) override
+            {
+                if (!m_host.state) return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                    MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
+                bool const ok = m_host.state->RebuildDisplayTopology();
+                return ok ? MiDisplay::ControlRpc::ActionOutcome::Ok()
+                          : MiDisplay::ControlRpc::ActionOutcome::Fail(MiDisplay::ControlRpc::RpcError::Make(MiDisplay::ControlRpc::kErrHardwareFailed, "HARDWARE_FAILED", "RebuildDisplayTopology failed"));
+            }
+
+        private:
+            TrayHost& m_host;
+        };
+
+        static int32_t OnControlRpcDispatchStatic(
+            void* userData,
+            uint8_t channel,
+            uint8_t effectiveActor,
+            uint32_t /*intentFlags*/,
+            uint32_t peerPid,
+            char const* methodUtf8,
+            uint8_t const* paramsJsonPtr,
+            size_t paramsJsonLen,
+            MdByteSlice* outResponseJson)
+        {
+            auto* self = static_cast<TrayHost*>(userData);
+            if (!self || !methodUtf8 || self->shuttingDown_.load(std::memory_order_acquire))
+            {
+                return MiDisplay::ControlRpc::kErrEngineUnavailable;
+            }
+
+            std::string method(methodUtf8);
+            std::string paramsJson;
+            if (paramsJsonPtr != nullptr && paramsJsonLen > 0u)
+            {
+                paramsJson.assign(reinterpret_cast<char const*>(paramsJsonPtr), paramsJsonLen);
+            }
+
+            struct PendingRpcCall
+            {
+                std::promise<int32_t> promise;
+                std::atomic<bool> completed{ false };
+                ~PendingRpcCall()
+                {
+                    if (!completed.exchange(true, std::memory_order_acq_rel))
+                    {
+                        promise.set_value(MiDisplay::ControlRpc::kErrEngineUnavailable);
+                    }
+                }
+            };
+
+            auto call = std::make_shared<PendingRpcCall>();
+            auto fut = call->promise.get_future();
+            auto weak = self->weak_from_this();
+
+            bool const posted = self->callbacks->Post(
+                [weak, call, channel, effectiveActor, peerPid,
+                 method = std::move(method), paramsJson = std::move(paramsJson), outResponseJson]() {
+                    int32_t rc = MiDisplay::ControlRpc::kErrEngineUnavailable;
+                    if (auto locked = weak.lock(); locked && locked->controlRpc_
+                        && !locked->shuttingDown_.load(std::memory_order_acquire))
+                    {
+                        rc = MiDisplay::DispatchMethodToMdByteSlice(
+                            *locked->controlRpc_,
+                            channel,
+                            effectiveActor,
+                            peerPid,
+                            method,
+                            paramsJson,
+                            outResponseJson);
+                    }
+                    if (!call->completed.exchange(true, std::memory_order_acq_rel))
+                    {
+                        call->promise.set_value(rc);
+                    }
+                });
+            if (!posted)
+            {
+                return MiDisplay::ControlRpc::kErrEngineUnavailable;
+            }
+            return fut.get();
+        }
+
+        static void OnControlConfigReloadStatic(
+            void* userData,
+            uint8_t ok,
+            uint8_t const* payloadJsonPtr,
+            size_t payloadJsonLen)
+        {
+            auto* self = static_cast<TrayHost*>(userData);
+            if (!self || self->shuttingDown_.load(std::memory_order_acquire)) return;
+            std::string payload;
+            if (payloadJsonPtr != nullptr && payloadJsonLen > 0u)
+            {
+                payload.assign(reinterpret_cast<char const*>(payloadJsonPtr), payloadJsonLen);
+            }
+            auto weak = self->weak_from_this();
+            (void)self->callbacks->Post([weak, ok, payload = std::move(payload)]() {
+                if (auto locked = weak.lock(); locked && !locked->shuttingDown_.load(std::memory_order_acquire))
+                {
+                    locked->HandleControlConfigReload(ok != 0u, payload);
+                }
+            });
+        }
+
+        static void OnControlLogStatic(void*, uint8_t level, char const* domain, char const* msg)
+        {
+            std::string text = std::string("[") + (domain ? domain : "control") + "] " + (msg ? msg : "");
+            if (level >= 3u) MiDisplay::AppLogger::Shared().Error(text, MiDisplay::LogCategory::App);
+            else if (level == 2u) MiDisplay::AppLogger::Shared().Warn(text, MiDisplay::LogCategory::App);
+            else if (level == 0u) MiDisplay::AppLogger::Shared().Debug(text, MiDisplay::LogCategory::App);
+            else MiDisplay::AppLogger::Shared().Info(text, MiDisplay::LogCategory::App);
+        }
+
+        void SyncMirroredUiStateFromConfigValue(PeerProtocol::Json::Value const& cfgVal)
+        {
+            if (auto const* ui = cfgVal.Get("ui"); ui && ui->IsObject())
+            {
+                if (auto const* v = ui->Get("show_hud"); v && v->IsBool())
+                {
+                    hudEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefHudEnabledVal, hudEnabled_);
+                }
+                if (auto const* v = ui->Get("notify_files"); v && v->IsBool())
+                {
+                    filesNoticeEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefFilesNoticeVal, filesNoticeEnabled_);
+                }
+                if (auto const* v = ui->Get("notify_devices"); v && v->IsBool())
+                {
+                    devicesNoticeEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefDevicesNoticeVal, devicesNoticeEnabled_);
+                }
+                // Short-term Phase 1 mirror of GpuiPreferences preserving untouched bits (e.g. reducedMotion)
+                Config::GpuiPreferencesBits baseBits{};
+                if (auto raw = Config::ReadRawGpuiPreferences())
+                {
+                    if (auto decoded = Config::DecodeGpuiPreferences(*raw)) baseBits = *decoded;
+                }
+                auto const merged = MiDisplay::MergeGpuiPreferencesFromConfigJson(cfgVal, baseBits);
+                (void)Config::MirrorGpuiPreferences(merged);
+            }
+            if (auto const* hk = cfgVal.Get("hotkeys"); hk && hk->IsObject())
+            {
+                if (auto const* v = hk->Get("capture_brightness_keys"); v && v->IsBool())
+                {
+                    brightnessKeysEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefBrightnessEnabledVal, brightnessKeysEnabled_);
+                }
+            }
+        }
+
+        void SyncMirroredUiStateFromControlHost()
+        {
+            if (!controlHost_) return;
+            if (auto raw = controlHost_->ConfigGetJson(std::nullopt))
+            {
+                if (auto parsed = PeerProtocol::Json::Parse(*raw))
+                {
+                    SyncMirroredUiStateFromConfigValue(*parsed);
+                }
+            }
+        }
+
+        void HandleControlConfigReload(bool ok, std::string const& payloadJson)
+        {
+            if (!ok)
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "External config.toml reload rejected (file left untouched): " + payloadJson,
+                    MiDisplay::LogCategory::App);
+                return;
+            }
+            if (auto parsed = PeerProtocol::Json::Parse(payloadJson); parsed && parsed->IsObject())
+            {
+                if (auto const* cfg = parsed->Get("config"); cfg && cfg->IsObject())
+                {
+                    SyncMirroredUiStateFromConfigValue(*cfg);
+                    if (auto const* d = cfg->Get("daemon"); d && d->IsObject())
+                    {
+                        if (auto const* dbg = d->Get("debug_logging"); dbg && dbg->IsBool())
+                        {
+                            MiDisplay::AppLogger::Shared().SetDebugEnabled(dbg->AsBool());
+                        }
+                    }
+                }
+            }
+            if (state)
+            {
+                state->DeviceChanged();
+                state->ReloadHotkeyConfig();
+                state->ReloadOffHostAutoDisconnectSetting();
+                state->ReloadClipboardSyncPrefs();
+                state->ReloadSoftKvmConfig();
+            }
+            ApplyActiveHotkeys();
+            QueuePublish();
+        }
+
+        void InitializeControlHostAndMigrate()
+        {
+            MiDisplay::RustControlHost::Options opt{};
+            opt.configDirOverrideUtf8 = options_.configDirUtf8;
+            opt.engineVersionUtf8 = MIDISPLAY_VERSION_STR;
+            opt.headlessMode = daemonMode_;
+            opt.enableFileWatcher = true;
+            opt.userData = this;
+            opt.onRpcDispatch = &TrayHost::OnControlRpcDispatchStatic;
+            opt.onConfigReload = &TrayHost::OnControlConfigReloadStatic;
+            opt.onLog = &TrayHost::OnControlLogStatic;
+
+            MdStatus st = MD_OK;
+            auto created = MiDisplay::RustControlHost::Create(opt, &st);
+            if (!created)
+            {
+                Log::Line(L"md_control_create failed status=" + std::to_wstring(static_cast<int>(st)));
+                return;
+            }
+            controlHost_ = std::make_unique<MiDisplay::RustControlHost>(std::move(*created));
+            Config::AttachControlHost(controlHost_->Raw());
+
+            // One-time idempotent §2.5 legacy Registry migration on non-isolated startup (strictly KEY_READ).
+            if (!Config::IsIsolatedConfigDir() && Config::HasLegacyRegistryData())
+            {
+                std::string migReport;
+                if (Config::MigrateLegacyRegistryViaControlHost(/*checkOnly=*/false, /*force=*/false, &migReport))
+                {
+                    MiDisplay::AppLogger::Shared().Info(
+                        "Legacy Windows Registry migration check completed: " + migReport,
+                        MiDisplay::LogCategory::App);
+                }
+            }
+            // Ensure host_id is populated in state.json (either from migration or freshly generated)
+            (void)Config::HostId();
+            SyncMirroredUiStateFromControlHost();
+        }
+
+        void InitializeControlRpcDispatcher()
+        {
+            controlRpcHost_ = std::make_unique<WindowsControlEngineHost>(*this);
+            controlRpc_ = std::make_unique<MiDisplay::ControlRpc::ControlRpcDispatcher>(*controlRpcHost_);
+            if (controlHost_)
+            {
+                controlRpc_->SetStructuredEventSink(
+                    [this](std::string_view topic, std::string_view kind, bool structural, std::string const& payloadJson) {
+                        if (controlHost_ && !shuttingDown_.load(std::memory_order_acquire))
+                        {
+                            (void)controlHost_->BroadcastEvent(topic, kind, structural, payloadJson);
+                        }
+                    });
+            }
+        }
+
+        void StartControlHostIpc()
+        {
+            if (!controlHost_) return;
+            MdStatus const st = controlHost_->StartIpc();
+            if (st != MD_OK)
+            {
+                Log::Line(L"md_control_start_ipc failed status=" + std::to_wstring(static_cast<int>(st)));
+            }
+            else if (auto paths = controlHost_->GetPaths())
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "Control IPC started: control=" + paths->controlEndpoint + " agent=" + paths->agentEndpoint,
+                    MiDisplay::LogCategory::App);
+            }
+        }
         static bool PreviewEnabled(wchar_t const* name, wchar_t expected = L'1')
         {
             wchar_t value[8]{};
@@ -999,6 +2229,7 @@ namespace
                         static_cast<int32_t>(snap.hudTargetRect.bottom)
                     };
                 }
+                if (daemonMode_) break;
                 if (prefsCtrl_.PresentLevel(
                         label,
                         pct,
@@ -1010,7 +2241,7 @@ namespace
                         detail,
                         optTargetRect))
                 {
-                    if (tray.Window()) SetTimer(tray.Window(), HudAutoHideTimer, 1700, nullptr);
+                    if (HostWindow()) SetTimer(HostWindow(), HudAutoHideTimer, 1700, nullptr);
                     (void)SendSnapshot();
                     Show(View::Hud);
                 }
@@ -1019,6 +2250,7 @@ namespace
 
             case HudMode::InputSwitch:
             {
+                if (daemonMode_) break;
                 std::string title = Util::WideToUtf8(snap.hudHeadline);
                 std::string detail = Util::WideToUtf8(snap.hudSubtitle);
                 if (!title.empty() && prefsCtrl_.NotifyBanner(
@@ -1033,7 +2265,7 @@ namespace
                         filesNoticeEnabled_,
                         devicesNoticeEnabled_))
                 {
-                    if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                    if (HostWindow()) SetTimer(HostWindow(), NoticeAutoHideTimer, 5000, nullptr);
                     (void)SendSnapshot();
                     Show(View::Notice);
                 }
@@ -1048,7 +2280,7 @@ namespace
             std::wstring const& detailW,
             uint32_t page)
         {
-            if (!state) return;
+            if (!state || daemonMode_) return;
             auto const snap = state->Snapshot();
             std::string const title = Util::WideToUtf8(titleW);
             std::string const detail = Util::WideToUtf8(detailW);
@@ -1064,7 +2296,7 @@ namespace
                     filesNoticeEnabled_,
                     devicesNoticeEnabled_))
             {
-                if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                if (HostWindow()) SetTimer(HostWindow(), NoticeAutoHideTimer, 5000, nullptr);
                 (void)SendSnapshot();
                 Show(View::Notice);
             }
@@ -1072,6 +2304,7 @@ namespace
 
         void UpdateBannersFromSnapshot(TrayProtocol::Snapshot const& snap)
         {
+            if (daemonMode_) return;
             if (snap.peerControlConnected && !lastPeerControlConnected_)
             {
                 std::string peerName = Util::WideToUtf8(snap.peerHostName);
@@ -1088,7 +2321,7 @@ namespace
                         filesNoticeEnabled_,
                         devicesNoticeEnabled_))
                 {
-                    if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                    if (HostWindow()) SetTimer(HostWindow(), NoticeAutoHideTimer, 5000, nullptr);
                     (void)SendSnapshot();
                     Show(View::Notice);
                 }
@@ -1121,7 +2354,7 @@ namespace
                             filesNoticeEnabled_,
                             devicesNoticeEnabled_))
                     {
-                        if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                        if (HostWindow()) SetTimer(HostWindow(), NoticeAutoHideTimer, 5000, nullptr);
                         (void)SendSnapshot();
                         Show(View::Notice);
                     }
@@ -1132,7 +2365,7 @@ namespace
             {
                 if (prefsCtrl_.FlushDeferredBanner(UptimeSec(), sessionLocked_))
                 {
-                    if (tray.Window()) SetTimer(tray.Window(), NoticeAutoHideTimer, 5000, nullptr);
+                    if (HostWindow()) SetTimer(HostWindow(), NoticeAutoHideTimer, 5000, nullptr);
                     (void)SendSnapshot();
                     Show(View::Notice);
                 }
@@ -3043,9 +4276,9 @@ namespace
                             }
                             host.audioCalibrationStatus_ = "running";
                             host.audioCalibrationStartedAt_ = GetTickCount64();
-                            if (host.tray.Window())
+                            if (host.HostWindow())
                             {
-                                SetTimer(host.tray.Window(), AudioCalibrateTimer, 150, nullptr);
+                                SetTimer(host.HostWindow(), AudioCalibrateTimer, 150, nullptr);
                             }
                             host.QueuePublish();
                             return true;
@@ -3355,16 +4588,16 @@ namespace
                         }
                         bool PreviewHud() override
                         {
-                            if (host.tray.Window()) KillTimer(host.tray.Window(), HudAutoHideTimer);
+                            if (host.HostWindow()) KillTimer(host.HostWindow(), HudAutoHideTimer);
                             (void)host.prefsCtrl_.PresentLevel("亮度预览", 72, false, false, false, false, true);
-                            if (host.tray.Window()) SetTimer(host.tray.Window(), HudAutoHideTimer, 1700, nullptr);
+                            if (host.HostWindow()) SetTimer(host.HostWindow(), HudAutoHideTimer, 1700, nullptr);
                             (void)host.SendSnapshot();
                             host.Show(View::PreviewHud);
                             return true;
                         }
                         bool PreviewNotice() override
                         {
-                            if (host.tray.Window()) KillTimer(host.tray.Window(), NoticeAutoHideTimer);
+                            if (host.HostWindow()) KillTimer(host.HostWindow(), NoticeAutoHideTimer);
                             host.prefsCtrl_.DismissBanner();
                             (void)host.SendSnapshot();
                             host.Show(View::Notice);
@@ -4621,33 +5854,39 @@ namespace
         {
             keys.SetCaptureEnabled(capture);
             if (state) state->SetCaptureVolumeKeys(capture);
-            TrayVisualState visual = TrayVisualState::NotConfigured;
-            if (state->AdbMissing())
+            if (!daemonMode_)
             {
-                visual = TrayVisualState::AdbMissing;
+                TrayVisualState visual = TrayVisualState::NotConfigured;
+                if (state->AdbMissing())
+                {
+                    visual = TrayVisualState::AdbMissing;
+                }
+                else if (state->Configured())
+                {
+                    visual = state->Online() ? TrayVisualState::Online : TrayVisualState::Offline;
+                }
+                tray.SetTransferProgressPercent(state->ActiveTransferProgressPercent());
+                tray.SetKvmMenuState(
+                    state->KvmCanToggle(),
+                    state->KvmCrossingActive(),
+                    state->KvmCursorLockedOnPeer(),
+                    state->KvmPeerDisplayName());
+                tray.SetCalibrationActive(state->IsScreenCalibrationActive());
+                tray.SetVisualState(visual, state->TrayTooltip(), state->SelectedIsPortrait());
             }
-            else if (state->Configured())
-            {
-                visual = state->Online() ? TrayVisualState::Online : TrayVisualState::Offline;
-            }
-            tray.SetTransferProgressPercent(state->ActiveTransferProgressPercent());
-            tray.SetKvmMenuState(
-                state->KvmCanToggle(),
-                state->KvmCrossingActive(),
-                state->KvmCursorLockedOnPeer(),
-                state->KvmPeerDisplayName());
-            tray.SetCalibrationActive(state->IsScreenCalibrationActive());
-            tray.SetVisualState(visual, state->TrayTooltip(), state->SelectedIsPortrait());
 
             auto snap = state->Snapshot();
             // Publish messages coalesce. Observe even short off/on cycles
             // before queued thumbnail callbacks or the next GUI publication.
             ObserveTransferHistory(snap);
-            UpdateTransferCapsule(snap);
-            UpdateBannersFromSnapshot(snap);
-            if (snap.hasPendingTrust && !lastSnapshotPendingTrust)
+            if (!daemonMode_)
             {
-                Show(View::SettingsSynergy);
+                UpdateTransferCapsule(snap);
+                UpdateBannersFromSnapshot(snap);
+                if (snap.hasPendingTrust && !lastSnapshotPendingTrust)
+                {
+                    Show(View::SettingsSynergy);
+                }
             }
             SyncAudioMicLevelTimer();
             QueuePublish();
@@ -4687,7 +5926,7 @@ namespace
 
         void SyncAudioMicLevelTimer()
         {
-            HWND const hwnd = tray.Window();
+            HWND const hwnd = HostWindow();
             if (!hwnd || !state) return;
 
             bool const pollUi = state->ShouldPollLiveAudioMicLevel();
@@ -4730,7 +5969,7 @@ namespace
 
         void OnAudioMicLevelTimerTick()
         {
-            HWND const hwnd = tray.Window();
+            HWND const hwnd = HostWindow();
             if (!state)
             {
                 if (hwnd && audioMicLevelTimerActive_)
@@ -4793,7 +6032,8 @@ namespace
 
         void QueuePublish()
         {
-            if (endpoint && !publishQueued) publishQueued = PostMessageW(tray.Window(), PublishState, 0, 0) != FALSE;
+            if (endpoint && !publishQueued && HostWindow())
+                publishQueued = PostMessageW(HostWindow(), PublishState, 0, 0) != FALSE;
         }
 
         bool SendSnapshot()
@@ -4847,7 +6087,7 @@ namespace
             bool const delivered = SendMessageTimeoutW(
                 endpoint,
                 WM_COPYDATA,
-                reinterpret_cast<WPARAM>(tray.Window()),
+                reinterpret_cast<WPARAM>(HostWindow()),
                 reinterpret_cast<LPARAM>(&data),
                 SMTO_ABORTIFHUNG,
                 150,
@@ -4871,8 +6111,11 @@ namespace
                 return false;
             retiring = true;
             endpoint = nullptr;
-            KillTimer(tray.Window(), PublishRetryTimer);
-            SetTimer(tray.Window(), UiExitTimer, 50, nullptr);
+            if (HWND const wnd = HostWindow())
+            {
+                KillTimer(wnd, PublishRetryTimer);
+                SetTimer(wnd, UiExitTimer, 50, nullptr);
+            }
             return true;
         }
 
@@ -4890,13 +6133,16 @@ namespace
             child.close();
             childReady = false;
             endpoint = nullptr;
-            KillTimer(tray.Window(), PublishRetryTimer);
-            KillTimer(tray.Window(), UiExitTimer);
+            if (HWND const wnd = HostWindow())
+            {
+                KillTimer(wnd, PublishRetryTimer);
+                KillTimer(wnd, UiExitTimer);
+            }
             SyncAudioMicLevelTimer();
             state->CancelDrags();
             if (!retiring) pendingViews.clear();
             retiring = false;
-            if ((!pendingViews.empty() || (wasReady && livedLongEnough)) && !StartUi()) pendingViews.clear();
+            if (!daemonMode_ && (!pendingViews.empty() || (wasReady && livedLongEnough)) && !StartUi()) pendingViews.clear();
         }
 
         bool Deliver(View view)
@@ -4910,6 +6156,7 @@ namespace
 
         bool StartUi()
         {
+            if (daemonMode_) return false;
             wchar_t path[32768]{};
             auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
             if (!length || length >= std::size(path)) return false;
@@ -4921,7 +6168,7 @@ namespace
             if (wcscpy_s(path, std::size(path), childPath.c_str()) != 0) return false;
 
             std::wstring args = L"\"" + childPath + L"\" --gpui " + std::to_wstring(GetCurrentProcessId())
-                + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(tray.Window()));
+                + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(HostWindow()));
 
             STARTUPINFOW startup{ sizeof(startup) };
             PROCESS_INFORMATION info{};
@@ -4941,6 +6188,7 @@ namespace
 
         void Show(View view)
         {
+            if (daemonMode_) return;
             CollectUi();
             if (!child && !StartUi()) return;
             if (view != View::Hud || pendingViews.empty() || pendingViews.back() != view)
@@ -5253,6 +6501,16 @@ namespace
         bool lastCalibrationActive_{ false };
         std::unordered_set<uint32_t> notifiedCompletedTransfers_;
 
+        MiDisplay::EngineLaunchOptions options_{};
+        bool daemonMode_{ false };
+        bool restoreDisplaysOnShutdown_{ true };
+        std::atomic<bool> shuttingDown_{ false };
+        ULONGLONG startedAtMs_{ 0u };
+        HWND headlessWindow_{ nullptr };
+        std::unique_ptr<MiDisplay::RustControlHost> controlHost_;
+        std::unique_ptr<WindowsControlEngineHost> controlRpcHost_;
+        std::unique_ptr<MiDisplay::ControlRpc::ControlRpcDispatcher> controlRpc_;
+
         bool capture{};
         bool transferTimerActive{};
         bool childReady{};
@@ -5269,16 +6527,41 @@ namespace
     };
 }
 
-int RunTray()
+int RunTray(MiDisplay::EngineLaunchOptions const& options)
 {
-    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\MiDisplay.Tray.SingleInstance");
+    if (options.invalidArgs)
+    {
+        MiDisplay::AppLogger::Shared().Error(
+            "Invalid launch arguments: " + options.errorMessage,
+            MiDisplay::LogCategory::App);
+        return 2;
+    }
+
+    if (options.HasIsolatedConfigDir())
+    {
+        std::wstring const dirW = Util::Utf8ToWide(options.configDirUtf8);
+        SetEnvironmentVariableW(L"MIDISPLAY_CONFIG_DIR", dirW.c_str());
+        Config::SetConfigDirOverride(dirW);
+    }
+
+    std::wstring const mutexName = MiDisplay::LaunchOptions::BuildInstanceMutexNameW(options);
+    std::wstring const hostWindowTitle = MiDisplay::LaunchOptions::BuildHostWindowTitleW(options);
+    HANDLE instance = CreateMutexW(nullptr, FALSE, mutexName.c_str());
     if (!instance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
+        if (options.daemonMode)
+        {
+            // Headless --daemon launch is idempotent when an instance already owns this config-dir mutex.
+            CloseHandle(instance);
+            return 0;
+        }
         HWND window{};
         for (int i = 0; !window && i < 50; ++i)
         {
-            window = FindWindowW(kTrayWindowClass, nullptr);
+            window = options.HasIsolatedConfigDir()
+                ? FindWindowW(kTrayWindowClass, hostWindowTitle.c_str())
+                : FindWindowW(kTrayWindowClass, nullptr);
             if (!window) Sleep(20);
         }
         if (window)
@@ -5295,7 +6578,7 @@ int RunTray()
         MiDisplay::AppLogger::BuildStartupFingerprintHeader(),
         MiDisplay::LogCategory::App);
     Crash::SetEmergencyCleanup(&EmergencyRestoreDisplaysOnCrash);
-    auto host = std::make_shared<TrayHost>();
+    auto host = std::make_shared<TrayHost>(options);
     int result = host->Run();
     CloseHandle(instance);
     return result;

@@ -17,6 +17,15 @@ namespace Log
 
     inline std::wstring Directory()
     {
+        wchar_t overrideBuf[MAX_PATH * 2]{};
+        DWORD overrideLen = GetEnvironmentVariableW(
+            L"MIDISPLAY_CONFIG_DIR", overrideBuf, static_cast<DWORD>(std::size(overrideBuf)));
+        if (overrideLen > 0 && overrideLen < std::size(overrideBuf))
+        {
+            std::wstring directory(overrideBuf, overrideLen);
+            CreateDirectoryW(directory.c_str(), nullptr);
+            return directory;
+        }
         wchar_t buffer[MAX_PATH * 2]{};
         DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
         std::wstring directory = length > 0 ? std::wstring(buffer, length) : std::wstring(L".");

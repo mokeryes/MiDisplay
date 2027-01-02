@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param(
     [Parameter(Mandatory)] [string]$SetupPath
 )
@@ -55,8 +55,54 @@ foreach ($name in @(
     if (-not (Test-Path -LiteralPath (Join-Path $installDir $name))) { throw "Installed payload is missing $name." }
 }
 
+function Write-SeededConfigToml([string]$ConfigDir, [string]$AdbAddress = '127.0.0.1:1', [bool]$CaptureVolumeKeys = $true) {
+    if (-not (Test-Path -LiteralPath $ConfigDir)) {
+        New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+    }
+    $configPath = Join-Path $ConfigDir 'config.toml'
+    $capVal = if ($CaptureVolumeKeys) { 'true' } else { 'false' }
+    $content = @"
+# Seeded by InstallerSmoke.ps1 (Phase 1 config.toml source of truth)
+schema_version = 1
+
+[daemon]
+launch_at_login = false
+startup_mode = "engine_and_tray"
+debug_logging = false
+
+[audio]
+capture_volume_keys = $capVal
+
+[displays]
+selected_id = "00000000-0000-4000-8000-000000000001"
+sync_input_switch = true
+
+[[displays.smart_monitors]]
+id = "00000000-0000-4000-8000-000000000001"
+name = "Smoke Loopback Monitor"
+linked_display_id = ""
+manual_display_override = false
+
+[displays.smart_monitors.adb]
+enabled = true
+address = "$AdbAddress"
+"@
+    $utf8NoBom = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText($configPath, ($content -replace "`r`n", "`n"), $utf8NoBom)
+    return $configPath
+}
+
 $installedTrayExe = Join-Path $installDir 'MiDisplay.exe'
 $installedUiExe = Join-Path $installDir 'MiDisplayUI.exe'
+$installedCliExe = Join-Path $installDir 'midisplay.exe'
+$defaultConfigDir = Join-Path $env:APPDATA 'MiDisplay'
+$defaultConfigToml = Join-Path $defaultConfigDir 'config.toml'
+$defaultStateJson = Join-Path $env:LOCALAPPDATA 'MiDisplay\state.json'
+
+# Clean any stale 3-tier config on this disposable runner so legacy Registry migration starts deterministically.
+Remove-Item -LiteralPath $defaultConfigToml -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $defaultStateJson -Force -ErrorAction SilentlyContinue
+
 $startInfo = [Diagnostics.ProcessStartInfo]::new()
 $startInfo.FileName = $installedTrayExe
 $startInfo.UseShellExecute = $false
@@ -65,7 +111,10 @@ $startInfo.Environment['MIDISPLAY_NO_AUTO_HIDE'] = '1'
 $startInfo.Environment['MIDISPLAY_PREVIEW_HUD'] = '1'
 $configKey = 'HKCU:\Software\Wuhan\MiDisplay'
 if (-not (Test-Path -LiteralPath $configKey)) { New-Item -Path $configKey -Force | Out-Null }
+# Seed legacy Registry values BEFORE first launch to verify read-only migration preservation.
 Set-ItemProperty -LiteralPath $configKey -Name CaptureVolumeKeys -Value 1 -Type DWord
+Set-ItemProperty -LiteralPath $configKey -Name SyncInputSwitch -Value 1 -Type DWord
+Remove-ItemProperty -LiteralPath $configKey -Name DeviceAddress -ErrorAction SilentlyContinue
 $application = [Diagnostics.Process]::Start($startInfo)
 $appLog = Join-Path $env:LOCALAPPDATA 'MiDisplay\app.log'
 try {
@@ -93,14 +142,36 @@ finally {
     if (Test-Path -LiteralPath $appLog) { Copy-Item -LiteralPath $appLog -Destination $logDir -Force }
 }
 
-# A configured loopback address keeps this disposable runner in normal tray
-# mode without depending on a monitor or opening first-run settings.
-Set-ItemProperty -LiteralPath $configKey -Name DeviceAddress -Value '127.0.0.1:1' -Type String
+# Explicit legacy-migration read-only preservation check: Registry values MUST stay intact for downgrade rollback.
+if ((Get-ItemPropertyValue -LiteralPath $configKey -Name CaptureVolumeKeys) -ne 1 -or
+    (Get-ItemPropertyValue -LiteralPath $configKey -Name SyncInputSwitch) -ne 1) {
+    throw 'Legacy Registry values must remain read-only and preserved after first launch.'
+}
+if (Test-Path -LiteralPath $defaultConfigToml) {
+    $migratedToml = Get-Content -LiteralPath $defaultConfigToml -Raw -Encoding utf8
+    if ([string]::IsNullOrWhiteSpace($migratedToml)) {
+        throw "Migrated config.toml is empty: $defaultConfigToml"
+    }
+    Write-Host "Verified migrated config.toml alongside read-only Registry preservation: $defaultConfigToml"
+}
+
+# Phase 1 split-brain fix (Spec §7.1): seed the loopback smart monitor via config.toml
+# (or CLI when bundled) rather than writing DeviceAddress to Registry after first launch,
+# so normal tray mode and headless --daemon mode stay configured without opening first-run settings.
+$seededConfigPath = Write-SeededConfigToml -ConfigDir $defaultConfigDir -AdbAddress '127.0.0.1:1' -CaptureVolumeKeys $true
+if (Test-Path -LiteralPath $installedCliExe -PathType Leaf) {
+    $validateOut = & $installedCliExe config validate --json 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "midisplay.exe config validate failed on seeded config.toml ($seededConfigPath): $validateOut"
+    }
+}
 try {
     & (Join-Path $PSScriptRoot 'TrayMemory.ps1') -Executable (Join-Path $installDir 'MiDisplay.exe')
 }
 finally {
     if (Test-Path -LiteralPath $appLog) { Copy-Item -LiteralPath $appLog -Destination $logDir -Force }
+    Remove-Item -LiteralPath $defaultConfigToml -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $defaultStateJson -Force -ErrorAction SilentlyContinue
 }
 
 # Simulate in-app silent upgrade (/LAUNCHAFTERINSTALL): Setup.exe must close a running

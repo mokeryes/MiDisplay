@@ -427,6 +427,28 @@ namespace MiDisplay
 
     fs::path AppLogger::DefaultLogDirectory()
     {
+        std::string configOverride;
+#ifdef _WIN32
+        {
+            char* env = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&env, &len, "MIDISPLAY_CONFIG_DIR") == 0 && env != nullptr)
+            {
+                configOverride = env;
+                std::free(env);
+            }
+        }
+#else
+        if (char const* env = std::getenv("MIDISPLAY_CONFIG_DIR"))
+        {
+            configOverride = env;
+        }
+#endif
+        if (!configOverride.empty())
+        {
+            return fs::path(configOverride) / "Logs";
+        }
+
         std::string base;
 #ifdef _WIN32
         char* env = nullptr;
