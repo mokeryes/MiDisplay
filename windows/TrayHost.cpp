@@ -1116,6 +1116,21 @@ namespace
                 return info;
             }
 
+            Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const override
+            {
+                if (auto rawPrefs = Config::ReadRawGpuiPreferences())
+                {
+                    if (auto decoded = Config::DecodeGpuiPreferences(*rawPrefs))
+                    {
+                        return *decoded;
+                    }
+                }
+                Config::GpuiPreferencesBits bits{};
+                bits.showPictureControls = Config::ShowPictureControlsInPanel();
+                bits.showAudioMixer = Config::ShowAudioMixerInPanel();
+                return bits;
+            }
+
             void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) override
             {
                 (void)Config::MirrorGpuiPreferences(bits);
@@ -1476,8 +1491,21 @@ namespace
             {
                 std::string const key = !target.rawStableKey.empty() ? target.rawStableKey : target.id;
                 auto overrides = Config::LoadPortHostOverrides();
-                if (host == "auto") overrides.erase(key);
-                else overrides[key][portCode] = (host == "mac") ? 1 : 0;
+                if (host == "auto")
+                {
+                    if (auto it = overrides.find(key); it != overrides.end())
+                    {
+                        it->second.erase(portCode);
+                        if (it->second.empty())
+                        {
+                            overrides.erase(it);
+                        }
+                    }
+                }
+                else
+                {
+                    overrides[key][portCode] = (host == "mac") ? 1 : 0;
+                }
                 Config::SavePortHostOverrides(overrides);
                 m_host.QueuePublish();
                 return MiDisplay::ControlRpc::ActionOutcome::Ok();

@@ -383,22 +383,53 @@ namespace Config
             }
         }
 
-        // Redact sensitive secret fields from a parsed PeerLinkJson value when includeSecrets == false.
+        inline std::string ToLowerAsciiLocal(std::string_view sv)
+        {
+            std::string out(sv);
+            for (char& ch : out)
+            {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            return out;
+        }
+
+        inline bool IsSensitivePeerJsonKey(std::string_view key)
+        {
+            std::string const lower = ToLowerAsciiLocal(key);
+            return lower == "localidprivhex"
+                || lower.find("privhex") != std::string::npos
+                || lower.find("privatekey") != std::string::npos
+                || lower.find("private_key") != std::string::npos
+                || lower.find("secret") != std::string::npos
+                || lower.find("token") != std::string::npos;
+        }
+
+        // Redact sensitive secret fields from a parsed PeerLinkJson value when includeSecrets == false,
+        // recursing through both objects and arrays (Spec §4.3).
         inline PeerProtocol::Json::Value SanitizePeerLinkValue(
             PeerProtocol::Json::Value const& val,
             bool includeSecrets)
         {
             if (includeSecrets) return val;
+            if (auto const* arr = val.AsArray())
+            {
+                PeerProtocol::Json::Array outArr;
+                outArr.reserve(arr->size());
+                for (auto const& item : *arr)
+                {
+                    outArr.push_back(SanitizePeerLinkValue(item, false));
+                }
+                return PeerProtocol::Json::Value(std::move(outArr));
+            }
             auto const* obj = val.AsObject();
             if (!obj) return val;
             PeerProtocol::Json::Object copy;
             for (auto const& [k, v] : *obj)
             {
-                // Strip private key material and raw peer secrets while keeping boolean presence indicators
-                if (k == "identityPrivateKeyHex" || k == "ed25519PrivateKeyHex" || k == "x25519PrivateKeyHex"
-                    || k == "localPrivateKeyHex" || k == "privateKeyHex" || k == "secretKeyHex")
+                if (IsSensitivePeerJsonKey(k))
                 {
-                    copy["has_" + k] = PeerProtocol::Json::Value(!v.AsString().empty());
+                    bool const present = v.IsString() ? !v.AsString().empty() : !v.IsNull();
+                    copy["has_" + k] = PeerProtocol::Json::Value(present);
                     continue;
                 }
                 copy[k] = SanitizePeerLinkValue(v, false);

@@ -248,6 +248,7 @@ namespace MiDisplay::ControlRpc
         virtual ConfigMigrationInfo MigrateLegacyConfig(bool checkOnly, bool force) = 0;
 
         // Short-term Phase 1 mirroring of GpuiPreferences so existing MiDisplayUI.exe stays in sync.
+        virtual Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const = 0;
         virtual void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) = 0;
 
         // Display queries & mutations
@@ -371,6 +372,5 @@ namespace MiDisplay::ControlRpc
         EventSink m_eventSink;
         std::atomic<uint64_t> m_eventSeq{ 0u };
         std::atomic<uint64_t> m_snapshotRevision{ 1u };
-        Config::GpuiPreferencesBits m_mirroredUiBits{};
     };
 } // namespace MiDisplay::ControlRpc

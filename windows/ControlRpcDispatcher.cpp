@@ -842,41 +842,58 @@ namespace MiDisplay::ControlRpc
     void ControlRpcDispatcher::MaybeMirrorUiConfigToRegistry(
         std::map<std::string, Value> const& entries)
     {
-        bool uiBitChanged = false;
+        static constexpr std::array<char const*, 7> kMirroredKeys = {
+            "ui.theme",
+            "ui.appearance",
+            "ui.emboss_depth",
+            "ui.panel.show_picture_controls",
+            "ui.panel.show_audio_mixer",
+            "ui.panel.show_display_power",
+            "ui.panel.show_topology_rebuild",
+        };
+        bool anyMirroredKey = false;
+        for (char const* key : kMirroredKeys)
+        {
+            if (entries.find(key) != entries.end())
+            {
+                anyMirroredKey = true;
+                break;
+            }
+        }
+        if (!anyMirroredKey) return;
+
+        // Seed from host's current GpuiPreferences so partial config.set never clobbers untouched bits.
+        Config::GpuiPreferencesBits bits = m_host.ReadCurrentGpuiPreferences();
         auto applyIf = [&](std::string const& key, auto&& fn) {
             auto it = entries.find(key);
             if (it != entries.end())
             {
                 fn(it->second);
-                uiBitChanged = true;
             }
         };
         applyIf("ui.theme", [&](Value const& v) {
-            m_mirroredUiBits.soft = (v.AsString() == "soft");
+            bits.soft = (v.AsString() == "soft");
         });
         applyIf("ui.appearance", [&](Value const& v) {
-            m_mirroredUiBits.dark = (v.AsString() == "dark");
+            bits.dark = (v.AsString() == "dark");
         });
         applyIf("ui.emboss_depth", [&](Value const& v) {
-            m_mirroredUiBits.embossDepth = static_cast<uint32_t>(std::clamp<int64_t>(v.AsInt64(50), 0, 100));
+            bits.embossDepth = static_cast<uint32_t>(std::clamp<int64_t>(v.AsInt64(50), 0, 100));
         });
         applyIf("ui.panel.show_picture_controls", [&](Value const& v) {
-            m_mirroredUiBits.showPictureControls = v.AsBool(true);
+            bits.showPictureControls = v.AsBool(true);
         });
         applyIf("ui.panel.show_audio_mixer", [&](Value const& v) {
-            m_mirroredUiBits.showAudioMixer = v.AsBool(true);
+            bits.showAudioMixer = v.AsBool(true);
         });
         applyIf("ui.panel.show_display_power", [&](Value const& v) {
-            m_mirroredUiBits.showDisplayPower = v.AsBool(true);
+            bits.showDisplayPower = v.AsBool(true);
         });
         applyIf("ui.panel.show_topology_rebuild", [&](Value const& v) {
-            m_mirroredUiBits.showTopologyRebuild = v.AsBool(true);
+            bits.showTopologyRebuild = v.AsBool(true);
         });
 
-        if (uiBitChanged)
-        {
-            m_host.MirrorGpuiPreferencesIfNeeded(m_mirroredUiBits);
-        }
+        m_host.MirrorGpuiPreferencesIfNeeded(bits);
     }
 
     Value ControlRpcDispatcher::HandleConfigMethod(

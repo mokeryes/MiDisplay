@@ -199,6 +199,11 @@ namespace
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
+        // Hermetic --config-dir isolation: never leak real HKCU Registry values into isolated runs.
+        if (EffectiveConfigDirOverride().has_value())
+        {
+            return std::nullopt;
+        }
         DWORD size = 0;
         DWORD type = 0;
         LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, subKey, valueName, RRF_RT_REG_SZ, &type, nullptr, &size);
@@ -226,6 +231,11 @@ namespace
 
     std::optional<DWORD> ReadRegistryDwordFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
+        // Hermetic --config-dir isolation: never leak real HKCU Registry values into isolated runs.
+        if (EffectiveConfigDirOverride().has_value())
+        {
+            return std::nullopt;
+        }
         DWORD value = 0;
         DWORD size = sizeof(value);
         LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, subKey, valueName, RRF_RT_REG_DWORD, nullptr, &value, &size);
@@ -291,6 +301,11 @@ namespace
     // 自动从旧版 HKCU\Software\Wuhan\MonitorSwitch 无损迁入所有显示器与偏好设置。
     void EnsureLegacyRegistryMigrated()
     {
+        // Hermetic --config-dir isolation: never inspect or mutate real HKCU Registry.
+        if (EffectiveConfigDirOverride().has_value())
+        {
+            return;
+        }
         static std::once_flag migratedOnce;
         std::call_once(migratedOnce, [] {
             bool hasNewData =
@@ -315,14 +330,7 @@ namespace
             }
             if (auto legacyCapture = ReadRegistryDwordFrom(kLegacyRegistryPath, kCaptureVolumeKeysValue))
             {
-                HKEY key = nullptr;
-                if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
-                {
-                    DWORD val = *legacyCapture;
-                    RegSetValueExW(key, kCaptureVolumeKeysValue, 0, REG_DWORD,
-                        reinterpret_cast<BYTE const*>(&val), sizeof(val));
-                    RegCloseKey(key);
-                }
+                WriteRegistryDword(kCaptureVolumeKeysValue, *legacyCapture);
             }
         });
     }

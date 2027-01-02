@@ -100,6 +100,7 @@ namespace
         bool reloaded{ false };
 
         std::map<std::string, Value> configStore;
+        Config::GpuiPreferencesBits currentUiPrefs{};
         std::vector<Config::GpuiPreferencesBits> mirroredUiPrefs;
         std::vector<std::pair<std::string, int>> brightnessWrites;
         std::vector<std::pair<std::string, bool>> powerWrites;
@@ -280,8 +281,13 @@ namespace
             info.exportedKeyCount = 44u;
             return info;
         }
+        Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const override
+        {
+            return currentUiPrefs;
+        }
         void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) override
         {
+            currentUiPrefs = bits;
             mirroredUiPrefs.push_back(bits);
         }
 
@@ -471,7 +477,7 @@ namespace
             s["ForceAlphaOverlayKeys"] = "edid:HDR-OLED-1\nedid:HDR-OLED-2";
             d["OffHostAutoDisconnectEnabled"] = 1u;
             d["SyncInputSwitch"] = 1u;
-            s["PeerLinkJson"] = R"({"localHostId":"A1B2C3D4","identityPrivateKeyHex":"deadbeefcafebabe","trustedPeer":{"peerHostId":"E5F60718"}})";
+            s["PeerLinkJson"] = R"({"localHostId":"A1B2C3D4","localIdPrivHex":"REAL-PEER-PRIV-KEY-HEX-0123456789","identityPrivateKeyHex":"deadbeefcafebabe","nested":[{"secretToken":"NESTED-SECRET-XYZ"}],"trustedPeer":{"peerHostId":"E5F60718"}})";
             s["TrustedPeerSlots"] = "E5F60718\tMacBook-Pro\tmacOS\t192.168.1.10";
             d["LocalSeamWarpEnabled"] = 1u;
             s["HotkeysJson"] = R"({"volumeTarget":{"mode":"cursor"}})";
@@ -521,6 +527,8 @@ namespace
             std::string const fullJson = Config::ExportLegacyRegistryJson(snap, true);
             t.Check(fullJson.find("SUPER-SECRET-BLE-TOKEN-999") != std::string::npos,
                 "Internal migration export retains BLE token under secrets");
+            t.Check(fullJson.find("REAL-PEER-PRIV-KEY-HEX-0123456789") != std::string::npos,
+                "Internal migration export retains real localIdPrivHex peer private key");
             t.Check(fullJson.find("deadbeefcafebabe") != std::string::npos,
                 "Internal migration export retains peer private key");
             auto fullParsed = PeerProtocol::Json::Parse(fullJson);
@@ -559,8 +567,14 @@ namespace
             std::string const redactedJson = Config::ExportLegacyRegistryJson(snap, false);
             t.Check(redactedJson.find("SUPER-SECRET-BLE-TOKEN-999") == std::string::npos,
                 "Redacted export never leaks BLE token");
+            t.Check(redactedJson.find("REAL-PEER-PRIV-KEY-HEX-0123456789") == std::string::npos,
+                "Redacted export never leaks real PeerLinkJson localIdPrivHex private key");
             t.Check(redactedJson.find("deadbeefcafebabe") == std::string::npos,
                 "Redacted export never leaks peer private key");
+            t.Check(redactedJson.find("NESTED-SECRET-XYZ") == std::string::npos,
+                "Redacted export recurses arrays and strips nested secrets");
+            t.Check(redactedJson.find("\"has_localIdPrivHex\":true") != std::string::npos,
+                "Redacted export retains has_localIdPrivHex boolean indicator");
             t.Check(redactedJson.find("\"has_token\":true") != std::string::npos,
                 "Redacted export retains has_token boolean indicator");
         });
@@ -670,16 +684,36 @@ namespace
                 "daemon.permissions");
             t.Check(perms.Get("result")->Get("input_service")->AsString() == "installed", "permissions reported");
 
-            // config.set triggers GpuiPreferences mirroring & emits non-structural config.reloaded event
+            // config.set triggers GpuiPreferences mirroring & preserves untouched bits on partial update
+            host.currentUiPrefs.embossDepth = 77u;
+            host.currentUiPrefs.soft = true;
+            host.currentUiPrefs.dark = true;
+            host.currentUiPrefs.reducedMotion = true;
+            host.currentUiPrefs.showDisplayPower = false;
+            auto partialUiSet = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":119,"method":"config.set","params":{"entries":{"ui.panel.show_audio_mixer":false}}})"),
+                "config.set partial UI bit");
+            t.Check(partialUiSet.Get("result")->Get("updated")->AsArray()->size() == 1u, "1 UI key updated");
+            t.Check(host.mirroredUiPrefs.size() == 1u
+                && host.mirroredUiPrefs.back().soft
+                && host.mirroredUiPrefs.back().dark
+                && host.mirroredUiPrefs.back().embossDepth == 77u
+                && host.mirroredUiPrefs.back().reducedMotion
+                && !host.mirroredUiPrefs.back().showDisplayPower
+                && !host.mirroredUiPrefs.back().showAudioMixer
+                && host.mirroredUiPrefs.back().showPictureControls,
+                "Partial UI config.set seeds existing GpuiPreferences without clobbering untouched bits");
+
             auto cfgSet = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":12,"method":"config.set","params":{"entries":{"ui.theme":"soft","ui.appearance":"dark","ui.emboss_depth":65}}})"),
                 "config.set");
             t.Check(cfgSet.Get("result")->Get("updated")->AsArray()->size() == 3u, "3 config keys updated");
-            t.Check(host.mirroredUiPrefs.size() == 1u
+            t.Check(host.mirroredUiPrefs.size() == 2u
                 && host.mirroredUiPrefs.back().soft
                 && host.mirroredUiPrefs.back().dark
-                && host.mirroredUiPrefs.back().embossDepth == 65u,
-                "Phase 1 GpuiPreferences mirror invoked with exact theme/appearance/depth");
+                && host.mirroredUiPrefs.back().embossDepth == 65u
+                && !host.mirroredUiPrefs.back().showAudioMixer,
+                "Phase 1 GpuiPreferences mirror preserves earlier showAudioMixer=false while updating depth");
 
             // config.set rejects invalid enum/range with INVALID_CONFIG
             auto badCfg = ParseJsonOrThrow(
