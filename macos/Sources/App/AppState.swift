@@ -156,7 +156,10 @@ final class AppState: ObservableObject {
     @Published var diagnosticLogNotice: String?
     @Published var diagnosticLogNoticeIsError = false
     private var diagnosticNoticeClearWorkItem: DispatchWorkItem?
-    private var activeDiagnosticSavePanel: NSSavePanel?
+    let isHeadlessDaemon: Bool
+    let disableLanBind: Bool
+    let configDirURL: URL?
+    let uiPromptDelegate: EngineUiPromptDelegate
 
     @Published private(set) var trustedPeerSlots: [TrustedPeerSlot] = []
     @Published private(set) var builtinBrightnessByDisplayId: [CGDirectDisplayID: Int] = [:]
@@ -370,12 +373,27 @@ final class AppState: ObservableObject {
     private var lastAudioSmartDisplaysSignature: String = ""
     private var lastAudioExternalDisplaysSignature: String = ""
 
-    init(deferStartupServices: Bool = false) {
+    init(
+        deferStartupServices: Bool = false,
+        isHeadlessDaemon: Bool = false,
+        disableLanBind: Bool = false,
+        configDirURL: URL? = nil,
+        uiPromptDelegate: EngineUiPromptDelegate? = nil
+    ) {
         self.deferStartupServices = deferStartupServices
-        // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
-        Config.migrateLegacyDomainIfNeeded()
-        // 首次启动预设键盘音量/亮度键接管偏好为开启（已有用户显式偏好绝不覆盖）
-        PermissionManager.applyDefaultMediaKeyPreferencesIfUnset()
+        self.isHeadlessDaemon = isHeadlessDaemon
+        self.disableLanBind = disableLanBind
+        self.configDirURL = configDirURL
+        let resolvedPromptDelegate = uiPromptDelegate ?? (
+            isHeadlessDaemon ? HeadlessEngineUiPromptDelegate() : AppKitEngineUiPromptDelegate()
+        )
+        self.uiPromptDelegate = resolvedPromptDelegate
+        if configDirURL == nil {
+            // 首次从旧版 com.wuhan.monitorswitch 升级至 com.midisplay.app 时无损迁入全部已有配置与快捷键
+            Config.migrateLegacyDomainIfNeeded()
+            // 首次启动预设键盘音量/亮度键接管偏好为开启（已有用户显式偏好绝不覆盖）
+            PermissionManager.applyDefaultMediaKeyPreferencesIfUnset()
+        }
 
         self.showDockIcon = Config.showDockIcon
         self.captureVolumeKeys = Config.captureVolumeKeys
@@ -408,15 +426,36 @@ final class AppState: ObservableObject {
             accessibility: initialAX
         )
         self.launchAtLoginStatus = deferStartupServices ? .notRegistered : LaunchAtLogin.currentStatus()
-        let peerLinkController = PeerLinkController()
+        let peerIdentityStore: PeerIdentityStore
+        if let configDirURL {
+            let identityURL = configDirURL.appendingPathComponent("peer_identity.json", isDirectory: false)
+            let workspaceURL = configDirURL.appendingPathComponent(DisplayWorkspaceStore.defaultFilename, isDirectory: false)
+            peerIdentityStore = PeerIdentityStore(
+                storageURL: identityURL,
+                workspaceStore: DisplayWorkspaceStore(storageURL: workspaceURL)
+            )
+        } else {
+            peerIdentityStore = PeerIdentityStore()
+        }
+        let peerLinkController = PeerLinkController(
+            identityStore: peerIdentityStore,
+            disableLanBind: disableLanBind
+        )
+        peerLinkController.shouldPresentInteractivePanelsProvider = { [weak resolvedPromptDelegate] in
+            resolvedPromptDelegate?.shouldPresentInteractiveOverlayPanels() ?? false
+        }
         let softKvmController = SoftKvmController(peerLink: peerLinkController)
         self.peerLink = peerLinkController
-        self.clipboardSync = ClipboardSyncController(peerLink: peerLinkController)
+        self.clipboardSync = ClipboardSyncController(
+            peerLink: peerLinkController,
+            uiPromptDelegate: resolvedPromptDelegate
+        )
         self.softKvm = softKvmController
         self.screenCalibration = ScreenCalibrationController(peerLink: peerLinkController, softKvm: softKvmController)
         let audioMixerCoordinator = AudioMixerCoordinator(
             peerLink: peerLinkController,
-            audioOutputMonitor: audioOutputMonitor
+            audioOutputMonitor: audioOutputMonitor,
+            disableLanBind: disableLanBind
         )
         self.audioMixer = audioMixerCoordinator
         self.trustedPeerSlots = Self.loadTrustedPeerSlots()
@@ -477,7 +516,7 @@ final class AppState: ObservableObject {
         registerClamshellStateObserver()
         refreshSystemDisplays()
 
-        let loaded = Config.loadMonitors()
+        let loaded = (configDirURL == nil) ? Config.loadMonitors() : []
         for profile in loaded {
             let controller = makeController(for: profile)
             controllers.append(controller)
@@ -4694,24 +4733,38 @@ final class AppState: ObservableObject {
     }
 
     /// 处理 midisplay://provision?adb=…（兼容旧版 monitorswitch://provision）。任何程序都能打开 URL，所以必须先经用户确认。
-    func handleOpenURL(_ url: URL) {
+    func handleOpenURL(
+        _ url: URL,
+        preConfirmed: Bool = false,
+        completion: ((Result<BleProvisioner.Result, BleProvisioner.Failure>) -> Void)? = nil
+    ) {
         guard let request = BleProvisioner.parseProvisionURL(url) else { return }
         // 通过主线程 RunLoop 派发弹窗与后续配对，确保即便调用方处于 DispatchQueue.main.async 栈内也绝不阻塞主队列
         MainRunLoopDispatcher.performOnMainRunLoop { [weak self] in
             guard let self else { return }
-            NSApp.activate(ignoringOtherApps: true)
 
             guard self.canProvisionBluetooth else {
-                let msg = Adb.binary() == nil ? BleProvisioner.Failure.adbMissing.message : BleProvisioner.Failure.apkMissing.message
-                self.showAlert(title: "无法一键启用蓝牙", message: msg)
+                let failure: BleProvisioner.Failure = Adb.binary() == nil ? .adbMissing : .apkMissing
+                self.showAlert(
+                    identifier: "provision.unavailable",
+                    title: "无法一键启用蓝牙",
+                    message: failure.message
+                )
+                completion?(.failure(failure))
                 return
             }
-            let confirm = NSAlert()
-            confirm.messageText = "为 \(request.address) 的显示器一键启用蓝牙？"
-            confirm.informativeText = "将通过 ADB 在该显示器上安装 MiDisplay BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MiDisplay。\n\n如果这不是你或你的助手发起的操作，请点「取消」。"
-            confirm.addButton(withTitle: "启用蓝牙")
-            confirm.addButton(withTitle: "取消")
-            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+            if !preConfirmed {
+                let prompt = EngineConfirmPrompt(
+                    identifier: "provision.url_confirm",
+                    title: "为 \(request.address) 的显示器一键启用蓝牙？",
+                    message: "将通过 ADB 在该显示器上安装 MiDisplay BLE、授予蓝牙权限并写入配对 Token，然后把它添加到 MiDisplay。\n\n如果这不是你或你的助手发起的操作，请点「取消」。",
+                    confirmTitle: "启用蓝牙",
+                    cancelTitle: "取消",
+                    style: .informational
+                )
+                guard self.uiPromptDelegate.confirm(prompt) else { return }
+            }
 
             let existingToken = self.controllers
                 .first(where: { $0.profile.adb.normalizedAddress == request.address })
@@ -4722,25 +4775,32 @@ final class AppState: ObservableObject {
                 case .success(let result):
                     self.applyProvisionedBluetooth(result, address: request.address, name: request.name)
                     self.showAlert(
+                        identifier: "provision.succeeded",
                         title: "蓝牙已配置",
                         message: "设备 ID \(Config.formatDeviceId(result.deviceId)) 已绑定，几秒内会自动连接。连接成功后显示器可以关闭 Wi-Fi 使用。"
                     )
                 case .failure(let failure):
-                    self.showAlert(title: "一键启用蓝牙失败", message: failure.message)
+                    self.showAlert(
+                        identifier: "provision.failed",
+                        title: "一键启用蓝牙失败",
+                        message: failure.message
+                    )
                 }
+                completion?(outcome)
             }
         }
     }
 
-    private func showAlert(title: String, message: String) {
-        MainRunLoopDispatcher.performOnMainRunLoop {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = title
-            alert.informativeText = message
-            alert.addButton(withTitle: "好")
-            alert.runModal()
-        }
+    private func showAlert(identifier: String = "app.alert", title: String, message: String) {
+        uiPromptDelegate.showAlert(
+            EngineAlertPrompt(
+                identifier: identifier,
+                title: title,
+                message: message,
+                buttonTitle: "好",
+                style: .informational
+            )
+        )
     }
 
     // MARK: - BLE 与 ADB 设备发现
@@ -4832,6 +4892,12 @@ final class AppState: ObservableObject {
     // MARK: - Dock 与窗口管理
 
     func applyDockPolicy() {
+        if isHeadlessDaemon {
+            if NSApplication.shared.activationPolicy() != .prohibited {
+                NSApplication.shared.setActivationPolicy(.prohibited)
+            }
+            return
+        }
         let policy: NSApplication.ActivationPolicy = showDockIcon ? .regular : .accessory
         if NSApplication.shared.activationPolicy() != policy {
             NSApplication.shared.setActivationPolicy(policy)
@@ -4992,7 +5058,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    func installAvailableUpdate() {
+    func installAvailableUpdate(allowCertChange: Bool = false) {
         guard let target = lastAvailableUpdate else { return }
         guard !isUpdateBusy else { return }
 
@@ -5033,18 +5099,24 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.activeUpdateDownloader = nil
 
-                // 若检测到从稳定签名退化为临时签名或切换证书，先弹窗确认防止意外丢权限
-                if case .warning(let reason) = prepared.signatureAssessment {
+                // 若检测到从稳定签名退化为临时签名或切换证书，交由交互委托确认（无头模式默认 fail-closed，除非显式传 allowCertChange）
+                if case .warning(let reason) = prepared.signatureAssessment, !allowCertChange {
                     AppLogger.shared.warning("更新包 v\(target.version) 代码签名差异提示: \(reason)", category: .updater)
-                    let shouldContinue = await MainRunLoopDispatcher.performOnMainRunLoopAsync {
-                        let confirm = NSAlert()
-                        confirm.alertStyle = .warning
-                        confirm.messageText = "新版代码签名与当前版本不一致"
-                        confirm.informativeText = reason
-                        confirm.addButton(withTitle: "继续更新")
-                        confirm.addButton(withTitle: "取消")
-                        NSApp.activate(ignoringOtherApps: true)
-                        return confirm.runModal() == .alertFirstButtonReturn
+                    let prompt = EngineConfirmPrompt(
+                        identifier: "updater.signature_change",
+                        title: "新版代码签名与当前版本不一致",
+                        message: reason,
+                        confirmTitle: "继续更新",
+                        cancelTitle: "取消",
+                        style: .warning
+                    )
+                    let shouldContinue: Bool
+                    if self.uiPromptDelegate.isHeadless {
+                        shouldContinue = self.uiPromptDelegate.confirm(prompt)
+                    } else {
+                        shouldContinue = await MainRunLoopDispatcher.performOnMainRunLoopAsync {
+                            self.uiPromptDelegate.confirm(prompt)
+                        }
                     }
                     if !shouldContinue {
                         AppLogger.shared.info("用户在签名差异提示后取消更新 v\(target.version)", category: .updater)
@@ -5238,46 +5310,36 @@ final class AppState: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    func exportDiagnosticLog() {
-        if let existing = activeDiagnosticSavePanel {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
+    func exportDiagnosticLog(to destinationURL: URL) throws {
+        let header = buildDiagnosticHeader()
+        try AppLogger.shared.exportCombinedLog(header: header, to: destinationURL)
+        AppLogger.shared.info("已导出诊断日志: \(destinationURL.lastPathComponent)", category: .app)
+        showDiagnosticLogNotice("已导出至 \(destinationURL.lastPathComponent)", isError: false)
+        refreshLogSize()
+    }
 
+    func exportDiagnosticLog() {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone.current
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let defaultName = "MiDisplay-Diagnostic-\(formatter.string(from: Date())).log"
 
-        let panel = NSSavePanel()
-        panel.title = "导出诊断日志"
-        panel.prompt = "导出"
-        panel.nameFieldStringValue = defaultName
-        panel.allowedContentTypes = [.log, .plainText]
-        panel.canCreateDirectories = true
-
-        activeDiagnosticSavePanel = panel
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { [weak self] response in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.activeDiagnosticSavePanel = nil
-                guard response == .OK, let destinationURL = panel.url else {
-                    return
-                }
-
-                do {
-                    let header = self.buildDiagnosticHeader()
-                    try AppLogger.shared.exportCombinedLog(header: header, to: destinationURL)
-                    AppLogger.shared.info("已导出诊断日志: \(destinationURL.lastPathComponent)", category: .app)
-                    self.showDiagnosticLogNotice("已导出至 \(destinationURL.lastPathComponent)", isError: false)
-                    self.refreshLogSize()
-                } catch {
-                    AppLogger.shared.error("导出诊断日志失败: \(error.localizedDescription)", category: .app)
-                    self.showDiagnosticLogNotice("导出失败：\(error.localizedDescription)", isError: true)
-                }
+        let request = EngineSavePanelRequest(
+            identifier: "diagnostics.export_log",
+            title: "导出诊断日志",
+            prompt: "导出",
+            defaultFileName: defaultName,
+            allowedFileExtensions: ["log", "txt"],
+            canCreateDirectories: true
+        )
+        uiPromptDelegate.chooseSaveURL(request) { [weak self] destinationURL in
+            guard let self, let destinationURL else { return }
+            do {
+                try self.exportDiagnosticLog(to: destinationURL)
+            } catch {
+                AppLogger.shared.error("导出诊断日志失败: \(error.localizedDescription)", category: .app)
+                self.showDiagnosticLogNotice("导出失败：\(error.localizedDescription)", isError: true)
             }
         }
     }

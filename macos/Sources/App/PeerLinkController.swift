@@ -160,6 +160,8 @@ final class PeerLinkController: ObservableObject {
     let connection: PeerConnectionEngine
     private let discovery: PeerDiscoveryService
     private let trustPromptPanel = IncomingTrustPromptPanelController()
+    let disableLanBind: Bool
+    var shouldPresentInteractivePanelsProvider: (() -> Bool)?
 
     static let lanDiscoveryAuthorizedKey = "peerLink.lanDiscoveryAuthorizedByUser"
 
@@ -245,8 +247,12 @@ final class PeerLinkController: ObservableObject {
     private var nextWiredUpgradeAllowedAt: Date = .distantPast
     private var lastFallbackDialAttemptAt: Date = .distantPast
 
-    init(identityStore: PeerIdentityStore = PeerIdentityStore()) {
+    init(
+        identityStore: PeerIdentityStore = PeerIdentityStore(),
+        disableLanBind: Bool = false
+    ) {
         self.identityStore = identityStore
+        self.disableLanBind = disableLanBind
         self.clockCalibrator = PeerClockCalibrator(initialBiasMs: identityStore.lastClockBiasMs)
 
         let hostNameProvider: () -> String = {
@@ -502,6 +508,10 @@ final class PeerLinkController: ObservableObject {
     }
 
     private func activateLanNetworkingIfNeeded(authorizeUserFlag: Bool, triggerInitialScan: Bool) {
+        if disableLanBind {
+            AppLogger.shared.info("PeerLink 已启用 --no-lan-bind，跳过 UDP 49527 / TCP 49528-49529 监听绑定", category: .peer)
+            return
+        }
         if authorizeUserFlag && !UserDefaults.standard.bool(forKey: Self.lanDiscoveryAuthorizedKey) {
             UserDefaults.standard.set(true, forKey: Self.lanDiscoveryAuthorizedKey)
         }
@@ -3334,9 +3344,10 @@ final class PeerLinkController: ObservableObject {
             trustPromptPanel.dismiss()
             return
         }
-        // 若协同设置页未处于前台可见状态，弹出极简非阻塞置顶审批浮窗，避免用户错过请求
+        // 若协同设置页未处于前台可见状态，且允许展示交互浮窗，弹出极简非阻塞置顶审批浮窗，避免用户错过请求
+        let interactiveAllowed = shouldPresentInteractivePanelsProvider?() ?? true
         let synergySettingsFrontmost = isSynergyPageVisibleProvider?() ?? false
-        if !synergySettingsFrontmost {
+        if interactiveAllowed && !synergySettingsFrontmost {
             trustPromptPanel.show(
                 request: request,
                 onApprove: { [weak self] in self?.approvePendingTrustRequest() },
