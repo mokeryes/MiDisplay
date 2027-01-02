@@ -19,6 +19,8 @@ const EXPECTED_MEMBERS: &[&str] = &[
     "midisplay-display-sync",
     "midisplay-synergy",
     "midisplay-runtime",
+    "midisplay-control",
+    "midisplay-cli",
     "midisplay-ffi-c",
     "midisplay-sim",
 ];
@@ -56,9 +58,16 @@ const ALLOWED_EDGES: &[(&str, &[&str])] = &[
             "midisplay-proto",
         ],
     ),
+    ("midisplay-control", &["midisplay-proto"]),
+    ("midisplay-cli", &["midisplay-control", "midisplay-proto"]),
     (
         "midisplay-ffi-c",
-        &["midisplay-runtime", "midisplay-proto", "midisplay-clock"],
+        &[
+            "midisplay-runtime",
+            "midisplay-proto",
+            "midisplay-clock",
+            "midisplay-control",
+        ],
     ),
     (
         "midisplay-sim",
@@ -70,6 +79,7 @@ const ALLOWED_EDGES: &[(&str, &[&str])] = &[
             "midisplay-display-sync",
             "midisplay-proto",
             "midisplay-synergy",
+            "midisplay-control",
             "midisplay-ffi-c",
         ],
     ),
@@ -114,7 +124,7 @@ fn workspace_dag_strictly_obeys_allowed_edges_and_l2_isolation() {
     let actual_set: BTreeSet<String> = workspace_packages.keys().cloned().collect();
     assert_eq!(
         actual_set, expected_set,
-        "workspace members must match the exact 10 active crates"
+        "workspace members must match the exact 12 active crates"
     );
 
     let allowed_map: BTreeMap<&str, BTreeSet<&str>> = ALLOWED_EDGES

@@ -116,3 +116,21 @@ These additions leave the existing POD layouts and exported signatures unchanged
 * `md_media_make_probe` builds and seals a fixed 100-byte MDA2 `0xfe` `kind=1` active probe/NAT-punch datagram into `out_frame_100`. It returns `0` on success or a negative error code (`-1` invalid argument, `-3` seal failure, `-99` panic). It is lock-free and thread-safe (borrowing only `&MdMediaSession` without touching `MdMediaClock`), allocates from the dedicated `0xfe` probe sequence/replay domain, and never consumes audio sequence numbers.
 * Serialize `md_transfer_step` under the existing session lock. Store the returned state only when nonzero. States 0 through 9 are idle, active, completed, failed, cancelled, paused, preparing, awaiting ACK, paused while preparing, and paused while awaiting ACK. Events 1 through 10 are open sender, commit receiver, fail, cancel, pause, open receiver, arm ACK, resume, manifest, and verified ACK. Terminal states reject all subsequent events. Validate each logical chunk before writing and check final totals before committing staged data.
 * KVM helpers are pure and do not retain pointers. Normalize host identity and OS priority in the adapter. `md_kvm_precedence` returns -1/0/1. `md_kvm_lease` chooses ignore, acquire, renew, preempt, swallow or swallow with reconciliation. Preserve the previous button mask on preemption for OS release. `md_kvm_key` bit 0 is the resulting OS key state and bit 1 requests injection. `md_kvm_ready` combines the RTT hold window, queue depth and opposite watermark.
+
+## 7. CLI/Engine Decoupling Phase 1 Additive Exports (`md_control_*`)
+
+All existing 87 `md_*` exports and frozen POD sizes remain strictly unchanged (`MD_CORE_ABI_VERSION` stays `0x00010000`). Adds `MD_INTENT_FLAG_CLI_ORIGIN = 1 << 10` (`0x0400`, outside `MD_INTENT_ORIGIN_MASK = 0x3`) and 21 `md_control_*` functions backed by `midisplay-control`:
+
+| Symbol | Role & Ownership Contract |
+| --- | --- |
+| `md_control_alloc_slice` | Allocates Rust-owned `MdByteSlice` inside `MdControlRpcDispatchFn` (avoids cross-allocator UB across Swift/MSVC `/MD`). |
+| `md_control_create`, `md_control_destroy` | Lifecycle for opaque `MdControlHost` owning 3-tier storage (`config.toml`/`state.json`/`secrets.json`) and dual-channel JSON-RPC 2.0 NDJSON server. |
+| `md_control_start_ipc`, `md_control_stop_ipc`, `md_control_get_paths_json` | Starts/stops main control channel (`MD_CONTROL_CHANNEL_CONTROL = 0`) and restricted Agent channel (`MD_CONTROL_CHANNEL_AGENT = 1`, server unconditionally forces `AiAgent`) plus parent-directory `config.toml` watcher. |
+| `md_control_broadcast_event` | Broadcasts JSON-RPC event notification with explicit `structural` (`0`/`1`) flag to subscribed clients; returns monotonic `seq`. |
+| `md_control_config_get_json`, `md_control_config_set_json`, `md_control_config_unset_json`, `md_control_config_validate_toml`, `md_control_config_reload`, `md_control_config_flush`, `md_control_config_migrate_legacy_json` | Schema v1 `toml_edit` comment/order-preserving config store, 300ms debounced atomic writes, `(file_id, blake3)` self-reload suppression, and idempotent §2.5 legacy migration. |
+| `md_control_state_get_json`, `md_control_state_merge_json` | Atomic `state.json` runtime persistence. |
+| `md_control_secrets_get_ble_token`, `md_control_secrets_set_ble_token`, `md_control_secrets_get_peer_identity_json`, `md_control_secrets_set_peer_identity_json` | Restricted `secrets.json` store (Unix `O_CREAT\|O_EXCL` `0o600` zero-TOCTOU; Windows DPAPI `CryptProtectData` + protected user-SID DACL). |
+| `md_control_resolve_target_json` | Canonical 5-step §3.1 selector resolver (`@cursor`/`@selected`/`@builtin`/`@all`, exact ID, alias/name, >=4-char prefix, `AMBIGUOUS_TARGET`). |
+
+Every returned `MdByteSlice` is freed via existing `md_core_free_slice`.
+

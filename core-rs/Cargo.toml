@@ -9,6 +9,8 @@ members = [
     "crates/midisplay-display-sync",
     "crates/midisplay-synergy",
     "crates/midisplay-runtime",
+    "crates/midisplay-control",
+    "crates/midisplay-cli",
     "crates/midisplay-ffi-c",
     "crates/midisplay-sim",
 ]
@@ -34,10 +36,12 @@ cargo_metadata = "0.19"
 cbindgen = "0.28"
 cc = "1"
 chacha20poly1305 = "0.10"
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 getrandom = "0.2"
 hkdf = "0.12"
 hmac = "0.12"
+libc = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }
 mio = { version = "1", features = ["os-poll", "net"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
@@ -48,6 +52,7 @@ sha2 = "0.10"
 snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 socket2 = { version = "0.5", features = ["all"] }
 subtle = "2"
+toml_edit = { version = "0.22", features = ["serde"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
 
@@ -59,6 +64,7 @@ midisplay-audio = { path = "crates/midisplay-audio" }
 midisplay-display-sync = { path = "crates/midisplay-display-sync" }
 midisplay-synergy = { path = "crates/midisplay-synergy" }
 midisplay-runtime = { path = "crates/midisplay-runtime" }
+midisplay-control = { path = "crates/midisplay-control" }
 midisplay-ffi-c = { path = "crates/midisplay-ffi-c" }
 
 [workspace.lints.rust]

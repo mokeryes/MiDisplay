@@ -20,8 +20,13 @@ bundled-opus = ["midisplay-runtime/bundled-opus"]
 
 [dependencies]
 midisplay-clock.workspace = true
+midisplay-control.workspace = true
 midisplay-proto.workspace = true
 midisplay-runtime.workspace = true
+serde_json.workspace = true
 
 [build-dependencies]
 cbindgen.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
