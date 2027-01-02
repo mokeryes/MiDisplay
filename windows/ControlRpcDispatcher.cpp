@@ -602,7 +602,10 @@ namespace MiDisplay::ControlRpc
                 o["thumbnail_jpeg_b64"] = Value(entry.thumbnail);
             }
             Array actions;
-            actions.push_back(Value("copy"));
+            if (!entry.previewOnly && (entry.isImage || entry.kind == "text"))
+            {
+                actions.push_back(Value("copy"));
+            }
             o["actions"] = Value(std::move(actions));
             return Value(std::move(o));
         }
@@ -4535,14 +4538,18 @@ namespace MiDisplay::ControlRpc
             Array effIdx;
             for (auto const& rh : o.routedHostIds)
             {
-                routedIds.push_back(Value(EnsureHostIdPrefix(rh)));
+                std::string const normRh = EnsureHostIdPrefix(rh);
+                routedIds.push_back(Value(normRh));
                 for (auto const& h : a.hosts)
                 {
-                    if (h.hostId == rh)
+                    if (EnsureHostIdPrefix(h.hostId) == normRh)
                     {
                         uint8_t const idx = HostIndexFromOs(h.osLabel);
-                        routeBits |= (1u << idx);
-                        effIdx.push_back(Value(static_cast<int64_t>(idx)));
+                        if ((routeBits & (1u << idx)) == 0u)
+                        {
+                            routeBits |= (1u << idx);
+                            effIdx.push_back(Value(static_cast<int64_t>(idx)));
+                        }
                         break;
                     }
                 }

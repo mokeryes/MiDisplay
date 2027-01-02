@@ -455,8 +455,6 @@ namespace
         UiStatusInfo GetUiStatus() const override { return uiStatus; }
         ActionOutcome LaunchUi(std::optional<std::string_view> surface) override
         {
-            if (status.daemonMode)
-                return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "Headless daemon"));
             uiStatus.connected = true;
             uiStatus.pid = 7777u;
             if (surface && !surface->empty()) uiStatus.activePage = std::string(*surface);
@@ -1711,6 +1709,7 @@ namespace
             host.clipboardStatus.enabled = true;
             host.clipboardStatus.defaultPasteDirectory = "C:\\Downloads\\MiDisplay";
             (void)host.historyStore.RecordClipboardText("Secret clipboard note", "E5F60718", "MacBook Pro", 1700000000u, false);
+            (void)host.historyStore.RecordClipboardFiles("file", "archive.zip", "E5F60718", "MacBook Pro", 1700000005u, false, true);
             EngineHistory::TransferObservation xferObs{};
             xferObs.slotId = 7u;
             xferObs.isSending = false;
@@ -1721,6 +1720,16 @@ namespace
             xferObs.headline = "photo.jpg";
             xferObs.firstPathUtf8 = "C:\\Downloads\\MiDisplay\\photo.jpg";
             (void)host.historyStore.ObserveTransfers("E5F60718", "MacBook Pro", true, { xferObs }, 1700000010u);
+            host.audioStatus.hosts.push_back(AudioHostItem{
+                "host:A1B2C3D4", "A1B2C3D4", "Workstation", "Win", "windows", 100, false, false, false, true, true
+            });
+            host.audioStatus.hosts.push_back(AudioHostItem{
+                "host:E5F60718", "E5F60718", "MacBook Pro", "Mac", "macos", 100, false, false, false, false, true
+            });
+            host.audioStatus.outputs.push_back(AudioOutputItem{
+                "audio:out1", "out1", "A1B2C3D4", "Desk Speakers", "Win", "speaker", 75, false, true, true, false, true, true,
+                { "host:A1B2C3D4", "host:E5F60718" }, 12.5
+            });
             host.audioStatus.viewMode = "tape";
             host.audioStatus.routingMode = "follow_active_output";
             host.audioStatus.activeMicLevelPermille = 500u;
@@ -1776,11 +1785,14 @@ namespace
                 && uiOpenFail.Get("error")->Get("data")->Get("code")->AsString() == "GUI_NOT_CONNECTED",
                 "ui.open returns GUI_NOT_CONNECTED when GUI offline and launch_ui=false");
 
+            // ui.launch MUST succeed even when engine is in headless --daemon mode (Spec §§1.3, 5.3)
+            host.status.daemonMode = true;
             auto uiLaunch = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":208,"method":"ui.launch","params":{"surface":"center"}})"),
-                "ui.launch");
+                "ui.launch in daemon mode");
             t.Check(uiLaunch.Get("result")->Get("launched")->AsBool() && host.uiStatus.connected,
-                "ui.launch spawns MiDisplayUI on demand");
+                "ui.launch spawns MiDisplayUI on demand even in --daemon mode");
+            host.status.daemonMode = false;
 
             auto uiSt = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":209,"method":"ui.status","params":{}})"),
@@ -1811,8 +1823,15 @@ namespace
             auto clipHist = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":214,"method":"clipboard.history","params":{"limit":5}})"),
                 "clipboard.history");
-            t.Check(clipHist.Get("result")->Get("history")->AsArray()->size() == 1u,
-                "Human caller reads clipboard.history");
+            auto const* clipArr = clipHist.Get("result")->Get("history")->AsArray();
+            t.Check(clipArr != nullptr && clipArr->size() == 2u,
+                "Human caller reads clipboard.history (text + preview-only file offer)");
+            // Most recent entry is preview-only file offer -> must NOT advertise "copy" action;
+            // older text entry IS copyable -> advertises ["copy"].
+            t.Check(clipArr->at(0).Get("actions")->AsArray()->empty()
+                && clipArr->at(1).Get("actions")->AsArray()->size() == 1u
+                && clipArr->at(1).Get("actions")->AsArray()->front().AsString() == "copy",
+                "Clipboard history advertises 'copy' ONLY for copyable text/image items (never previewOnly file offers)");
 
             auto xferList = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":215,"method":"transfer.list","params":{"include_finished":true}})"),
@@ -1825,6 +1844,15 @@ namespace
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":216,"method":"audio.set_volume","params":{"target_id":"audio:out1","volume":60}})"),
                 "audio.set_volume");
             t.Check(audVol.Get("result")->Get("volume")->AsInt64() == 60, "audio.set_volume succeeded");
+
+            auto audSt = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2161,"method":"audio.status","params":{}})"),
+                "audio.status route_bits normalization");
+            auto const* audOuts = audSt.Get("result")->Get("outputs")->AsArray();
+            t.Check(audOuts != nullptr && audOuts->size() == 1u
+                && audOuts->front().Get("route_bits")->AsInt64() == 3
+                && audOuts->front().Get("effective_host_indices")->AsArray()->size() == 2u,
+                "audio.status matches host:-prefixed routedHostIds against bare hostId (route_bits=3, 2 effective_host_indices)");
 
             auto hkList = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":217,"method":"hotkey.list","params":{}})"),
@@ -1913,9 +1941,10 @@ namespace
                 && r->Get("topology")->Get("hosts")->AsArray()->size() == 1u
                 && r->Get("peer")->Get("local_host_id")->AsString() == "host:A1B2C3D4"
                 && r->Get("kvm")->Get("polling_hz")->AsInt64() == 1000
-                && r->Get("clipboard")->Get("history")->AsArray()->size() == 1u
+                && r->Get("clipboard")->Get("history")->AsArray()->size() == 2u
                 && r->Get("transfer")->Get("finished")->AsArray()->size() == 1u
                 && r->Get("audio")->Get("mic_level")->IsNumber()
+                && r->Get("audio")->Get("outputs")->AsArray()->front().Get("route_bits")->AsInt64() == 3
                 && r->Get("hotkeys")->Get("slots")->AsArray()->size() == 1u
                 && r->Get("preferences")->Get("panel")->Get("show_audio_mixer")->IsBool()
                 && r->Get("permissions")->Get("input_service")->Get("state")->AsString() == "installed"

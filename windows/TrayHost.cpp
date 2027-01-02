@@ -2412,12 +2412,8 @@ namespace
             MiDisplay::ControlRpc::ActionOutcome LaunchUi(std::optional<std::string_view> surface) override
             {
                 using namespace MiDisplay::ControlRpc;
-                if (m_host.daemonMode_)
-                {
-                    return ActionOutcome::Fail(RpcError::Make(
-                        kErrGuiNotConnected, "GUI_NOT_CONNECTED",
-                        "Cannot launch MiDisplayUI in headless --daemon mode"));
-                }
+                // Spec §§1.3 & 5.3: explicit `--launch-ui` / `ui.launch` MUST launch MiDisplayUI.exe --ipc
+                // on demand even when the engine was auto-started in headless `--daemon` mode.
                 if (!m_host.LaunchUiOnDemand())
                 {
                     return ActionOutcome::Fail(RpcError::Make(
@@ -5790,7 +5786,6 @@ namespace
 
         bool LaunchUiOnDemand()
         {
-            if (daemonMode_) return false;
             CollectUi();
             if (child && WaitForSingleObject(child.get(), 0) == WAIT_TIMEOUT)
             {
@@ -5929,7 +5924,7 @@ namespace
                     res["already_closed"] = PeerProtocol::Json::Value(true);
                     return ActionOutcome::Ok(std::move(res));
                 }
-                if (launchUi && !daemonMode_ && LaunchUiOnDemand())
+                if (launchUi && LaunchUiOnDemand())
                 {
                     pendingUiDirectives_.push_back(PendingUiDirective{
                         std::string(action),
