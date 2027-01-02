@@ -249,9 +249,19 @@ namespace Config
         }
 #endif
 
+        inline bool HasConfigDirEnvOverride() noexcept
+        {
+#ifdef _WIN32
+            return ::GetEnvironmentVariableW(L"MIDISPLAY_CONFIG_DIR", nullptr, 0) > 0;
+#else
+            return false;
+#endif
+        }
+
         inline std::optional<uint32_t> ReadDword(wchar_t const* valueName) noexcept
         {
 #ifdef _WIN32
+            if (HasConfigDirEnvOverride()) return std::nullopt;
             DWORD val = 0;
             DWORD sz = sizeof(val);
             if (::RegGetValueW(HKEY_CURRENT_USER, kP1RegPath, valueName, RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS)
@@ -267,6 +277,7 @@ namespace Config
         inline bool WriteDword(wchar_t const* valueName, uint32_t val) noexcept
         {
 #ifdef _WIN32
+            if (HasConfigDirEnvOverride()) return true;
             HKEY key = nullptr;
             if (::RegCreateKeyExW(HKEY_CURRENT_USER, kP1RegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
             {
@@ -286,6 +297,7 @@ namespace Config
         inline std::optional<std::wstring> ReadWide(wchar_t const* valueName)
         {
 #ifdef _WIN32
+            if (HasConfigDirEnvOverride()) return std::nullopt;
             DWORD sz = 0;
             DWORD type = 0;
             if (::RegGetValueW(HKEY_CURRENT_USER, kP1RegPath, valueName, RRF_RT_REG_SZ, &type, nullptr, &sz) != ERROR_SUCCESS || sz < sizeof(wchar_t))
@@ -309,6 +321,7 @@ namespace Config
         inline bool WriteWide(wchar_t const* valueName, std::wstring const& text)
         {
 #ifdef _WIN32
+            if (HasConfigDirEnvOverride()) return true;
             HKEY key = nullptr;
             if (::RegCreateKeyExW(HKEY_CURRENT_USER, kP1RegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
             {
@@ -1217,4 +1230,28 @@ namespace Config
     // stableKey -> UTF-8 显示名称
     std::unordered_map<std::string, std::string> LoadDisplayAliases();
     bool SaveDisplayAliases(std::unordered_map<std::string, std::string> const& aliases);
+
+    // =========================================================================
+    // Phase 1 三层配置路径、隔离目录覆写、只读注册表导出与 GpuiPreferences 短期镜像
+    // =========================================================================
+
+    struct GpuiPreferencesBits;
+
+    // 进程级配置目录覆写（对应 --config-dir <dir> / MIDISPLAY_CONFIG_DIR）
+    void SetConfigDirOverride(std::wstring const& directory);
+    std::optional<std::wstring> ConfigDirOverride();
+    bool IsIsolatedConfigDir();
+
+    // 三层存储目标路径（默认 %APPDATA%\MiDisplay\config.toml 与 %LOCALAPPDATA%\MiDisplay\{state,secrets}.json）
+    std::wstring ConfigTomlPath();
+    std::wstring StateJsonPath();
+    std::wstring SecretsJsonPath();
+
+    // 严格只读导出 HKCU\Software\Wuhan\MiDisplay 全量 §2.5 旧配置为 UTF-8 JSON（绝不修改/删除注册表）
+    std::string ExportLegacyRegistryJson(bool includeSecrets = true);
+    bool HasLegacyRegistryData();
+
+    // Phase 1 短期镜像 GpuiPreferences（供现有 MiDisplayUI.exe 无缝读取；隔离模式下自动禁用）
+    std::optional<uint32_t> ReadRawGpuiPreferences();
+    bool MirrorGpuiPreferences(GpuiPreferencesBits const& bits);
 }

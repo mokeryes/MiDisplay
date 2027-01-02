@@ -1,5 +1,8 @@
 ﻿#Requires -Version 7.0
-param([Parameter(Mandatory)] [string]$Executable)
+param(
+    [Parameter(Mandatory)] [string]$Executable,
+    [string]$ConfigDir = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Executable).FullName
@@ -12,8 +15,29 @@ if ((Get-Process -Name MiDisplay -ErrorAction SilentlyContinue) -or
     (Get-Process -Name MiDisplayUI -ErrorAction SilentlyContinue)) {
     throw 'Close the running copy before starting this lifecycle test.'
 }
-if (-not (Get-ItemPropertyValue 'HKCU:\Software\Wuhan\MiDisplay' DeviceAddress -ErrorAction SilentlyContinue)) {
-    throw 'This test requires a configured device address so first-run settings do not open.'
+
+function Test-HasConfiguredMonitor([string]$OverrideDir) {
+    $tomlPath = if (-not [string]::IsNullOrWhiteSpace($OverrideDir)) {
+        Join-Path $OverrideDir 'config.toml'
+    } else {
+        Join-Path $env:APPDATA 'MiDisplay\config.toml'
+    }
+    if (Test-Path -LiteralPath $tomlPath -PathType Leaf) {
+        $raw = Get-Content -LiteralPath $tomlPath -Raw -Encoding utf8
+        if ($raw -match '\[\[displays\.smart_monitors\]\]' -and $raw -match 'address\s*=\s*"[^"]+"') {
+            return $true
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($OverrideDir)) {
+        if (Get-ItemPropertyValue 'HKCU:\Software\Wuhan\MiDisplay' DeviceAddress -ErrorAction SilentlyContinue) {
+            return $true
+        }
+    }
+    return $false
+}
+
+if (-not (Test-HasConfiguredMonitor $ConfigDir)) {
+    throw 'This test requires a configured monitor in config.toml (or legacy Registry DeviceAddress) so first-run settings do not open.'
 }
 
 Add-Type -TypeDefinition @'
@@ -31,6 +55,8 @@ namespace MonitorSwitch.Tests
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int capacity);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int capacity);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindow(string className, string title);
         [DllImport("user32.dll", SetLastError = true)]
@@ -54,6 +80,19 @@ namespace MonitorSwitch.Tests
 
         public static bool CloseTray(uint pid)
         {
+            var target = IntPtr.Zero;
+            var className = new StringBuilder(128);
+            EnumWindows((hwnd, param) => {
+                GetWindowThreadProcessId(hwnd, out uint owner);
+                if (owner != pid) return true;
+                if (GetClassName(hwnd, className, className.Capacity) > 0 && className.ToString() == "MiDisplayTrayWindow")
+                {
+                    target = hwnd;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (target != IntPtr.Zero) return CloseWindow(target);
             var hwnd = FindWindow("MiDisplayTrayWindow", null);
             return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out uint owner) != 0 &&
                 owner == pid && CloseWindow(hwnd);
@@ -80,17 +119,29 @@ function Wait-Until([scriptblock]$Check, [string]$Failure) {
     throw $Failure
 }
 
-function Start-App([string]$HudPreview = '', [switch]$SettingsPreview) {
+function Start-App(
+    [string]$HudPreview = '',
+    [switch]$SettingsPreview,
+    [string[]]$Arguments = @(),
+    [string]$ConfigDirOverride = '')
+{
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
+    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     $null = $start.Environment.Remove('MIDISPLAY_NO_AUTO_HIDE')
     $null = $start.Environment.Remove('MIDISPLAY_PREVIEW_HUD')
     $null = $start.Environment.Remove('MIDISPLAY_PREVIEW_SETTINGS')
     $null = $start.Environment.Remove('MONITORSWITCH_NO_AUTO_HIDE')
     $null = $start.Environment.Remove('MONITORSWITCH_PREVIEW_HUD')
     $null = $start.Environment.Remove('MONITORSWITCH_PREVIEW_SETTINGS')
+    $null = $start.Environment.Remove('MIDISPLAY_CONFIG_DIR')
     if ($HudPreview) { $start.Environment['MIDISPLAY_PREVIEW_HUD'] = $HudPreview }
     if ($SettingsPreview) { $start.Environment['MIDISPLAY_PREVIEW_SETTINGS'] = '1' }
+    if (-not [string]::IsNullOrWhiteSpace($ConfigDirOverride)) {
+        $start.Environment['MIDISPLAY_CONFIG_DIR'] = $ConfigDirOverride
+    } elseif (-not [string]::IsNullOrWhiteSpace($ConfigDir)) {
+        $start.Environment['MIDISPLAY_CONFIG_DIR'] = $ConfigDir
+    }
     [Diagnostics.Process]::Start($start)
 }
 
@@ -120,7 +171,12 @@ function Wait-ForWindow([Diagnostics.Process]$Ui, [string]$Title) {
     } "The '$Title' window did not become visible."
 }
 
-function Assert-TrayHealthy([Diagnostics.Process]$Tray, [string]$Phase, [int[]]$AllowedUiCounts = @(0, 1)) {
+function Assert-TrayHealthy(
+    [Diagnostics.Process]$Tray,
+    [string]$Phase,
+    [int[]]$AllowedUiCounts = @(0, 1),
+    [string[]]$ExtraForbiddenModules = @())
+{
     $trayCount = @(Get-TrayProcesses).Count
     $uiProcs = @(Get-UiProcesses)
     $uiCount = $uiProcs.Count
@@ -129,8 +185,9 @@ function Assert-TrayHealthy([Diagnostics.Process]$Tray, [string]$Phase, [int[]]$
     }
     $Tray.Refresh()
     $loaded = $Tray.Modules.ModuleName
-    foreach ($module in @('Microsoft.UI.Xaml.dll', 'Microsoft.WindowsAppRuntime.dll', 'd3d11.dll')) {
-        if ($module -in $loaded) { throw "$module was loaded in the resident tray." }
+    $forbidden = @('Microsoft.UI.Xaml.dll', 'Microsoft.WindowsAppRuntime.dll', 'd3d11.dll') + $ExtraForbiddenModules
+    foreach ($module in $forbidden) {
+        if ($module -in $loaded) { throw "$module was loaded in the resident engine ($Phase)." }
     }
     $sample = Wait-Until {
         $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($Tray.Id)"
@@ -190,6 +247,41 @@ function Stop-TestTray([Diagnostics.Process]$Tray) {
         }
     }
     finally { $Tray.Dispose() }
+}
+
+# Phase 0: Headless --daemon mode (0 MiDisplayUI.exe, <15 MiB engine working set, zero d3d11/d2d1/dwrite, graceful WM_CLOSE exit).
+$daemonConfigDir = Join-Path ([IO.Path]::GetTempPath()) ("midisplay-daemon-mem-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $daemonConfigDir -Force | Out-Null
+$daemonToml = @"
+schema_version = 1
+
+[daemon]
+startup_mode = "headless"
+
+[displays]
+selected_id = "00000000-0000-4000-8000-000000000002"
+
+[[displays.smart_monitors]]
+id = "00000000-0000-4000-8000-000000000002"
+name = "Daemon Loopback Monitor"
+
+[displays.smart_monitors.adb]
+enabled = true
+address = "127.0.0.1:1"
+"@
+[IO.File]::WriteAllText((Join-Path $daemonConfigDir 'config.toml'), ($daemonToml -replace "`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+$daemon = Start-App -Arguments @('--daemon', '--no-lan-bind', '--config-dir', $daemonConfigDir)
+try {
+    Start-Sleep -Seconds 2
+    Assert-TrayHealthy $daemon 'Headless daemon (--daemon)' @(0) @('d2d1.dll', 'dwrite.dll')
+    Assert-GracefulTrayExit $daemon $null 'Headless daemon (--daemon)'
+    if ($daemon.ExitCode -ne 0) {
+        throw "Headless daemon exited with non-zero code: $($daemon.ExitCode)"
+    }
+}
+finally {
+    Stop-TestTray $daemon
+    Remove-Item -LiteralPath $daemonConfigDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Phase 1: Cold start + repeated panel open/close reuse the SAME resident GPUI UI PID + clean CloseTray exit.

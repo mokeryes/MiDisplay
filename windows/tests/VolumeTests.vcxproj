@@ -21,15 +21,20 @@
     <ClCompile>
       <LanguageStandard>stdcpp20</LanguageStandard><ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary><WarningLevel>Level4</WarningLevel>
-      <PreprocessorDefinitions>BLE_AND_CONFIG_TESTS_EMBEDDED;UNICODE;_UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>BLE_AND_CONFIG_TESTS_EMBEDDED;CONTROL_AND_MIGRATION_TESTS_EMBEDDED;UNICODE;_UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link><SubSystem>Console</SubSystem><AdditionalDependencies>user32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="..\BleProtocol.h" />
+    <ClInclude Include="..\LaunchOptions.h" />
+    <ClInclude Include="..\LegacyRegistryExporter.h" />
+    <ClInclude Include="..\ControlRpcDispatcher.h" />
     <ClCompile Include="VolumeTests.cpp" />
     <ClCompile Include="BleAndConfigTests.cpp" />
+    <ClCompile Include="ControlAndMigrationTests.cpp" />
+    <ClCompile Include="..\ControlRpcDispatcher.cpp" />
     <ClCompile Include="..\VolumeSyncQueue.cpp" />
     <ClCompile Include="..\VolumeKeys.cpp" />
   </ItemGroup>

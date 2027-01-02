@@ -134,6 +134,7 @@
     <ClInclude Include="ClipboardAndFileSync.h" />
     <ClInclude Include="ClipboardSyncProtocol.h" />
     <ClInclude Include="Config.h" />
+    <ClInclude Include="ControlRpcDispatcher.h" />
     <ClInclude Include="Crash.h" />
     <ClInclude Include="CursorPortalOverlay.h" />
     <ClInclude Include="EdgeGlowPreview.h" />
@@ -149,6 +150,8 @@
     <ClInclude Include="InputServiceClient.h" />
     <ClInclude Include="InputServiceProtocol.h" />
     <ClInclude Include="LanScanner.h" />
+    <ClInclude Include="LaunchOptions.h" />
+    <ClInclude Include="LegacyRegistryExporter.h" />
     <ClInclude Include="LocalSeamWarp.h" />
     <ClInclude Include="Log.h" />
     <ClInclude Include="OffHostDisconnect.h" />
@@ -208,6 +211,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="Config.cpp" />
+    <ClCompile Include="ControlRpcDispatcher.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Crash.cpp" />
     <ClCompile Include="CursorPortalOverlay.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

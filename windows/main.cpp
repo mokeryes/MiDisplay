@@ -1,10 +1,12 @@
 #include "pch.h"
 #include "Crash.h"
+#include "LaunchOptions.h"
 
-int RunTray();
+int RunTray(MiDisplay::EngineLaunchOptions const& options);
 
 int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
     Crash::Install();
-    return RunTray();
+    auto const options = MiDisplay::LaunchOptions::ParseCurrentProcessCommandLine();
+    return RunTray(options);
 }

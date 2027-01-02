@@ -4,8 +4,11 @@
 
 #include "AppLogger.h"
 #include "Config.h"
+#include "LegacyRegistryExporter.h"
 #include "Util.h"
 
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <random>
 
@@ -34,6 +37,165 @@ namespace
     constexpr wchar_t kFirstRunSystemAuthPromptedValue[] = L"FirstRunSystemAuthPrompted";
     constexpr wchar_t kPortHostOverridesJsonValue[] = L"PortHostOverridesJson";
     constexpr wchar_t kDisplayAliasesJsonValue[] = L"DisplayAliasesJson";
+    constexpr wchar_t kGpuiPreferencesValue[] = L"GpuiPreferences";
+
+    std::mutex g_configDirMutex;
+    std::wstring g_configDirOverride;
+
+    std::optional<std::wstring> EffectiveConfigDirOverride()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_configDirMutex);
+            if (!g_configDirOverride.empty())
+            {
+                return g_configDirOverride;
+            }
+        }
+        std::wstring envDir = Util::Trim(Util::EnvironmentPath(L"MIDISPLAY_CONFIG_DIR"));
+        if (!envDir.empty())
+        {
+            return envDir;
+        }
+        return std::nullopt;
+    }
+
+    // Lightweight Phase 1 Step A reader for [[displays.smart_monitors]] and displays.selected_id
+    // in config.toml so config.toml seeding works cleanly prior to Step B md_control_* wiring.
+    struct TomlSeededDisplays
+    {
+        bool fileExists{ false };
+        std::optional<std::string> selectedId;
+        std::vector<Config::MonitorProfile> monitors;
+    };
+
+    std::string StripTomlCommentAndTrim(std::string_view line)
+    {
+        bool inQuotes = false;
+        bool escaped = false;
+        size_t end = line.size();
+        for (size_t i = 0; i < line.size(); ++i)
+        {
+            char const ch = line[i];
+            if (escaped) { escaped = false; continue; }
+            if (ch == '\\' && inQuotes) { escaped = true; continue; }
+            if (ch == '"') { inQuotes = !inQuotes; continue; }
+            if (ch == '#' && !inQuotes) { end = i; break; }
+        }
+        return Config::LegacyExportDetail::TrimUtf8(line.substr(0, end));
+    }
+
+    std::optional<std::string> ParseTomlBasicString(std::string_view raw)
+    {
+        std::string const trimmed = Config::LegacyExportDetail::TrimUtf8(raw);
+        if (trimmed.size() < 2u || trimmed.front() != '"' || trimmed.back() != '"')
+        {
+            return std::nullopt;
+        }
+        std::string out;
+        out.reserve(trimmed.size() - 2u);
+        for (size_t i = 1u; i + 1u < trimmed.size(); ++i)
+        {
+            if (trimmed[i] == '\\' && i + 2u < trimmed.size())
+            {
+                char const next = trimmed[++i];
+                switch (next)
+                {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(next); break;
+                }
+            }
+            else
+            {
+                out.push_back(trimmed[i]);
+            }
+        }
+        return out;
+    }
+
+    TomlSeededDisplays ReadSmartMonitorsFromConfigToml(std::wstring const& pathW)
+    {
+        TomlSeededDisplays out{};
+        if (pathW.empty()) return out;
+        std::error_code ec;
+        std::filesystem::path const p(pathW);
+        if (!std::filesystem::is_regular_file(p, ec)) return out;
+        out.fileExists = true;
+
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) return out;
+
+        enum class Section { Other, Displays, SmartMonitor, SmartAdb, SmartBle };
+        Section sec = Section::Other;
+        std::string line;
+        while (std::getline(ifs, line))
+        {
+            std::string const cleaned = StripTomlCommentAndTrim(line);
+            if (cleaned.empty()) continue;
+
+            if (cleaned == "[displays]")
+            {
+                sec = Section::Displays;
+                continue;
+            }
+            if (cleaned == "[[displays.smart_monitors]]")
+            {
+                out.monitors.emplace_back();
+                sec = Section::SmartMonitor;
+                continue;
+            }
+            if (cleaned == "[displays.smart_monitors.adb]")
+            {
+                if (!out.monitors.empty()) sec = Section::SmartAdb;
+                continue;
+            }
+            if (cleaned == "[displays.smart_monitors.ble]")
+            {
+                if (!out.monitors.empty()) sec = Section::SmartBle;
+                continue;
+            }
+            if (cleaned.front() == '[')
+            {
+                sec = Section::Other;
+                continue;
+            }
+
+            size_t const eq = cleaned.find('=');
+            if (eq == std::string::npos) continue;
+            std::string const key = Config::LegacyExportDetail::TrimUtf8(std::string_view(cleaned).substr(0, eq));
+            std::string const val = Config::LegacyExportDetail::TrimUtf8(std::string_view(cleaned).substr(eq + 1u));
+
+            if (sec == Section::Displays && key == "selected_id")
+            {
+                if (auto s = ParseTomlBasicString(val); s && !s->empty()) out.selectedId = *s;
+            }
+            else if (sec == Section::SmartMonitor && !out.monitors.empty())
+            {
+                auto& m = out.monitors.back();
+                if (key == "id") { if (auto s = ParseTomlBasicString(val)) m.id = *s; }
+                else if (key == "name") { if (auto s = ParseTomlBasicString(val)) m.name = Util::Utf8ToWide(*s); }
+                else if (key == "linked_display_id") { if (auto s = ParseTomlBasicString(val)) m.linkedDisplayKey = Util::Utf8ToWide(*s); }
+                else if (key == "manual_display_override") { m.manualDisplayOverride = (val == "true"); }
+            }
+            else if (sec == Section::SmartAdb && !out.monitors.empty())
+            {
+                auto& m = out.monitors.back();
+                if (key == "enabled") m.adbEnabled = (val == "true");
+                else if (key == "address") { if (auto s = ParseTomlBasicString(val)) m.adbAddress = Util::Utf8ToWide(*s); }
+            }
+            else if (sec == Section::SmartBle && !out.monitors.empty())
+            {
+                auto& m = out.monitors.back();
+                if (key == "enabled") m.bleEnabled = (val == "true");
+                else if (key == "device_id") { if (auto s = ParseTomlBasicString(val)) m.bleDeviceId = *s; }
+                else if (key == "peripheral_id") { if (auto s = ParseTomlBasicString(val)) m.bleAddress = *s; }
+            }
+        }
+        return out;
+    }
 
     std::optional<std::wstring> ReadRegistryStringFrom(wchar_t const* subKey, wchar_t const* valueName)
     {
@@ -76,6 +238,11 @@ namespace
 
     bool WriteRegistryString(wchar_t const* valueName, std::optional<std::wstring> const& value)
     {
+        // Hermetic --config-dir isolation: never mutate the user's real HKCU Registry.
+        if (EffectiveConfigDirOverride().has_value())
+        {
+            return true;
+        }
         HKEY key = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
         {
@@ -106,6 +273,11 @@ namespace
 
     bool WriteRegistryDword(wchar_t const* valueName, DWORD value)
     {
+        // Hermetic --config-dir isolation: never mutate the user's real HKCU Registry.
+        if (EffectiveConfigDirOverride().has_value())
+        {
+            return true;
+        }
         HKEY key = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
             KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
@@ -305,6 +477,16 @@ std::string Config::HostId()
 
 std::vector<Config::MonitorProfile> Config::LoadMonitors()
 {
+    auto const tomlMonitors = ReadSmartMonitorsFromConfigToml(ConfigTomlPath());
+    if (IsIsolatedConfigDir())
+    {
+        return tomlMonitors.monitors;
+    }
+    if (tomlMonitors.fileExists && !tomlMonitors.monitors.empty())
+    {
+        return tomlMonitors.monitors;
+    }
+
     if (auto rawJson = ReadRegistryString(kMonitorsValue))
     {
         auto utf8Json = Util::WideToUtf8(*rawJson);
@@ -406,6 +588,16 @@ bool Config::SaveMonitors(std::vector<MonitorProfile> const& monitors)
 
 std::optional<std::string> Config::SelectedMonitorId()
 {
+    auto const tomlMonitors = ReadSmartMonitorsFromConfigToml(ConfigTomlPath());
+    if (IsIsolatedConfigDir())
+    {
+        return tomlMonitors.selectedId;
+    }
+    if (tomlMonitors.fileExists && tomlMonitors.selectedId.has_value())
+    {
+        return tomlMonitors.selectedId;
+    }
+
     auto raw = ReadRegistryString(kSelectedMonitorIdValue);
     if (!raw)
     {
@@ -457,6 +649,10 @@ bool Config::HasConfiguredMonitor()
         {
             return true;
         }
+    }
+    if (IsIsolatedConfigDir())
+    {
+        return false;
     }
     return ReadRegistryString(kLegacyDeviceAddressValue).has_value() ||
            ReadRegistryString(kLegacyAdbAddressValue).has_value();
@@ -1139,4 +1335,89 @@ bool Config::SaveDisplayAliases(std::unordered_map<std::string, std::string> con
     }
     std::string const encoded = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(root)));
     return WriteRegistryString(kDisplayAliasesJsonValue, Util::Utf8ToWide(encoded));
+}
+
+void Config::SetConfigDirOverride(std::wstring const& directory)
+{
+    std::lock_guard<std::mutex> lock(g_configDirMutex);
+    g_configDirOverride = Util::Trim(directory);
+}
+
+std::optional<std::wstring> Config::ConfigDirOverride()
+{
+    return EffectiveConfigDirOverride();
+}
+
+bool Config::IsIsolatedConfigDir()
+{
+    return EffectiveConfigDirOverride().has_value();
+}
+
+std::wstring Config::ConfigTomlPath()
+{
+    if (auto overrideDir = EffectiveConfigDirOverride())
+    {
+        return Util::JoinPath(*overrideDir, L"config.toml");
+    }
+    std::wstring appData = Util::EnvironmentPath(L"APPDATA");
+    if (appData.empty()) appData = L".";
+    return Util::JoinPath(Util::JoinPath(appData, L"MiDisplay"), L"config.toml");
+}
+
+std::wstring Config::StateJsonPath()
+{
+    if (auto overrideDir = EffectiveConfigDirOverride())
+    {
+        return Util::JoinPath(*overrideDir, L"state.json");
+    }
+    std::wstring localAppData = Util::EnvironmentPath(L"LOCALAPPDATA");
+    if (localAppData.empty()) localAppData = L".";
+    return Util::JoinPath(Util::JoinPath(localAppData, L"MiDisplay"), L"state.json");
+}
+
+std::wstring Config::SecretsJsonPath()
+{
+    if (auto overrideDir = EffectiveConfigDirOverride())
+    {
+        return Util::JoinPath(*overrideDir, L"secrets.json");
+    }
+    std::wstring localAppData = Util::EnvironmentPath(L"LOCALAPPDATA");
+    if (localAppData.empty()) localAppData = L".";
+    return Util::JoinPath(Util::JoinPath(localAppData, L"MiDisplay"), L"secrets.json");
+}
+
+std::string Config::ExportLegacyRegistryJson(bool includeSecrets)
+{
+    Win32ReadOnlyLegacyRegistrySource source;
+    auto const snap = ReadLegacyRegistrySnapshot(source);
+    return ExportLegacyRegistryJson(snap, includeSecrets);
+}
+
+bool Config::HasLegacyRegistryData()
+{
+    Win32ReadOnlyLegacyRegistrySource source;
+    return ReadLegacyRegistrySnapshot(source).hasLegacyData;
+}
+
+std::optional<uint32_t> Config::ReadRawGpuiPreferences()
+{
+    if (IsIsolatedConfigDir())
+    {
+        return std::nullopt;
+    }
+    if (auto val = ReadRegistryDwordFrom(kRegistryPath, kGpuiPreferencesValue))
+    {
+        return static_cast<uint32_t>(*val);
+    }
+    return std::nullopt;
+}
+
+bool Config::MirrorGpuiPreferences(GpuiPreferencesBits const& bits)
+{
+    // Phase 1 short-term mirroring for MiDisplayUI.exe; skipped in isolated --config-dir mode.
+    if (IsIsolatedConfigDir())
+    {
+        return true;
+    }
+    return WriteRegistryDword(kGpuiPreferencesValue, static_cast<DWORD>(EncodeGpuiPreferences(bits)));
 }
