@@ -706,9 +706,9 @@ bool Config::SaveMonitors(std::vector<MonitorProfile> const& monitors)
     if (MdControlHost* const host = g_controlHost.load(std::memory_order_acquire))
     {
         std::vector<std::string> previousIds;
-        if (auto prevArr = ControlGetConfigValue("displays.smart_monitors"); prevArr && prevArr->IsArray())
+        if (auto prevArr = ControlGetConfigJson("displays.smart_monitors"); prevArr && prevArr->IsArray())
         {
-            for (auto const& prevItem : prevArr->AsArray())
+            for (auto const& prevItem : *prevArr->AsArray())
             {
                 if (!prevItem.IsObject()) continue;
                 if (auto const* idVal = prevItem.Get("id"); idVal && idVal->IsString() && !idVal->AsString().empty())
