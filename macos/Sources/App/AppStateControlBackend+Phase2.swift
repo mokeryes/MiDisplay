@@ -53,10 +53,11 @@ enum MacUiHelperLauncher {
         } else if let surface, !surface.isEmpty {
             args += ["--surface", surface]
         }
+        let isIsolated = (configDir != nil && !(configDir?.isEmpty ?? true))
         let config = NSWorkspace.OpenConfiguration()
         config.arguments = args
         config.activates = !(background || trayOnly)
-        config.createsNewApplicationInstance = false
+        config.createsNewApplicationInstance = isIsolated
         NSWorkspace.shared.openApplication(at: helperURL, configuration: config) { _, error in
             if let error {
                 AppLogger.shared.error(
@@ -2550,7 +2551,7 @@ extension AppStateControlBackend {
             a.setOutputHostRoute(outputGlobalId: out.globalId, hostId: host.hostId, connected: enabled)
             return .success(.object(["routed": .bool(enabled), "source_id": .string(sourceId), "target_id": .string("audio:\(out.globalId)")]))
         }
-        // Case 2: mic -> host
+        // Case 2: mic -> host (CLI canonical direction)
         if let mic = a.mics.first(where: { $0.globalId == srcRaw || $0.displayName.caseInsensitiveCompare(srcRaw) == .orderedSame }),
            let host = resolveAudioHost(for: targetId) {
             let currentlyEnabled = (a.activeMicGlobalId == mic.globalId && host.receivesActiveMic)
@@ -2559,12 +2560,26 @@ extension AppStateControlBackend {
             }
             return .success(.object(["routed": .bool(enabled), "source_id": .string("audio:\(mic.globalId)"), "target_id": .string(targetId)]))
         }
+        // Case 3: host -> mic (GPUI `ipc_adapter/commands.rs` mic route toggle direction)
+        if let host = resolveAudioHost(for: sourceId),
+           let mic = a.mics.first(where: { $0.globalId == dstRaw || $0.displayName.caseInsensitiveCompare(dstRaw) == .orderedSame }) {
+            let currentlyEnabled = (a.activeMicGlobalId == mic.globalId && host.receivesActiveMic)
+            if currentlyEnabled != enabled {
+                a.toggleMicReceiver(micGlobalId: mic.globalId, hostId: host.hostId)
+            }
+            return .success(.object(["routed": .bool(enabled), "source_id": .string("audio:\(mic.globalId)"), "target_id": .string("audio:host:\(host.hostId)")]))
+        }
         return .failure(.notFound("Audio route endpoints ('\(sourceId)' -> '\(targetId)') not found"))
     }
 
     func audioSetVolume(targetId: String, volume: Int) -> Result<AnyCodableValue, MacControlRpcError> {
         let a = state.audioMixer
         let raw = stripAudioPrefix(targetId)
+        if raw.lowercased() == "master" {
+            let clamped = min(100, max(0, volume))
+            a.commitCollapsedMasterVolume(clamped, showHud: false, hudDisplayId: nil)
+            return .success(.object(["target_id": .string("audio:master"), "volume": .int(Int64(clamped))]))
+        }
         if let host = resolveAudioHost(for: targetId) {
             a.commitHostVolume(hostId: host.hostId, volume: max(1, volume), showHud: false, hudDisplayId: nil)
             return .success(.object(["target_id": .string(targetId), "volume": .int(Int64(max(1, volume)))]))

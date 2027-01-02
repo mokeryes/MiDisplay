@@ -248,7 +248,12 @@ private func ensureParentEngineRunningIfStandalone() {
     uiLog("auto-starting parent engine \(parentAppURL.path) \(args.joined(separator: " "))")
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    proc.arguments = ["-g", "-j", "-a", parentAppURL.path, "--args"] + args
+    var openArgs = ["-g", "-j"]
+    if let cfg = launchOptions.configDir, !cfg.isEmpty {
+        openArgs.append("-n")
+    }
+    openArgs += ["-a", parentAppURL.path, "--args"] + args
+    proc.arguments = openArgs
     try? proc.run()
 }
 

@@ -464,22 +464,27 @@ final class HeadlessDaemonHost: NSObject, NSApplicationDelegate {
         )
         self.controlRuntime = runtime
 
-        // 将音量/亮度 HUD 与系统通知路由至引擎 transient 状态并向已连 MiDisplayUI 推送 `ui` 事件
+        // 将音量/亮度 HUD 与系统通知路由至引擎 transient 状态并按 ui-gpui 冻结事件契约推送 `hud.level` / `ui.notice`
         VolumeHUDController.shared.onPresentExternalHud = { [weak runtime] label, percent, isVolume, isMuted, _, detail in
             guard let runtime else { return }
+            let clamped = min(100, max(0, percent))
             runtime.backend.transientHudLevel = MacHudLevelSnapshot(
                 label: label,
-                value: UInt32(min(100, max(0, percent))),
+                value: UInt32(clamped),
                 isVolume: isVolume,
                 muted: isMuted,
                 detail: detail
             )
-            runtime.emitTransientUiEvent(kind: "ui.hud_changed", payload: [
+            var payload: [String: AnyCodableValue] = [
                 "label": .string(label),
-                "value": .int(Int64(min(100, max(0, percent)))),
+                "value": .int(Int64(clamped)),
                 "is_volume": .bool(isVolume),
                 "muted": .bool(isMuted),
-            ])
+            ]
+            if let detail, !detail.isEmpty {
+                payload["detail"] = .string(detail)
+            }
+            runtime.emitTransientUiEvent(kind: "hud.level", payload: payload)
         }
         VolumeHUDController.shared.onDismissExternalHud = { [weak runtime] in
             guard let runtime else { return }
@@ -495,7 +500,7 @@ final class HeadlessDaemonHost: NSObject, NSApplicationDelegate {
                 page: UInt32(max(0, page)),
                 displayId: nil
             )
-            runtime.emitTransientUiEvent(kind: "ui.notice_changed", payload: [
+            runtime.emitTransientUiEvent(kind: "ui.notice", payload: [
                 "kind": .int(Int64(max(0, kind))),
                 "title": .string(title),
                 "detail": .string(detail),
@@ -511,7 +516,7 @@ final class HeadlessDaemonHost: NSObject, NSApplicationDelegate {
                 page: UInt32(max(0, page)),
                 displayId: nil
             )
-            runtime.emitTransientUiEvent(kind: "ui.notice_changed", payload: [
+            runtime.emitTransientUiEvent(kind: "ui.notice", payload: [
                 "kind": .int(Int64(max(0, kind))),
                 "title": .string(title),
                 "detail": .string(detail),

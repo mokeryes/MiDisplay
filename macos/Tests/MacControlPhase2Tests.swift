@@ -483,6 +483,17 @@ private final class Phase2MockBackend: MacControlBackend {
         return .success(.object(["opened": .bool(true), "path": .string(path ?? defaultPasteDir)]))
     }
 
+    func audioSetRoute(sourceId: String, targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> {
+        let isMicToHost = sourceId.contains("mic-1") && targetId.contains("host:")
+        let isHostToMic = sourceId.contains("host:") && targetId.contains("mic-1")
+        let isHostToOut = sourceId.contains("host:") && targetId.contains("out-1")
+        guard isMicToHost || isHostToMic || isHostToOut else {
+            return .failure(.notFound("Audio route endpoints ('\(sourceId)' -> '\(targetId)') not found"))
+        }
+        recordedCalls.append("audio.set_route:\(sourceId)->\(targetId):\(enabled)")
+        return .success(.object(["routed": .bool(enabled), "source_id": .string(sourceId), "target_id": .string(targetId)]))
+    }
+
     func agentSetOff(reason: String?) -> Result<AnyCodableValue, MacControlRpcError> {
         recordedCalls.append("agent.set_off")
         return .success(.object(["auth_level": .string("off")]))
@@ -875,6 +886,44 @@ func runMacControlPhase2Tests() {
         }
         try p2ExpectEqual(try p2DecodeObject(topoRenameBytes)["display_id"]?.stringValue, "topo:grp:1")
         try p2Expect(backend.recordedCalls.contains("display.rename:topo:grp:1:工作主屏"), "topo rename must reach backend")
+
+        // audio.set_route supports BOTH CLI (mic -> host) and GPUI (host -> mic) directions
+        let micToHost = dispatcher.dispatchMethod(
+            method: "audio.set_route",
+            paramsData: Data("{\"source_id\":\"audio:mic-1\",\"target_id\":\"audio:host:MAC-P2-HOST\",\"enabled\":true}".utf8),
+            channel: .control,
+            effectiveActor: .human
+        )
+        guard case .result = micToHost else {
+            throw MacControlPhase2Failure(description: "audio.set_route mic->host failed")
+        }
+        let hostToMic = dispatcher.dispatchMethod(
+            method: "audio.set_route",
+            paramsData: Data("{\"source_id\":\"audio:host:MAC-P2-HOST\",\"target_id\":\"audio:mic-1\",\"enabled\":false}".utf8),
+            channel: .control,
+            effectiveActor: .human
+        )
+        guard case .result = hostToMic else {
+            throw MacControlPhase2Failure(description: "audio.set_route host->mic failed")
+        }
+        try p2Expect(backend.recordedCalls.contains("audio.set_route:audio:mic-1->audio:host:MAC-P2-HOST:true"))
+        try p2Expect(backend.recordedCalls.contains("audio.set_route:audio:host:MAC-P2-HOST->audio:mic-1:false"))
+
+        // hud.level & ui.notice event payload schemas match ui-gpui HudLevelSnapshot / NoticeBannerSnapshot
+        let hudSnap = MacHudLevelSnapshot(label: "主屏亮度", value: 64, isVolume: false, muted: false, detail: "DDC")
+        let hudData = try JSONEncoder().encode(hudSnap)
+        let hudObj = try p2DecodeObject(hudData)
+        try p2ExpectEqual(hudObj["label"]?.stringValue, "主屏亮度")
+        try p2ExpectEqual(hudObj["value"]?.intValue, 64)
+        try p2ExpectEqual(hudObj["is_volume"]?.boolValue, false)
+        try p2ExpectEqual(hudObj["detail"]?.stringValue, "DDC")
+
+        let noticeSnap = MacNoticeBannerSnapshot(kind: 1, title: "已连接", detail: "有线直连", page: 3, displayId: nil)
+        let noticeData = try JSONEncoder().encode(noticeSnap)
+        let noticeObj = try p2DecodeObject(noticeData)
+        try p2ExpectEqual(noticeObj["kind"]?.intValue, 1)
+        try p2ExpectEqual(noticeObj["title"]?.stringValue, "已连接")
+        try p2ExpectEqual(noticeObj["page"]?.intValue, 3)
 
         // display.set_mode parses string mode_id ("3840x2160@hidpi")
         let modeRes = dispatcher.dispatchMethod(
