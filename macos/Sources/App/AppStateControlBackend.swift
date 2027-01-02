@@ -487,12 +487,10 @@ final class AppStateControlBackend: MacControlBackend {
                let decoded = try? JSONDecoder().decode(AnyCodableValue.self, from: reportData) {
                 return .success(decoded)
             }
-            if tomlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return .success(.object([
-                    "valid": .bool(false),
-                    "errors": .array([.string("TOML content is empty")]),
-                ]))
-            }
+            return .success(.object([
+                "valid": .bool(false),
+                "errors": .array([.string("TOML validation failed")]),
+            ]))
         }
         return .success(.object([
             "valid": .bool(true),
@@ -1131,6 +1129,36 @@ final class AppStateControlBackend: MacControlBackend {
         }
         ext.startProbe(force: true)
         return .success(.object(["probing": .bool(true), "display_id": .string(targetId)]))
+    }
+
+    func swapDisplayBindings(targetAId: String, targetBId: String) -> Result<AnyCodableValue, MacControlRpcError> {
+        guard state.canSwapMonitorDisplayBindings else {
+            return .failure(.conflict("Swap display bindings requires at least 2 mapped smart monitors"))
+        }
+        state.swapMonitorDisplayBindings()
+        return .success(.object([
+            "swapped": .bool(true),
+            "target_a": .string(targetAId),
+            "target_b": .string(targetBId),
+        ]))
+    }
+
+    func rebuildDisplayTopology(targetId: String?, proxyViaPeer: Bool) -> Result<AnyCodableValue, MacControlRpcError> {
+        guard !state.isTopologyRebuildBusy else {
+            return .failure(.conflict("Topology rebuild is already in progress"))
+        }
+        guard state.showTopologyRebuildControl else {
+            return .failure(.conflict("Topology rebuild requires multiple monitors or an active external smart display"))
+        }
+        state.rebuildDisplayTopology()
+        var out: [String: AnyCodableValue] = [
+            "started": .bool(true),
+            "proxy_via_peer": .bool(proxyViaPeer),
+        ]
+        if let targetId {
+            out["target"] = .string(targetId)
+        }
+        return .success(.object(out))
     }
 
     // MARK: - 内部查找与校验辅助

@@ -242,6 +242,19 @@ private final class MockMacControlBackend: MacControlBackend {
     func probeDisplayDdc(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> {
         .success(.object(["probing": .bool(true)]))
     }
+
+    var swapCalls: [(String, String)] = []
+    var rebuildCalls: [(String?, Bool)] = []
+
+    func swapDisplayBindings(targetAId: String, targetBId: String) -> Result<AnyCodableValue, MacControlRpcError> {
+        swapCalls.append((targetAId, targetBId))
+        return .success(.object(["swapped": .bool(true), "target_a": .string(targetAId), "target_b": .string(targetBId)]))
+    }
+
+    func rebuildDisplayTopology(targetId: String?, proxyViaPeer: Bool) -> Result<AnyCodableValue, MacControlRpcError> {
+        rebuildCalls.append((targetId, proxyViaPeer))
+        return .success(.object(["started": .bool(true), "proxy_via_peer": .bool(proxyViaPeer)]))
+    }
 }
 
 private func decodeJsonObject(_ data: Data) throws -> [String: AnyCodableValue] {
@@ -726,7 +739,12 @@ func runMacControlPhase1Tests() {
                 }
             }
 
-            @MainActor func call(_ method: String, params: [String: AnyCodableValue] = [:], channel: MacControlChannel = .control) throws -> [String: AnyCodableValue] {
+            @MainActor func call(
+                _ method: String,
+                params: [String: AnyCodableValue] = [:],
+                channel: MacControlChannel = .control,
+                actor: MacControlActor? = nil
+            ) throws -> [String: AnyCodableValue] {
                 let req: [String: AnyCodableValue] = [
                     "jsonrpc": .string("2.0"),
                     "id": .int(1),
@@ -734,7 +752,7 @@ func runMacControlPhase1Tests() {
                     "params": .object(params),
                 ]
                 let data = try JSONEncoder().encode(req)
-                let resp = dispatcher.dispatch(jsonData: data, channel: channel, subscriberId: "cli-1")
+                let resp = dispatcher.dispatch(jsonData: data, channel: channel, effectiveActor: actor, subscriberId: "cli-1")
                 return try decodeJsonObject(resp)
             }
 
@@ -759,13 +777,20 @@ func runMacControlPhase1Tests() {
             try mcExpectEqual(cursorErr["error"]?.objectValue?["code"]?.intValue, -32002)
             try mcExpectEqual(cursorErr["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "CURSOR_UNAVAILABLE")
 
-            // 4. 歧义名称与歧义短前缀必须返回 AMBIGUOUS_TARGET + candidates[]
+            // 4. 歧义名称与歧义短前缀必须返回 AMBIGUOUS_TARGET + data.details.candidates[]（对齐 Rust RpcErrorData）
             let ambigName = try call("display.get", params: ["target": .string("Redmi G Pro 27U")])
             try mcExpectEqual(ambigName["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "AMBIGUOUS_TARGET")
-            try mcExpectEqual(ambigName["error"]?.objectValue?["data"]?.objectValue?["candidates"]?.arrayValue?.count, 2)
+            try mcExpectEqual(
+                ambigName["error"]?.objectValue?["data"]?.objectValue?["details"]?.objectValue?["candidates"]?.arrayValue?.count,
+                2
+            )
 
             let ambigPrefix = try call("display.get", params: ["target": .string("BBBB2222")])
             try mcExpectEqual(ambigPrefix["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "AMBIGUOUS_TARGET")
+            try mcExpectEqual(
+                ambigPrefix["error"]?.objectValue?["data"]?.objectValue?["details"]?.objectValue?["candidates"]?.arrayValue?.count,
+                2
+            )
 
             // 5. 唯一别名、@builtin、@selected、唯一前缀精准命中
             let byAlias = try call("display.get", params: ["target": .string("左屏")])
@@ -812,7 +837,46 @@ func runMacControlPhase1Tests() {
             let hugeResp = try decodeJsonObject(dispatcher.dispatch(jsonData: huge))
             try mcExpectEqual(hugeResp["error"]?.objectValue?["code"]?.intValue, -32600)
 
-            // 10. daemon.stop 触发回调
+            // 10. display.swap_binding 与 display.rebuild_topology（structural == true 事件）
+            let swapResp = try call("display.swap_binding", params: [
+                "target_a": .string("左屏"),
+                "target_b": .string("右屏"),
+            ])
+            try mcExpectEqual(swapResp["result"]?.objectValue?["swapped"]?.boolValue, true)
+            try mcExpectEqual(backend.swapCalls.count, 1)
+            try mcExpectEqual(deliveredEvents.last?.1["params"]?.objectValue?["kind"]?.stringValue, "display.binding_swapped")
+            try mcExpectEqual(deliveredEvents.last?.1["params"]?.objectValue?["structural"]?.boolValue, true)
+
+            let rebuildResp = try call("display.rebuild_topology", params: ["proxy_via_peer": .bool(true)])
+            try mcExpectEqual(rebuildResp["result"]?.objectValue?["started"]?.boolValue, true)
+            try mcExpectEqual(backend.rebuildCalls.count, 1)
+            try mcExpectEqual(deliveredEvents.last?.1["params"]?.objectValue?["kind"]?.stringValue, "display.topology_rebuilt")
+            try mcExpectEqual(deliveredEvents.last?.1["params"]?.objectValue?["structural"]?.boolValue, true)
+
+            // 11. Agent 通道与 effectiveActor == .agent 严格零信任拒绝写/高危命令（-32003 AGENT_GATE_DENIED），仅放行只读查询
+            let agentStop = try call("daemon.stop", params: [:], channel: .agent)
+            try mcExpectEqual(agentStop["error"]?.objectValue?["code"]?.intValue, -32003)
+            try mcExpectEqual(agentStop["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "AGENT_GATE_DENIED")
+
+            let agentBright = try call("display.set_brightness", params: ["target": .string("左屏"), "value": .int(10)], channel: .agent)
+            try mcExpectEqual(agentBright["error"]?.objectValue?["code"]?.intValue, -32003)
+            try mcExpectEqual(agentBright["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "AGENT_GATE_DENIED")
+
+            let actorAgentPower = try call("display.set_power", params: ["target": .string("右屏"), "on": .bool(false)], channel: .control, actor: .agent)
+            try mcExpectEqual(actorAgentPower["error"]?.objectValue?["code"]?.intValue, -32003)
+            try mcExpectEqual(actorAgentPower["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "AGENT_GATE_DENIED")
+
+            let agentMigrateWrite = try call("config.migrate", params: ["check_only": .bool(false)], channel: .agent)
+            try mcExpectEqual(agentMigrateWrite["error"]?.objectValue?["code"]?.intValue, -32003)
+            try mcExpectEqual(agentMigrateWrite["error"]?.objectValue?["data"]?.objectValue?["code"]?.stringValue, "AGENT_GATE_DENIED")
+
+            let agentReadDisplays = try call("display.list", params: [:], channel: .agent)
+            try mcExpect(agentReadDisplays["result"] != nil, "agent read-only display.list should be permitted")
+
+            let agentMigrateCheck = try call("config.migrate", params: ["check_only": .bool(true)], channel: .agent)
+            try mcExpect(agentMigrateCheck["result"] != nil, "agent read-only config.migrate(check_only=true) should be permitted")
+
+            // 12. 人类控制面 daemon.stop 正常触发回调
             let stopResp = try call("daemon.stop", params: ["graceful": .bool(true), "restore_displays": .bool(true)])
             try mcExpectEqual(stopResp["result"]?.objectValue?["stopping"]?.boolValue, true)
             try mcExpectEqual(backend.stopCalls.count, 1)
@@ -946,8 +1010,18 @@ func runMacControlPhase1Tests() {
             throw MacControlPhase1Failure(description: "failed to read updated ui.emboss_depth")
         }
 
-        let validateData = MacControlBridge.configValidateToml("schema_version = 1\n[ui]\ntheme = \"glass\"\n")
-        try mcExpect(validateData != nil, "configValidateToml should return JSON report")
+        guard let validateData = MacControlBridge.configValidateToml("schema_version = 1\n[ui]\ntheme = \"glass\"\n"),
+              let validObj = try? decodeJsonObject(validateData) else {
+            throw MacControlPhase1Failure(description: "configValidateToml should return JSON report for valid TOML")
+        }
+        try mcExpectEqual(validObj["valid"]?.boolValue, true)
+
+        guard let invalidData = MacControlBridge.configValidateToml("[[broken toml =\n"),
+              let invalidObj = try? decodeJsonObject(invalidData) else {
+            throw MacControlPhase1Failure(description: "configValidateToml should return JSON report even when Rust returns MD_ERR_PROTO")
+        }
+        try mcExpectEqual(invalidObj["valid"]?.boolValue, false, "invalid TOML must report valid == false")
+        try mcExpect(!(invalidObj["errors"]?.arrayValue?.isEmpty ?? true), "invalid TOML must include parse errors")
 
         let seq = bridge.broadcastEvent(
             topic: "display",

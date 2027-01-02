@@ -409,11 +409,11 @@ final class MacControlBridge: @unchecked Sendable {
             let base = raw.bindMemory(to: UInt8.self).baseAddress
             return md_control_config_validate_toml(base, raw.count, &slice)
         }
-        guard st == Int32(MD_OK.rawValue) else {
-            Self.freeSliceIfNeeded(slice)
-            return nil
+        // 注意：TOML 语法/Schema 错误时 md_control_config_validate_toml 返回 MD_ERR_PROTO 并同时写入 {"valid":false,"errors":[...]}
+        if let data = Self.consumeSlice(slice), !data.isEmpty {
+            return data
         }
-        return Self.consumeSlice(slice)
+        return st == Int32(MD_OK.rawValue) ? Data("{\"valid\":true,\"errors\":[]}".utf8) : nil
     }
 
     func configReload() -> (status: Int32, data: Data?) {

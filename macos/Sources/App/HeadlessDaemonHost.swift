@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import MiDisplayCoreFFI
 
 // MARK: - 死锁免疫主线程 RPC 派发闸门（先于 md_control_stop_ipc 解除所有在途等待）
 
@@ -121,10 +122,15 @@ final class MacControlServiceRuntime {
                         guard let dispatcher else {
                             return .code(-32001, "Engine is shutting down")
                         }
+                        let actor: MacControlActor = (
+                            callCtx.channel == .agent
+                                || callCtx.effectiveActor == UInt8(MD_CONTROL_ACTOR_AGENT)
+                        ) ? .agent : .human
                         return dispatcher.dispatchMethod(
                             method: method,
                             paramsData: paramsData,
                             channel: callCtx.channel,
+                            effectiveActor: actor,
                             subscriberId: "ipc:\(callCtx.peerPid)"
                         )
                     }

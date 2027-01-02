@@ -7,6 +7,11 @@ enum MacControlChannel: String, Codable, Equatable, Sendable {
     case agent
 }
 
+enum MacControlActor: UInt8, Codable, Equatable, Sendable {
+    case human = 0
+    case agent = 1
+}
+
 /// 严格对齐 Spec §3.5 的 JSON-RPC 错误码与机器可读 `error.data.code`
 struct MacControlRpcError: Error, Equatable, Sendable {
     let jsonRpcCode: Int
@@ -526,6 +531,8 @@ protocol MacControlBackend: AnyObject {
     func setDisplayBackend(targetId: String, backend: String) -> Result<AnyCodableValue, MacControlRpcError>
     func setDisplayInches(targetId: String, inches: Double?) -> Result<AnyCodableValue, MacControlRpcError>
     func probeDisplayDdc(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func swapDisplayBindings(targetAId: String, targetBId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func rebuildDisplayTopology(targetId: String?, proxyViaPeer: Bool) -> Result<AnyCodableValue, MacControlRpcError>
 }
 
 // MARK: - JSON-RPC 2.0 请求分发器与事件总线
@@ -603,6 +610,7 @@ final class MacControlRpcDispatcher {
     func dispatch(
         jsonData: Data,
         channel: MacControlChannel = .control,
+        effectiveActor: MacControlActor? = nil,
         subscriberId: String = "default"
     ) -> Data {
         if jsonData.count > Self.maxFrameBytes {
@@ -637,7 +645,14 @@ final class MacControlRpcDispatcher {
             params = [:]
         }
 
-        let outcome = execute(method: method, params: params, channel: channel, subscriberId: subscriberId)
+        let resolvedActor: MacControlActor = (channel == .agent) ? .agent : (effectiveActor ?? .human)
+        let outcome = execute(
+            method: method,
+            params: params,
+            channel: channel,
+            effectiveActor: resolvedActor,
+            subscriberId: subscriberId
+        )
         switch outcome {
         case .success(let result):
             return encodeSuccessResponse(id: requestId, result: result)
@@ -652,6 +667,7 @@ final class MacControlRpcDispatcher {
         method: String,
         paramsData: Data,
         channel: MacControlChannel = .control,
+        effectiveActor: MacControlActor? = nil,
         subscriberId: String = "ipc"
     ) -> MacControlRpcCallResult {
         if paramsData.count > Self.maxFrameBytes {
@@ -673,12 +689,42 @@ final class MacControlRpcDispatcher {
             return .rpcError(encodeErrorObject(.invalidParams("Malformed JSON params")))
         }
 
-        switch execute(method: method, params: params, channel: channel, subscriberId: subscriberId) {
+        let resolvedActor: MacControlActor = (channel == .agent) ? .agent : (effectiveActor ?? .human)
+        switch execute(
+            method: method,
+            params: params,
+            channel: channel,
+            effectiveActor: resolvedActor,
+            subscriberId: subscriberId
+        ) {
         case .success(let result):
             let bytes = (try? encoder.encode(result)) ?? Data("null".utf8)
             return .result(bytes)
         case .failure(let error):
             return .rpcError(encodeErrorObject(error))
+        }
+    }
+
+    // MARK: - AgentGate 零信任守卫（Spec §§3.2, 4.2）
+
+    private static func isReadOnlyMethod(_ method: String, params: [String: AnyCodableValue]) -> Bool {
+        switch method {
+        case "rpc.hello",
+             "daemon.status",
+             "daemon.permissions",
+             "display.list",
+             "display.get",
+             "state.snapshot",
+             "config.get",
+             "config.validate",
+             "config.export",
+             "events.subscribe",
+             "events.unsubscribe":
+            return true
+        case "config.migrate":
+            return params["check_only"]?.boolValue == true
+        default:
+            return false
         }
     }
 
@@ -688,8 +734,17 @@ final class MacControlRpcDispatcher {
         method: String,
         params: [String: AnyCodableValue],
         channel: MacControlChannel,
+        effectiveActor: MacControlActor,
         subscriberId: String
     ) -> Result<AnyCodableValue, MacControlRpcError> {
+        let enforcedActor: MacControlActor = (channel == .agent || effectiveActor == .agent) ? .agent : .human
+        if enforcedActor == .agent && !Self.isReadOnlyMethod(method, params: params) {
+            return .failure(.permissionDenied(
+                "Method '\(method)' is denied for AI Agent without an active AgentGate authorization lease",
+                code: "AGENT_GATE_DENIED"
+            ))
+        }
+
         switch method {
         case "rpc.hello":
             return handleRpcHello(params: params, channel: channel)
@@ -935,6 +990,50 @@ final class MacControlRpcDispatcher {
                 return .failure(.invalidParams("Parameter 'target' is required"))
             }
             return resolveSingle(target).flatMap { backend.probeDisplayDdc(targetId: $0.id) }
+        case "display.swap_binding":
+            guard let targetA = params["target_a"]?.stringValue,
+                  let targetB = params["target_b"]?.stringValue else {
+                return .failure(.invalidParams("Parameters 'target_a' and 'target_b' are required"))
+            }
+            return resolveSingle(targetA).flatMap { dispA in
+                resolveSingle(targetB).flatMap { dispB in
+                    guard dispA.id != dispB.id else {
+                        return .failure(.invalidParams("Parameters 'target_a' and 'target_b' must refer to different displays"))
+                    }
+                    let res = backend.swapDisplayBindings(targetAId: dispA.id, targetBId: dispB.id)
+                    if case .success = res {
+                        emitEvent(topic: "display", kind: "display.binding_swapped", structural: true, payload: .object([
+                            "target_a": .string(dispA.id),
+                            "target_b": .string(dispB.id),
+                        ]))
+                    }
+                    return res
+                }
+            }
+        case "display.rebuild_topology":
+            let proxyViaPeer = params["proxy_via_peer"]?.boolValue ?? false
+            if let rawTarget = params["target"], rawTarget != .null {
+                guard let targetStr = rawTarget.stringValue, !targetStr.isEmpty else {
+                    return .failure(.invalidParams("Parameter 'target' must be a non-empty string or null"))
+                }
+                return resolveSingle(targetStr).flatMap { disp in
+                    let res = backend.rebuildDisplayTopology(targetId: disp.id, proxyViaPeer: proxyViaPeer)
+                    if case .success = res {
+                        emitEvent(topic: "display", kind: "display.topology_rebuilt", structural: true, payload: .object([
+                            "target": .string(disp.id),
+                            "proxy_via_peer": .bool(proxyViaPeer),
+                        ]))
+                    }
+                    return res
+                }
+            }
+            let res = backend.rebuildDisplayTopology(targetId: nil, proxyViaPeer: proxyViaPeer)
+            if case .success = res {
+                emitEvent(topic: "display", kind: "display.topology_rebuilt", structural: true, payload: .object([
+                    "proxy_via_peer": .bool(proxyViaPeer),
+                ]))
+            }
+            return res
         default:
             return .failure(.methodNotFound(method))
         }
@@ -1194,42 +1293,30 @@ final class MacControlRpcDispatcher {
         return (try? encoder.encode(obj)) ?? Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}".utf8)
     }
 
-    private func encodeErrorObject(_ error: MacControlRpcError) -> Data {
+    private func buildErrorObjectValue(_ error: MacControlRpcError) -> AnyCodableValue {
         var dataObj: [String: AnyCodableValue] = [
             "code": .string(error.machineCode),
         ]
-        if let details = error.details {
-            for (k, v) in details {
-                dataObj[k] = v
-            }
+        if let details = error.details, !details.isEmpty {
+            dataObj["details"] = .object(details)
         }
-        let errObj: [String: AnyCodableValue] = [
+        return .object([
             "code": .int(Int64(error.jsonRpcCode)),
             "message": .string(error.message),
             "data": .object(dataObj),
-        ]
-        return (try? encoder.encode(errObj))
+        ])
+    }
+
+    private func encodeErrorObject(_ error: MacControlRpcError) -> Data {
+        (try? encoder.encode(buildErrorObjectValue(error)))
             ?? Data("{\"code\":-32603,\"message\":\"Internal error\"}".utf8)
     }
 
     private func encodeErrorResponse(id: AnyCodableValue, error: MacControlRpcError) -> Data {
-        var dataObj: [String: AnyCodableValue] = [
-            "code": .string(error.machineCode),
-        ]
-        if let details = error.details {
-            for (k, v) in details {
-                dataObj[k] = v
-            }
-        }
-        let errObj: [String: AnyCodableValue] = [
-            "code": .int(Int64(error.jsonRpcCode)),
-            "message": .string(error.message),
-            "data": .object(dataObj),
-        ]
         let response: [String: AnyCodableValue] = [
             "jsonrpc": .string("2.0"),
             "id": id,
-            "error": .object(errObj),
+            "error": buildErrorObjectValue(error),
         ]
         return (try? encoder.encode(response))
             ?? Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".utf8)
