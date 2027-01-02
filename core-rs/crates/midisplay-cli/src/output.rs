@@ -204,12 +204,78 @@ fn print_human(val: &Value) {
                 .get("power")
                 .and_then(|v| v.as_str())
                 .or_else(|| {
+                    d.get("is_off")
+                        .and_then(|v| v.as_bool())
+                        .map(|off| if off { "off" } else { "on" })
+                })
+                .or_else(|| {
                     d.get("powered_on")
                         .and_then(|v| v.as_bool())
                         .map(|b| if b { "on" } else { "off" })
                 })
                 .unwrap_or("-");
             println!("{id:<40} {name:<20} {br:<10} {pwr:<8}");
+        }
+        return;
+    }
+
+    // Compact table for `hotkey list`
+    if let Some(slots) = val.get("slots").and_then(|v| v.as_array()) {
+        if slots.is_empty() {
+            println!("No hotkeys configured.");
+            return;
+        }
+        println!("{:<18} {:<20} {:<20}", "SLOT", "COMBO", "TARGET");
+        for s in slots {
+            let slot = s.get("slot").and_then(|v| v.as_str()).unwrap_or("-");
+            let combo = s
+                .get("combo")
+                .and_then(|v| v.as_str())
+                .filter(|c| !c.is_empty())
+                .unwrap_or("(unset)");
+            let target = s.get("target").and_then(|v| v.as_str()).unwrap_or("-");
+            println!("{slot:<18} {combo:<20} {target:<20}");
+        }
+        return;
+    }
+
+    // Compact table for `clipboard history`
+    if let Some(history) = val.get("history").and_then(|v| v.as_array()) {
+        if history.is_empty() {
+            println!("Clipboard history is empty.");
+            return;
+        }
+        println!("{:<18} {:<10} {:<32}", "ID", "KIND", "TITLE");
+        for item in history {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("-");
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("-");
+            println!("{id:<18} {kind:<10} {title:<32}");
+        }
+        return;
+    }
+
+    // Compact table for `transfer list`
+    if val.get("active").and_then(|v| v.as_array()).is_some()
+        && val.get("finished").and_then(|v| v.as_array()).is_some()
+    {
+        let active = val["active"].as_array().unwrap();
+        let finished = val["finished"].as_array().unwrap();
+        if active.is_empty() && finished.is_empty() {
+            println!("No transfers.");
+            return;
+        }
+        println!("{:<18} {:<12} {:<10} {:<28}", "ID", "STATE", "PROGRESS", "TITLE");
+        for item in active.iter().chain(finished.iter()) {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            let state = item.get("state").and_then(|v| v.as_str()).unwrap_or("-");
+            let prog = item
+                .get("progress_percent")
+                .and_then(|v| v.as_u64())
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "-".into());
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("-");
+            println!("{id:<18} {state:<12} {prog:<10} {title:<28}");
         }
         return;
     }

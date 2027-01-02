@@ -1707,6 +1707,38 @@ MdStatus md_control_resolve_target_json(const char *selector_utf8,
                                         uint8_t cursor_available,
                                         MdByteSlice *out_result_json);
 
+/**
+ * Returns current connected `MiDisplayUI` client sessions and reported window/page state
+ * (`UiStatusSnapshot`: `{connected, clients: [{pid, client_version, open_windows, active_page}], open_windows, active_page}`)
+ * as UTF-8 JSON.
+ *
+ * # Safety
+ * `host` must be a live handle returned by `md_control_create` and `out_json` must be writable.
+ */
+MdStatus md_control_ui_status_json(MdControlHost *host,
+                                   MdByteSlice *out_json);
+
+/**
+ * Pushes an engine-to-GUI `method: "ui.directive"` JSON-RPC notification to all connected
+ * `MiDisplayUI` client sessions (`ui.open`, `ui.close`, `ui.toggle`, `ui.quit`,
+ * `ui.preview_hud`, `ui.test_notice`).
+ *
+ * Return values:
+ * - `MdOk`: delivered to at least one connected GUI client (`out_result_json` populated with `UiDirectiveDelivery` if non-null).
+ * - `MdErrNotInitialized`: no GUI client is connected (`out_result_json` populated with `-32006 GUI_NOT_CONNECTED` error JSON if non-null).
+ * - `MdErrInvalidArg`: invalid handle, action, or parameters.
+ * - `MdErrProto`: malformed `params_json`.
+ *
+ * # Safety
+ * `host` must be live, `action_utf8` NUL-terminated UTF-8, `params_json_ptr` readable for
+ * `params_json_len` bytes when non-zero, and `out_result_json` null or writable.
+ */
+MdStatus md_control_send_ui_directive(MdControlHost *host,
+                                      const char *action_utf8,
+                                      const uint8_t *params_json_ptr,
+                                      size_t params_json_len,
+                                      MdByteSlice *out_result_json);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
