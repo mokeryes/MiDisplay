@@ -588,6 +588,40 @@ namespace MiDisplay::ControlRpc
         std::vector<AudioMicItem> mics;
     };
 
+    // Canonical audio target normalization shared by Windows host & portable tests:
+    // - Master track: "master" or "audio:master"
+    // - Audio endpoint: strips optional "audio:" prefix
+    // - Audio host: strips optional "audio:" then optional "host:" prefix
+    inline bool IsAudioMasterTarget(std::string_view targetId) noexcept
+    {
+        return targetId == "master" || targetId == "audio:master";
+    }
+
+    inline std::string_view StripAudioEntityPrefix(std::string_view raw) noexcept
+    {
+        if (raw.size() > 6u && raw.compare(0u, 6u, "audio:") == 0)
+        {
+            raw.remove_prefix(6u);
+        }
+        return raw;
+    }
+
+    inline bool HasAudioHostPrefix(std::string_view raw) noexcept
+    {
+        std::string_view const s = StripAudioEntityPrefix(raw);
+        return s.size() > 5u && s.compare(0u, 5u, "host:") == 0;
+    }
+
+    inline std::string_view StripAudioHostIdPrefix(std::string_view raw) noexcept
+    {
+        std::string_view s = StripAudioEntityPrefix(raw);
+        if (s.size() > 5u && s.compare(0u, 5u, "host:") == 0)
+        {
+            s.remove_prefix(5u);
+        }
+        return s;
+    }
+
     // --- Hotkey Domain DTOs (Spec §3.3) ---
     struct ParsedHotkeyCombo
     {
