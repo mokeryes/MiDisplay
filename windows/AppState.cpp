@@ -13516,6 +13516,15 @@ void AppState::PasteRemoteFilesToDefault()
     if (m_clipSync) m_clipSync->TriggerPasteToDefaultFolder();
 }
 
+void AppState::PasteRemoteFilesToDirectory(std::wstring const& destDir)
+{
+    if (m_clipSync)
+    {
+        if (destDir.empty()) m_clipSync->TriggerPasteToDefaultFolder();
+        else m_clipSync->TriggerPasteToDirectory(destDir);
+    }
+}
+
 void AppState::DismissRemoteFileIndex()
 {
     if (m_clipSync) m_clipSync->DismissPendingRemoteIndex();

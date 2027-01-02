@@ -2319,6 +2319,14 @@ namespace
                 {
                     (void)m_host.controlHost_->SetBleToken(monId, token);
                 }
+                for (auto& m : monitors)
+                {
+                    if (!m.bleToken.empty())
+                    {
+                        SecureZeroMemory(m.bleToken.data(), m.bleToken.size());
+                        m.bleToken.clear();
+                    }
+                }
                 zeroToken();
                 m_host.StopBleDiscovery();
                 m_host.state->DeviceChanged();
@@ -3312,10 +3320,15 @@ namespace
             {
                 using namespace MiDisplay::ControlRpc;
                 if (!m_host.state) return ActionOutcome::Fail(RpcError::Make(kErrInternalError, "INTERNAL_ERROR", "AppState not initialized"));
-                if (destDir.has_value() && !TrimUtf8(*destDir).empty())
+                if (destDir.has_value())
                 {
-                    (void)Config::SetDefaultPasteDirectory(Util::Utf8ToWide(TrimUtf8(*destDir)));
-                    m_host.state->ReloadClipboardSyncPrefs();
+                    std::string const trimmed = TrimUtf8(*destDir);
+                    if (!trimmed.empty())
+                    {
+                        // One-shot destination override: NEVER mutate persistent default paste directory!
+                        m_host.state->PasteRemoteFilesToDirectory(Util::Utf8ToWide(trimmed));
+                        return ActionOutcome::Ok();
+                    }
                 }
                 m_host.state->PasteRemoteFilesToDefault();
                 return ActionOutcome::Ok();
@@ -4142,11 +4155,11 @@ namespace
                 bool resumeOnly) override
             {
                 using namespace MiDisplay::ControlRpc;
-                if (!resumeOnly && targetLevel != "observe" && targetLevel != "interactive")
+                if (!resumeOnly && targetLevel != "observe" && targetLevel != "observe_only" && targetLevel != "interactive")
                 {
                     return ActionOutcome::Fail(RpcError::Make(
                         kErrInvalidParams, "INVALID_PARAMS",
-                        "target_level must be 'observe' or 'interactive'"));
+                        "target_level must be 'observe', 'observe_only', or 'interactive'"));
                 }
                 // STRICT Spec §4.2: NEVER synthesize MD_INTENT_FLAG_USER_CONFIRMED or directly elevate
                 // from RPC/CLI (`--yes` CANNOT bypass out-of-band human confirmation).
@@ -4166,7 +4179,7 @@ namespace
                 using namespace MiDisplay::ControlRpc;
                 auto* bridge = m_host.state ? m_host.state->SynergyBridge() : nullptr;
                 if (!bridge || !bridge->IsInitialized())
-                    return ActionOutcome::Fail(RpcError::Make(kErrSessionOrPlatform, "IPC_UNAVAILABLE", "Rust agent runtime unavailable"));
+                    return ActionOutcome::Fail(RpcError::Make(kErrEngineUnavailable, "IPC_UNAVAILABLE", "Rust agent runtime unavailable"));
                 std::string jsonl;
                 if (!bridge->ExportAuditJsonl(jsonl))
                     return ActionOutcome::Fail(RpcError::Make(kErrInternalError, "INTERNAL_ERROR", "Failed to export agent audit JSONL"));
@@ -4196,7 +4209,7 @@ namespace
                 using namespace MiDisplay::ControlRpc;
                 auto* bridge = m_host.state ? m_host.state->SynergyBridge() : nullptr;
                 if (!bridge || !bridge->IsInitialized())
-                    return ActionOutcome::Fail(RpcError::Make(kErrSessionOrPlatform, "IPC_UNAVAILABLE", "Rust agent runtime unavailable"));
+                    return ActionOutcome::Fail(RpcError::Make(kErrEngineUnavailable, "IPC_UNAVAILABLE", "Rust agent runtime unavailable"));
                 std::string jsonl;
                 if (jsonlContent.has_value())
                 {

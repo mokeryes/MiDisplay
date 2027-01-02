@@ -2419,13 +2419,15 @@ namespace ClipboardAndFileSync
             }
         }
 
-        void TriggerPaste(bool forceDefaultDir)
+        void TriggerPaste(bool forceDefaultDir, std::wstring const& overrideDestDir = {})
         {
             if (!enabled || !controlConnected || !bulkConnected) return;
             auto const& armedOpt = stateMachine.ArmedRemoteIndex();
             if (!armedOpt.has_value() || armedOpt->cleared || armedOpt->token.empty()) return;
 
-            auto target = DetectPasteTarget(forceDefaultDir);
+            DetectedTarget target = !overrideDestDir.empty()
+                ? DetectedTarget{ ClipboardSync::PasteTargetKind::OtherApp, overrideDestDir }
+                : DetectPasteTarget(forceDefaultDir);
             std::wstring headlineW = FormatIndexHeadline(*armedOpt);
             (void)StartReceiveSession(
                 armedOpt->token,
@@ -4033,6 +4035,11 @@ namespace ClipboardAndFileSync
         m_impl->TriggerPaste(/*forceDefaultDir=*/true);
     }
 
+    void Manager::TriggerPasteToDirectory(std::wstring const& overrideDestDir)
+    {
+        m_impl->TriggerPaste(/*forceDefaultDir=*/true, overrideDestDir);
+    }
+
     void Manager::DismissPendingRemoteIndex()
     {
         m_impl->stateMachine.DisarmRemoteIndex();
@@ -4278,6 +4285,7 @@ namespace ClipboardAndFileSync
     void Manager::HandleControlMessage(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&) {}
     void Manager::HandleBulkMessage(PeerProtocol::PeerMessageType, uint16_t, std::vector<uint8_t> const&, uint64_t) {}
     void Manager::TriggerPasteToDefaultFolder() {}
+    void Manager::TriggerPasteToDirectory(std::wstring const&) {}
     void Manager::DismissPendingRemoteIndex() {}
     void Manager::CancelActiveTransfer() {}
     void Manager::DismissTransferCapsule() {}

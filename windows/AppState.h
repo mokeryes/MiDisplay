@@ -365,6 +365,7 @@ public:
     void SetClipboardSyncEnabled(bool enabled);
     void ReloadClipboardSyncPrefs();
     void PasteRemoteFilesToDefault();
+    void PasteRemoteFilesToDirectory(std::wstring const& destDir);
     void DismissRemoteFileIndex();
     void PauseFileTransfer(uint32_t slotId = 0);
     void ResumeFileTransfer(uint32_t slotId = 0);

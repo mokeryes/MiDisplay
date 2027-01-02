@@ -594,8 +594,12 @@ namespace
         ActionOutcome SetAgentOff(std::optional<std::string_view>) override { agentStatus.authLevel = "off"; agentStatus.sessionState = "idle"; return ActionOutcome::Ok(); }
         ActionOutcome PauseAgent(std::optional<std::string_view>) override { agentStatus.sessionState = "paused_by_human"; return ActionOutcome::Ok(); }
         ActionOutcome RevokeAgent(std::optional<std::string_view>) override { agentStatus.sessionState = "idle"; return ActionOutcome::Ok(); }
-        ActionOutcome RequestAgentElevation(std::string_view, bool) override
+        ActionOutcome RequestAgentElevation(std::string_view targetLevel, bool resumeOnly) override
         {
+            if (!resumeOnly && targetLevel != "observe" && targetLevel != "observe_only" && targetLevel != "interactive")
+            {
+                return ActionOutcome::Fail(RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "Invalid target_level"));
+            }
             // Strict Spec §4.2: NEVER directly elevate from RPC/CLI
             return ActionOutcome::Fail(RpcError::Make(
                 kErrPermissionDenied, "HUMAN_CONFIRM_REQUIRED",
@@ -1477,9 +1481,11 @@ namespace
                 "Seeded engine clipboard history");
             t.Check(host.GetClipboardHistory(10u).size() == 1u && host.CopyClipboardHistoryItem(1u).ok
                 && host.SetClipboardEnabled(true).ok && host.SetClipboardPasteDir("C:\\Downloads").ok
-                && host.PasteArmedRemoteFiles(std::nullopt).ok && host.DiscardArmedRemoteFiles().ok
+                && host.PasteArmedRemoteFiles("C:\\OneShotTemp").ok
+                && host.GetClipboardStatus().defaultPasteDirectory == "C:\\Downloads"
+                && host.DiscardArmedRemoteFiles().ok
                 && host.ClearClipboardHistory().ok && host.GetClipboardHistory(10u).empty(),
-                "All clipboard backing methods ok");
+                "All clipboard backing methods ok (one-shot paste preserves defaultPasteDirectory)");
             t.Check(host.PauseTransfer("xfer:1").ok && host.ResumeTransfer("xfer:1").ok
                 && host.CancelTransfer("xfer:1").ok && host.DismissTransfer("xfer:1").ok
                 && !host.RevealTransfer("xfer:999").ok,
@@ -1505,10 +1511,12 @@ namespace
             t.Check(host.CheckForUpdates().ok && host.InstallUpdate(false).ok && host.CancelUpdate().ok,
                 "All update backing methods ok");
 
-            // Agent: strict §4.2 non-escalation check
+            // Agent: strict §4.2 non-escalation check (accepts both observe & observe_only)
             auto elev = host.RequestAgentElevation("interactive", false);
+            auto elevObs = host.RequestAgentElevation("observe_only", false);
             t.Check(!elev.ok && elev.error->jsonRpcCode == kErrPermissionDenied
-                && elev.error->machineCode == "HUMAN_CONFIRM_REQUIRED",
+                && elev.error->machineCode == "HUMAN_CONFIRM_REQUIRED"
+                && !elevObs.ok && elevObs.error->machineCode == "HUMAN_CONFIRM_REQUIRED",
                 "RequestAgentElevation strictly refuses CLI/RPC elevation with HUMAN_CONFIRM_REQUIRED");
             t.Check(host.SetAgentOff("safety").ok && host.PauseAgent("human").ok && host.RevokeAgent("done").ok
                 && host.ExportAgentAudit(std::nullopt).ok && host.VerifyAgentAudit(std::nullopt, std::nullopt).ok,
