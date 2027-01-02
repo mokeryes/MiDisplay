@@ -497,19 +497,16 @@ fn run_worker_loop(
                 backoff = config.initial_backoff;
                 connected.store(true, Ordering::Release);
 
-                if state.had_connected_once {
+                if state.had_connected_once || state.projector.is_offline() {
+                    state.had_connected_once = true;
                     state.projector.mark_reconnected(initial_snap);
-                    if state.offline_notice_shown {
-                        state.offline_notice_shown = false;
-                        let _ = sink.send_request(HIDE_NOTICE_CMD, 0);
-                    }
                 } else {
                     state.had_connected_once = true;
                     state.projector.apply_full_snapshot(initial_snap, false);
-                    if state.offline_notice_shown {
-                        state.offline_notice_shown = false;
-                        let _ = sink.send_request(HIDE_NOTICE_CMD, 0);
-                    }
+                }
+                if state.offline_notice_shown {
+                    state.offline_notice_shown = false;
+                    let _ = sink.send_request(HIDE_NOTICE_CMD, 0);
                 }
 
                 state.emit_snapshot(sink.as_ref(), 0, "");
@@ -1239,6 +1236,103 @@ mod tests {
         }));
 
         adapter.stop();
+    }
+
+    #[test]
+    fn cold_start_retry_clears_offline_banner_and_renders_real_notices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_isolated(tmp.path()).unwrap();
+        let storage = Arc::new(StorageManager::open(paths.clone()).unwrap());
+        let endpoint = paths.control_endpoint.clone();
+
+        // Start IpcAdapter BEFORE any engine server exists (standalone cold start).
+        let sink = Arc::new(RecordingSink::new());
+        let adapter = IpcAdapter::start(
+            AdapterConfig {
+                config_dir: Some(tmp.path().to_path_buf()),
+                endpoint_override: Some(endpoint.clone()),
+                rpc_timeout: Duration::from_secs(3),
+                initial_backoff: Duration::from_millis(25),
+                max_backoff: Duration::from_millis(60),
+            },
+            Arc::clone(&sink) as Arc<dyn UiSink>,
+        )
+        .unwrap();
+
+        // Wait for initial cold-start connect failure to emit offline banner + NOTICE(16).
+        assert!(wait_until(Duration::from_secs(2), || {
+            sink.requests_snapshot().contains(&(crate::NOTICE, 0))
+                && sink
+                    .snapshots
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .and_then(|s| s.banner_title())
+                    == Some("与后台服务引擎断开连接")
+        }));
+        let (offline_sess, offline_gen) = sink.last_snapshot_meta().unwrap();
+        assert_eq!(offline_gen, 1);
+
+        // Now start the engine server on the same endpoint (structural_rev == 0).
+        let server = ControlServer::new(
+            EngineInfo::default(),
+            Arc::clone(&storage),
+            Arc::new(|_caller, method, _params| match method {
+                "state.snapshot" => Ok(serde_json::to_value(CanonicalStateSnapshot {
+                    platform: "macos".into(),
+                    structural_rev: 0,
+                    displays: vec![DisplaySnapshot {
+                        id: "disp:cold:1".into(),
+                        name: "Main".into(),
+                        brightness: Some(75),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .unwrap()),
+                _ => Ok(json!({ "ok": true })),
+            }),
+        );
+        server.start().unwrap();
+
+        // First successful connect after cold-start retry MUST clear offline banner, hide notice,
+        // keep same session, and increment generation past the offline placeholder!
+        assert!(wait_until(Duration::from_secs(3), || {
+            adapter.is_connected()
+                && server.has_gui_client()
+                && sink.requests_snapshot().contains(&(HIDE_NOTICE_CMD, 0))
+                && sink
+                    .last_snapshot_meta()
+                    .is_some_and(|(s, g)| s == offline_sess && g == 2)
+        }));
+        assert_eq!(
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|s| s.banner_title()),
+            None,
+            "offline banner MUST be cleared once cold-start retry connects"
+        );
+
+        // Subsequent ui.test_notice MUST render its real title rather than being shadowed by offline banner!
+        server
+            .send_ui_directive(
+                "ui.test_notice",
+                &json!({ "title": "冷启动测试通知", "detail": "服务已恢复" }),
+            )
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            sink.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|s| s.banner_title())
+                == Some("冷启动测试通知")
+        }));
+
+        adapter.stop();
+        server.stop();
     }
 
     #[test]

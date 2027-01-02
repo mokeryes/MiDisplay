@@ -254,6 +254,12 @@ impl Snapshot {
     pub(crate) fn generation_id(&self) -> u32 {
         self.generation
     }
+    #[cfg(test)]
+    pub(crate) fn banner_title(&self) -> Option<&str> {
+        self.preferences
+            .as_ref()
+            .and_then(|p| p.banner_title())
+    }
     fn valid(&self) -> bool {
         let mut ids = HashSet::new();
         self.version == 1

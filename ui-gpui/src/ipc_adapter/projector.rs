@@ -98,7 +98,6 @@ impl IpcProjector {
         &self.handles
     }
 
-    #[cfg(test)]
     pub fn is_offline(&self) -> bool {
         self.offline_reason.is_some()
     }
@@ -139,6 +138,7 @@ impl IpcProjector {
         if should_bump {
             self.bump_generation();
         }
+        self.offline_reason = None;
         self.canonical = snap;
         should_bump
     }

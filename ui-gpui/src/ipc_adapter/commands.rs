@@ -688,9 +688,11 @@ pub fn translate_command(
         }
         "layout.move" => {
             let tile_id = handles.lookup_layout_tile(cmd.key).ok_or("stale")?;
+            let dx_mm = (((cmd.value >> 16) & 0xFFFF) as u16 as i16) as i32;
+            let dy_mm = ((cmd.value & 0xFFFF) as u16 as i16) as i32;
             call(
                 "layout.move",
-                json!({ "moves": [{ "id": tile_id, "value": cmd.value }] }),
+                json!({ "moves": [{ "id": tile_id, "dx_mm": dx_mm, "dy_mm": dy_mm }] }),
                 "ok",
                 true,
             )
@@ -1885,6 +1887,49 @@ mod tests {
             TranslatedRpc::Call {
                 method: "display.set_input",
                 params: json!({"target": "disp:ddc:2", "input": 17, "opcode": 0x60, "sync": false}),
+                ack_on_ok: "ok",
+                refresh_snapshot: true,
+            }
+        );
+
+        // Layout move unpacks signed 16-bit (dx_mm, dy_mm) deltas per canonical schema
+        let pack = |dx: i16, dy: i16| -> u32 { ((dx as u16 as u32) << 16) | (dy as u16 as u32) };
+        let res_move_pos = translate_command(
+            &IncomingUiCommand {
+                op: "layout.move".into(),
+                key: tile_id,
+                value: pack(120, -45),
+                ..Default::default()
+            },
+            c,
+            h,
+        )
+        .unwrap();
+        assert_eq!(
+            res_move_pos,
+            TranslatedRpc::Call {
+                method: "layout.move",
+                params: json!({"moves": [{"id": "disp:smart:1", "dx_mm": 120, "dy_mm": -45}]}),
+                ack_on_ok: "ok",
+                refresh_snapshot: true,
+            }
+        );
+        let res_move_neg = translate_command(
+            &IncomingUiCommand {
+                op: "layout.move".into(),
+                key: tile_id,
+                value: pack(-320, 18),
+                ..Default::default()
+            },
+            c,
+            h,
+        )
+        .unwrap();
+        assert_eq!(
+            res_move_neg,
+            TranslatedRpc::Call {
+                method: "layout.move",
+                params: json!({"moves": [{"id": "disp:smart:1", "dx_mm": -320, "dy_mm": 18}]}),
                 ack_on_ok: "ok",
                 refresh_snapshot: true,
             }

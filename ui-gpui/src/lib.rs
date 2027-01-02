@@ -257,10 +257,17 @@ struct Opened {
 fn close_matching(windows: &mut Vec<Opened>, role: u32, cx: &mut App) {
     windows.retain(|w| {
         if role != 0 && w.role != role {
-            return true;
+            return w.handle.update(cx, |_, _, _| ()).is_ok();
         }
         let _ = w.handle.update(cx, |_, win, _| win.remove_window());
         false
+    })
+}
+
+fn live_open_windows_mask(windows: &mut Vec<Opened>, cx: &mut App) -> u32 {
+    windows.retain(|w| w.handle.update(cx, |_, _, _| ()).is_ok());
+    windows.iter().fold(0u32, |m, w| {
+        if w.role < 32 { m | (1u32 << w.role) } else { m }
     })
 }
 
@@ -830,11 +837,15 @@ fn md_run_inner(callback: Event) {
                 {
                     continue;
                 }
-                cx.update(|cx| close_matching(&mut windows, role, cx));
-                if ipc_adapter::is_active() {
-                    let mask = windows.iter().fold(0u32, |m, w| {
-                        if w.role < 32 { m | (1u32 << w.role) } else { m }
-                    });
+                let mask = cx.update(|cx| {
+                    close_matching(&mut windows, role, cx);
+                    if ipc_adapter::is_active() {
+                        Some(live_open_windows_mask(&mut windows, cx))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(mask) = mask {
                     ipc_adapter::report_open_windows_mask_global(mask);
                 }
                 if cmd >= CLEAR && cmd != NOTICE {
@@ -886,13 +897,7 @@ fn md_run_inner(callback: Event) {
                     match result {
                         Ok(handle) => {
                             windows.push(Opened { role, handle });
-                            if ipc_adapter::is_active() {
-                                let mask = windows.iter().fold(0u32, |m, w| {
-                                    if w.role < 32 { m | (1u32 << w.role) } else { m }
-                                });
-                                ipc_adapter::report_ui_state_global(mask, Some(model.page as u32));
-                            }
-                            cx.update(|cx| {
+                            let mask = cx.update(|cx| {
                                 let _ = handle.update(cx, |_, w, _| {
                                     eprintln!(
                                         "draw role={role} index={index} scale={} cpu_us={}",
@@ -901,7 +906,15 @@ fn md_run_inner(callback: Event) {
                                     );
                                     callback(role, native(w), index as u32);
                                 });
+                                if ipc_adapter::is_active() {
+                                    Some(live_open_windows_mask(&mut windows, cx))
+                                } else {
+                                    None
+                                }
                             });
+                            if let Some(mask) = mask {
+                                ipc_adapter::report_ui_state_global(mask, Some(model.page as u32));
+                            }
                         }
                         Err(e) => {
                             eprintln!("open {role}: {e}");
