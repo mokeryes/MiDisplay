@@ -1,6 +1,10 @@
 #include "../ControlRpcDispatcher.h"
 #include "../LaunchOptions.h"
 #include "../LegacyRegistryExporter.h"
+#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
+#include "../RustControlBridge.h"
+#include <filesystem>
+#endif
 
 #include <iostream>
 #include <stdexcept>
@@ -814,8 +818,141 @@ namespace
             t.Check(stopResp.Get("result")->Get("stopping")->AsBool()
                 && host.shutdownRequested && host.lastShutdownGraceful && host.lastShutdownRestore,
                 "daemon.stop triggers graceful display-restoring shutdown");
+
+            // Direct DispatchMethod (used by MdControlRpcDispatchFn) + structured event sink
+            std::vector<std::tuple<std::string, std::string, bool, std::string>> structuredEvents;
+            rpc.SetStructuredEventSink([&](std::string_view topic, std::string_view kind, bool structural, std::string const& payload) {
+                structuredEvents.emplace_back(std::string(topic), std::string(kind), structural, payload);
+            });
+            auto directOk = rpc.DispatchMethod("display.set_brightness", R"({"target":"@selected","value":62})");
+            t.Check(directOk.ok && directOk.jsonRpcErrorCode == 0
+                && directOk.json.find("\"brightness\":62") != std::string::npos,
+                "DispatchMethod returns result JSON directly for md_control_* FFI");
+            t.Check(!structuredEvents.empty()
+                && std::get<0>(structuredEvents.back()) == "display"
+                && std::get<1>(structuredEvents.back()) == "display.brightness_changed"
+                && std::get<2>(structuredEvents.back()) == false,
+                "StructuredEventSink emits topic/kind/structural/payload for md_control_broadcast_event");
+
+            auto directErr = rpc.DispatchMethod("display.get", R"({"target":"@all"})");
+            t.Check(!directErr.ok && directErr.jsonRpcErrorCode == kErrInvalidParams
+                && directErr.json.find("\"INVALID_PARAMS\"") != std::string::npos,
+                "DispatchMethod returns full RpcError JSON on failure");
         });
     }
+
+#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
+    void TestRustControlBridgeLiveFfi(TestRunner& t)
+    {
+        t.Case("RustControlBridge live FFI: LegacyRegistryExporter -> md_control_* -> ControlRpcDispatcher", [&] {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::path const tempDir = fs::temp_directory_path(ec)
+                / ("midisplay-win-bridge-test-" + std::to_string(reinterpret_cast<uintptr_t>(&t)));
+            fs::remove_all(tempDir, ec);
+            fs::create_directories(tempDir, ec);
+            struct DirCleanup { fs::path p; ~DirCleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{ tempDir };
+
+            MockControlEngineHost mockHost;
+            ControlRpcDispatcher rpc(mockHost);
+
+            struct FfiCtx { ControlRpcDispatcher* rpc; } ffiCtx{ &rpc };
+            auto dispatchCb = [](
+                void* ud, uint8_t ch, uint8_t actor, uint32_t, uint32_t pid,
+                char const* method, uint8_t const* paramsPtr, size_t paramsLen, MdByteSlice* out) -> int32_t {
+                auto* ctx = static_cast<FfiCtx*>(ud);
+                std::string_view params(
+                    paramsPtr ? reinterpret_cast<char const*>(paramsPtr) : "", paramsLen);
+                return DispatchMethodToMdByteSlice(*ctx->rpc, ch, actor, pid, method ? method : "", params, out);
+            };
+
+            RustControlHost::Options opt{};
+            opt.configDirOverrideUtf8 = tempDir.string();
+            opt.engineVersionUtf8 = "2.5.0-bridge-test";
+            opt.hostIdUtf8 = "A1B2C3D4";
+            opt.headlessMode = true;
+            opt.enableFileWatcher = false;
+            opt.userData = &ffiCtx;
+            opt.onRpcDispatch = +dispatchCb;
+
+            MdStatus st = MD_OK;
+            auto hostOpt = RustControlHost::Create(opt, &st);
+            t.Check(hostOpt.has_value() && st == MD_OK, "RustControlHost::Create succeeded");
+            auto& ctrl = *hostOpt;
+
+            auto paths = ctrl.GetPaths();
+            t.Check(paths.has_value() && paths->isolated && !paths->controlEndpoint.empty() && !paths->agentEndpoint.empty(),
+                "md_control_get_paths_json returned isolated endpoints");
+
+            // Export full §2.5 Windows Registry snapshot via LegacyRegistryExporter and migrate via Rust C ABI
+            CountingLegacySource src;
+            BleProtocol::MonitorProfileData m{};
+            m.id = "550e8400-e29b-41d4-a716-446655440000";
+            m.name = "Redmi G Pro 27U";
+            m.bleEnabled = true;
+            m.bleDeviceId = "A3F91C02";
+            m.bleToken = "BRIDGE-SECRET-TOKEN-42";
+            m.bleAddress = "AA:BB:CC:DD:EE:FF";
+            m.adbEnabled = true;
+            m.adbAddress = "127.0.0.1:1";
+            m.linkedDisplayKey = "edid:REDMI-27U";
+            src.inner.strings["Monitors"] = BleProtocol::SerializeMonitorProfilesJson({ m });
+            src.inner.strings["SelectedMonitorId"] = m.id;
+            src.inner.strings["PortHostOverridesJson"] = R"({"edid:REDMI-27U":{"29":1,"23":0}})";
+            src.inner.strings["DisplayAliasesJson"] = R"({"edid:REDMI-27U":"MainDesk"})";
+            src.inner.dwords["SyncInputSwitch"] = 1u;
+            Config::GpuiPreferencesBits gp{};
+            gp.embossDepth = 68u;
+            gp.soft = true;
+            gp.dark = true;
+            gp.showAudioMixer = false;
+            src.inner.dwords["GpuiPreferences"] = Config::EncodeGpuiPreferences(gp);
+
+            auto const snap = Config::ReadLegacyRegistrySnapshot(src);
+            std::string const legacyJson = Config::ExportLegacyRegistryJson(snap, /*includeSecrets=*/true);
+            auto migReport = ctrl.MigrateLegacyWindowsJson(legacyJson, /*checkOnly=*/false, /*force=*/false, &st);
+            t.Check(migReport.has_value() && st == MD_OK, "md_control_config_migrate_legacy_json succeeded");
+
+            auto cfgRaw = ctrl.ConfigGetJson();
+            t.Check(cfgRaw.has_value(), "md_control_config_get_json succeeded");
+            t.Check(cfgRaw->find("BRIDGE-SECRET-TOKEN-42") == std::string::npos,
+                "Migrated config.toml NEVER leaks BLE token");
+            t.Check(cfgRaw->find("127.0.0.1:1") != std::string::npos,
+                "Migrated smart monitor ADB address landed in config.toml");
+
+            auto tok = ctrl.GetBleToken(m.id);
+            t.Check(tok.has_value() && *tok == "BRIDGE-SECRET-TOKEN-42",
+                "Migrated BLE token round-tripped cleanly via secrets.json");
+
+            // Verify MergeGpuiPreferencesFromConfigJson preserves reducedMotion while applying migrated UI theme
+            auto parsedCfg = PeerProtocol::Json::Parse(*cfgRaw);
+            t.Check(parsedCfg.has_value(), "Config JSON parses cleanly");
+            Config::GpuiPreferencesBits base{};
+            base.reducedMotion = true;
+            auto merged = MergeGpuiPreferencesFromConfigJson(*parsedCfg, base);
+            t.Check(merged.soft && merged.dark && merged.embossDepth == 68u
+                && !merged.showAudioMixer && merged.reducedMotion,
+                "MergeGpuiPreferencesFromConfigJson mirrors theme/appearance/depth/panel while preserving reducedMotion");
+
+            // Verify DispatchMethodToMdByteSlice roundtrip & IPC start/broadcast/stop
+            MdByteSlice outSlice{};
+            std::string const params = R"({"target":"@selected","value":55})";
+            int32_t const rc = DispatchMethodToMdByteSlice(
+                rpc, MD_CONTROL_CHANNEL_CONTROL, MD_CONTROL_ACTOR_HUMAN, 1234u,
+                "display.set_brightness", params, &outSlice);
+            ScopedMdByteSlice owned(outSlice);
+            t.Check(rc == 0 && owned.View().find("\"brightness\":55") != std::string_view::npos,
+                "DispatchMethodToMdByteSlice returned ok result slice");
+
+            t.Check(ctrl.StartIpc() == MD_OK, "md_control_start_ipc succeeded");
+            uint64_t seq = 0u;
+            t.Check(ctrl.BroadcastEvent("display", "display.brightness_changed", false, R"({"brightness":55})", &seq) == MD_OK
+                && seq >= 1u, "md_control_broadcast_event succeeded");
+            t.Check(ctrl.ConfigFlush() == MD_OK, "md_control_config_flush succeeded");
+            t.Check(ctrl.StopIpc() == MD_OK, "md_control_stop_ipc succeeded");
+        });
+    }
+#endif
 }
 
 int RunControlAndMigrationTests(bool verbose = true)
@@ -825,6 +962,9 @@ int RunControlAndMigrationTests(bool verbose = true)
     TestLaunchOptionsParsing(runner);
     TestLegacyRegistryExporter(runner);
     TestControlRpcDispatcher(runner);
+#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
+    TestRustControlBridgeLiveFfi(runner);
+#endif
     return runner.passed;
 }
 

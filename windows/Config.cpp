@@ -6,7 +6,9 @@
 #include "Config.h"
 #include "LegacyRegistryExporter.h"
 #include "Util.h"
+#include "midisplay_core.h"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -41,6 +43,77 @@ namespace
 
     std::mutex g_configDirMutex;
     std::wstring g_configDirOverride;
+    std::atomic<MdControlHost*> g_controlHost{ nullptr };
+
+    struct ScopedSliceGuard
+    {
+        MdByteSlice slice{};
+        ~ScopedSliceGuard()
+        {
+            if (slice.ptr != nullptr || slice.cap != 0u)
+            {
+                md_core_free_slice(slice);
+                slice = {};
+            }
+        }
+        std::string_view View() const noexcept
+        {
+            if (slice.ptr == nullptr || slice.len == 0u) return {};
+            return std::string_view(reinterpret_cast<char const*>(slice.ptr), slice.len);
+        }
+    };
+
+    std::optional<PeerProtocol::Json::Value> ControlGetConfigJson(char const* key)
+    {
+        MdControlHost* const host = g_controlHost.load(std::memory_order_acquire);
+        if (!host) return std::nullopt;
+        ScopedSliceGuard guard;
+        if (md_control_config_get_json(host, key, &guard.slice) != MD_OK) return std::nullopt;
+        return PeerProtocol::Json::Parse(guard.View());
+    }
+
+    bool ControlSetConfigEntry(std::string const& key, PeerProtocol::Json::Value value, bool flushNow = true)
+    {
+        MdControlHost* const host = g_controlHost.load(std::memory_order_acquire);
+        if (!host) return false;
+        PeerProtocol::Json::Object entries;
+        entries[key] = std::move(value);
+        std::string const encoded = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(entries)));
+        ScopedSliceGuard guard;
+        MdStatus const st = md_control_config_set_json(
+            host,
+            reinterpret_cast<uint8_t const*>(encoded.data()),
+            encoded.size(),
+            0u,
+            &guard.slice);
+        if (st != MD_OK) return false;
+        if (flushNow) (void)md_control_config_flush(host);
+        return true;
+    }
+
+    std::optional<PeerProtocol::Json::Value> ControlGetStateJson()
+    {
+        MdControlHost* const host = g_controlHost.load(std::memory_order_acquire);
+        if (!host) return std::nullopt;
+        ScopedSliceGuard guard;
+        if (md_control_state_get_json(host, &guard.slice) != MD_OK) return std::nullopt;
+        return PeerProtocol::Json::Parse(guard.View());
+    }
+
+    std::optional<std::wstring> ControlGetPathFieldW(char const* field)
+    {
+        MdControlHost* const host = g_controlHost.load(std::memory_order_acquire);
+        if (!host) return std::nullopt;
+        ScopedSliceGuard guard;
+        if (md_control_get_paths_json(host, &guard.slice) != MD_OK) return std::nullopt;
+        auto parsed = PeerProtocol::Json::Parse(guard.View());
+        if (!parsed || !parsed->IsObject()) return std::nullopt;
+        if (auto const* v = parsed->Get(field); v && v->IsString() && !v->AsString().empty())
+        {
+            return Util::Utf8ToWide(v->AsString());
+        }
+        return std::nullopt;
+    }
 
     std::optional<std::wstring> EffectiveConfigDirOverride()
     {
@@ -459,6 +532,37 @@ std::string Config::HostId()
         return cached;
     }
 
+    if (MdControlHost* const host = g_controlHost.load(std::memory_order_acquire))
+    {
+        if (auto st = ControlGetStateJson(); st && st->IsObject())
+        {
+            if (auto const* hid = st->Get("host_id"); hid && hid->IsString())
+            {
+                if (auto norm = BleProtocol::NormalizeDeviceId(hid->AsString()))
+                {
+                    cached = *norm;
+                    return cached;
+                }
+            }
+        }
+        // Generate deterministic-format 8-hex host_id and persist to state.json (never mutating legacy Registry)
+        std::random_device rd;
+        uint32_t word = rd();
+        static constexpr char kUpperHex[] = "0123456789ABCDEF";
+        std::string generated;
+        generated.reserve(8);
+        for (int shift = 28; shift >= 0; shift -= 4)
+        {
+            generated.push_back(kUpperHex[(word >> shift) & 0xF]);
+        }
+        PeerProtocol::Json::Object patch;
+        patch["host_id"] = PeerProtocol::Json::Value(generated);
+        std::string const patchJson = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(patch)));
+        (void)md_control_state_merge_json(host, reinterpret_cast<uint8_t const*>(patchJson.data()), patchJson.size());
+        cached = std::move(generated);
+        return cached;
+    }
+
     if (auto stored = ReadRegistryString(kHostIdValue))
     {
         auto utf8 = Util::WideToUtf8(*stored);
@@ -485,6 +589,59 @@ std::string Config::HostId()
 
 std::vector<Config::MonitorProfile> Config::LoadMonitors()
 {
+    if (MdControlHost* const host = g_controlHost.load(std::memory_order_acquire))
+    {
+        std::vector<MonitorProfile> profiles;
+        auto const stateVal = ControlGetStateJson();
+        PeerProtocol::Json::Object const* lastPortsObj = nullptr;
+        if (stateVal && stateVal->IsObject())
+        {
+            if (auto const* lp = stateVal->Get("last_known_local_ports")) lastPortsObj = lp->AsObject();
+        }
+        if (auto arrVal = ControlGetConfigJson("displays.smart_monitors"); arrVal && arrVal->IsArray())
+        {
+            for (auto const& item : *arrVal->AsArray())
+            {
+                auto const* obj = item.AsObject();
+                if (!obj) continue;
+                MonitorProfile p{};
+                if (auto const* v = item.Get("id")) p.id = v->AsString();
+                if (p.id.empty()) continue;
+                if (auto const* v = item.Get("name"); v && !v->AsString().empty()) p.name = Util::Utf8ToWide(v->AsString());
+                if (auto const* v = item.Get("linked_display_id")) p.linkedDisplayKey = Util::Utf8ToWide(v->AsString());
+                if (auto const* v = item.Get("manual_display_override")) p.manualDisplayOverride = v->AsBool(false);
+                if (auto const* adb = item.Get("adb"); adb && adb->IsObject())
+                {
+                    if (auto const* v = adb->Get("enabled")) p.adbEnabled = v->AsBool(false);
+                    if (auto const* v = adb->Get("address")) p.adbAddress = Util::Utf8ToWide(v->AsString());
+                }
+                if (auto const* ble = item.Get("ble"); ble && ble->IsObject())
+                {
+                    if (auto const* v = ble->Get("enabled")) p.bleEnabled = v->AsBool(false);
+                    if (auto const* v = ble->Get("device_id")) p.bleDeviceId = v->AsString();
+                    if (auto const* v = ble->Get("peripheral_id")) p.bleAddress = v->AsString();
+                }
+                // Hydrate BLE token from DPAPI + user-SID DACL secrets.json (never stored in config.toml)
+                ScopedSliceGuard tokSlice;
+                if (md_control_secrets_get_ble_token(host, p.id.c_str(), &tokSlice.slice) == MD_OK
+                    && !tokSlice.View().empty())
+                {
+                    p.bleToken.assign(tokSlice.View().data(), tokSlice.View().size());
+                }
+                if (lastPortsObj != nullptr)
+                {
+                    if (auto it = lastPortsObj->find(p.id); it != lastPortsObj->end() && it->second.IsInt())
+                    {
+                        int const port = static_cast<int>(it->second.AsInt64(-1));
+                        if (BleProtocol::IsValidSourceId(port)) p.lastKnownLocalPort = port;
+                    }
+                }
+                profiles.push_back(std::move(p));
+            }
+        }
+        return profiles;
+    }
+
     auto const tomlMonitors = ReadSmartMonitorsFromConfigToml(ConfigTomlPath());
     if (IsIsolatedConfigDir())
     {
@@ -545,6 +702,52 @@ std::vector<Config::MonitorProfile> Config::LoadMonitors()
 
 bool Config::SaveMonitors(std::vector<MonitorProfile> const& monitors)
 {
+    if (MdControlHost* const host = g_controlHost.load(std::memory_order_acquire))
+    {
+        PeerProtocol::Json::Array arr;
+        PeerProtocol::Json::Object lastPorts;
+        for (auto const& item : monitors)
+        {
+            auto const data = item.ToData();
+            PeerProtocol::Json::Object mo;
+            mo["id"] = PeerProtocol::Json::Value(data.id);
+            mo["name"] = PeerProtocol::Json::Value(data.name);
+            mo["linked_display_id"] = PeerProtocol::Json::Value(data.linkedDisplayKey);
+            mo["manual_display_override"] = PeerProtocol::Json::Value(data.manualDisplayOverride);
+
+            PeerProtocol::Json::Object adbObj;
+            adbObj["enabled"] = PeerProtocol::Json::Value(data.adbEnabled);
+            adbObj["address"] = PeerProtocol::Json::Value(data.adbAddress);
+            mo["adb"] = PeerProtocol::Json::Value(std::move(adbObj));
+
+            PeerProtocol::Json::Object bleObj;
+            bleObj["enabled"] = PeerProtocol::Json::Value(data.bleEnabled);
+            bleObj["device_id"] = PeerProtocol::Json::Value(data.bleDeviceId);
+            bleObj["peripheral_id"] = PeerProtocol::Json::Value(data.bleAddress);
+            mo["ble"] = PeerProtocol::Json::Value(std::move(bleObj));
+            arr.push_back(PeerProtocol::Json::Value(std::move(mo)));
+
+            // Persist BLE token strictly into DPAPI-encrypted secrets.json (never config.toml)
+            if (!data.bleToken.empty())
+            {
+                (void)md_control_secrets_set_ble_token(host, data.id.c_str(), data.bleToken.c_str());
+            }
+            if (data.lastKnownLocalPort.has_value() && BleProtocol::IsValidSourceId(*data.lastKnownLocalPort))
+            {
+                lastPorts[data.id] = PeerProtocol::Json::Value(*data.lastKnownLocalPort);
+            }
+        }
+        bool const ok = ControlSetConfigEntry("displays.smart_monitors", PeerProtocol::Json::Value(std::move(arr)), true);
+        if (!lastPorts.empty())
+        {
+            PeerProtocol::Json::Object patch;
+            patch["last_known_local_ports"] = PeerProtocol::Json::Value(std::move(lastPorts));
+            std::string const patchJson = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(patch)));
+            (void)md_control_state_merge_json(host, reinterpret_cast<uint8_t const*>(patchJson.data()), patchJson.size());
+        }
+        return ok;
+    }
+
     std::vector<BleProtocol::MonitorProfileData> dataList;
     dataList.reserve(monitors.size());
     for (auto const& item : monitors)
@@ -596,6 +799,15 @@ bool Config::SaveMonitors(std::vector<MonitorProfile> const& monitors)
 
 std::optional<std::string> Config::SelectedMonitorId()
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        if (auto v = ControlGetConfigJson("displays.selected_id"); v && v->IsString() && !v->AsString().empty())
+        {
+            return v->AsString();
+        }
+        return std::nullopt;
+    }
+
     auto const tomlMonitors = ReadSmartMonitorsFromConfigToml(ConfigTomlPath());
     if (IsIsolatedConfigDir())
     {
@@ -621,6 +833,10 @@ std::optional<std::string> Config::SelectedMonitorId()
 
 bool Config::SetSelectedMonitorId(std::optional<std::string> const& id)
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("displays.selected_id", PeerProtocol::Json::Value(id ? *id : std::string{}), true);
+    }
     if (id && !id->empty())
     {
         return WriteRegistryString(kSelectedMonitorIdValue, Util::Utf8ToWide(*id));
@@ -658,7 +874,7 @@ bool Config::HasConfiguredMonitor()
             return true;
         }
     }
-    if (IsIsolatedConfigDir())
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr || IsIsolatedConfigDir())
     {
         return false;
     }
@@ -718,14 +934,21 @@ std::optional<std::wstring> Config::DeviceAddress()
             }
         }
     }
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr || IsIsolatedConfigDir())
+    {
+        return std::nullopt;
+    }
     return ReadRegistryString(kLegacyDeviceAddressValue);
 }
 
 bool Config::SetDeviceAddress(std::optional<std::wstring> const& address)
 {
-    if (!WriteRegistryString(kLegacyDeviceAddressValue, address))
+    if (g_controlHost.load(std::memory_order_acquire) == nullptr)
     {
-        return false;
+        if (!WriteRegistryString(kLegacyDeviceAddressValue, address))
+        {
+            return false;
+        }
     }
     auto monitors = LoadMonitors();
     if (!address || address->empty())
@@ -774,79 +997,85 @@ std::optional<std::wstring> Config::Normalize(std::wstring const& raw)
 
 std::optional<bool> Config::CaptureVolumeKeys()
 {
+    if (auto v = ControlGetConfigJson("audio.capture_volume_keys"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
-    DWORD value = 0, size = sizeof(value);
-    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kCaptureVolumeKeysValue,
-        RRF_RT_REG_DWORD, nullptr, &value, &size);
-    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
-    if (status != ERROR_SUCCESS) return std::nullopt;
-    return value != 0;
+    if (auto stored = ReadRegistryDwordFrom(kRegistryPath, kCaptureVolumeKeysValue))
+    {
+        return *stored != 0;
+    }
+    return false;
 }
 
 bool Config::SetCaptureVolumeKeys(bool enabled)
 {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
-        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
-    DWORD value = enabled ? 1 : 0;
-    auto status = RegSetValueExW(key, kCaptureVolumeKeysValue, 0, REG_DWORD,
-        reinterpret_cast<BYTE const*>(&value), sizeof(value));
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS;
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("audio.capture_volume_keys", PeerProtocol::Json::Value(enabled), true);
+    }
+    return WriteRegistryDword(kCaptureVolumeKeysValue, enabled ? 1 : 0);
 }
 
 std::optional<bool> Config::ShowMonitorVolumeOsd()
 {
+    if (auto v = ControlGetConfigJson("ui.show_monitor_volume_osd"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
-    DWORD value = 0, size = sizeof(value);
-    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kShowMonitorVolumeOsdValue,
-        RRF_RT_REG_DWORD, nullptr, &value, &size);
-    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
-    if (status != ERROR_SUCCESS) return std::nullopt;
-    return value != 0;
+    if (auto stored = ReadRegistryDwordFrom(kRegistryPath, kShowMonitorVolumeOsdValue))
+    {
+        return *stored != 0;
+    }
+    return false;
 }
 
 bool Config::SetShowMonitorVolumeOsd(bool show)
 {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
-        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
-    DWORD value = show ? 1 : 0;
-    auto status = RegSetValueExW(key, kShowMonitorVolumeOsdValue, 0, REG_DWORD,
-        reinterpret_cast<BYTE const*>(&value), sizeof(value));
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS;
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("ui.show_monitor_volume_osd", PeerProtocol::Json::Value(show), true);
+    }
+    return WriteRegistryDword(kShowMonitorVolumeOsdValue, show ? 1 : 0);
 }
 
 bool Config::SyncInputSwitch()
 {
+    if (auto v = ControlGetConfigJson("displays.sync_input_switch"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
-    DWORD value = 0, size = sizeof(value);
-    auto status = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kSyncInputSwitchValue,
-        RRF_RT_REG_DWORD, nullptr, &value, &size);
-    return status == ERROR_SUCCESS && value != 0; // 缺省 / 读取失败均为 false
+    return ReadRegistryDwordFrom(kRegistryPath, kSyncInputSwitchValue).value_or(0) != 0;
 }
 
 bool Config::SetSyncInputSwitch(bool enabled)
 {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
-        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
-    DWORD value = enabled ? 1 : 0;
-    auto status = RegSetValueExW(key, kSyncInputSwitchValue, 0, REG_DWORD,
-        reinterpret_cast<BYTE const*>(&value), sizeof(value));
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS;
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("displays.sync_input_switch", PeerProtocol::Json::Value(enabled), true);
+    }
+    return WriteRegistryDword(kSyncInputSwitchValue, enabled ? 1 : 0);
 }
 
 bool Config::HasCaptureVolumeKeysPreference()
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return true;
+    }
     EnsureLegacyRegistryMigrated();
     return ReadRegistryDwordFrom(kRegistryPath, kCaptureVolumeKeysValue).has_value();
 }
 
 bool Config::EffectiveCaptureVolumeKeys()
 {
+    if (auto v = ControlGetConfigJson("audio.capture_volume_keys"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
     if (auto stored = ReadRegistryDwordFrom(kRegistryPath, kCaptureVolumeKeysValue))
     {
@@ -898,49 +1127,89 @@ bool Config::SetVolumeFixedMonitorId(std::string const& monitorId)
 
 bool Config::ShowPictureControlsInPanel()
 {
+    if (auto v = ControlGetConfigJson("ui.panel.show_picture_controls"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
     return ReadRegistryDwordFrom(kRegistryPath, kShowPictureControlsValue).value_or(1) != 0;
 }
 
 bool Config::SetShowPictureControlsInPanel(bool show)
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("ui.panel.show_picture_controls", PeerProtocol::Json::Value(show), true);
+    }
     return WriteRegistryDword(kShowPictureControlsValue, show ? 1 : 0);
 }
 
 bool Config::ShowDisplayCardInPanel()
 {
+    if (auto v = ControlGetConfigJson("ui.panel.show_display_card"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
     return ReadRegistryDwordFrom(kRegistryPath, kShowDisplayCardValue).value_or(1) != 0;
 }
 
 bool Config::SetShowDisplayCardInPanel(bool show)
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("ui.panel.show_display_card", PeerProtocol::Json::Value(show), true);
+    }
     return WriteRegistryDword(kShowDisplayCardValue, show ? 1 : 0);
 }
 
 bool Config::DebugLoggingEnabled()
 {
-    EnsureLegacyRegistryMigrated();
-    bool enabled = ReadRegistryDwordFrom(kRegistryPath, kDebugLoggingValue).value_or(0) != 0;
+    bool enabled = false;
+    if (auto v = ControlGetConfigJson("daemon.debug_logging"); v && v->IsBool())
+    {
+        enabled = v->AsBool();
+    }
+    else
+    {
+        EnsureLegacyRegistryMigrated();
+        enabled = ReadRegistryDwordFrom(kRegistryPath, kDebugLoggingValue).value_or(0) != 0;
+    }
     MiDisplay::AppLogger::Shared().SetDebugEnabled(enabled);
     return enabled;
 }
 
 bool Config::SetDebugLoggingEnabled(bool enabled)
 {
-    bool ok = WriteRegistryDword(kDebugLoggingValue, enabled ? 1 : 0);
+    bool ok = false;
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        ok = ControlSetConfigEntry("daemon.debug_logging", PeerProtocol::Json::Value(enabled), true);
+    }
+    else
+    {
+        ok = WriteRegistryDword(kDebugLoggingValue, enabled ? 1 : 0);
+    }
     MiDisplay::AppLogger::Shared().SetDebugEnabled(enabled);
     return ok;
 }
 
 bool Config::OffHostAutoDisconnectEnabled()
 {
+    if (auto v = ControlGetConfigJson("displays.off_host_auto_disconnect"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
     return ReadRegistryDwordFrom(kRegistryPath, kOffHostAutoDisconnectValue).value_or(1) != 0;
 }
 
 bool Config::SetOffHostAutoDisconnectEnabled(bool enabled)
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("displays.off_host_auto_disconnect", PeerProtocol::Json::Value(enabled), true);
+    }
     return WriteRegistryDword(kOffHostAutoDisconnectValue, enabled ? 1 : 0);
 }
 
@@ -1110,17 +1379,33 @@ std::string Config::LocalComputerNameUtf8()
 
 bool Config::ClipboardSyncEnabled()
 {
+    if (auto v = ControlGetConfigJson("clipboard.enabled"); v && v->IsBool())
+    {
+        return v->AsBool();
+    }
     EnsureLegacyRegistryMigrated();
     return ReadRegistryDwordFrom(kRegistryPath, kClipboardSyncEnabledValue).value_or(1) != 0;
 }
 
 bool Config::SetClipboardSyncEnabled(bool enabled)
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("clipboard.enabled", PeerProtocol::Json::Value(enabled), true);
+    }
     return WriteRegistryDword(kClipboardSyncEnabledValue, enabled ? 1 : 0);
 }
 
 std::wstring Config::DefaultPasteDirectory()
 {
+    if (auto v = ControlGetConfigJson("clipboard.default_paste_directory"); v && v->IsString())
+    {
+        auto trimmed = Util::Trim(Util::Utf8ToWide(v->AsString()));
+        if (!trimmed.empty())
+        {
+            return trimmed;
+        }
+    }
     EnsureLegacyRegistryMigrated();
     if (auto stored = ReadRegistryString(kDefaultPasteDirectoryValue))
     {
@@ -1150,6 +1435,11 @@ std::wstring Config::DefaultPasteDirectory()
 bool Config::SetDefaultPasteDirectory(std::wstring const& directory)
 {
     auto trimmed = Util::Trim(directory);
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("clipboard.default_paste_directory",
+            PeerProtocol::Json::Value(Util::WideToUtf8(trimmed)), true);
+    }
     if (trimmed.empty())
     {
         return WriteRegistryString(kDefaultPasteDirectoryValue, std::nullopt);
@@ -1237,51 +1527,93 @@ bool Config::SetFirstRunSystemAuthPrompted(bool prompted)
 
 std::unordered_map<std::string, std::unordered_map<uint32_t, int>> Config::LoadPortHostOverrides()
 {
-    EnsureLegacyRegistryMigrated();
     std::unordered_map<std::string, std::unordered_map<uint32_t, int>> result;
+    auto parseOverridesObj = [&](PeerProtocol::Json::Object const& rootObj) {
+        for (auto const& [displayKey, portsVal] : rootObj)
+        {
+            if (displayKey.empty()) continue;
+            auto const* portsObj = portsVal.AsObject();
+            if (!portsObj) continue;
+            std::unordered_map<uint32_t, int> portMap;
+            for (auto const& [portKey, hostVal] : *portsObj)
+            {
+                if (portKey.empty()) continue;
+                uint64_t codeAcc = 0;
+                bool validCode = true;
+                for (char ch : portKey)
+                {
+                    if (ch < '0' || ch > '9') { validCode = false; break; }
+                    codeAcc = codeAcc * 10u + static_cast<uint64_t>(ch - '0');
+                    if (codeAcc > 0xFFFFFFFFu) { validCode = false; break; }
+                }
+                if (!validCode || codeAcc == 0u) continue;
+                int host = -2;
+                if (hostVal.IsNumber())
+                {
+                    host = static_cast<int>(hostVal.AsInt64(-2));
+                }
+                else if (hostVal.IsString())
+                {
+                    auto const s = hostVal.AsString();
+                    if (s == "mac") host = 1;
+                    else if (s == "win") host = 0;
+                    else if (s == "auto") host = -1;
+                }
+                if (host == -1 || host == 0 || host == 1)
+                {
+                    portMap[static_cast<uint32_t>(codeAcc)] = host;
+                }
+            }
+            if (!portMap.empty())
+            {
+                result.emplace(displayKey, std::move(portMap));
+            }
+        }
+    };
+
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        if (auto v = ControlGetConfigJson("displays.port_host_overrides"); v && v->IsObject())
+        {
+            parseOverridesObj(*v->AsObject());
+        }
+        return result;
+    }
+
+    EnsureLegacyRegistryMigrated();
     auto raw = ReadRegistryString(kPortHostOverridesJsonValue);
     if (!raw || raw->empty()) return result;
 
     auto parsed = PeerProtocol::Json::Parse(Util::WideToUtf8(*raw));
-    if (!parsed) return result;
-    auto const* rootObj = parsed->AsObject();
-    if (!rootObj) return result;
-
-    for (auto const& [displayKey, portsVal] : *rootObj)
-    {
-        if (displayKey.empty()) continue;
-        auto const* portsObj = portsVal.AsObject();
-        if (!portsObj) continue;
-        std::unordered_map<uint32_t, int> portMap;
-        for (auto const& [portKey, hostVal] : *portsObj)
-        {
-            if (portKey.empty() || !hostVal.IsNumber()) continue;
-            uint64_t codeAcc = 0;
-            bool validCode = true;
-            for (char ch : portKey)
-            {
-                if (ch < '0' || ch > '9') { validCode = false; break; }
-                codeAcc = codeAcc * 10u + static_cast<uint64_t>(ch - '0');
-                if (codeAcc > 0xFFFFFFFFu) { validCode = false; break; }
-            }
-            if (!validCode || codeAcc == 0u) continue;
-            int const host = static_cast<int>(hostVal.AsInt64(-2));
-            if (host == -1 || host == 0 || host == 1)
-            {
-                portMap[static_cast<uint32_t>(codeAcc)] = host;
-            }
-        }
-        if (!portMap.empty())
-        {
-            result.emplace(displayKey, std::move(portMap));
-        }
-    }
+    if (!parsed || !parsed->IsObject()) return result;
+    parseOverridesObj(*parsed->AsObject());
     return result;
 }
 
 bool Config::SavePortHostOverrides(
     std::unordered_map<std::string, std::unordered_map<uint32_t, int>> const& overrides)
 {
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        PeerProtocol::Json::Object root;
+        for (auto const& [displayKey, portMap] : overrides)
+        {
+            if (displayKey.empty() || portMap.empty()) continue;
+            PeerProtocol::Json::Object portsObj;
+            for (auto const& [portCode, host] : portMap)
+            {
+                if (portCode == 0u || (host != -1 && host != 0 && host != 1)) continue;
+                portsObj[std::to_string(portCode)] = PeerProtocol::Json::Value(
+                    host == 1 ? "mac" : (host == 0 ? "win" : "auto"));
+            }
+            if (!portsObj.empty())
+            {
+                root[displayKey] = PeerProtocol::Json::Value(std::move(portsObj));
+            }
+        }
+        return ControlSetConfigEntry("displays.port_host_overrides", PeerProtocol::Json::Value(std::move(root)), true);
+    }
+
     PeerProtocol::Json::Object root;
     for (auto const& [displayKey, portMap] : overrides)
     {
@@ -1307,8 +1639,23 @@ bool Config::SavePortHostOverrides(
 
 std::unordered_map<std::string, std::string> Config::LoadDisplayAliases()
 {
-    EnsureLegacyRegistryMigrated();
     std::unordered_map<std::string, std::string> result;
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        if (auto v = ControlGetConfigJson("displays.aliases"); v && v->IsObject())
+        {
+            for (auto const& [displayKey, nameVal] : *v->AsObject())
+            {
+                if (!displayKey.empty() && nameVal.IsString() && !nameVal.AsString().empty())
+                {
+                    result.emplace(displayKey, nameVal.AsString());
+                }
+            }
+        }
+        return result;
+    }
+
+    EnsureLegacyRegistryMigrated();
     auto raw = ReadRegistryString(kDisplayAliasesJsonValue);
     if (!raw || raw->empty()) return result;
 
@@ -1337,6 +1684,10 @@ bool Config::SaveDisplayAliases(std::unordered_map<std::string, std::string> con
         if (displayKey.empty() || alias.empty()) continue;
         root[displayKey] = PeerProtocol::Json::Value(alias);
     }
+    if (g_controlHost.load(std::memory_order_acquire) != nullptr)
+    {
+        return ControlSetConfigEntry("displays.aliases", PeerProtocol::Json::Value(std::move(root)), true);
+    }
     if (root.empty())
     {
         return WriteRegistryString(kDisplayAliasesJsonValue, std::nullopt);
@@ -1363,6 +1714,7 @@ bool Config::IsIsolatedConfigDir()
 
 std::wstring Config::ConfigTomlPath()
 {
+    if (auto p = ControlGetPathFieldW("config_file")) return *p;
     if (auto overrideDir = EffectiveConfigDirOverride())
     {
         return Util::JoinPath(*overrideDir, L"config.toml");
@@ -1374,6 +1726,7 @@ std::wstring Config::ConfigTomlPath()
 
 std::wstring Config::StateJsonPath()
 {
+    if (auto p = ControlGetPathFieldW("state_file")) return *p;
     if (auto overrideDir = EffectiveConfigDirOverride())
     {
         return Util::JoinPath(*overrideDir, L"state.json");
@@ -1385,6 +1738,7 @@ std::wstring Config::StateJsonPath()
 
 std::wstring Config::SecretsJsonPath()
 {
+    if (auto p = ControlGetPathFieldW("secrets_file")) return *p;
     if (auto overrideDir = EffectiveConfigDirOverride())
     {
         return Util::JoinPath(*overrideDir, L"secrets.json");
@@ -1428,4 +1782,39 @@ bool Config::MirrorGpuiPreferences(GpuiPreferencesBits const& bits)
         return true;
     }
     return WriteRegistryDword(kGpuiPreferencesValue, static_cast<DWORD>(EncodeGpuiPreferences(bits)));
+}
+
+void Config::AttachControlHost(MdControlHost* host) noexcept
+{
+    g_controlHost.store(host, std::memory_order_release);
+}
+
+MdControlHost* Config::AttachedControlHost() noexcept
+{
+    return g_controlHost.load(std::memory_order_acquire);
+}
+
+bool Config::MigrateLegacyRegistryViaControlHost(
+    bool checkOnly,
+    bool force,
+    std::string* outReportJson)
+{
+    MdControlHost* const host = g_controlHost.load(std::memory_order_acquire);
+    if (!host) return false;
+    // Strictly read-only export (KEY_READ); Registry is never modified or deleted.
+    std::string const legacyJson = ExportLegacyRegistryJson(/*includeSecrets=*/true);
+    ScopedSliceGuard report;
+    MdStatus const st = md_control_config_migrate_legacy_json(
+        host,
+        "windows_registry",
+        reinterpret_cast<uint8_t const*>(legacyJson.data()),
+        legacyJson.size(),
+        checkOnly ? 1u : 0u,
+        force ? 1u : 0u,
+        &report.slice);
+    if (outReportJson && !report.View().empty())
+    {
+        outReportJson->assign(report.View().data(), report.View().size());
+    }
+    return st == MD_OK;
 }

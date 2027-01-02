@@ -28,6 +28,8 @@
 #include "PeerProtocol.h"
 #include "SoftKvmProtocol.h"
 
+struct MdControlHost;
+
 // 多显示器配置与旧版注册表无损迁移。
 // 存储在 HKCU\Software\Wuhan\MiDisplay（Monitors JSON + SelectedMonitorId），
 // 若新路径为空会自动从旧版 HKCU\Software\Wuhan\MonitorSwitch 无损迁入，
@@ -1254,4 +1256,12 @@ namespace Config
     // Phase 1 短期镜像 GpuiPreferences（供现有 MiDisplayUI.exe 无缝读取；隔离模式下自动禁用）
     std::optional<uint32_t> ReadRawGpuiPreferences();
     bool MirrorGpuiPreferences(GpuiPreferencesBits const& bits);
+
+    // Phase 1 Step B: 绑定 / 解绑 Rust `MdControlHost*`（三层 config.toml / state.json / DPAPI secrets.json 单一真相源）
+    void AttachControlHost(MdControlHost* host) noexcept;
+    MdControlHost* AttachedControlHost() noexcept;
+    bool MigrateLegacyRegistryViaControlHost(
+        bool checkOnly = false,
+        bool force = false,
+        std::string* outReportJson = nullptr);
 }

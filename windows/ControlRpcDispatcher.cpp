@@ -93,7 +93,7 @@ namespace MiDisplay::ControlRpc
             return data;
         }
 
-        std::string MakeErrorResponse(Value const& idVal, RpcError const& err)
+        Object MakeErrorObject(RpcError const& err)
         {
             Object dataObj = err.extraData.value_or(Object{});
             dataObj["code"] = Value(err.machineCode);
@@ -102,11 +102,15 @@ namespace MiDisplay::ControlRpc
             errObj["code"] = Value(err.jsonRpcCode);
             errObj["message"] = Value(err.message);
             errObj["data"] = Value(std::move(dataObj));
+            return errObj;
+        }
 
+        std::string MakeErrorResponse(Value const& idVal, RpcError const& err)
+        {
             Object resp;
             resp["jsonrpc"] = Value("2.0");
             resp["id"] = idVal;
-            resp["error"] = Value(std::move(errObj));
+            resp["error"] = Value(MakeErrorObject(err));
             return PeerProtocol::Json::Stringify(Value(std::move(resp)));
         }
 
@@ -485,6 +489,11 @@ namespace MiDisplay::ControlRpc
         m_eventSink = std::move(sink);
     }
 
+    void ControlRpcDispatcher::SetStructuredEventSink(StructuredEventSink sink)
+    {
+        m_structuredEventSink = std::move(sink);
+    }
+
     bool ControlRpcDispatcher::IsValidTopic(std::string_view topic) noexcept
     {
         static constexpr std::array<std::string_view, 13> kTopics = {
@@ -563,12 +572,60 @@ namespace MiDisplay::ControlRpc
             m_snapshotRevision.fetch_add(1u, std::memory_order_relaxed);
         }
         uint64_t const ts = (tsUtcMs != 0u) ? tsUtcMs : CurrentUtcMs();
+        if (m_structuredEventSink)
+        {
+            std::string const payloadJson = PeerProtocol::Json::Stringify(Value(payload));
+            m_structuredEventSink(topic, kind, structural, payloadJson);
+        }
         std::string line = BuildEventNotificationJson(seq, ts, topic, kind, structural, std::move(payload));
         if (m_eventSink)
         {
             m_eventSink(line);
         }
         return line;
+    }
+
+    MethodDispatchResult ControlRpcDispatcher::DispatchMethod(
+        std::string_view method,
+        std::string_view paramsJson,
+        RequestContext ctx)
+    {
+        if (ctx.channel == ChannelKind::Agent)
+        {
+            ctx.effectiveActor = ActorKind::AiAgent;
+        }
+        if (paramsJson.size() > kMaxFrameBytes)
+        {
+            auto err = RpcError::Make(kErrInvalidRequest, "INVALID_PARAMS",
+                "JSON-RPC params exceed 4 MiB maximum size limit");
+            return MethodDispatchResult{ false, PeerProtocol::Json::Stringify(Value(MakeErrorObject(err))), err.jsonRpcCode };
+        }
+        Object paramsObj;
+        if (!paramsJson.empty())
+        {
+            auto parsed = PeerProtocol::Json::Parse(paramsJson);
+            if (!parsed)
+            {
+                auto err = RpcError::Make(kErrParseError, "INVALID_PARAMS", "Malformed JSON params");
+                return MethodDispatchResult{ false, PeerProtocol::Json::Stringify(Value(MakeErrorObject(err))), err.jsonRpcCode };
+            }
+            if (auto const* obj = parsed->AsObject())
+            {
+                paramsObj = *obj;
+            }
+            else if (!parsed->IsNull())
+            {
+                auto err = RpcError::Make(kErrInvalidParams, "INVALID_PARAMS", "JSON-RPC params must be an object");
+                return MethodDispatchResult{ false, PeerProtocol::Json::Stringify(Value(MakeErrorObject(err))), err.jsonRpcCode };
+            }
+        }
+        std::optional<RpcError> err;
+        Value result = HandleMethod(method, paramsObj, ctx, err);
+        if (err.has_value())
+        {
+            return MethodDispatchResult{ false, PeerProtocol::Json::Stringify(Value(MakeErrorObject(*err))), err->jsonRpcCode };
+        }
+        return MethodDispatchResult{ true, PeerProtocol::Json::Stringify(result), 0 };
     }
 
     std::optional<std::string> ControlRpcDispatcher::DispatchJson(

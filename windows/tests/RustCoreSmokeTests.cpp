@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -951,6 +952,102 @@ namespace
         }
         Require(peak > 0.1f, "Expected audible Opus playback on B after single-packet loss recovery");
     }
+
+    extern "C" int32_t SmokeControlRpcDispatch(
+        void* /*userData*/,
+        uint8_t channel,
+        uint8_t effectiveActor,
+        uint32_t /*intentFlags*/,
+        uint32_t /*peerPid*/,
+        char const* methodUtf8,
+        uint8_t const* /*paramsPtr*/,
+        size_t /*paramsLen*/,
+        MdByteSlice* outResp)
+    {
+        if (methodUtf8 != nullptr && std::strcmp(methodUtf8, "daemon.status") == 0)
+        {
+            std::string const body = std::string("{\"mode\":\"headless\",\"channel\":")
+                + std::to_string(channel) + ",\"actor\":" + std::to_string(effectiveActor) + "}";
+            MdStatus const st = md_control_alloc_slice(
+                reinterpret_cast<uint8_t const*>(body.data()), body.size(), outResp);
+            return st == MD_OK ? 0 : -32603;
+        }
+        return -32601;
+    }
+
+    void TestControlPlaneAbiSmoke()
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path const tempDir = fs::temp_directory_path(ec)
+            / ("midisplay-control-smoke-" + std::to_string(reinterpret_cast<uintptr_t>(&ec)));
+        fs::remove_all(tempDir, ec);
+        fs::create_directories(tempDir, ec);
+        std::string const dirUtf8 = tempDir.string();
+
+        MdControlHostConfig cfg{};
+        cfg.abi_version = MD_CORE_ABI_VERSION;
+        cfg.config_dir_override_utf8 = dirUtf8.c_str();
+        cfg.engine_version_utf8 = "2.5.0-smoke";
+        cfg.host_id_utf8 = "A1B2C3D4";
+        cfg.headless_mode = 1u;
+        cfg.enable_file_watcher = 0u;
+        cfg.on_rpc_dispatch = &SmokeControlRpcDispatch;
+
+        MdControlHost* host = nullptr;
+        Require(md_control_create(&cfg, &host) == MD_OK && host != nullptr, "md_control_create failed");
+        struct HostGuard {
+            MdControlHost* h;
+            fs::path dir;
+            ~HostGuard() {
+                if (h) { (void)md_control_stop_ipc(h); md_control_destroy(h); }
+                std::error_code e; fs::remove_all(dir, e);
+            }
+        } guard{ host, tempDir };
+
+        // 1. Verify isolated paths
+        MdByteSlice pathsSlice{};
+        Require(md_control_get_paths_json(host, &pathsSlice) == MD_OK && pathsSlice.ptr != nullptr,
+            "md_control_get_paths_json failed");
+        std::string const pathsJson(reinterpret_cast<char const*>(pathsSlice.ptr), pathsSlice.len);
+        md_core_free_slice(pathsSlice);
+        Require(pathsJson.find("\"isolated\":true") != std::string::npos, "Expected isolated=true paths");
+
+        // 2. Verify legacy Windows Registry migration via C ABI (DPAPI secrets.json on Windows)
+        std::string const legacyJson =
+            R"({"schema_version":1,"source":"windows_registry","registry":{"SelectedMonitorId":"mon-1","SyncInputSwitch":true,"Monitors":[{"id":"mon-1","name":"Smoke27U","adb":{"enabled":true,"address":"127.0.0.1:1"},"ble":{"enabled":true,"device_id":"A3F91C02","peripheral_id":"AA:BB:CC:DD:EE:FF","has_token":true}}]},"secrets":{"ble_tokens":{"mon-1":"SMOKE-BLE-SECRET-123"}}})";
+        MdByteSlice migSlice{};
+        Require(md_control_config_migrate_legacy_json(
+            host, "windows_registry",
+            reinterpret_cast<uint8_t const*>(legacyJson.data()), legacyJson.size(),
+            0u, 0u, &migSlice) == MD_OK, "md_control_config_migrate_legacy_json failed");
+        md_core_free_slice(migSlice);
+
+        // 3. Verify BLE token stored in secrets.json and NOT echoed in config_get_json
+        MdByteSlice cfgSlice{};
+        Require(md_control_config_get_json(host, nullptr, &cfgSlice) == MD_OK, "md_control_config_get_json failed");
+        std::string const cfgJson(reinterpret_cast<char const*>(cfgSlice.ptr), cfgSlice.len);
+        md_core_free_slice(cfgSlice);
+        Require(cfgJson.find("SMOKE-BLE-SECRET-123") == std::string::npos, "config_get_json must never leak BLE token");
+        Require(cfgJson.find("127.0.0.1:1") != std::string::npos, "Migrated ADB loopback address present in config.toml");
+
+        MdByteSlice tokSlice{};
+        Require(md_control_secrets_get_ble_token(host, "mon-1", &tokSlice) == MD_OK, "md_control_secrets_get_ble_token failed");
+        std::string const tok(reinterpret_cast<char const*>(tokSlice.ptr), tokSlice.len);
+        md_core_free_slice(tokSlice);
+        Require(tok == "SMOKE-BLE-SECRET-123", "BLE token roundtrip through secrets.json failed");
+
+        // 4. Verify dual-channel IPC start + event broadcast + clean stop
+        Require(md_control_start_ipc(host) == MD_OK, "md_control_start_ipc failed");
+        std::string const payload = R"({"display_id":"disp:smoke","brightness":60})";
+        uint64_t seq = 0u;
+        Require(md_control_broadcast_event(
+            host, "display", "display.brightness_changed", 0u,
+            reinterpret_cast<uint8_t const*>(payload.data()), payload.size(), &seq) == MD_OK && seq >= 1u,
+            "md_control_broadcast_event failed");
+        Require(md_control_config_flush(host) == MD_OK, "md_control_config_flush failed");
+        Require(md_control_stop_ipc(host) == MD_OK, "md_control_stop_ipc failed");
+    }
 }
 
 int main()
@@ -963,6 +1060,7 @@ int main()
         TestMultiLocalSpeakerFanoutAndZeroFalseUnderrun();
         TestClockMdc1ChirpAndMda1HmacParity();
         TestOpusFallbackCapabilityAndRedundantRecovery();
+        TestControlPlaneAbiSmoke();
 
         std::cout << "Rust core smoke tests passed.\n";
         return 0;

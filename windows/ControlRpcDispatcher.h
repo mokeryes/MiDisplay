@@ -294,19 +294,41 @@ namespace MiDisplay::ControlRpc
             bool proxyViaPeer) = 0;
     };
 
+    struct MethodDispatchResult
+    {
+        bool ok{ true };
+        // When ok == true: JSON-RPC result value; when ok == false: full JSON-RPC error object
+        // {"code": ..., "message": "...", "data": {"code": "...", ...}}.
+        std::string json;
+        int jsonRpcErrorCode{ 0 };
+    };
+
     class ControlRpcDispatcher
     {
     public:
         using EventSink = std::function<void(std::string const& notificationJson)>;
+        using StructuredEventSink = std::function<void(
+            std::string_view topic,
+            std::string_view kind,
+            bool structural,
+            std::string const& payloadJson)>;
 
         explicit ControlRpcDispatcher(IControlEngineHost& host);
 
         void SetEventSink(EventSink sink);
+        void SetStructuredEventSink(StructuredEventSink sink);
 
         // Dispatch a single NDJSON JSON-RPC 2.0 request frame and return the JSON-RPC 2.0 response line.
         // Returns std::nullopt only for valid JSON-RPC notifications without an "id" field.
         std::optional<std::string> DispatchJson(
             std::string_view requestJson,
+            RequestContext ctx = {});
+
+        // Dispatch a pre-parsed method + params JSON directly (used by md_control_* FFI callback
+        // `MdControlRpcDispatchFn` where ControlServer owns framing and id correlation).
+        MethodDispatchResult DispatchMethod(
+            std::string_view method,
+            std::string_view paramsJson,
             RequestContext ctx = {});
 
         // Build and emit a canonical Spec §3.4 server-push JSON-RPC notification.
@@ -370,6 +392,7 @@ namespace MiDisplay::ControlRpc
 
         IControlEngineHost& m_host;
         EventSink m_eventSink;
+        StructuredEventSink m_structuredEventSink;
         std::atomic<uint64_t> m_eventSeq{ 0u };
         std::atomic<uint64_t> m_snapshotRevision{ 1u };
     };

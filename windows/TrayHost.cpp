@@ -19,6 +19,7 @@
 #include "LegacyRegistryExporter.h"
 #include "Log.h"
 #include "RustAudioSyncBridge.h"
+#include "RustControlBridge.h"
 #include "ScreenIpBinding.h"
 #include "SoftKvmEngine.h"
 #include "SoftKvmProtocol.h"
@@ -475,12 +476,13 @@ namespace
         HWND window{};
         std::vector<std::function<void()>> pending;
 
-        void Post(std::function<void()> callback)
+        bool Post(std::function<void()> callback)
         {
             std::lock_guard guard(lock);
-            if (!window) return;
-            if (pending.empty() && !PostMessageW(window, RunCallbacks, 0, 0)) return;
+            if (!window) return false;
+            if (pending.empty() && !PostMessageW(window, RunCallbacks, 0, 0)) return false;
             pending.push_back(std::move(callback));
+            return true;
         }
 
         void Drain()
@@ -562,7 +564,9 @@ namespace
             wtsRegistered_ = WTSRegisterSessionNotification(hostHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
 
             callbacks->window = hostHwnd;
-            state = std::make_shared<AppState>([queue = callbacks](auto callback) { queue->Post(std::move(callback)); });
+            InitializeControlHostAndMigrate();
+
+            state = std::make_shared<AppState>([queue = callbacks](auto callback) { (void)queue->Post(std::move(callback)); });
             state->AddChangeHandler([weakSelf] {
                 if (auto self = weakSelf.lock()) self->Changed();
             });
@@ -657,6 +661,7 @@ namespace
             RefreshBluetoothRadioAsync();
             RefreshCachedPhysicalDisplays();
             InitializeControlRpcDispatcher();
+            StartControlHostIpc();
             Changed();
 
             SetTimer(hostHwnd, PollTimer, 10000, nullptr);
@@ -686,6 +691,14 @@ namespace
             }
             Log::Line(daemonMode_ ? L"headless daemon exiting" : L"tray exiting");
 
+            shuttingDown_.store(true, std::memory_order_release);
+            if (controlHost_)
+            {
+                (void)controlHost_->StopIpc();
+                (void)controlHost_->ConfigFlush();
+            }
+            Config::AttachControlHost(nullptr);
+            controlHost_.reset();
             controlRpc_.reset();
             controlRpcHost_.reset();
 
@@ -813,6 +826,16 @@ namespace
                 info.uiConnected = (m_host.child && m_host.endpoint != nullptr);
                 info.configPath = Util::WideToUtf8(Config::ConfigTomlPath());
                 info.statePath = Util::WideToUtf8(Config::StateJsonPath());
+                if (m_host.controlHost_)
+                {
+                    if (auto paths = m_host.controlHost_->GetPaths())
+                    {
+                        if (!paths->configFile.empty()) info.configPath = paths->configFile;
+                        if (!paths->stateFile.empty()) info.statePath = paths->stateFile;
+                        info.ipcPath = paths->controlEndpoint;
+                        info.agentIpcPath = paths->agentEndpoint;
+                    }
+                }
                 info.memoryRssBytes = QueryProcessPrivateWorkingSetBytes();
                 if (m_host.state)
                 {
@@ -907,6 +930,16 @@ namespace
 
             PeerProtocol::Json::Value GetConfigRedacted(std::optional<std::string_view> key) const override
             {
+                if (m_host.controlHost_)
+                {
+                    if (auto raw = m_host.controlHost_->ConfigGetJson(key))
+                    {
+                        if (auto parsed = PeerProtocol::Json::Parse(*raw))
+                        {
+                            return *parsed;
+                        }
+                    }
+                }
                 using PeerProtocol::Json::Object;
                 using PeerProtocol::Json::Value;
 
@@ -1004,6 +1037,22 @@ namespace
                 std::map<std::string, PeerProtocol::Json::Value> const& entries,
                 bool dryRun) override
             {
+                if (m_host.controlHost_)
+                {
+                    PeerProtocol::Json::Object obj;
+                    for (auto const& [k, v] : entries) obj[k] = v;
+                    std::string const jsonBody = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(obj)));
+                    MdStatus st = MD_OK;
+                    if (!m_host.controlHost_->ConfigSetJson(jsonBody, dryRun, &st))
+                    {
+                        return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                            MiDisplay::ControlRpc::RpcError::Make(
+                                MiDisplay::ControlRpc::kErrInvalidParams,
+                                "INVALID_CONFIG",
+                                "md_control_config_set_json rejected update"));
+                    }
+                    if (!dryRun) (void)m_host.controlHost_->ConfigFlush();
+                }
                 if (dryRun) return MiDisplay::ControlRpc::ActionOutcome::Ok();
                 for (auto const& [k, v] : entries)
                 {
@@ -1070,13 +1119,40 @@ namespace
                 return MiDisplay::ControlRpc::ActionOutcome::Ok();
             }
 
-            MiDisplay::ControlRpc::ActionOutcome UnsetConfigKeys(std::vector<std::string> const&) override
+            MiDisplay::ControlRpc::ActionOutcome UnsetConfigKeys(std::vector<std::string> const& keys) override
             {
+                if (m_host.controlHost_)
+                {
+                    PeerProtocol::Json::Array arr;
+                    for (auto const& k : keys) arr.push_back(PeerProtocol::Json::Value(k));
+                    std::string const jsonBody = PeerProtocol::Json::Stringify(PeerProtocol::Json::Value(std::move(arr)));
+                    MdStatus st = MD_OK;
+                    if (!m_host.controlHost_->ConfigUnsetJson(jsonBody, &st))
+                    {
+                        return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                            MiDisplay::ControlRpc::RpcError::Make(
+                                MiDisplay::ControlRpc::kErrInvalidParams,
+                                "INVALID_CONFIG",
+                                "md_control_config_unset_json failed"));
+                    }
+                    (void)m_host.controlHost_->ConfigFlush();
+                }
                 return MiDisplay::ControlRpc::ActionOutcome::Ok();
             }
 
-            MiDisplay::ControlRpc::ActionOutcome ValidateConfig(std::optional<std::string_view>) const override
+            MiDisplay::ControlRpc::ActionOutcome ValidateConfig(std::optional<std::string_view> tomlText) const override
             {
+                if (tomlText.has_value())
+                {
+                    MdStatus st = MD_OK;
+                    if (auto raw = MiDisplay::RustControlHost::ConfigValidateToml(*tomlText, &st))
+                    {
+                        if (auto parsed = PeerProtocol::Json::Parse(*raw); parsed && parsed->IsObject())
+                        {
+                            return MiDisplay::ControlRpc::ActionOutcome::Ok(*parsed->AsObject());
+                        }
+                    }
+                }
                 PeerProtocol::Json::Object res;
                 res["valid"] = PeerProtocol::Json::Value(true);
                 res["errors"] = PeerProtocol::Json::Value(PeerProtocol::Json::Array{});
@@ -1085,6 +1161,18 @@ namespace
 
             MiDisplay::ControlRpc::ActionOutcome ReloadConfig() override
             {
+                if (m_host.controlHost_)
+                {
+                    MdStatus st = MD_OK;
+                    if (!m_host.controlHost_->ConfigReload(&st))
+                    {
+                        return MiDisplay::ControlRpc::ActionOutcome::Fail(
+                            MiDisplay::ControlRpc::RpcError::Make(
+                                MiDisplay::ControlRpc::kErrInvalidParams,
+                                "INVALID_CONFIG",
+                                "config.toml reload failed validation"));
+                    }
+                }
                 if (m_host.state) m_host.state->DeviceChanged();
                 return MiDisplay::ControlRpc::ActionOutcome::Ok();
             }
@@ -1104,7 +1192,7 @@ namespace
                 return MiDisplay::ControlRpc::ActionOutcome::Ok();
             }
 
-            MiDisplay::ControlRpc::ConfigMigrationInfo MigrateLegacyConfig(bool /*checkOnly*/, bool /*force*/) override
+            MiDisplay::ControlRpc::ConfigMigrationInfo MigrateLegacyConfig(bool checkOnly, bool force) override
             {
                 Config::Win32ReadOnlyLegacyRegistrySource source;
                 auto const snap = Config::ReadLegacyRegistrySnapshot(source);
@@ -1113,6 +1201,25 @@ namespace
                 info.exportedKeyCount = snap.presentKeyCount;
                 info.legacyPreserved = true;
                 info.alreadyMigrated = Util::FileExists(Config::ConfigTomlPath());
+
+                std::string reportJson;
+                if (m_host.controlHost_
+                    && Config::MigrateLegacyRegistryViaControlHost(checkOnly, force, &reportJson))
+                {
+                    if (auto parsed = PeerProtocol::Json::Parse(reportJson); parsed && parsed->IsObject())
+                    {
+                        if (auto const* v = parsed->Get("already_migrated"); v && v->IsBool())
+                            info.alreadyMigrated = v->AsBool();
+                        if (auto const* v = parsed->Get("migrated"); v && v->IsBool())
+                            info.performedNow = v->AsBool();
+                        if (auto const* v = parsed->Get("keys_mapped"); v && v->IsInt())
+                            info.exportedKeyCount = static_cast<size_t>(v->AsInt64(0));
+                    }
+                    if (!checkOnly && info.performedNow)
+                    {
+                        m_host.SyncMirroredUiStateFromControlHost();
+                    }
+                }
                 return info;
             }
 
@@ -1534,10 +1641,259 @@ namespace
             TrayHost& m_host;
         };
 
+        static int32_t OnControlRpcDispatchStatic(
+            void* userData,
+            uint8_t channel,
+            uint8_t effectiveActor,
+            uint32_t /*intentFlags*/,
+            uint32_t peerPid,
+            char const* methodUtf8,
+            uint8_t const* paramsJsonPtr,
+            size_t paramsJsonLen,
+            MdByteSlice* outResponseJson)
+        {
+            auto* self = static_cast<TrayHost*>(userData);
+            if (!self || !methodUtf8 || self->shuttingDown_.load(std::memory_order_acquire))
+            {
+                return MiDisplay::ControlRpc::kErrEngineUnavailable;
+            }
+
+            std::string method(methodUtf8);
+            std::string paramsJson;
+            if (paramsJsonPtr != nullptr && paramsJsonLen > 0u)
+            {
+                paramsJson.assign(reinterpret_cast<char const*>(paramsJsonPtr), paramsJsonLen);
+            }
+
+            struct PendingRpcCall
+            {
+                std::promise<int32_t> promise;
+                std::atomic<bool> completed{ false };
+                ~PendingRpcCall()
+                {
+                    if (!completed.exchange(true, std::memory_order_acq_rel))
+                    {
+                        promise.set_value(MiDisplay::ControlRpc::kErrEngineUnavailable);
+                    }
+                }
+            };
+
+            auto call = std::make_shared<PendingRpcCall>();
+            auto fut = call->promise.get_future();
+            auto weak = self->weak_from_this();
+
+            bool const posted = self->callbacks->Post(
+                [weak, call, channel, effectiveActor, peerPid,
+                 method = std::move(method), paramsJson = std::move(paramsJson), outResponseJson]() {
+                    int32_t rc = MiDisplay::ControlRpc::kErrEngineUnavailable;
+                    if (auto locked = weak.lock(); locked && locked->controlRpc_
+                        && !locked->shuttingDown_.load(std::memory_order_acquire))
+                    {
+                        rc = MiDisplay::DispatchMethodToMdByteSlice(
+                            *locked->controlRpc_,
+                            channel,
+                            effectiveActor,
+                            peerPid,
+                            method,
+                            paramsJson,
+                            outResponseJson);
+                    }
+                    if (!call->completed.exchange(true, std::memory_order_acq_rel))
+                    {
+                        call->promise.set_value(rc);
+                    }
+                });
+            if (!posted)
+            {
+                return MiDisplay::ControlRpc::kErrEngineUnavailable;
+            }
+            return fut.get();
+        }
+
+        static void OnControlConfigReloadStatic(
+            void* userData,
+            uint8_t ok,
+            uint8_t const* payloadJsonPtr,
+            size_t payloadJsonLen)
+        {
+            auto* self = static_cast<TrayHost*>(userData);
+            if (!self || self->shuttingDown_.load(std::memory_order_acquire)) return;
+            std::string payload;
+            if (payloadJsonPtr != nullptr && payloadJsonLen > 0u)
+            {
+                payload.assign(reinterpret_cast<char const*>(payloadJsonPtr), payloadJsonLen);
+            }
+            auto weak = self->weak_from_this();
+            (void)self->callbacks->Post([weak, ok, payload = std::move(payload)]() {
+                if (auto locked = weak.lock(); locked && !locked->shuttingDown_.load(std::memory_order_acquire))
+                {
+                    locked->HandleControlConfigReload(ok != 0u, payload);
+                }
+            });
+        }
+
+        static void OnControlLogStatic(void*, uint8_t level, char const* domain, char const* msg)
+        {
+            std::string text = std::string("[") + (domain ? domain : "control") + "] " + (msg ? msg : "");
+            if (level >= 3u) MiDisplay::AppLogger::Shared().Error(text, MiDisplay::LogCategory::App);
+            else if (level == 2u) MiDisplay::AppLogger::Shared().Warn(text, MiDisplay::LogCategory::App);
+            else if (level == 0u) MiDisplay::AppLogger::Shared().Debug(text, MiDisplay::LogCategory::App);
+            else MiDisplay::AppLogger::Shared().Info(text, MiDisplay::LogCategory::App);
+        }
+
+        void SyncMirroredUiStateFromConfigValue(PeerProtocol::Json::Value const& cfgVal)
+        {
+            if (auto const* ui = cfgVal.Get("ui"); ui && ui->IsObject())
+            {
+                if (auto const* v = ui->Get("show_hud"); v && v->IsBool())
+                {
+                    hudEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefHudEnabledVal, hudEnabled_);
+                }
+                if (auto const* v = ui->Get("notify_files"); v && v->IsBool())
+                {
+                    filesNoticeEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefFilesNoticeVal, filesNoticeEnabled_);
+                }
+                if (auto const* v = ui->Get("notify_devices"); v && v->IsBool())
+                {
+                    devicesNoticeEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefDevicesNoticeVal, devicesNoticeEnabled_);
+                }
+                // Short-term Phase 1 mirror of GpuiPreferences preserving untouched bits (e.g. reducedMotion)
+                Config::GpuiPreferencesBits baseBits{};
+                if (auto raw = Config::ReadRawGpuiPreferences())
+                {
+                    if (auto decoded = Config::DecodeGpuiPreferences(*raw)) baseBits = *decoded;
+                }
+                auto const merged = MiDisplay::MergeGpuiPreferencesFromConfigJson(cfgVal, baseBits);
+                (void)Config::MirrorGpuiPreferences(merged);
+            }
+            if (auto const* hk = cfgVal.Get("hotkeys"); hk && hk->IsObject())
+            {
+                if (auto const* v = hk->Get("capture_brightness_keys"); v && v->IsBool())
+                {
+                    brightnessKeysEnabled_ = v->AsBool();
+                    WriteRegBool(kPrefBrightnessEnabledVal, brightnessKeysEnabled_);
+                }
+            }
+        }
+
+        void SyncMirroredUiStateFromControlHost()
+        {
+            if (!controlHost_) return;
+            if (auto raw = controlHost_->ConfigGetJson(std::nullopt))
+            {
+                if (auto parsed = PeerProtocol::Json::Parse(*raw))
+                {
+                    SyncMirroredUiStateFromConfigValue(*parsed);
+                }
+            }
+        }
+
+        void HandleControlConfigReload(bool ok, std::string const& payloadJson)
+        {
+            if (!ok)
+            {
+                MiDisplay::AppLogger::Shared().Warn(
+                    "External config.toml reload rejected (file left untouched): " + payloadJson,
+                    MiDisplay::LogCategory::App);
+                return;
+            }
+            if (auto parsed = PeerProtocol::Json::Parse(payloadJson); parsed && parsed->IsObject())
+            {
+                if (auto const* cfg = parsed->Get("config"); cfg && cfg->IsObject())
+                {
+                    SyncMirroredUiStateFromConfigValue(*cfg);
+                    if (auto const* d = cfg->Get("daemon"); d && d->IsObject())
+                    {
+                        if (auto const* dbg = d->Get("debug_logging"); dbg && dbg->IsBool())
+                        {
+                            MiDisplay::AppLogger::Shared().SetDebugEnabled(dbg->AsBool());
+                        }
+                    }
+                }
+            }
+            if (state)
+            {
+                state->DeviceChanged();
+                state->ReloadHotkeyConfig();
+                state->ReloadOffHostAutoDisconnectSetting();
+                state->ReloadClipboardSyncPrefs();
+                state->ReloadSoftKvmConfig();
+            }
+            ApplyActiveHotkeys();
+            QueuePublish();
+        }
+
+        void InitializeControlHostAndMigrate()
+        {
+            MiDisplay::RustControlHost::Options opt{};
+            opt.configDirOverrideUtf8 = options_.configDirUtf8;
+            opt.engineVersionUtf8 = MIDISPLAY_VERSION_STR;
+            opt.headlessMode = daemonMode_;
+            opt.enableFileWatcher = true;
+            opt.userData = this;
+            opt.onRpcDispatch = &TrayHost::OnControlRpcDispatchStatic;
+            opt.onConfigReload = &TrayHost::OnControlConfigReloadStatic;
+            opt.onLog = &TrayHost::OnControlLogStatic;
+
+            MdStatus st = MD_OK;
+            auto created = MiDisplay::RustControlHost::Create(opt, &st);
+            if (!created)
+            {
+                Log::Line(L"md_control_create failed status=" + std::to_wstring(static_cast<int>(st)));
+                return;
+            }
+            controlHost_ = std::make_unique<MiDisplay::RustControlHost>(std::move(*created));
+            Config::AttachControlHost(controlHost_->Raw());
+
+            // One-time idempotent §2.5 legacy Registry migration on non-isolated startup (strictly KEY_READ).
+            if (!Config::IsIsolatedConfigDir() && Config::HasLegacyRegistryData())
+            {
+                std::string migReport;
+                if (Config::MigrateLegacyRegistryViaControlHost(/*checkOnly=*/false, /*force=*/false, &migReport))
+                {
+                    MiDisplay::AppLogger::Shared().Info(
+                        "Legacy Windows Registry migration check completed: " + migReport,
+                        MiDisplay::LogCategory::App);
+                }
+            }
+            // Ensure host_id is populated in state.json (either from migration or freshly generated)
+            (void)Config::HostId();
+            SyncMirroredUiStateFromControlHost();
+        }
+
         void InitializeControlRpcDispatcher()
         {
             controlRpcHost_ = std::make_unique<WindowsControlEngineHost>(*this);
             controlRpc_ = std::make_unique<MiDisplay::ControlRpc::ControlRpcDispatcher>(*controlRpcHost_);
+            if (controlHost_)
+            {
+                controlRpc_->SetStructuredEventSink(
+                    [this](std::string_view topic, std::string_view kind, bool structural, std::string const& payloadJson) {
+                        if (controlHost_ && !shuttingDown_.load(std::memory_order_acquire))
+                        {
+                            (void)controlHost_->BroadcastEvent(topic, kind, structural, payloadJson);
+                        }
+                    });
+            }
+        }
+
+        void StartControlHostIpc()
+        {
+            if (!controlHost_) return;
+            MdStatus const st = controlHost_->StartIpc();
+            if (st != MD_OK)
+            {
+                Log::Line(L"md_control_start_ipc failed status=" + std::to_wstring(static_cast<int>(st)));
+            }
+            else if (auto paths = controlHost_->GetPaths())
+            {
+                MiDisplay::AppLogger::Shared().Info(
+                    "Control IPC started: control=" + paths->controlEndpoint + " agent=" + paths->agentEndpoint,
+                    MiDisplay::LogCategory::App);
+            }
         }
         static bool PreviewEnabled(wchar_t const* name, wchar_t expected = L'1')
         {
@@ -6146,8 +6502,10 @@ namespace
         MiDisplay::EngineLaunchOptions options_{};
         bool daemonMode_{ false };
         bool restoreDisplaysOnShutdown_{ true };
+        std::atomic<bool> shuttingDown_{ false };
         ULONGLONG startedAtMs_{ 0u };
         HWND headlessWindow_{ nullptr };
+        std::unique_ptr<MiDisplay::RustControlHost> controlHost_;
         std::unique_ptr<WindowsControlEngineHost> controlRpcHost_;
         std::unique_ptr<MiDisplay::ControlRpc::ControlRpcDispatcher> controlRpc_;
 
