@@ -1877,6 +1877,37 @@ namespace
                 "audio.set_volume");
             t.Check(audVol.Get("result")->Get("volume")->AsInt64() == 60, "audio.set_volume succeeded");
 
+            // Audio canonical target prefix normalization helpers (used by WindowsControlEngineHost)
+            t.Check(IsAudioMasterTarget("master") && IsAudioMasterTarget("audio:master") && !IsAudioMasterTarget("audio:out1"),
+                "IsAudioMasterTarget accepts both 'master' and 'audio:master'");
+            t.Check(HasAudioHostPrefix("host:A1B2C3D4") && HasAudioHostPrefix("audio:host:A1B2C3D4") && !HasAudioHostPrefix("audio:out1"),
+                "HasAudioHostPrefix recognizes both 'host:...' and 'audio:host:...'");
+            t.Check(StripAudioHostIdPrefix("audio:host:A1B2C3D4") == "A1B2C3D4"
+                && StripAudioHostIdPrefix("host:A1B2C3D4") == "A1B2C3D4"
+                && StripAudioHostIdPrefix("A1B2C3D4") == "A1B2C3D4"
+                && StripAudioEntityPrefix("audio:out1") == "out1",
+                "StripAudioHostIdPrefix normalizes audio:host:..., host:..., and bare IDs");
+
+            auto audMasterVol = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2162,"method":"audio.set_volume","params":{"target_id":"audio:master","volume":42}})"),
+                "audio.set_volume audio:master");
+            t.Check(audMasterVol.Get("result")->Get("volume")->AsInt64() == 42, "audio.set_volume accepts audio:master");
+
+            auto audHostMute = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2163,"method":"audio.set_mute","params":{"target_id":"audio:host:A1B2C3D4","muted":true}})"),
+                "audio.set_mute audio:host:...");
+            t.Check(audHostMute.Get("result")->Get("muted")->AsBool() == true, "audio.set_mute accepts audio:host:...");
+
+            auto audRouteMicToHost = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2164,"method":"audio.set_route","params":{"source_id":"audio:mic1","target_id":"audio:host:E5F60718","enabled":true}})"),
+                "audio.set_route mic -> audio:host");
+            t.Check(audRouteMicToHost.Get("result")->Get("enabled")->AsBool() == true, "audio.set_route mic -> audio:host succeeded");
+
+            auto audRouteHostToMic = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2165,"method":"audio.set_route","params":{"source_id":"audio:host:E5F60718","target_id":"audio:mic1","enabled":false}})"),
+                "audio.set_route audio:host -> mic");
+            t.Check(audRouteHostToMic.Get("result")->Get("enabled")->AsBool() == false, "audio.set_route audio:host -> mic succeeded");
+
             auto audSt = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":2161,"method":"audio.status","params":{}})"),
                 "audio.status route_bits normalization");
