@@ -273,7 +273,7 @@ final class AppState: ObservableObject {
     private var softKvmCancellable: AnyCancellable?
     private var screenCalibrationCancellable: AnyCancellable?
     private var audioMixerCancellable: AnyCancellable?
-    private let inputHotkeyStore = InputHotkeyStore()
+    let inputHotkeyStore = InputHotkeyStore()
     private let volumeKeyInterceptor = VolumeKeyInterceptor()
     private let audioOutputMonitor = SystemAudioOutputMonitor()
     private var localSeamWarpEngine = LocalSeamWarpEngine(isEnabled: false)

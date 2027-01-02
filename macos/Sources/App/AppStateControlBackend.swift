@@ -7,17 +7,26 @@ import MiDisplayCoreFFI
 
 @MainActor
 final class AppStateControlBackend: MacControlBackend {
-    private unowned let state: AppState
-    private let launchOptions: DaemonLaunchOptions
-    private let startedAtUptime: TimeInterval
-    private let defaults: UserDefaults
+    unowned let state: AppState
+    let launchOptions: DaemonLaunchOptions
+    let startedAtUptime: TimeInterval
+    let defaults: UserDefaults
     private let isolatedSuiteName: String?
-    private weak var controlBridge: MacControlBridge?
+    weak var controlBridge: MacControlBridge?
     private var syncedBleMonitorIds: Set<String> = []
     private let onStopRequested: ((Bool, Bool) -> Void)?
     private let onRestartRequested: ((Bool, Bool) -> Void)?
     private let uiConnectedProvider: () -> Bool
     private let ipcPathProvider: () -> String
+
+    // Phase 2 engine-owned transient state (layout undo stack, tool feedback, HUD/banner for GUI push)
+    var layoutUndoStack: [[UnifiedDisplayPlacement]] = []
+    var toolFeedbackByDisplayId: [String: String] = [:]
+    var transientHudLevel: MacHudLevelSnapshot?
+    var transientBanner: MacNoticeBannerSnapshot?
+    var cachedLocalMouseSpeedScale: Double = 1.0
+    var lastLocalMouseSpeedReadUptime: TimeInterval = -10.0
+    var onLaunchUiRequested: ((String?, String?, [String: AnyCodableValue]) -> Result<AnyCodableValue, MacControlRpcError>)?
 
     init(
         state: AppState,
@@ -1176,7 +1185,7 @@ final class AppStateControlBackend: MacControlBackend {
         )
     }
 
-    private func findSystemDisplay(byStableId stableId: String) -> SystemDisplayInfo? {
+    func findSystemDisplay(byStableId stableId: String) -> SystemDisplayInfo? {
         let stripped = MacDisplaySelectorResolver.stripCanonicalPrefix(stableId)
         return state.systemDisplays.first { disp in
             let id = MacStableIds.displayId(displayUUID: disp.displayUUID, stableSettingsKey: disp.stableSettingsKey)
@@ -1191,7 +1200,7 @@ final class AppStateControlBackend: MacControlBackend {
         }
     }
 
-    private func findSmartController(byStableId stableId: String) -> MonitorController? {
+    func findSmartController(byStableId stableId: String) -> MonitorController? {
         if let disp = findSystemDisplay(byStableId: stableId),
            let smart = state.resolvedMonitor(for: disp.id) {
             return smart
@@ -1327,7 +1336,7 @@ final class AppStateControlBackend: MacControlBackend {
         }
     }
 
-    private static func currentResidentMemoryBytes() -> UInt64 {
+    static func currentResidentMemoryBytes() -> UInt64 {
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
         let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in

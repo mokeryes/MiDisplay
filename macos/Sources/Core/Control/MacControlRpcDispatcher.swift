@@ -90,12 +90,24 @@ struct MacControlRpcError: Error, Equatable, Sendable {
         )
     }
 
+    static func ipcUnavailable(_ message: String = "Control IPC is unavailable") -> MacControlRpcError {
+        MacControlRpcError(jsonRpcCode: -32001, machineCode: "IPC_UNAVAILABLE", message: message)
+    }
+
     static func permissionDenied(_ message: String, code: String = "PERMISSION_DENIED") -> MacControlRpcError {
         MacControlRpcError(jsonRpcCode: -32003, machineCode: code, message: message)
     }
 
+    static func humanConfirmRequired(_ message: String) -> MacControlRpcError {
+        MacControlRpcError(jsonRpcCode: -32003, machineCode: "HUMAN_CONFIRM_REQUIRED", message: message)
+    }
+
     static func hardwareFailed(_ message: String) -> MacControlRpcError {
         MacControlRpcError(jsonRpcCode: -32004, machineCode: "HARDWARE_FAILED", message: message)
+    }
+
+    static func peerUnavailable(_ message: String) -> MacControlRpcError {
+        MacControlRpcError(jsonRpcCode: -32004, machineCode: "PEER_UNAVAILABLE", message: message)
     }
 
     static func conflict(_ message: String, code: String = "CONFLICT") -> MacControlRpcError {
@@ -104,6 +116,10 @@ struct MacControlRpcError: Error, Equatable, Sendable {
 
     static func guiNotConnected(_ message: String = "MiDisplayUI is not connected") -> MacControlRpcError {
         MacControlRpcError(jsonRpcCode: -32006, machineCode: "GUI_NOT_CONNECTED", message: message)
+    }
+
+    static func noGuiSession(_ message: String = "No active macOS graphical session") -> MacControlRpcError {
+        MacControlRpcError(jsonRpcCode: -32007, machineCode: "NO_GUI_SESSION", message: message)
     }
 
     static func unsupportedPlatform(_ message: String) -> MacControlRpcError {
@@ -533,6 +549,342 @@ protocol MacControlBackend: AnyObject {
     func probeDisplayDdc(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
     func swapDisplayBindings(targetAId: String, targetBId: String) -> Result<AnyCodableValue, MacControlRpcError>
     func rebuildDisplayTopology(targetId: String?, proxyViaPeer: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Canonical 16-domain snapshot + UI control
+    func canonicalSnapshot(
+        domains: Set<String>?,
+        seq: UInt64,
+        structuralRev: UInt64,
+        redactSensitiveForAgent: Bool
+    ) -> Result<AnyCodableValue, MacControlRpcError>
+    func uiStatus() -> MacUiStatusSnapshot
+    func launchUi(action: String?, surface: String?, params: [String: AnyCodableValue]) -> Result<AnyCodableValue, MacControlRpcError>
+    func sendUiDirective(action: String, params: [String: AnyCodableValue]) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Extended Display DDC / ADB / BLE / Handoff tools
+    func identifyDisplaysBatch(targets: [(id: String, number: Int, name: String)]) -> Result<AnyCodableValue, MacControlRpcError>
+    func setDisplayModeByString(targetId: String, modeId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func handoffCancel(cancelId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcPortAdd(targetId: String, opcode: UInt8, code: UInt16, label: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcPortEdit(targetId: String, port: String, opcode: UInt8?, code: UInt16?, label: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcPortRemove(targetId: String, port: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcPortReset(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcLearn(targetId: String, candidate: String, opcode: UInt8?) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcSavePort(targetId: String, candidate: String, opcode: UInt8?, label: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func ddcPull(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func smartScan(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbSetAddress(targetId: String, address: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbTest(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbBind(targetId: String, address: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbMove(fromTargetId: String, toTargetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbUnbind(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbSetEnabled(targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func adbRestart(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func bleDiscover(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func bleStopDiscover(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func blePair(targetId: String, deviceId: String, tokenSecret: String?, hasToken: Bool, dryRun: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func bleDeploy(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func bleRepair(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func bleSetEnabled(targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func smartForget(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Layout & Optical Calibration
+    func layoutGet() -> MacLayoutSnapshot
+    func layoutMove(moves: [(id: String, dxMm: Int?, dyMm: Int?, xMm: Int?, yMm: Int?)]) -> Result<AnyCodableValue, MacControlRpcError>
+    func layoutCommit(moves: [(id: String, xMm: Int, yMm: Int)]) -> Result<AnyCodableValue, MacControlRpcError>
+    func layoutUndo() -> Result<AnyCodableValue, MacControlRpcError>
+    func layoutSetSeamWarp(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func layoutCalibrateStart() -> Result<AnyCodableValue, MacControlRpcError>
+    func layoutCalibrateFinish() -> Result<AnyCodableValue, MacControlRpcError>
+    func layoutCalibrateCancel() -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Physical Topology Graph
+    func topologyGet() -> MacCanonicalTopologySnapshot
+    func topologyMerge(ids: [String]?, suspectId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologySeparate(suspectId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologySplit(monitorId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologyWire(monitorId: String, portId: String, host: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologyActivate(monitorId: String, portId: String, mode: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologySetBrightness(monitorId: String, value: Int) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologyPortAdd(monitorId: String, kind: String, label: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologyPortLabel(monitorId: String, portId: String, label: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func topologyPortRemove(monitorId: String, portId: String) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Peer Collaboration
+    func peerStatus() -> MacPeerSnapshot
+    func peerScan() -> Result<MacPeerSnapshot, MacControlRpcError>
+    func peerConnect(hostId: String?, address: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerApprove(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerReject(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerDisconnect(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerReconnect(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerResumeSlot(slot: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerForget(hostId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerDdcPull(displayId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func peerDdcPush(displayId: String, input: String?) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Software KVM
+    func kvmStatus() -> MacKvmSnapshot
+    func kvmSetCrossing(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func kvmSetLock(locked: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func kvmReclaim() -> Result<AnyCodableValue, MacControlRpcError>
+    func kvmSetFocusFollow(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func kvmSetMouseSpeed(peerId: String?, percent: Int) -> Result<AnyCodableValue, MacControlRpcError>
+    func kvmFocusHost(hostId: String) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Clipboard (Engine-Owned 10-item history)
+    func clipboardStatus(redactSensitiveForAgent: Bool) -> MacClipboardSnapshot
+    func clipboardHistory(limit: Int?) -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardSetEnabled(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardSetPasteDir(path: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardPasteArmed(destDir: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardDiscardArmed() -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardCopyItem(entryId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardClearHistory() -> Result<AnyCodableValue, MacControlRpcError>
+    func clipboardOpenPasteDir(path: String?) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: File Transfers (Engine-Owned 20-item archive)
+    func transferList(includeFinished: Bool) -> MacTransferSnapshot
+    func transferPause(transferId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func transferResume(transferId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func transferCancel(transferId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func transferDismiss(transferId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func transferReveal(transferId: String) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Cross-Device Audio
+    func audioStatus() -> MacAudioSnapshot
+    func audioRescan() -> Result<AnyCodableValue, MacControlRpcError>
+    func audioCalibrate(endpointId: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func audioDisconnectOutput(endpointId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func audioSetRoute(sourceId: String, targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func audioSetVolume(targetId: String, volume: Int) -> Result<AnyCodableValue, MacControlRpcError>
+    func audioSetMute(targetId: String, muted: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func audioSetFocus(targetId: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func audioSetOptions(
+        aec: Bool?,
+        captureKeys: Bool?,
+        routingMode: String?,
+        viewMode: String?,
+        showInPanel: Bool?,
+        endpointId: String?,
+        offsetMs: Double?
+    ) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Global Hotkeys
+    func hotkeyList() -> MacHotkeysSnapshot
+    func hotkeySet(slot: String, combo: String, target: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func hotkeyClear(slot: String) -> Result<AnyCodableValue, MacControlRpcError>
+    func hotkeyReset(slot: String?) -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Diagnostics & Logs
+    func diagReport(includeDisplayCompat: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func diagExport(outputPath: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func diagClearLogs() -> Result<AnyCodableValue, MacControlRpcError>
+    func diagOpenLogs() -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: Software Updater
+    func updateStatus() -> MacUpdaterSnapshot
+    func updateCheck() -> Result<MacUpdaterSnapshot, MacControlRpcError>
+    func updateInstall(allowCertChange: Bool) -> Result<AnyCodableValue, MacControlRpcError>
+    func updateCancel() -> Result<AnyCodableValue, MacControlRpcError>
+
+    // Phase 2: AI Agent Gate & Keyed-BLAKE3 Audit Chain (STRICT §4.2)
+    func agentStatus() -> MacAgentSnapshot
+    func agentSetOff(reason: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func agentPause(reason: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func agentRevoke(reason: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func agentRequestElevation(targetLevel: String, reason: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func agentRequestResume(reason: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func agentAuditExport(outputPath: String?) -> Result<AnyCodableValue, MacControlRpcError>
+    func agentAuditVerify(path: String?) -> Result<MacAgentAuditVerifyReport, MacControlRpcError>
+}
+
+// Default Phase 2 implementations so lightweight Phase 1 test mocks stay concise while live
+// `AppStateControlBackend` and Phase 2 test mocks override all 16 domains explicitly.
+extension MacControlBackend {
+    func canonicalSnapshot(
+        domains: Set<String>?,
+        seq: UInt64,
+        structuralRev: UInt64,
+        redactSensitiveForAgent: Bool
+    ) -> Result<AnyCodableValue, MacControlRpcError> {
+        func want(_ d: String) -> Bool { domains == nil || domains!.contains(d) }
+        var root: [String: AnyCodableValue] = [
+            "schema_version": .int(Int64(macCanonicalSnapshotSchemaVersion)),
+            "protocol_version": .int(Int64(MacControlRpcDispatcher.protocolVersion)),
+            "host_id": .string(MacStableIds.hostId(hostId)),
+            "platform": .string("macos"),
+            "seq": .int(Int64(seq)),
+            "structural_rev": .int(Int64(structuralRev)),
+            "ts_utc_ms": .int(Int64((Date().timeIntervalSince1970 * 1000.0).rounded())),
+        ]
+        if want("daemon"), let v = try? AnyCodableValue.fromEncodable(daemonStatus()) { root["daemon"] = v }
+        if want("ui"), let v = try? AnyCodableValue.fromEncodable(uiStatus()) { root["ui"] = v }
+        if want("permissions"), let v = try? AnyCodableValue.fromEncodable(daemonPermissions(refresh: false)) { root["permissions"] = v }
+        if want("displays"), let v = try? AnyCodableValue.fromEncodable(listDisplays()) {
+            root["displays"] = v
+            if let sel = selectedDisplayId() { root["selected_display_id"] = .string(sel) }
+        }
+        if want("layout"), let v = try? AnyCodableValue.fromEncodable(layoutGet()) { root["layout"] = v }
+        if want("topology"), let v = try? AnyCodableValue.fromEncodable(topologyGet()) { root["topology"] = v }
+        if want("peer"), let v = try? AnyCodableValue.fromEncodable(peerStatus()) { root["peer"] = v }
+        if want("kvm"), let v = try? AnyCodableValue.fromEncodable(kvmStatus()) { root["kvm"] = v }
+        if want("clipboard"), let v = try? AnyCodableValue.fromEncodable(clipboardStatus(redactSensitiveForAgent: redactSensitiveForAgent)) { root["clipboard"] = v }
+        if want("transfer"), let v = try? AnyCodableValue.fromEncodable(transferList(includeFinished: true)) { root["transfer"] = v }
+        if want("audio"), let v = try? AnyCodableValue.fromEncodable(audioStatus()) { root["audio"] = v }
+        if want("hotkeys"), let v = try? AnyCodableValue.fromEncodable(hotkeyList()) { root["hotkeys"] = v }
+        if want("updater"), let v = try? AnyCodableValue.fromEncodable(updateStatus()) { root["updater"] = v }
+        if want("agent"), let v = try? AnyCodableValue.fromEncodable(agentStatus()) { root["agent"] = v }
+        if want("config"), case .success(let v) = configGet(key: nil) { root["config"] = v }
+        return .success(.object(root))
+    }
+
+    func uiStatus() -> MacUiStatusSnapshot { MacUiStatusSnapshot() }
+    func launchUi(action: String?, surface: String?, params: [String: AnyCodableValue]) -> Result<AnyCodableValue, MacControlRpcError> {
+        .failure(.guiNotConnected("MiDisplayUI launch handler not configured"))
+    }
+    func sendUiDirective(action: String, params: [String: AnyCodableValue]) -> Result<AnyCodableValue, MacControlRpcError> {
+        .failure(.guiNotConnected("MiDisplayUI is not connected"))
+    }
+    func identifyDisplaysBatch(targets: [(id: String, number: Int, name: String)]) -> Result<AnyCodableValue, MacControlRpcError> {
+        identifyDisplay(targetId: targets.first?.id)
+    }
+    func setDisplayModeByString(targetId: String, modeId: String) -> Result<AnyCodableValue, MacControlRpcError> {
+        let trimmed = modeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let numeric = UInt32(trimmed) {
+            return setDisplayMode(targetId: targetId, modeId: numeric, width: nil, height: nil, hidpi: nil)
+        }
+        let parts = trimmed.lowercased().split(separator: "@", maxSplits: 1)
+        let dims = parts[0].split(separator: "x")
+        if dims.count == 2, let w = Int(dims[0]), let h = Int(dims[1]), w > 0, h > 0 {
+            let hidpi: Bool?
+            if parts.count == 2 {
+                hidpi = (parts[1] == "hidpi" || parts[1] == "2x")
+            } else {
+                hidpi = nil
+            }
+            return setDisplayMode(targetId: targetId, modeId: nil, width: w, height: h, hidpi: hidpi)
+        }
+        return .failure(.invalidParams("Unsupported mode_id format: \(modeId)"))
+    }
+    func handoffCancel(cancelId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.handoff_cancel")) }
+    func ddcPortAdd(targetId: String, opcode: UInt8, code: UInt16, label: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_port_add")) }
+    func ddcPortEdit(targetId: String, port: String, opcode: UInt8?, code: UInt16?, label: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_port_edit")) }
+    func ddcPortRemove(targetId: String, port: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_port_remove")) }
+    func ddcPortReset(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_port_reset")) }
+    func ddcLearn(targetId: String, candidate: String, opcode: UInt8?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_learn")) }
+    func ddcSavePort(targetId: String, candidate: String, opcode: UInt8?, label: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_save_port")) }
+    func ddcPull(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ddc_pull")) }
+    func smartScan(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.smart_scan")) }
+    func adbSetAddress(targetId: String, address: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_set_address")) }
+    func adbTest(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_test")) }
+    func adbBind(targetId: String, address: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_bind")) }
+    func adbMove(fromTargetId: String, toTargetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_move")) }
+    func adbUnbind(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_unbind")) }
+    func adbSetEnabled(targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_set_enabled")) }
+    func adbRestart(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.adb_restart")) }
+    func bleDiscover(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ble_discover")) }
+    func bleStopDiscover(targetId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ble_stop_discover")) }
+    func blePair(targetId: String, deviceId: String, tokenSecret: String?, hasToken: Bool, dryRun: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ble_pair")) }
+    func bleDeploy(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ble_deploy")) }
+    func bleRepair(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ble_repair")) }
+    func bleSetEnabled(targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.ble_set_enabled")) }
+    func smartForget(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("display.smart_forget")) }
+
+    func layoutGet() -> MacLayoutSnapshot { MacLayoutSnapshot() }
+    func layoutMove(moves: [(id: String, dxMm: Int?, dyMm: Int?, xMm: Int?, yMm: Int?)]) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.move")) }
+    func layoutCommit(moves: [(id: String, xMm: Int, yMm: Int)]) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.commit")) }
+    func layoutUndo() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.undo")) }
+    func layoutSetSeamWarp(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.set_seam_warp")) }
+    func layoutCalibrateStart() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.calibrate_start")) }
+    func layoutCalibrateFinish() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.calibrate_finish")) }
+    func layoutCalibrateCancel() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("layout.calibrate_cancel")) }
+
+    func topologyGet() -> MacCanonicalTopologySnapshot { MacCanonicalTopologySnapshot() }
+    func topologyMerge(ids: [String]?, suspectId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.merge")) }
+    func topologySeparate(suspectId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.separate")) }
+    func topologySplit(monitorId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.split")) }
+    func topologyWire(monitorId: String, portId: String, host: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.wire")) }
+    func topologyActivate(monitorId: String, portId: String, mode: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.activate")) }
+    func topologySetBrightness(monitorId: String, value: Int) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.set_brightness")) }
+    func topologyPortAdd(monitorId: String, kind: String, label: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.port_add")) }
+    func topologyPortLabel(monitorId: String, portId: String, label: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.port_label")) }
+    func topologyPortRemove(monitorId: String, portId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("topology.port_remove")) }
+
+    func peerStatus() -> MacPeerSnapshot { MacPeerSnapshot() }
+    func peerScan() -> Result<MacPeerSnapshot, MacControlRpcError> { .success(peerStatus()) }
+    func peerConnect(hostId: String?, address: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.connect")) }
+    func peerApprove(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.approve")) }
+    func peerReject(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.reject")) }
+    func peerDisconnect(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.disconnect")) }
+    func peerReconnect(hostId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.reconnect")) }
+    func peerResumeSlot(slot: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.resume_slot")) }
+    func peerForget(hostId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.forget")) }
+    func peerDdcPull(displayId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.ddc_pull")) }
+    func peerDdcPush(displayId: String, input: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("peer.ddc_push")) }
+
+    func kvmStatus() -> MacKvmSnapshot { MacKvmSnapshot() }
+    func kvmSetCrossing(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("kvm.set_crossing")) }
+    func kvmSetLock(locked: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("kvm.set_lock")) }
+    func kvmReclaim() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("kvm.reclaim")) }
+    func kvmSetFocusFollow(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("kvm.set_focus_follow")) }
+    func kvmSetMouseSpeed(peerId: String?, percent: Int) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("kvm.set_mouse_speed")) }
+    func kvmFocusHost(hostId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("kvm.focus_host")) }
+
+    func clipboardStatus(redactSensitiveForAgent: Bool) -> MacClipboardSnapshot { MacClipboardSnapshot() }
+    func clipboardHistory(limit: Int?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.history")) }
+    func clipboardSetEnabled(enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.set_enabled")) }
+    func clipboardSetPasteDir(path: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.set_paste_dir")) }
+    func clipboardPasteArmed(destDir: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.paste_armed")) }
+    func clipboardDiscardArmed() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.discard_armed")) }
+    func clipboardCopyItem(entryId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.copy_item")) }
+    func clipboardClearHistory() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.clear_history")) }
+    func clipboardOpenPasteDir(path: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("clipboard.open_paste_dir")) }
+
+    func transferList(includeFinished: Bool) -> MacTransferSnapshot { MacTransferSnapshot() }
+    func transferPause(transferId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("transfer.pause")) }
+    func transferResume(transferId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("transfer.resume")) }
+    func transferCancel(transferId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("transfer.cancel")) }
+    func transferDismiss(transferId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("transfer.dismiss")) }
+    func transferReveal(transferId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("transfer.reveal")) }
+
+    func audioStatus() -> MacAudioSnapshot { MacAudioSnapshot() }
+    func audioRescan() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.rescan")) }
+    func audioCalibrate(endpointId: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.calibrate")) }
+    func audioDisconnectOutput(endpointId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.disconnect_output")) }
+    func audioSetRoute(sourceId: String, targetId: String, enabled: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.set_route")) }
+    func audioSetVolume(targetId: String, volume: Int) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.set_volume")) }
+    func audioSetMute(targetId: String, muted: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.set_mute")) }
+    func audioSetFocus(targetId: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.set_focus")) }
+    func audioSetOptions(aec: Bool?, captureKeys: Bool?, routingMode: String?, viewMode: String?, showInPanel: Bool?, endpointId: String?, offsetMs: Double?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("audio.set_options")) }
+
+    func hotkeyList() -> MacHotkeysSnapshot { MacHotkeysSnapshot() }
+    func hotkeySet(slot: String, combo: String, target: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("hotkey.set")) }
+    func hotkeyClear(slot: String) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("hotkey.clear")) }
+    func hotkeyReset(slot: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("hotkey.reset")) }
+
+    func diagReport(includeDisplayCompat: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("diag.report")) }
+    func diagExport(outputPath: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("diag.export")) }
+    func diagClearLogs() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("diag.clear_logs")) }
+    func diagOpenLogs() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("diag.open_logs")) }
+
+    func updateStatus() -> MacUpdaterSnapshot { MacUpdaterSnapshot() }
+    func updateCheck() -> Result<MacUpdaterSnapshot, MacControlRpcError> { .success(updateStatus()) }
+    func updateInstall(allowCertChange: Bool) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("update.install")) }
+    func updateCancel() -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("update.cancel")) }
+
+    func agentStatus() -> MacAgentSnapshot { MacAgentSnapshot() }
+    func agentSetOff(reason: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("agent.set_off")) }
+    func agentPause(reason: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("agent.pause")) }
+    func agentRevoke(reason: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("agent.revoke")) }
+    func agentRequestElevation(targetLevel: String, reason: String?) -> Result<AnyCodableValue, MacControlRpcError> {
+        .failure(.humanConfirmRequired("Agent elevation to '\(targetLevel)' requires out-of-band physical human verification"))
+    }
+    func agentRequestResume(reason: String?) -> Result<AnyCodableValue, MacControlRpcError> {
+        .failure(.humanConfirmRequired("Resuming AI Agent session requires out-of-band physical human verification"))
+    }
+    func agentAuditExport(outputPath: String?) -> Result<AnyCodableValue, MacControlRpcError> { .failure(.methodNotFound("agent.audit_export")) }
+    func agentAuditVerify(path: String?) -> Result<MacAgentAuditVerifyReport, MacControlRpcError> { .failure(.methodNotFound("agent.audit_verify")) }
 }
 
 // MARK: - JSON-RPC 2.0 请求分发器与事件总线
@@ -542,12 +894,14 @@ final class MacControlRpcDispatcher {
     static let protocolVersion: Int = 1
     static let maxFrameBytes: Int = 4 * 1024 * 1024
     static let validEventTopics: Set<String> = [
-        "all", "display", "layout", "peer", "kvm", "clipboard",
-        "transfer", "audio", "config", "daemon", "ui", "update", "agent",
+        "all", "display", "layout", "topology", "peer", "kvm", "clipboard",
+        "transfer", "audio", "hotkey", "config", "daemon", "ui", "update", "agent",
     ]
 
     private let backend: MacControlBackend
     private var nextEventSeq: UInt64 = 1
+    private(set) var lastEventSeq: UInt64 = 0
+    private(set) var structuralRev: UInt64 = 0
     private var subscriptionsByClient: [String: Set<String>] = [:]
     var onEventNotification: ((String, Data) -> Void)?
     /// 供 Step B 接驳 `md_control_broadcast_event(topic, kind, structural, payloadJson)` 的结构化事件汇。
@@ -581,6 +935,10 @@ final class MacControlRpcDispatcher {
     ) -> MacControlEventEnvelope {
         let seq = nextEventSeq
         nextEventSeq &+= 1
+        lastEventSeq = seq
+        if structural {
+            structuralRev &+= 1
+        }
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         let envelope = MacControlEventEnvelope(
             seq: seq,
@@ -705,22 +1063,45 @@ final class MacControlRpcDispatcher {
         }
     }
 
-    // MARK: - AgentGate 零信任守卫（Spec §§3.2, 4.2）
+    // MARK: - AgentGate 零信任守卫（Spec §§3.2, 3.3, 4.2 — 1:1 with protocol.rs is_agent_readonly_method）
 
-    private static func isReadOnlyMethod(_ method: String, params: [String: AnyCodableValue]) -> Bool {
+    static func isAgentReadOnlyMethod(_ method: String, params: [String: AnyCodableValue]) -> Bool {
         switch method {
         case "rpc.hello",
              "daemon.status",
              "daemon.permissions",
-             "display.list",
-             "display.get",
+             "ui.status",
+             "events.subscribe",
+             "events.unsubscribe",
              "state.snapshot",
              "config.get",
              "config.validate",
              "config.export",
-             "events.subscribe",
-             "events.unsubscribe":
+             "display.list",
+             "display.get",
+             "layout.get",
+             "topology.get",
+             "peer.status",
+             "peer.scan",
+             "kvm.status",
+             "clipboard.status",
+             "transfer.list",
+             "audio.status",
+             "hotkey.list",
+             "diag.report",
+             "update.check",
+             "update.status",
+             "agent.status",
+             "agent.audit_verify":
             return true
+        case "agent.audit_export":
+            // Strictly read-only ONLY when returning in-band (output_path absent/null/empty).
+            guard let rawPath = params["output_path"] else { return true }
+            switch rawPath {
+            case .null: return true
+            case .string(let s): return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            default: return false
+            }
         case "config.migrate":
             return params["check_only"]?.boolValue == true
         default:
@@ -738,7 +1119,7 @@ final class MacControlRpcDispatcher {
         subscriberId: String
     ) -> Result<AnyCodableValue, MacControlRpcError> {
         let enforcedActor: MacControlActor = (channel == .agent || effectiveActor == .agent) ? .agent : .human
-        if enforcedActor == .agent && !Self.isReadOnlyMethod(method, params: params) {
+        if enforcedActor == .agent && !Self.isAgentReadOnlyMethod(method, params: params) {
             return .failure(.permissionDenied(
                 "Method '\(method)' is denied for AI Agent without an active AgentGate authorization lease",
                 code: "AGENT_GATE_DENIED"
@@ -827,11 +1208,28 @@ final class MacControlRpcDispatcher {
             let force = params["force"]?.boolValue ?? false
             return backend.configMigrate(checkOnly: checkOnly, force: force)
 
+        // UI Control
+        case "ui.status":
+            return encodeAsValue(backend.uiStatus())
+        case "ui.launch":
+            let action = params["action"]?.stringValue
+            let surface = params["surface"]?.stringValue
+            let innerParams = params["params"]?.objectValue ?? [:]
+            return backend.launchUi(action: action, surface: surface, params: innerParams)
+        case "ui.open", "ui.close", "ui.toggle", "ui.quit", "ui.preview_hud", "ui.test_notice":
+            if let rawSurface = params["surface"], rawSurface != .null {
+                guard let s = rawSurface.stringValue?.lowercased(),
+                      ["panel", "center", "synergy", "audio", "preferences"].contains(s) else {
+                    return .failure(.invalidParams("Invalid ui surface (expected panel|center|synergy|audio|preferences)"))
+                }
+            }
+            return backend.sendUiDirective(action: method, params: params)
+
         // State & Events
         case "state.snapshot":
-            return handleStateSnapshot(params: params)
+            return handleStateSnapshot(params: params, redactSensitiveForAgent: enforcedActor == .agent)
         case "events.subscribe":
-            return handleEventsSubscribe(params: params, subscriberId: subscriberId)
+            return handleEventsSubscribe(params: params, subscriberId: subscriberId, redactSensitiveForAgent: enforcedActor == .agent)
         case "events.unsubscribe":
             return handleEventsUnsubscribe(params: params, subscriberId: subscriberId)
 
@@ -906,24 +1304,54 @@ final class MacControlRpcDispatcher {
             guard let target = params["target"]?.stringValue else {
                 return .failure(.invalidParams("Parameter 'target' is required"))
             }
-            let modeId = params["mode_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let modeIdInt = params["mode_id"]?.intValue.flatMap { UInt32(exactly: $0) }
+            let modeIdStr = params["mode_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             let width = params["width"]?.intValue
             let height = params["height"]?.intValue
             let hidpi = params["hidpi"]?.boolValue
-            guard modeId != nil || (width != nil && height != nil) else {
-                return .failure(.invalidParams("Provide either 'mode_id' or both 'width' and 'height'"))
+            guard modeIdInt != nil || (modeIdStr != nil && !modeIdStr!.isEmpty) || (width != nil && height != nil) else {
+                return .failure(.invalidParams("Provide 'mode_id' or both 'width' and 'height'"))
             }
-            return resolveSingle(target).flatMap {
-                backend.setDisplayMode(targetId: $0.id, modeId: modeId, width: width, height: height, hidpi: hidpi)
+            return resolveSingle(target).flatMap { disp in
+                if let modeIdStr, !modeIdStr.isEmpty, modeIdInt == nil {
+                    return backend.setDisplayModeByString(targetId: disp.id, modeId: modeIdStr)
+                }
+                return backend.setDisplayMode(targetId: disp.id, modeId: modeIdInt, width: width, height: height, hidpi: hidpi)
             }
         case "display.set_refresh_rate":
-            guard let target = params["target"]?.stringValue,
-                  let hz = params["hz"]?.intValue, hz > 0 else {
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            let resolvedHz: Int?
+            if let i = params["hz"]?.intValue, i > 0 {
+                resolvedHz = i
+            } else if let d = params["hz"]?.doubleValue, d.isFinite, d > 0 {
+                resolvedHz = Int(d.rounded())
+            } else {
+                resolvedHz = nil
+            }
+            guard let hz = resolvedHz, hz > 0 else {
                 return .failure(.invalidParams("Parameters 'target' and positive 'hz' are required"))
             }
             return resolveSingle(target).flatMap { backend.setDisplayRefreshRate(targetId: $0.id, hz: hz) }
         case "display.identify":
-            if let target = params["target"]?.stringValue {
+            if let rawTargets = params["targets"]?.arrayValue, !rawTargets.isEmpty {
+                var parsed: [(id: String, number: Int, name: String)] = []
+                for item in rawTargets {
+                    guard let obj = item.objectValue,
+                          let id = obj["id"]?.stringValue, !id.isEmpty,
+                          let num = obj["number"]?.intValue, (1...32).contains(num),
+                          let name = obj["name"]?.stringValue else {
+                        return .failure(.invalidParams("Each identify target requires 'id', 'number' (1..32), and 'name'"))
+                    }
+                    parsed.append((id: id, number: num, name: name))
+                }
+                return backend.identifyDisplaysBatch(targets: parsed)
+            }
+            if let rawTarget = params["target"], rawTarget != .null {
+                guard let target = rawTarget.stringValue, !target.isEmpty else {
+                    return .failure(.invalidParams("Parameter 'target' must be a non-empty string or null"))
+                }
                 return resolveSingle(target).flatMap { backend.identifyDisplay(targetId: $0.id) }
             }
             return backend.identifyDisplay(targetId: nil)
@@ -1034,6 +1462,735 @@ final class MacControlRpcDispatcher {
                 ]))
             }
             return res
+        case "display.handoff_cancel":
+            let cancelId: String? = params["cancel_id"]?.stringValue
+                ?? params["cancel_id"]?.intValue.map(String.init)
+            return backend.handoffCancel(cancelId: cancelId)
+        case "display.ddc_port_add":
+            guard let target = params["target"]?.stringValue,
+                  let codeInt = params["code"]?.intValue, let code = UInt16(exactly: codeInt), code > 0,
+                  let label = params["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !label.isEmpty, label.count <= 48 else {
+                return .failure(.invalidParams("Parameters 'target', positive 'code', and 'label' (1..48 chars) are required"))
+            }
+            let opcodeInt = params["opcode"]?.intValue ?? 0x60
+            guard let opcode = UInt8(exactly: opcodeInt) else {
+                return .failure(.invalidParams("Parameter 'opcode' must be a valid byte (0..255)"))
+            }
+            return resolveSingle(target).flatMap {
+                backend.ddcPortAdd(targetId: $0.id, opcode: opcode, code: code, label: label)
+            }
+        case "display.ddc_port_edit":
+            guard let target = params["target"]?.stringValue,
+                  let port = params["port"]?.stringValue ?? params["port"]?.intValue.map(String.init),
+                  !port.isEmpty else {
+                return .failure(.invalidParams("Parameters 'target' and 'port' are required"))
+            }
+            let opcode = params["opcode"]?.intValue.flatMap { UInt8(exactly: $0) }
+            let code = params["code"]?.intValue.flatMap { UInt16(exactly: $0) }
+            let label = params["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let label, label.count > 48 {
+                return .failure(.invalidParams("Port label must be <= 48 characters"))
+            }
+            return resolveSingle(target).flatMap {
+                backend.ddcPortEdit(targetId: $0.id, port: port, opcode: opcode, code: code, label: label)
+            }
+        case "display.ddc_port_remove":
+            guard let target = params["target"]?.stringValue,
+                  let port = params["port"]?.stringValue ?? params["port"]?.intValue.map(String.init),
+                  !port.isEmpty else {
+                return .failure(.invalidParams("Parameters 'target' and 'port' are required"))
+            }
+            return resolveSingle(target).flatMap { backend.ddcPortRemove(targetId: $0.id, port: port) }
+        case "display.ddc_port_reset":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { backend.ddcPortReset(targetId: $0.id) }
+        case "display.ddc_learn":
+            guard let target = params["target"]?.stringValue,
+                  let candidate = params["candidate"]?.stringValue ?? params["candidate"]?.intValue.map(String.init),
+                  !candidate.isEmpty else {
+                return .failure(.invalidParams("Parameters 'target' and 'candidate' are required"))
+            }
+            let opcode = params["opcode"]?.intValue.flatMap { UInt8(exactly: $0) }
+            return resolveSingle(target).flatMap { backend.ddcLearn(targetId: $0.id, candidate: candidate, opcode: opcode) }
+        case "display.ddc_save_port":
+            guard let target = params["target"]?.stringValue,
+                  let candidate = params["candidate"]?.stringValue ?? params["candidate"]?.intValue.map(String.init),
+                  !candidate.isEmpty else {
+                return .failure(.invalidParams("Parameters 'target' and 'candidate' are required"))
+            }
+            let opcode = params["opcode"]?.intValue.flatMap { UInt8(exactly: $0) }
+            let label = params["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return resolveSingle(target).flatMap {
+                backend.ddcSavePort(targetId: $0.id, candidate: candidate, opcode: opcode, label: label)
+            }
+        case "display.ddc_pull":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { backend.ddcPull(targetId: $0.id) }
+        case "display.smart_scan":
+            if let raw = params["target"], raw != .null, let target = raw.stringValue, !target.isEmpty {
+                return resolveSingle(target).flatMap { backend.smartScan(targetId: $0.id) }
+            }
+            return backend.smartScan(targetId: nil)
+        case "display.adb_set_address":
+            guard let target = params["target"]?.stringValue,
+                  let address = params["address"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !address.isEmpty else {
+                return .failure(.invalidParams("Parameters 'target' and 'address' are required"))
+            }
+            return resolveSingle(target).flatMap { backend.adbSetAddress(targetId: $0.id, address: address) }
+        case "display.adb_test":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { backend.adbTest(targetId: $0.id) }
+        case "display.adb_bind":
+            guard let target = params["target"]?.stringValue,
+                  let address = params["address"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !address.isEmpty else {
+                return .failure(.invalidParams("Parameters 'target' and 'address' are required"))
+            }
+            return resolveSingle(target).flatMap { backend.adbBind(targetId: $0.id, address: address) }
+        case "display.adb_move":
+            guard let fromTarget = params["from_target"]?.stringValue,
+                  let toTarget = params["to_target"]?.stringValue else {
+                return .failure(.invalidParams("Parameters 'from_target' and 'to_target' are required"))
+            }
+            return resolveSingle(fromTarget).flatMap { src in
+                resolveSingle(toTarget).flatMap { dst in
+                    guard src.id != dst.id else {
+                        return .failure(.invalidParams("'from_target' and 'to_target' must differ"))
+                    }
+                    let res = backend.adbMove(fromTargetId: src.id, toTargetId: dst.id)
+                    if case .success = res {
+                        emitEvent(topic: "display", kind: "display.adb_moved", structural: true, payload: .object([
+                            "from": .string(src.id),
+                            "to": .string(dst.id),
+                        ]))
+                    }
+                    return res
+                }
+            }
+        case "display.adb_unbind":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { backend.adbUnbind(targetId: $0.id) }
+        case "display.adb_set_enabled":
+            guard let target = params["target"]?.stringValue,
+                  let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameters 'target' and 'enabled' (bool) are required"))
+            }
+            return resolveSingle(target).flatMap { backend.adbSetEnabled(targetId: $0.id, enabled: enabled) }
+        case "display.adb_restart":
+            if let raw = params["target"], raw != .null, let target = raw.stringValue, !target.isEmpty {
+                return resolveSingle(target).flatMap { backend.adbRestart(targetId: $0.id) }
+            }
+            return backend.adbRestart(targetId: nil)
+        case "display.ble_discover":
+            if let raw = params["target"], raw != .null, let target = raw.stringValue, !target.isEmpty {
+                return resolveSingle(target).flatMap { backend.bleDiscover(targetId: $0.id) }
+            }
+            return backend.bleDiscover(targetId: nil)
+        case "display.ble_stop_discover":
+            if let raw = params["target"], raw != .null, let target = raw.stringValue, !target.isEmpty {
+                return resolveSingle(target).flatMap { backend.bleStopDiscover(targetId: $0.id) }
+            }
+            return backend.bleStopDiscover(targetId: nil)
+        case "display.ble_pair":
+            guard let target = params["target"]?.stringValue,
+                  let rawDeviceId = params["device_id"]?.stringValue,
+                  let deviceId = Config.normalizeDeviceId(rawDeviceId) else {
+                return .failure(.invalidParams("Parameters 'target' and valid 8-hex 'device_id' are required"))
+            }
+            let dryRun = params["dry_run"]?.boolValue ?? false
+            let tokenSecret = params["token_secret"]?.stringValue
+            let hasToken = params["has_token"]?.boolValue ?? (tokenSecret?.isEmpty == false)
+            if !dryRun && (tokenSecret == nil || tokenSecret!.isEmpty) {
+                return .failure(.invalidParams("Parameter 'token_secret' is required for display.ble_pair"))
+            }
+            return resolveSingle(target).flatMap { disp in
+                backend.blePair(
+                    targetId: disp.id,
+                    deviceId: deviceId,
+                    tokenSecret: tokenSecret,
+                    hasToken: hasToken,
+                    dryRun: dryRun
+                )
+            }
+        case "display.ble_deploy":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { backend.bleDeploy(targetId: $0.id) }
+        case "display.ble_repair":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { backend.bleRepair(targetId: $0.id) }
+        case "display.ble_set_enabled":
+            guard let target = params["target"]?.stringValue,
+                  let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameters 'target' and 'enabled' (bool) are required"))
+            }
+            return resolveSingle(target).flatMap { backend.bleSetEnabled(targetId: $0.id, enabled: enabled) }
+        case "display.smart_forget":
+            guard let target = params["target"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'target' is required"))
+            }
+            return resolveSingle(target).flatMap { disp in
+                let res = backend.smartForget(targetId: disp.id)
+                if case .success = res {
+                    emitEvent(topic: "display", kind: "display.smart_forgotten", structural: true, payload: .object([
+                        "display_id": .string(disp.id),
+                    ]))
+                }
+                return res
+            }
+
+        // Spatial Layout & Optical Calibration
+        case "layout.get":
+            return encodeAsValue(backend.layoutGet())
+        case "layout.move":
+            let parsedMoves: [(id: String, dxMm: Int?, dyMm: Int?, xMm: Int?, yMm: Int?)]
+            if let arr = params["moves"]?.arrayValue, !arr.isEmpty {
+                var list: [(id: String, dxMm: Int?, dyMm: Int?, xMm: Int?, yMm: Int?)] = []
+                for entry in arr {
+                    guard let obj = entry.objectValue,
+                          let id = obj["id"]?.stringValue, !id.isEmpty else {
+                        return .failure(.invalidParams("Each move requires a non-empty 'id'"))
+                    }
+                    let dx = obj["dx_mm"]?.intValue
+                    let dy = obj["dy_mm"]?.intValue
+                    let x = obj["x_mm"]?.intValue
+                    let y = obj["y_mm"]?.intValue
+                    guard (dx != nil && dy != nil) || (x != nil && y != nil) else {
+                        return .failure(.invalidParams("Each move requires either (dx_mm, dy_mm) or (x_mm, y_mm)"))
+                    }
+                    list.append((id: id, dxMm: dx, dyMm: dy, xMm: x, yMm: y))
+                }
+                parsedMoves = list
+            } else if let id = params["id"]?.stringValue ?? params["target"]?.stringValue,
+                      !id.isEmpty,
+                      let dx = params["dx_mm"]?.intValue,
+                      let dy = params["dy_mm"]?.intValue {
+                parsedMoves = [(id: id, dxMm: dx, dyMm: dy, xMm: nil, yMm: nil)]
+            } else {
+                return .failure(.invalidParams("Parameter 'moves' array (or 'id', 'dx_mm', 'dy_mm') is required"))
+            }
+            let res = backend.layoutMove(moves: parsedMoves)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.updated", structural: false, payload: .object([:]))
+            }
+            return res
+        case "layout.commit":
+            guard let arr = params["moves"]?.arrayValue, !arr.isEmpty else {
+                return .failure(.invalidParams("Parameter 'moves' must be a non-empty array"))
+            }
+            var parsed: [(id: String, xMm: Int, yMm: Int)] = []
+            for entry in arr {
+                guard let obj = entry.objectValue,
+                      let id = obj["id"]?.stringValue, !id.isEmpty,
+                      let x = obj["x_mm"]?.intValue,
+                      let y = obj["y_mm"]?.intValue,
+                      (-1_000_000...1_000_000).contains(x),
+                      (-1_000_000...1_000_000).contains(y) else {
+                    return .failure(.invalidParams("Each commit entry requires 'id', 'x_mm', and 'y_mm' within ±1,000,000"))
+                }
+                parsed.append((id: id, xMm: x, yMm: y))
+            }
+            let res = backend.layoutCommit(moves: parsed)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.committed", structural: false, payload: .object([:]))
+            }
+            return res
+        case "layout.undo":
+            let res = backend.layoutUndo()
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.undone", structural: false, payload: .object([:]))
+            }
+            return res
+        case "layout.set_seam_warp":
+            guard let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameter 'enabled' (bool) is required"))
+            }
+            let res = backend.layoutSetSeamWarp(enabled: enabled)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.seam_warp_changed", structural: false, payload: .object([
+                    "enabled": .bool(enabled),
+                ]))
+            }
+            return res
+        case "layout.calibrate_start":
+            let res = backend.layoutCalibrateStart()
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.calibration_started", structural: false, payload: .object([:]))
+            }
+            return res
+        case "layout.calibrate_finish":
+            let res = backend.layoutCalibrateFinish()
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.calibration_finished", structural: false, payload: .object([:]))
+            }
+            return res
+        case "layout.calibrate_cancel":
+            let res = backend.layoutCalibrateCancel()
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "layout.calibration_cancelled", structural: false, payload: .object([:]))
+            }
+            return res
+
+        // Physical Topology Graph
+        case "topology.get":
+            return encodeAsValue(backend.topologyGet())
+        case "topology.merge":
+            let ids = params["ids"]?.arrayValue?.compactMap(\.stringValue).filter { !$0.isEmpty }
+            let suspectId = params["suspect_id"]?.stringValue ?? params["suspect_id"]?.intValue.map(String.init)
+            guard (ids?.count == 2) || (suspectId != nil && !suspectId!.isEmpty) else {
+                return .failure(.invalidParams("Provide either 'ids' (2 monitor IDs) or 'suspect_id'"))
+            }
+            let res = backend.topologyMerge(ids: ids, suspectId: suspectId)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.merged", structural: true, payload: .object([:]))
+            }
+            return res
+        case "topology.separate":
+            guard let suspectId = params["suspect_id"]?.stringValue ?? params["suspect_id"]?.intValue.map(String.init),
+                  !suspectId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'suspect_id' is required"))
+            }
+            let res = backend.topologySeparate(suspectId: suspectId)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.separated", structural: true, payload: .object([
+                    "suspect_id": .string(suspectId),
+                ]))
+            }
+            return res
+        case "topology.split":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'monitor_id' is required"))
+            }
+            let res = backend.topologySplit(monitorId: monitorId)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.split", structural: true, payload: .object([
+                    "monitor_id": .string(monitorId),
+                ]))
+            }
+            return res
+        case "topology.wire":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty,
+                  let portId = params["port_id"]?.stringValue, !portId.isEmpty,
+                  let host = params["host"]?.stringValue?.lowercased(),
+                  ["mac", "win", "none"].contains(host) else {
+                return .failure(.invalidParams("Parameters 'monitor_id', 'port_id', and 'host' (mac|win|none) are required"))
+            }
+            let res = backend.topologyWire(monitorId: monitorId, portId: portId, host: host)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.wired", structural: false, payload: .object([
+                    "monitor_id": .string(monitorId),
+                    "port_id": .string(portId),
+                    "host": .string(host),
+                ]))
+            }
+            return res
+        case "topology.activate":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty,
+                  let portId = params["port_id"]?.stringValue, !portId.isEmpty else {
+                return .failure(.invalidParams("Parameters 'monitor_id' and 'port_id' are required"))
+            }
+            let mode = params["mode"]?.stringValue?.lowercased() ?? "auto"
+            guard ["auto", "hardware", "mark_only"].contains(mode) else {
+                return .failure(.invalidParams("Invalid mode '\(mode)' (expected auto|hardware|mark_only)"))
+            }
+            let res = backend.topologyActivate(monitorId: monitorId, portId: portId, mode: mode)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.port_activated", structural: false, payload: .object([
+                    "monitor_id": .string(monitorId),
+                    "port_id": .string(portId),
+                ]))
+            }
+            return res
+        case "topology.set_brightness":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty,
+                  let value = params["value"]?.intValue, (0...100).contains(value) else {
+                return .failure(.invalidParams("Parameters 'monitor_id' and 'value' (0..100) are required"))
+            }
+            let res = backend.topologySetBrightness(monitorId: monitorId, value: value)
+            if case .success = res {
+                emitEvent(topic: "display", kind: "topology.brightness_changed", structural: false, payload: .object([
+                    "monitor_id": .string(monitorId),
+                    "brightness": .int(Int64(value)),
+                ]))
+            }
+            return res
+        case "topology.port_add":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'monitor_id' is required"))
+            }
+            let kind = params["kind"]?.stringValue?.lowercased() ?? "hdmi"
+            guard ["hdmi", "dp", "usbc", "other"].contains(kind) else {
+                return .failure(.invalidParams("Invalid port kind '\(kind)' (expected hdmi|dp|usbc|other)"))
+            }
+            let label = params["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let res = backend.topologyPortAdd(monitorId: monitorId, kind: kind, label: label)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.port_added", structural: true, payload: .object([
+                    "monitor_id": .string(monitorId),
+                ]))
+            }
+            return res
+        case "topology.port_label":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty,
+                  let portId = params["port_id"]?.stringValue, !portId.isEmpty,
+                  let label = params["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !label.isEmpty else {
+                return .failure(.invalidParams("Parameters 'monitor_id', 'port_id', and non-empty 'label' are required"))
+            }
+            return backend.topologyPortLabel(monitorId: monitorId, portId: portId, label: label)
+        case "topology.port_remove":
+            guard let monitorId = params["monitor_id"]?.stringValue, !monitorId.isEmpty,
+                  let portId = params["port_id"]?.stringValue, !portId.isEmpty else {
+                return .failure(.invalidParams("Parameters 'monitor_id' and 'port_id' are required"))
+            }
+            let res = backend.topologyPortRemove(monitorId: monitorId, portId: portId)
+            if case .success = res {
+                emitEvent(topic: "layout", kind: "topology.port_removed", structural: true, payload: .object([
+                    "monitor_id": .string(monitorId),
+                    "port_id": .string(portId),
+                ]))
+            }
+            return res
+
+        // Peer Collaboration
+        case "peer.status":
+            return encodeAsValue(backend.peerStatus())
+        case "peer.scan":
+            return backend.peerScan().flatMap { encodeAsValue($0) }
+        case "peer.connect":
+            let hostId = params["host_id"]?.stringValue
+            let address = params["address"]?.stringValue
+            let fallbackTarget = params["target"]?.stringValue
+            guard (hostId?.isEmpty == false) || (address?.isEmpty == false) || (fallbackTarget?.isEmpty == false) else {
+                return .failure(.invalidParams("Provide 'host_id' or 'address'"))
+            }
+            let resolvedHostId = hostId ?? (fallbackTarget?.hasPrefix("host:") == true ? fallbackTarget : nil)
+            let resolvedAddress = address ?? (resolvedHostId == nil ? fallbackTarget : nil)
+            return backend.peerConnect(hostId: resolvedHostId, address: resolvedAddress)
+        case "peer.approve":
+            return backend.peerApprove(hostId: params["host_id"]?.stringValue)
+        case "peer.reject":
+            return backend.peerReject(hostId: params["host_id"]?.stringValue)
+        case "peer.disconnect":
+            return backend.peerDisconnect(hostId: params["host_id"]?.stringValue)
+        case "peer.reconnect":
+            return backend.peerReconnect(hostId: params["host_id"]?.stringValue)
+        case "peer.resume_slot":
+            guard let slot = params["slot"]?.stringValue ?? params["host_id"]?.stringValue, !slot.isEmpty else {
+                return .failure(.invalidParams("Parameter 'slot' is required"))
+            }
+            return backend.peerResumeSlot(slot: slot)
+        case "peer.forget":
+            guard let hostId = params["host_id"]?.stringValue, !hostId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'host_id' is required"))
+            }
+            return backend.peerForget(hostId: hostId)
+        case "peer.ddc_pull":
+            guard let displayId = params["display_id"]?.stringValue ?? params["target"]?.stringValue, !displayId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'display_id' is required"))
+            }
+            let resolvedId = (try? resolveSingle(displayId).get().id) ?? displayId
+            return backend.peerDdcPull(displayId: resolvedId)
+        case "peer.ddc_push":
+            guard let displayId = params["display_id"]?.stringValue ?? params["target"]?.stringValue, !displayId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'display_id' is required"))
+            }
+            let inputStr = params["input"]?.stringValue ?? params["input"]?.intValue.map(String.init)
+            let resolvedId = (try? resolveSingle(displayId).get().id) ?? displayId
+            return backend.peerDdcPush(displayId: resolvedId, input: inputStr)
+
+        // Software KVM
+        case "kvm.status":
+            return encodeAsValue(backend.kvmStatus())
+        case "kvm.set_crossing":
+            guard let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameter 'enabled' (bool) is required"))
+            }
+            let res = backend.kvmSetCrossing(enabled: enabled)
+            if case .success = res {
+                emitEvent(topic: "kvm", kind: "kvm.crossing_changed", structural: false, payload: .object([
+                    "enabled": .bool(enabled),
+                ]))
+            }
+            return res
+        case "kvm.set_lock":
+            guard let locked = params["locked"]?.boolValue else {
+                return .failure(.invalidParams("Parameter 'locked' (bool) is required"))
+            }
+            let res = backend.kvmSetLock(locked: locked)
+            if case .success = res {
+                emitEvent(topic: "kvm", kind: "kvm.lock_changed", structural: false, payload: .object([
+                    "locked": .bool(locked),
+                ]))
+            }
+            return res
+        case "kvm.reclaim":
+            return backend.kvmReclaim()
+        case "kvm.set_focus_follow":
+            guard let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameter 'enabled' (bool) is required"))
+            }
+            return backend.kvmSetFocusFollow(enabled: enabled)
+        case "kvm.set_mouse_speed":
+            guard let percent = params["percent"]?.intValue, (25...200).contains(percent) else {
+                return .failure(.invalidParams("Parameter 'percent' (25..200) is required"))
+            }
+            return backend.kvmSetMouseSpeed(peerId: params["peer_id"]?.stringValue, percent: percent)
+        case "kvm.focus_host":
+            guard let hostId = params["host_id"]?.stringValue, !hostId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'host_id' is required"))
+            }
+            return backend.kvmFocusHost(hostId: hostId)
+
+        // Clipboard (Engine-Owned 10-item history)
+        case "clipboard.status":
+            return encodeAsValue(backend.clipboardStatus(redactSensitiveForAgent: enforcedActor == .agent))
+        case "clipboard.history":
+            let limit = params["limit"]?.intValue
+            if let limit, limit < 0 {
+                return .failure(.invalidParams("Parameter 'limit' must be >= 0"))
+            }
+            return backend.clipboardHistory(limit: limit)
+        case "clipboard.set_enabled":
+            guard let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameter 'enabled' (bool) is required"))
+            }
+            let res = backend.clipboardSetEnabled(enabled: enabled)
+            if case .success = res {
+                emitEvent(topic: "clipboard", kind: "clipboard.enabled_changed", structural: false, payload: .object([
+                    "enabled": .bool(enabled),
+                ]))
+            }
+            return res
+        case "clipboard.set_paste_dir":
+            guard let path = params["path"]?.stringValue else {
+                return .failure(.invalidParams("Parameter 'path' is required"))
+            }
+            return backend.clipboardSetPasteDir(path: path)
+        case "clipboard.paste_armed":
+            return backend.clipboardPasteArmed(destDir: params["dest_dir"]?.stringValue)
+        case "clipboard.discard_armed":
+            return backend.clipboardDiscardArmed()
+        case "clipboard.copy_item":
+            guard let entryId = params["entry_id"]?.stringValue, !entryId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'entry_id' is required"))
+            }
+            return backend.clipboardCopyItem(entryId: entryId)
+        case "clipboard.clear_history":
+            let res = backend.clipboardClearHistory()
+            if case .success = res {
+                emitEvent(topic: "clipboard", kind: "clipboard.history_cleared", structural: false, payload: .object([:]))
+            }
+            return res
+        case "clipboard.open_paste_dir":
+            return backend.clipboardOpenPasteDir(path: params["path"]?.stringValue)
+
+        // File Transfers (Engine-Owned 20-item archive)
+        case "transfer.list":
+            let includeFinished = params["include_finished"]?.boolValue ?? true
+            return encodeAsValue(backend.transferList(includeFinished: includeFinished))
+        case "transfer.pause":
+            guard let transferId = params["transfer_id"]?.stringValue, !transferId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'transfer_id' is required"))
+            }
+            return backend.transferPause(transferId: transferId)
+        case "transfer.resume":
+            guard let transferId = params["transfer_id"]?.stringValue, !transferId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'transfer_id' is required"))
+            }
+            return backend.transferResume(transferId: transferId)
+        case "transfer.cancel":
+            guard let transferId = params["transfer_id"]?.stringValue, !transferId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'transfer_id' is required"))
+            }
+            return backend.transferCancel(transferId: transferId)
+        case "transfer.dismiss":
+            guard let transferId = params["transfer_id"]?.stringValue, !transferId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'transfer_id' is required"))
+            }
+            return backend.transferDismiss(transferId: transferId)
+        case "transfer.reveal":
+            guard let transferId = params["transfer_id"]?.stringValue, !transferId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'transfer_id' is required"))
+            }
+            return backend.transferReveal(transferId: transferId)
+
+        // Cross-Device Audio
+        case "audio.status":
+            return encodeAsValue(backend.audioStatus())
+        case "audio.rescan":
+            return backend.audioRescan()
+        case "audio.calibrate":
+            return backend.audioCalibrate(endpointId: params["endpoint_id"]?.stringValue)
+        case "audio.disconnect_output":
+            guard let endpointId = params["endpoint_id"]?.stringValue, !endpointId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'endpoint_id' is required"))
+            }
+            return backend.audioDisconnectOutput(endpointId: endpointId)
+        case "audio.set_route":
+            guard let sourceId = params["source_id"]?.stringValue, !sourceId.isEmpty,
+                  let targetId = params["target_id"]?.stringValue, !targetId.isEmpty,
+                  let enabled = params["enabled"]?.boolValue else {
+                return .failure(.invalidParams("Parameters 'source_id', 'target_id', and 'enabled' (bool) are required"))
+            }
+            let res = backend.audioSetRoute(sourceId: sourceId, targetId: targetId, enabled: enabled)
+            if case .success = res {
+                emitEvent(topic: "audio", kind: "audio.route_changed", structural: false, payload: .object([
+                    "source_id": .string(sourceId),
+                    "target_id": .string(targetId),
+                    "enabled": .bool(enabled),
+                ]))
+            }
+            return res
+        case "audio.set_volume":
+            guard let targetId = params["target_id"]?.stringValue, !targetId.isEmpty,
+                  let volume = params["volume"]?.intValue, (0...100).contains(volume) else {
+                return .failure(.invalidParams("Parameters 'target_id' and 'volume' (0..100) are required"))
+            }
+            let res = backend.audioSetVolume(targetId: targetId, volume: volume)
+            if case .success = res {
+                emitEvent(topic: "audio", kind: "audio.volume_changed", structural: false, payload: .object([
+                    "target_id": .string(targetId),
+                    "volume": .int(Int64(volume)),
+                ]))
+            }
+            return res
+        case "audio.set_mute":
+            guard let targetId = params["target_id"]?.stringValue, !targetId.isEmpty,
+                  let muted = params["muted"]?.boolValue else {
+                return .failure(.invalidParams("Parameters 'target_id' and 'muted' (bool) are required"))
+            }
+            let res = backend.audioSetMute(targetId: targetId, muted: muted)
+            if case .success = res {
+                emitEvent(topic: "audio", kind: "audio.mute_changed", structural: false, payload: .object([
+                    "target_id": .string(targetId),
+                    "muted": .bool(muted),
+                ]))
+            }
+            return res
+        case "audio.set_focus":
+            guard let targetId = params["target_id"]?.stringValue ?? params["endpoint_id"]?.stringValue,
+                  !targetId.isEmpty else {
+                return .failure(.invalidParams("Parameter 'target_id' is required"))
+            }
+            return backend.audioSetFocus(targetId: targetId)
+        case "audio.set_options":
+            let aec = params["aec"]?.boolValue
+            let captureKeys = params["capture_keys"]?.boolValue
+            let routingMode = params["routing_mode"]?.stringValue?.lowercased()
+            if let routingMode, !["follow_active_output", "always_cursor_monitor"].contains(routingMode) {
+                return .failure(.invalidParams("Invalid routing_mode '\(routingMode)'"))
+            }
+            let viewMode = params["view_mode"]?.stringValue?.lowercased()
+            if let viewMode, !["tape", "matrix", "dial"].contains(viewMode) {
+                return .failure(.invalidParams("Invalid view_mode '\(viewMode)'"))
+            }
+            let showInPanel = params["show_in_panel"]?.boolValue
+            let endpointId = params["endpoint_id"]?.stringValue
+            let offsetMs = params["offset_ms"]?.doubleValue
+            if let offsetMs, (!offsetMs.isFinite || !(-5000.0...5000.0).contains(offsetMs)) {
+                return .failure(.invalidParams("Parameter 'offset_ms' must be finite and within -5000..5000"))
+            }
+            return backend.audioSetOptions(
+                aec: aec,
+                captureKeys: captureKeys,
+                routingMode: routingMode,
+                viewMode: viewMode,
+                showInPanel: showInPanel,
+                endpointId: endpointId,
+                offsetMs: offsetMs
+            )
+
+        // Global Hotkeys
+        case "hotkey.list":
+            return encodeAsValue(backend.hotkeyList())
+        case "hotkey.set":
+            guard let slot = params["slot"]?.stringValue?.lowercased(), !slot.isEmpty,
+                  let combo = params["combo"]?.stringValue, !combo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(.invalidParams("Parameters 'slot' and 'combo' are required"))
+            }
+            return backend.hotkeySet(slot: slot, combo: combo, target: params["target"]?.stringValue)
+        case "hotkey.clear":
+            guard let slot = params["slot"]?.stringValue?.lowercased(), !slot.isEmpty else {
+                return .failure(.invalidParams("Parameter 'slot' is required"))
+            }
+            return backend.hotkeyClear(slot: slot)
+        case "hotkey.reset":
+            return backend.hotkeyReset(slot: params["slot"]?.stringValue?.lowercased())
+
+        // Diagnostics & Logs
+        case "diag.report":
+            let includeCompat = params["include_display_compat"]?.boolValue ?? false
+            return backend.diagReport(includeDisplayCompat: includeCompat)
+        case "diag.export":
+            return backend.diagExport(outputPath: params["output_path"]?.stringValue)
+        case "diag.clear_logs":
+            return backend.diagClearLogs()
+        case "diag.open_logs":
+            return backend.diagOpenLogs()
+
+        // Software Updater
+        case "update.status":
+            return encodeAsValue(backend.updateStatus())
+        case "update.check":
+            return backend.updateCheck().flatMap { encodeAsValue($0) }
+        case "update.install":
+            let allowCertChange = params["allow_cert_change"]?.boolValue ?? false
+            return backend.updateInstall(allowCertChange: allowCertChange)
+        case "update.cancel":
+            return backend.updateCancel()
+
+        // AI Agent Gate & Keyed-BLAKE3 Audit Chain (STRICT §4.2)
+        case "agent.status":
+            return encodeAsValue(backend.agentStatus())
+        case "agent.set_off":
+            let res = backend.agentSetOff(reason: params["reason"]?.stringValue)
+            if case .success = res {
+                emitEvent(topic: "agent", kind: "agent.auth_changed", structural: false, payload: .object([
+                    "auth_level": .string("off"),
+                ]))
+            }
+            return res
+        case "agent.pause":
+            let res = backend.agentPause(reason: params["reason"]?.stringValue)
+            if case .success = res {
+                emitEvent(topic: "agent", kind: "agent.paused", structural: false, payload: .object([:]))
+            }
+            return res
+        case "agent.revoke":
+            let res = backend.agentRevoke(reason: params["reason"]?.stringValue)
+            if case .success = res {
+                emitEvent(topic: "agent", kind: "agent.revoked", structural: false, payload: .object([:]))
+            }
+            return res
+        case "agent.request_elevation":
+            guard let rawLevel = params["target_level"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  ["observe", "observe_only", "interactive"].contains(rawLevel) else {
+                return .failure(.invalidParams("Parameter 'target_level' must be 'observe', 'observe_only', or 'interactive'"))
+            }
+            // STRICT §4.2: NEVER synthesize USER_CONFIRMED or elevate from RPC/CLI!
+            return backend.agentRequestElevation(targetLevel: rawLevel, reason: params["reason"]?.stringValue)
+        case "agent.request_resume":
+            // STRICT §4.2: NEVER synthesize USER_CONFIRMED or resume from RPC/CLI!
+            return backend.agentRequestResume(reason: params["reason"]?.stringValue)
+        case "agent.audit_export":
+            return backend.agentAuditExport(outputPath: params["output_path"]?.stringValue)
+        case "agent.audit_verify":
+            return backend.agentAuditVerify(path: params["path"]?.stringValue).flatMap { encodeAsValue($0) }
+
         default:
             return .failure(.methodNotFound(method))
         }
@@ -1059,15 +2216,30 @@ final class MacControlRpcDispatcher {
             "capabilities": .array([
                 .string("daemon"),
                 .string("config"),
+                .string("ui"),
+                .string("ui_directives"),
                 .string("display"),
+                .string("layout"),
+                .string("topology"),
+                .string("peer"),
+                .string("kvm"),
+                .string("clipboard"),
+                .string("transfer"),
+                .string("audio"),
+                .string("hotkey"),
+                .string("diag"),
+                .string("update"),
+                .string("agent"),
                 .string("state"),
                 .string("events"),
+                .string("snapshot_v1"),
             ]),
         ]))
     }
 
     private func handleStateSnapshot(
-        params: [String: AnyCodableValue]
+        params: [String: AnyCodableValue],
+        redactSensitiveForAgent: Bool = false
     ) -> Result<AnyCodableValue, MacControlRpcError> {
         let requestedDomains: Set<String>?
         if let raw = params["domains"]?.arrayValue {
@@ -1075,43 +2247,18 @@ final class MacControlRpcDispatcher {
         } else {
             requestedDomains = nil
         }
-        func want(_ domain: String) -> Bool {
-            requestedDomains == nil || requestedDomains!.contains(domain)
-        }
-
-        var root: [String: AnyCodableValue] = [
-            "protocol_version": .int(Int64(Self.protocolVersion)),
-            "host_id": .string(MacStableIds.hostId(backend.hostId)),
-        ]
-        if want("daemon") {
-            if case .success(let val) = encodeAsValue(backend.daemonStatus()) {
-                root["daemon"] = val
-            }
-        }
-        if want("permissions") {
-            if case .success(let val) = encodeAsValue(backend.daemonPermissions(refresh: false)) {
-                root["permissions"] = val
-            }
-        }
-        if want("displays") {
-            if case .success(let val) = encodeAsValue(backend.listDisplays()) {
-                root["displays"] = val
-            }
-            if let sel = backend.selectedDisplayId() {
-                root["selected_display_id"] = .string(sel)
-            }
-        }
-        if want("config") {
-            if case .success(let val) = backend.configGet(key: nil) {
-                root["config"] = val
-            }
-        }
-        return .success(.object(root))
+        return backend.canonicalSnapshot(
+            domains: requestedDomains,
+            seq: lastEventSeq,
+            structuralRev: structuralRev,
+            redactSensitiveForAgent: redactSensitiveForAgent
+        )
     }
 
     private func handleEventsSubscribe(
         params: [String: AnyCodableValue],
-        subscriberId: String
+        subscriberId: String,
+        redactSensitiveForAgent: Bool = false
     ) -> Result<AnyCodableValue, MacControlRpcError> {
         let rawTopics = params["topics"]?.arrayValue?.compactMap(\.stringValue).map { $0.lowercased() } ?? ["all"]
         guard !rawTopics.isEmpty else {
@@ -1128,7 +2275,7 @@ final class MacControlRpcDispatcher {
             "subscribed": .array(current.sorted().map { .string($0) }),
         ]
         if params["include_snapshot"]?.boolValue == true,
-           case .success(let snap) = handleStateSnapshot(params: [:]) {
+           case .success(let snap) = handleStateSnapshot(params: [:], redactSensitiveForAgent: redactSensitiveForAgent) {
             payload["snapshot"] = snap
         }
         return .success(.object(payload))

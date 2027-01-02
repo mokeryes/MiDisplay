@@ -341,6 +341,32 @@ final class MacControlBridge: @unchecked Sendable {
         return try? JSONDecoder().decode(MacControlPaths.self, from: data)
     }
 
+    func uiStatusJson() -> Data? {
+        guard let h = liveHost() else { return nil }
+        var slice = MdByteSlice(ptr: nil, len: 0, cap: 0)
+        let st = md_control_ui_status_json(h, &slice)
+        guard st == Int32(MD_OK.rawValue) else {
+            Self.freeSliceIfNeeded(slice)
+            return nil
+        }
+        return Self.consumeSlice(slice)
+    }
+
+    func sendUiDirective(
+        action: String,
+        paramsJson: Data = Data("{}".utf8)
+    ) -> (status: Int32, data: Data?) {
+        guard let h = liveHost() else { return (Int32(MD_ERR_NOT_INITIALIZED.rawValue), nil) }
+        var slice = MdByteSlice(ptr: nil, len: 0, cap: 0)
+        let st: Int32 = action.withCString { actionPtr in
+            paramsJson.withUnsafeBytes { raw in
+                let base = raw.bindMemory(to: UInt8.self).baseAddress
+                return md_control_send_ui_directive(h, actionPtr, base, raw.count, &slice)
+            }
+        }
+        return (st, Self.consumeSlice(slice))
+    }
+
     @discardableResult
     func broadcastEvent(
         topic: String,

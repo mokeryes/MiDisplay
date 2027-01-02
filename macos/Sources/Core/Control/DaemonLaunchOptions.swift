@@ -23,9 +23,27 @@ struct DaemonLaunchOptions: Equatable, Sendable {
     ]
 
     let isDaemon: Bool
+    let launchUi: Bool
+    let trayOnly: Bool
     let noLanBind: Bool
     let configDir: String?
     let guiMode: String
+
+    init(
+        isDaemon: Bool,
+        noLanBind: Bool,
+        configDir: String?,
+        guiMode: String,
+        launchUi: Bool = false,
+        trayOnly: Bool = false
+    ) {
+        self.isDaemon = isDaemon
+        self.launchUi = launchUi
+        self.trayOnly = trayOnly
+        self.noLanBind = noLanBind
+        self.configDir = configDir
+        self.guiMode = guiMode
+    }
 
     var isAutomaticGuiMode: Bool {
         !isDaemon && Self.automaticGuiModes.contains(guiMode)
@@ -44,6 +62,8 @@ struct DaemonLaunchOptions: Equatable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> DaemonLaunchOptions {
         var isDaemon = false
+        var launchUi = false
+        var trayOnly = false
         var noLanBind = parseTruthyEnv(environment["MIDISPLAY_NO_LAN_BIND"])
         var configDir = normalizeDirPath(environment["MIDISPLAY_CONFIG_DIR"])
         var explicitGuiMode: String?
@@ -54,6 +74,10 @@ struct DaemonLaunchOptions: Equatable, Sendable {
             let arg = args[idx]
             if arg == "--daemon" {
                 isDaemon = true
+            } else if arg == "--launch-ui" {
+                launchUi = true
+            } else if arg == "--tray" {
+                trayOnly = true
             } else if arg == "--no-lan-bind" {
                 noLanBind = true
             } else if arg == "--config-dir" {
@@ -94,7 +118,9 @@ struct DaemonLaunchOptions: Equatable, Sendable {
             isDaemon: isDaemon,
             noLanBind: noLanBind,
             configDir: configDir,
-            guiMode: resolvedGuiMode
+            guiMode: resolvedGuiMode,
+            launchUi: launchUi,
+            trayOnly: trayOnly
         )
     }
 
