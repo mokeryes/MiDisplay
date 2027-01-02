@@ -1,6 +1,7 @@
 //! Canonical JSON-RPC 2.0 protocol types, stable resource IDs, selector resolution,
 //! deterministic error/exit codes, and event notification envelopes (§3, §4).
 
+use crate::snapshot::UiDirective;
 use midisplay_proto::{MdIntentOrigin, MD_INTENT_FLAG_CLI_ORIGIN};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -87,6 +88,64 @@ impl RpcNotification {
             method: "event".to_owned(),
             params: serde_json::to_value(envelope).unwrap_or(Value::Null),
         }
+    }
+
+    pub fn ui_directive(directive: &UiDirective) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            method: "ui.directive".to_owned(),
+            params: serde_json::to_value(directive).unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Canonical read-only (`R`) method classifier across all 16 domains (§3.3).
+///
+/// Used by server and host engines to enforce fail-closed `AgentGate` rules consistently:
+/// - Methods returning `true` are safe read-only queries allowed under `ObserveOnly`.
+/// - Sensitive reads (`clipboard.history`) and all mutating / visual / human-confirmed
+///   methods return `false`.
+pub fn is_agent_readonly_method(method: &str, params: &Value) -> bool {
+    match method {
+        "rpc.hello"
+        | "daemon.status"
+        | "daemon.permissions"
+        | "ui.status"
+        | "events.subscribe"
+        | "events.unsubscribe"
+        | "state.snapshot"
+        | "config.get"
+        | "config.validate"
+        | "config.export"
+        | "display.list"
+        | "display.get"
+        | "layout.get"
+        | "topology.get"
+        | "peer.status"
+        | "peer.scan"
+        | "kvm.status"
+        | "clipboard.status"
+        | "transfer.list"
+        | "audio.status"
+        | "hotkey.list"
+        | "diag.report"
+        | "update.check"
+        | "update.status"
+        | "agent.status"
+        | "agent.audit_verify" => true,
+        "agent.audit_export" => params
+            .get("output_path")
+            .map(|v| match v {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                _ => false,
+            })
+            .unwrap_or(true),
+        "config.migrate" => params
+            .get("check_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -807,5 +866,40 @@ mod tests {
         assert_eq!(ErrorCode::NoGuiSession.exit_code(), 9);
         assert_eq!(ErrorCode::UnsupportedPlatform.exit_code(), 9);
         assert_eq!(ErrorCode::Cancelled.exit_code(), 10);
+    }
+
+    #[test]
+    fn agent_readonly_classifier_blocks_audit_export_file_writes_and_mutating_migrate() {
+        assert!(is_agent_readonly_method("agent.audit_export", &json!({})));
+        assert!(is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": null })
+        ));
+        assert!(is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": "   " })
+        ));
+        assert!(!is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": "/tmp/pwned.jsonl" })
+        ));
+        assert!(!is_agent_readonly_method(
+            "agent.audit_export",
+            &json!({ "output_path": 123 })
+        ));
+
+        assert!(is_agent_readonly_method(
+            "config.migrate",
+            &json!({ "check_only": true })
+        ));
+        assert!(!is_agent_readonly_method(
+            "config.migrate",
+            &json!({ "check_only": false })
+        ));
+        assert!(!is_agent_readonly_method("config.migrate", &json!({})));
+
+        assert!(!is_agent_readonly_method("clipboard.history", &json!({})));
+        assert!(is_agent_readonly_method("ui.status", &json!({})));
+        assert!(!is_agent_readonly_method("ui.open", &json!({})));
     }
 }

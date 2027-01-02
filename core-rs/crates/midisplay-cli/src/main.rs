@@ -1,13 +1,23 @@
-//! `midisplay` CLI entrypoint — Phase 1 core domains (`daemon`, `config`, `display`, `watch`).
+//! `midisplay` CLI entrypoint — Complete 16-domain coverage (§5.1, §5.2).
 //!
 //! Zero links to `midisplay-runtime`, `midisplay-audio`, `midisplay-synergy`, or `gpui`.
-//! Strictly non-blocking when stdin is not a TTY; enforces cooperative AI Agent routing
-//! and never synthesizes `MD_INTENT_FLAG_USER_CONFIRMED` from `--yes`.
+//! Strictly non-blocking when stdin is not a TTY; enforces cooperative AI Agent routing,
+//! strict BLE token secret hygiene (§4.3), and never synthesizes `MD_INTENT_FLAG_USER_CONFIRMED`
+//! from `--yes` (§4.2).
 
+mod cli;
+mod commands;
 mod launcher;
 mod output;
+mod secrets;
 
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::ArgMatches;
+use cli::build_cli;
+use commands::{
+    require_yes, run_agent, run_audio, run_clipboard, run_diag, run_display_adb, run_display_ble,
+    run_display_ddc, run_hotkey, run_kvm, run_layout, run_peer, run_topology, run_transfer, run_ui,
+    run_update,
+};
 use launcher::{ensure_engine_running, install_cli_symlink, start_engine, LaunchOptions};
 use midisplay_control::{
     parse_and_validate_toml, ActorRole, ControlClient, ControlClientError, ErrorCode, LegacySource,
@@ -32,19 +42,19 @@ const AGENT_ENV_VARS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug)]
-struct GlobalOpts {
-    format: OutputFormat,
-    config_dir: Option<PathBuf>,
-    endpoint: Option<String>,
-    timeout: Duration,
-    no_autostart: bool,
-    launch_ui: bool,
-    yes: bool,
-    dry_run: bool,
-    actor: ActorRole,
-    quiet: bool,
-    verbose: bool,
-    raw_format_arg: Option<String>,
+pub(crate) struct GlobalOpts {
+    pub format: OutputFormat,
+    pub config_dir: Option<PathBuf>,
+    pub endpoint: Option<String>,
+    pub timeout: Duration,
+    pub no_autostart: bool,
+    pub launch_ui: bool,
+    pub yes: bool,
+    pub dry_run: bool,
+    pub actor: ActorRole,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub raw_format_arg: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -180,7 +190,7 @@ fn resolve_endpoint(opts: &GlobalOpts, paths: &StoragePaths) -> String {
     }
 }
 
-fn connect_client(
+pub(crate) fn connect_client(
     opts: &GlobalOpts,
     paths: &StoragePaths,
     allow_autostart: bool,
@@ -236,8 +246,20 @@ fn run(opts: &GlobalOpts, matches: &ArgMatches) -> Result<Option<Value>, RpcErro
     let paths = resolve_paths(opts)?;
     match matches.subcommand() {
         Some(("daemon", sub)) => run_daemon(opts, &paths, sub).map(Some),
+        Some(("ui", sub)) => run_ui(opts, &paths, sub).map(Some),
         Some(("config", sub)) => run_config(opts, &paths, sub).map(Some),
         Some(("display", sub)) => run_display(opts, &paths, sub).map(Some),
+        Some(("layout", sub)) => run_layout(opts, &paths, sub).map(Some),
+        Some(("topology", sub)) => run_topology(opts, &paths, sub).map(Some),
+        Some(("peer", sub)) => run_peer(opts, &paths, sub).map(Some),
+        Some(("kvm", sub)) => run_kvm(opts, &paths, sub).map(Some),
+        Some(("clipboard", sub)) => run_clipboard(opts, &paths, sub).map(Some),
+        Some(("transfer", sub)) => run_transfer(opts, &paths, sub).map(Some),
+        Some(("audio", sub)) => run_audio(opts, &paths, sub).map(Some),
+        Some(("hotkey", sub)) => run_hotkey(opts, &paths, sub).map(Some),
+        Some(("diag", sub)) => run_diag(opts, &paths, sub).map(Some),
+        Some(("update", sub)) => run_update(opts, &paths, sub).map(Some),
+        Some(("agent", sub)) => run_agent(opts, &paths, sub).map(Some),
         Some(("watch", sub)) => {
             run_watch(opts, &paths, sub)?;
             Ok(None)
@@ -330,6 +352,28 @@ fn run_daemon(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Resu
                 .call("daemon.permissions", json!({ "refresh": refresh }))
                 .map_err(|e| e.to_rpc_error())
         }
+        Some(("open-settings", args)) => {
+            let kind = required_str(args, "kind")?.trim().to_ascii_lowercase();
+            if !matches!(
+                kind.as_str(),
+                "accessibility" | "bluetooth" | "network" | "login_approval" | "input_service"
+            ) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "invalid permission settings kind '{kind}' (expected accessibility|bluetooth|network|login_approval|input_service)"
+                    ),
+                ));
+            }
+            let mut params = json!({ "kind": kind });
+            if opts.dry_run {
+                params["dry_run"] = json!(true);
+            }
+            let mut client = connect_client(opts, paths, true)?;
+            client
+                .call("daemon.open_permission_settings", params)
+                .map_err(|e| e.to_rpc_error())
+        }
         Some(("install-cli", args)) => {
             let target = args.get_one::<PathBuf>("target").map(PathBuf::as_path);
             install_cli_symlink(target)
@@ -342,7 +386,7 @@ fn run_daemon(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Resu
 }
 
 // ============================================================================
-// Domain 2: config (online IPC OR offline advisory-locked fallback)
+// Domain 3: config (online IPC OR offline advisory-locked fallback)
 // ============================================================================
 
 fn run_config(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Result<Value, RpcError> {
@@ -497,11 +541,8 @@ fn run_config(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Resu
                 .get_one::<PathBuf>("file")
                 .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing import file"))?;
             let replace = args.get_flag("replace");
-            if replace && !opts.dry_run && !opts.yes {
-                return Err(RpcError::new(
-                    ErrorCode::ConfirmationRequired,
-                    "destructive `config import --replace` requires -y/--yes",
-                ));
+            if replace {
+                require_yes(opts, "config import --replace")?;
             }
             let fmt = args
                 .get_one::<String>("import-format")
@@ -613,11 +654,19 @@ fn run_config(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Resu
 }
 
 // ============================================================================
-// Domain 3: display
+// Domain 4: display
 // ============================================================================
 
 fn run_display(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Result<Value, RpcError> {
-    let mut client = connect_client(opts, paths, true)?;
+    // Handle nested Phase 2 subcommand groups before opening IPC so argument/confirmation
+    // validation fails fast without auto-starting the engine unnecessarily.
+    match sub.subcommand() {
+        Some(("ddc", ddc_sub)) => return run_display_ddc(opts, paths, ddc_sub),
+        Some(("adb", adb_sub)) => return run_display_adb(opts, paths, adb_sub),
+        Some(("ble", ble_sub)) => return run_display_ble(opts, paths, ble_sub),
+        _ => {}
+    }
+
     let (method, mut params) = match sub.subcommand() {
         Some(("list", _)) => ("display.list", json!({})),
         Some(("get", args)) => (
@@ -664,17 +713,7 @@ fn run_display(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Res
         }
         Some(("power", args)) => {
             let target = required_str(args, "target")?;
-            let state = required_str(args, "state")?.to_ascii_lowercase();
-            let on = match state.as_str() {
-                "on" | "1" | "true" => true,
-                "off" | "0" | "false" => false,
-                _ => {
-                    return Err(RpcError::new(
-                        ErrorCode::InvalidParams,
-                        format!("invalid power state '{state}' (expected 'on' or 'off')"),
-                    ));
-                }
-            };
+            let on = commands::parse_on_off(required_str(args, "state")?, "power state")?;
             ("display.set_power", json!({ "target": target, "on": on }))
         }
         Some(("wake-all", _)) => ("display.wake_all", json!({})),
@@ -831,6 +870,17 @@ fn run_display(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Res
                 json!({ "target": target, "proxy_via_peer": proxy }),
             )
         }
+        Some(("handoff-cancel", args)) => (
+            "display.handoff_cancel",
+            json!({ "cancel_id": args.get_one::<String>("cancel_id").map(String::as_str) }),
+        ),
+        Some(("forget", args)) => {
+            require_yes(opts, "display forget")?;
+            (
+                "display.smart_forget",
+                json!({ "target": required_str(args, "target")? }),
+            )
+        }
         _ => {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
@@ -845,11 +895,12 @@ fn run_display(opts: &GlobalOpts, paths: &StoragePaths, sub: &ArgMatches) -> Res
     if opts.launch_ui {
         params["launch_ui"] = json!(true);
     }
+    let mut client = connect_client(opts, paths, true)?;
     client.call(method, params).map_err(|e| e.to_rpc_error())
 }
 
 // ============================================================================
-// Domain 4: watch
+// Domain 16: watch
 // ============================================================================
 
 fn run_watch(opts: &GlobalOpts, paths: &StoragePaths, args: &ArgMatches) -> Result<(), RpcError> {
@@ -877,7 +928,7 @@ fn run_watch(opts: &GlobalOpts, paths: &StoragePaths, args: &ArgMatches) -> Resu
 // Helpers
 // ============================================================================
 
-fn required_str<'a>(args: &'a ArgMatches, name: &str) -> Result<&'a str, RpcError> {
+pub(crate) fn required_str<'a>(args: &'a ArgMatches, name: &str) -> Result<&'a str, RpcError> {
     args.get_one::<String>(name)
         .map(String::as_str)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, format!("missing argument '{name}'")))
@@ -966,445 +1017,209 @@ fn read_stdin_nonblocking() -> Result<String, RpcError> {
     Ok(s)
 }
 
-fn build_cli() -> Command {
-    Command::new("midisplay")
-        .version(env!("CARGO_PKG_VERSION"))
-        .about("MiDisplay headless engine & display control CLI")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-        // Global options (§5.1)
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Emit machine-readable JSON envelope"),
-        )
-        .arg(
-            Arg::new("format")
-                .long("format")
-                .global(true)
-                .value_name("FMT")
-                .help("Output format: table|json|jsonl|plain"),
-        )
-        .arg(
-            Arg::new("config-dir")
-                .long("config-dir")
-                .global(true)
-                .value_parser(clap::value_parser!(PathBuf))
-                .value_name("DIR")
-                .help("Override config & isolation directory (equivalent to MIDISPLAY_CONFIG_DIR)"),
-        )
-        .arg(
-            Arg::new("endpoint")
-                .long("endpoint")
-                .global(true)
-                .value_name("PATH")
-                .help("Explicit Unix domain socket path or Windows Named Pipe"),
-        )
-        .arg(
-            Arg::new("timeout")
-                .long("timeout")
-                .global(true)
-                .value_parser(clap::value_parser!(u64))
-                .default_value("10000")
-                .value_name("MS")
-                .help("Per-RPC timeout in milliseconds"),
-        )
-        .arg(
-            Arg::new("no-autostart")
-                .long("no-autostart")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Do not auto-start engine when stopped (exit 3 ENGINE_NOT_RUNNING)"),
-        )
-        .arg(
-            Arg::new("launch-ui")
-                .long("launch-ui")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Launch MiDisplayUI on demand for GUI-dependent commands"),
-        )
-        .arg(
-            Arg::new("yes")
-                .short('y')
-                .long("yes")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Confirm destructive non-privilege operations (never elevates AgentGate)"),
-        )
-        .arg(
-            Arg::new("dry-run")
-                .long("dry-run")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Validate parameters and targets without mutating state"),
-        )
-        .arg(
-            Arg::new("actor")
-                .long("actor")
-                .global(true)
-                .value_name("ROLE")
-                .help("Declare caller actor role: human|agent"),
-        )
-        .arg(
-            Arg::new("quiet")
-                .short('q')
-                .long("quiet")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Suppress non-essential human output"),
-        )
-        .arg(
-            Arg::new("verbose")
-                .short('v')
-                .long("verbose")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Emit IPC diagnostic logs to stderr"),
-        )
-        // Domain 1: daemon
-        .subcommand(
-            Command::new("daemon")
-                .about("Manage the MiDisplay background engine")
-                .subcommand_required(true)
-                .subcommand(Command::new("status").about("Show engine runtime status"))
-                .subcommand(
-                    Command::new("start")
-                        .about("Start the background engine safely")
-                        .arg(
-                            Arg::new("headless")
-                                .long("headless")
-                                .action(ArgAction::SetTrue)
-                                .help("Start pure headless engine (--daemon)"),
-                        )
-                        .arg(
-                            Arg::new("with-tray")
-                                .long("with-tray")
-                                .action(ArgAction::SetTrue)
-                                .conflicts_with("headless")
-                                .help("Start engine with desktop tray"),
-                        )
-                        .arg(
-                            Arg::new("no-lan-bind")
-                                .long("no-lan-bind")
-                                .action(ArgAction::SetTrue)
-                                .help("Skip binding LAN discovery/peer sockets (for isolated tests)"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("stop")
-                        .about("Gracefully stop the running engine")
-                        .arg(
-                            Arg::new("no-restore")
-                                .long("no-restore")
-                                .action(ArgAction::SetTrue)
-                                .help("Do not restore soft-disabled displays on exit"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("restart")
-                        .about("Restart the background engine")
-                        .arg(
-                            Arg::new("headless")
-                                .long("headless")
-                                .action(ArgAction::SetTrue),
-                        )
-                        .arg(
-                            Arg::new("with-tray")
-                                .long("with-tray")
-                                .action(ArgAction::SetTrue)
-                                .conflicts_with("headless"),
-                        )
-                        .arg(
-                            Arg::new("no-lan-bind")
-                                .long("no-lan-bind")
-                                .action(ArgAction::SetTrue),
-                        ),
-                )
-                .subcommand(
-                    Command::new("permissions")
-                        .about("Inspect OS permissions (macOS TCC / Windows InputService)")
-                        .arg(
-                            Arg::new("refresh")
-                                .long("refresh")
-                                .action(ArgAction::SetTrue),
-                        ),
-                )
-                .subcommand(
-                    Command::new("install-cli")
-                        .about("Install `midisplay` CLI symlink into PATH")
-                        .arg(
-                            Arg::new("target")
-                                .long("target")
-                                .value_parser(clap::value_parser!(PathBuf)),
-                        ),
-                ),
-        )
-        // Domain 2: config
-        .subcommand(
-            Command::new("config")
-                .about("Inspect, edit, validate, and migrate Schema v1 configuration")
-                .subcommand_required(true)
-                .subcommand(Command::new("path").about("Show resolved 3-tier storage & IPC paths"))
-                .subcommand(
-                    Command::new("get")
-                        .about("Get full configuration or a specific dotted key")
-                        .arg(Arg::new("key").value_name("KEY")),
-                )
-                .subcommand(
-                    Command::new("set")
-                        .about("Set one or more config keys (<key> <val> or <key>=<val>)")
-                        .arg(
-                            Arg::new("entries")
-                                .required(true)
-                                .num_args(1..)
-                                .allow_hyphen_values(true),
-                        ),
-                )
-                .subcommand(
-                    Command::new("unset")
-                        .about("Reset keys to default or delete dynamic map entries")
-                        .arg(Arg::new("keys").required(true).num_args(1..)),
-                )
-                .subcommand(
-                    Command::new("validate")
-                        .about("Validate config.toml (or a specified file)")
-                        .arg(Arg::new("file").value_parser(clap::value_parser!(PathBuf))),
-                )
-                .subcommand(Command::new("reload").about("Force engine to reload config.toml from disk"))
-                .subcommand(
-                    Command::new("export")
-                        .about("Export redacted config.toml as TOML or JSON")
-                        .arg(
-                            Arg::new("export-format")
-                                .long("export-format")
-                                .short('t')
-                                .value_name("toml|json"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("import")
-                        .about("Import TOML or JSON configuration file")
-                        .arg(
-                            Arg::new("file")
-                                .required(true)
-                                .value_parser(clap::value_parser!(PathBuf)),
-                        )
-                        .arg(
-                            Arg::new("replace")
-                                .long("replace")
-                                .action(ArgAction::SetTrue)
-                                .help("Replace entire config instead of merging (requires --yes)"),
-                        )
-                        .arg(
-                            Arg::new("import-format")
-                                .long("import-format")
-                                .value_name("toml|json"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("migrate")
-                        .about("Check or execute idempotent §2.5 legacy config migration")
-                        .arg(
-                            Arg::new("check")
-                                .long("check")
-                                .action(ArgAction::SetTrue)
-                                .help("Dry-check migration without writing files"),
-                        )
-                        .arg(
-                            Arg::new("from-legacy")
-                                .long("from-legacy")
-                                .num_args(0..=1)
-                                .value_parser(clap::value_parser!(PathBuf))
-                                .value_name("JSON_FILE")
-                                .help("Migrate from live legacy store (bare --from-legacy) or exported legacy JSON file"),
-                        )
-                        .arg(
-                            Arg::new("source")
-                                .long("source")
-                                .value_name("macos_defaults|windows_registry"),
-                        )
-                        .arg(
-                            Arg::new("force")
-                                .long("force")
-                                .action(ArgAction::SetTrue)
-                                .help("Re-run migration even if state.json.migration exists"),
-                        ),
-                ),
-        )
-        // Domain 3: display
-        .subcommand(
-            Command::new("display")
-                .about("Inspect and control physical, smart, and DDC displays")
-                .subcommand_required(true)
-                .subcommand(Command::new("list").about("List all displays"))
-                .subcommand(
-                    Command::new("get")
-                        .about("Inspect a single display by ID, alias, prefix, or @selector")
-                        .arg(Arg::new("target").required(true)),
-                )
-                .subcommand(Command::new("refresh").about("Refresh display hardware state"))
-                .subcommand(
-                    Command::new("select")
-                        .about("Select active display")
-                        .arg(Arg::new("target").required(true)),
-                )
-                .subcommand(
-                    Command::new("brightness")
-                        .about("Set display brightness (0..100 or relative +N/-N)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(
-                            Arg::new("value")
-                                .required(true)
-                                .allow_hyphen_values(true),
-                        ),
-                )
-                .subcommand(
-                    Command::new("power")
-                        .about("Turn display power on or off")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("state").required(true).value_name("on|off")),
-                )
-                .subcommand(Command::new("wake-all").about("Wake all soft-disabled displays"))
-                .subcommand(
-                    Command::new("input")
-                        .about("Switch display input source (dp|hdmi1|hdmi2|usbc|vcp_code)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("input").required(true))
-                        .arg(
-                            Arg::new("sync")
-                                .long("sync")
-                                .action(ArgAction::SetTrue)
-                                .help("Synchronize input switch across linked displays"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("picture")
-                        .about("Set smart display picture mode (standard|game|movie)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("mode").required(true)),
-                )
-                .subcommand(
-                    Command::new("dimming")
-                        .about("Set local dimming level (off|low|medium|high)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("level").required(true)),
-                )
-                .subcommand(
-                    Command::new("contrast")
-                        .about("Set display contrast (0..100)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(
-                            Arg::new("value")
-                                .required(true)
-                                .value_parser(clap::value_parser!(u32)),
-                        ),
-                )
-                .subcommand(
-                    Command::new("rotation")
-                        .about("Set display rotation (0|90|180|270)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(
-                            Arg::new("degrees")
-                                .required(true)
-                                .value_parser(clap::value_parser!(u16)),
-                        ),
-                )
-                .subcommand(
-                    Command::new("mode")
-                        .about("Set display resolution/mode (mode_id or WxH[@hidpi])")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("spec").required(true)),
-                )
-                .subcommand(
-                    Command::new("hz")
-                        .about("Set display refresh rate in Hz")
-                        .arg(Arg::new("target").required(true))
-                        .arg(
-                            Arg::new("rate")
-                                .required(true)
-                                .value_parser(clap::value_parser!(f64)),
-                        ),
-                )
-                .subcommand(
-                    Command::new("identify")
-                        .about("Show physical display identification overlay")
-                        .arg(Arg::new("target")),
-                )
-                .subcommand(
-                    Command::new("rename")
-                        .about("Assign a local display alias (1..16 chars)")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("name").required(true)),
-                )
-                .subcommand(
-                    Command::new("port-host")
-                        .about("Map a display port to mac|win|auto")
-                        .arg(Arg::new("target").required(true))
-                        .arg(Arg::new("port").required(true))
-                        .arg(Arg::new("host").required(true)),
-                )
-                .subcommand(
-                    Command::new("swap")
-                        .about("Swap bindings between two displays")
-                        .arg(Arg::new("target_a").required(true))
-                        .arg(Arg::new("target_b").required(true)),
-                )
-                .subcommand(
-                    Command::new("rebuild")
-                        .about("Rebuild display topology")
-                        .arg(Arg::new("target"))
-                        .arg(
-                            Arg::new("proxy")
-                                .long("proxy")
-                                .action(ArgAction::SetTrue)
-                                .help("Proxy rebuild via connected peer"),
-                        ),
-                ),
-        )
-        // Domain 4: watch
-        .subcommand(
-            Command::new("watch")
-                .about("Stream real-time engine events (NDJSON under --json)")
-                .arg(
-                    Arg::new("topics")
-                        .long("topics")
-                        .value_name("CSV")
-                        .help("Comma-separated topic filter (default: all)"),
-                )
-                .arg(
-                    Arg::new("snapshot")
-                        .long("snapshot")
-                        .action(ArgAction::SetTrue)
-                        .help("Emit initial state.snapshot before streaming deltas"),
-                ),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_all_phase1_domains_and_relative_negative_brightness() {
-        let m = build_cli()
+    fn cli_definition_passes_clap_debug_assert_with_zero_global_arg_collisions() {
+        let cmd = build_cli();
+        cmd.clone().debug_assert();
+
+        let globals: std::collections::BTreeSet<&str> = cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .map(|a| a.get_id().as_str())
+            .collect();
+
+        fn check_subcommands(
+            parent: &clap::Command,
+            globals: &std::collections::BTreeSet<&str>,
+            path: &str,
+        ) {
+            for sub in parent.get_subcommands() {
+                let subpath = format!("{path} {}", sub.get_name());
+                for arg in sub.get_arguments() {
+                    if !arg.is_global_set() {
+                        assert!(
+                            !globals.contains(arg.get_id().as_str()),
+                            "subcommand '{subpath}' arg '{}' collides with global option!",
+                            arg.get_id()
+                        );
+                    }
+                }
+                check_subcommands(sub, globals, &subpath);
+            }
+        }
+        check_subcommands(&cmd, &globals, "midisplay");
+    }
+
+    #[test]
+    fn cli_parses_all_16_domains_and_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["midisplay", "daemon", "status"],
+            &["midisplay", "daemon", "open-settings", "accessibility"],
+            &["midisplay", "ui", "status"],
+            &["midisplay", "--launch-ui", "ui", "open", "center"],
+            &["midisplay", "ui", "close", "panel"],
+            &["midisplay", "ui", "toggle", "audio"],
+            &["midisplay", "ui", "quit"],
+            &["midisplay", "ui", "preview-hud"],
+            &["midisplay", "ui", "test-notice", "--title", "Hello", "--detail", "World"],
+            &["midisplay", "config", "get", "ui.theme"],
+            &["midisplay", "display", "brightness", "@cursor", "-10"],
+            &["midisplay", "display", "forget", "smart:1", "--yes"],
+            &["midisplay", "display", "handoff-cancel", "c1"],
+            &["midisplay", "display", "ddc", "probe", "disp:1"],
+            &["midisplay", "display", "ddc", "backend", "disp:1", "gamma"],
+            &["midisplay", "display", "ddc", "inches", "disp:1", "27.0"],
+            &["midisplay", "display", "ddc", "port-add", "disp:1", "--code", "15", "--label", "DP"],
+            &["midisplay", "display", "ddc", "port-edit", "disp:1", "15", "--label", "DP1"],
+            &["midisplay", "display", "ddc", "port-remove", "disp:1", "15"],
+            &["midisplay", "display", "ddc", "port-reset", "disp:1"],
+            &["midisplay", "display", "ddc", "learn", "disp:1", "17"],
+            &["midisplay", "display", "ddc", "save-port", "disp:1", "17", "--label", "HDMI"],
+            &["midisplay", "display", "ddc", "pull", "disp:1"],
+            &["midisplay", "display", "adb", "scan"],
+            &["midisplay", "display", "adb", "address", "smart:1", "192.168.1.50"],
+            &["midisplay", "display", "adb", "test", "smart:1"],
+            &["midisplay", "display", "adb", "bind", "smart:1", "192.168.1.50:5555"],
+            &["midisplay", "display", "adb", "move", "smart:1", "smart:2"],
+            &["midisplay", "display", "adb", "unbind", "smart:1", "--yes"],
+            &["midisplay", "display", "adb", "enable", "smart:1"],
+            &["midisplay", "display", "adb", "disable", "smart:1"],
+            &["midisplay", "display", "adb", "restart", "smart:1"],
+            &["midisplay", "display", "ble", "discover"],
+            &["midisplay", "display", "ble", "stop-discover"],
+            &["midisplay", "display", "ble", "pair", "smart:1", "--device-id", "A3F91C02", "--token-stdin"],
+            &["midisplay", "display", "ble", "pair", "smart:1", "--device-id", "A3F91C02", "--token-file", "/tmp/tok"],
+            &["midisplay", "display", "ble", "deploy", "smart:1"],
+            &["midisplay", "display", "ble", "repair", "smart:1"],
+            &["midisplay", "display", "ble", "enable", "smart:1"],
+            &["midisplay", "display", "ble", "disable", "smart:1"],
+            &["midisplay", "layout", "get"],
+            &["midisplay", "layout", "move", "disp:1", "-120", "-40"],
+            &["midisplay", "layout", "commit", "--pos", "disp:1=0,0", "--pos", "disp:2=597,-20"],
+            &["midisplay", "layout", "undo"],
+            &["midisplay", "layout", "seam-warp", "on"],
+            &["midisplay", "layout", "calibrate", "start"],
+            &["midisplay", "layout", "calibrate", "finish"],
+            &["midisplay", "layout", "calibrate", "cancel"],
+            &["midisplay", "topology", "get"],
+            &["midisplay", "topology", "merge", "topo:1", "topo:2"],
+            &["midisplay", "topology", "separate", "suspect:1"],
+            &["midisplay", "topology", "split", "topo:grp:1"],
+            &["midisplay", "topology", "wire", "topo:grp:1", "port:1", "mac"],
+            &["midisplay", "topology", "activate", "topo:grp:1", "port:1", "--hardware"],
+            &["midisplay", "topology", "activate", "topo:grp:1", "port:1", "--mark-only"],
+            &["midisplay", "topology", "brightness", "topo:grp:1", "75"],
+            &["midisplay", "topology", "port-add", "topo:grp:1", "--kind", "usbc", "--label", "USB-C"],
+            &["midisplay", "topology", "port-label", "topo:grp:1", "port:1", "HDMI 1"],
+            &["midisplay", "topology", "port-remove", "topo:grp:1", "port:1"],
+            &["midisplay", "peer", "status"],
+            &["midisplay", "peer", "scan"],
+            &["midisplay", "peer", "connect", "192.168.1.99"],
+            &["midisplay", "peer", "approve", "host:E5F60718"],
+            &["midisplay", "peer", "reject", "host:E5F60718"],
+            &["midisplay", "peer", "disconnect"],
+            &["midisplay", "peer", "reconnect"],
+            &["midisplay", "peer", "resume", "slot-1"],
+            &["midisplay", "peer", "forget", "host:E5F60718", "--yes"],
+            &["midisplay", "peer", "pull", "disp:1"],
+            &["midisplay", "peer", "push", "disp:1", "--input", "hdmi1"],
+            &["midisplay", "kvm", "status"],
+            &["midisplay", "kvm", "crossing", "on"],
+            &["midisplay", "kvm", "lock", "off"],
+            &["midisplay", "kvm", "reclaim"],
+            &["midisplay", "kvm", "focus-follow", "on"],
+            &["midisplay", "kvm", "mouse-speed", "host:E5F60718", "120"],
+            &["midisplay", "kvm", "focus", "host:E5F60718"],
+            &["midisplay", "clipboard", "status"],
+            &["midisplay", "clipboard", "sync", "on"],
+            &["midisplay", "clipboard", "paste-dir", "/tmp/paste"],
+            &["midisplay", "clipboard", "paste", "--dest", "/tmp/out"],
+            &["midisplay", "clipboard", "discard"],
+            &["midisplay", "clipboard", "history", "--limit", "5"],
+            &["midisplay", "clipboard", "copy", "clip:1"],
+            &["midisplay", "clipboard", "clear", "--yes"],
+            &["midisplay", "transfer", "list", "--all"],
+            &["midisplay", "transfer", "pause", "xfer:1"],
+            &["midisplay", "transfer", "resume", "xfer:1"],
+            &["midisplay", "transfer", "cancel", "xfer:1"],
+            &["midisplay", "transfer", "dismiss", "xfer:1"],
+            &["midisplay", "transfer", "reveal", "xfer:1"],
+            &["midisplay", "audio", "status"],
+            &["midisplay", "audio", "rescan"],
+            &["midisplay", "audio", "calibrate", "audio:spk1"],
+            &["midisplay", "audio", "route", "audio:host:mac", "audio:spk1", "on"],
+            &["midisplay", "audio", "volume", "audio:spk1", "80"],
+            &["midisplay", "audio", "mute", "audio:spk1", "on"],
+            &["midisplay", "audio", "focus", "audio:spk1"],
+            &["midisplay", "audio", "disconnect", "audio:spk1"],
+            &["midisplay", "audio", "aec", "on"],
+            &["midisplay", "audio", "keys", "on"],
+            &["midisplay", "audio", "routing-mode", "follow_active_output"],
+            &["midisplay", "audio", "offset", "audio:spk1", "-12.5"],
+            &["midisplay", "hotkey", "list"],
+            &["midisplay", "hotkey", "set", "kvm_toggle", "Ctrl+Cmd+K"],
+            &["midisplay", "hotkey", "clear", "input_dp"],
+            &["midisplay", "hotkey", "reset", "kvm_toggle"],
+            &["midisplay", "diag", "report", "--display-compat"],
+            &["midisplay", "diag", "export", "--out", "/tmp/diag.zip"],
+            &["midisplay", "diag", "clear-logs", "--yes"],
+            &["midisplay", "diag", "open-logs"],
+            &["midisplay", "update", "check"],
+            &["midisplay", "update", "status"],
+            &["midisplay", "update", "install", "--yes"],
+            &["midisplay", "update", "cancel"],
+            &["midisplay", "agent", "status"],
+            &["midisplay", "agent", "off"],
+            &["midisplay", "agent", "pause"],
+            &["midisplay", "agent", "revoke"],
+            &["midisplay", "agent", "request-elevation", "observe"],
+            &["midisplay", "agent", "request-elevation", "interactive"],
+            &["midisplay", "agent", "request-resume"],
+            &["midisplay", "agent", "audit", "export", "--out", "/tmp/audit.jsonl"],
+            &["midisplay", "agent", "audit", "verify", "/tmp/audit.jsonl"],
+            &["midisplay", "watch", "--topics", "display,ui", "--snapshot"],
+        ];
+        for argv in cases {
+            build_cli()
+                .try_get_matches_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn ble_pair_rejects_bare_token_flag_and_positional_secret() {
+        let err1 = build_cli()
             .try_get_matches_from([
                 "midisplay",
-                "--json",
-                "--no-autostart",
                 "display",
-                "brightness",
-                "@cursor",
-                "-10",
+                "ble",
+                "pair",
+                "smart:1",
+                "--device-id",
+                "A3F91C02",
+                "--token",
+                "leaked-secret",
             ])
-            .unwrap();
-        assert!(m.get_flag("json"));
-        assert!(m.get_flag("no-autostart"));
-        let (_, d) = m.subcommand().unwrap();
-        let (_, b) = d.subcommand().unwrap();
-        assert_eq!(b.get_one::<String>("target").map(String::as_str), Some("@cursor"));
-        assert_eq!(b.get_one::<String>("value").map(String::as_str), Some("-10"));
+            .unwrap_err();
+        assert_eq!(err1.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        let err2 = build_cli()
+            .try_get_matches_from([
+                "midisplay",
+                "display",
+                "ble",
+                "pair",
+                "smart:1",
+                "leaked-positional-secret",
+                "--device-id",
+                "A3F91C02",
+            ])
+            .unwrap_err();
+        assert_eq!(err2.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
