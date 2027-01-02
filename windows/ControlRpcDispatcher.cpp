@@ -564,6 +564,173 @@ namespace MiDisplay::ControlRpc
         return std::nullopt;
     }
 
+    std::optional<ParsedHotkeyCombo> ParseCanonicalHotkeyCombo(std::string_view rawSpec)
+    {
+        std::string const trimmed = TrimUtf8(rawSpec);
+        if (trimmed.empty()) return std::nullopt;
+
+        // Support legacy Win32 "<mods>:<vk>" form emitted by hotkey capture dialogs.
+        if (size_t const colon = trimmed.find(':');
+            colon != std::string::npos && colon > 0u && colon + 1u < trimmed.size())
+        {
+            auto parseDec = [](std::string_view s, uint32_t& out) noexcept -> bool {
+                uint64_t v = 0u;
+                for (char ch : s)
+                {
+                    if (ch < '0' || ch > '9') return false;
+                    v = v * 10u + static_cast<uint64_t>(ch - '0');
+                    if (v > 0xFFFFu) return false;
+                }
+                out = static_cast<uint32_t>(v);
+                return true;
+            };
+            uint32_t mods = 0u;
+            uint32_t vk = 0u;
+            if (parseDec(std::string_view(trimmed).substr(0u, colon), mods)
+                && parseDec(std::string_view(trimmed).substr(colon + 1u), vk))
+            {
+                if (auto valid = Hotkeys::HotkeyBinding::MakeValid(vk, mods))
+                {
+                    return ParsedHotkeyCombo{ valid->modifiers, valid->vk };
+                }
+                return std::nullopt;
+            }
+        }
+
+        // Split on '+' (handling optional surrounding whitespace like "Ctrl + Alt + K").
+        std::vector<std::string> tokens;
+        size_t pos = 0u;
+        while (pos <= trimmed.size())
+        {
+            size_t const plus = trimmed.find('+', pos);
+            std::string tok = TrimUtf8(
+                plus == std::string::npos
+                    ? std::string_view(trimmed).substr(pos)
+                    : std::string_view(trimmed).substr(pos, plus - pos));
+            if (tok.empty()) return std::nullopt;
+            tokens.push_back(std::move(tok));
+            if (plus == std::string::npos) break;
+            pos = plus + 1u;
+        }
+        if (tokens.empty()) return std::nullopt;
+
+        uint32_t mods = 0u;
+        uint32_t vk = 0u;
+        bool hasKey = false;
+
+        auto parseKeyToken = [](std::string const& tokLower) -> std::optional<uint32_t> {
+            if (tokLower.size() == 1u)
+            {
+                char const c = tokLower[0];
+                if (c >= 'a' && c <= 'z') return static_cast<uint32_t>(c - 'a' + 'A');
+                if (c >= '0' && c <= '9') return static_cast<uint32_t>(c);
+                switch (c)
+                {
+                case ';': return Hotkeys::kVkOem1;
+                case '=': return Hotkeys::kVkOemPlus;
+                case ',': return Hotkeys::kVkOemComma;
+                case '-': return Hotkeys::kVkOemMinus;
+                case '.': return Hotkeys::kVkOemPeriod;
+                case '/': return Hotkeys::kVkOem2;
+                case '`': return Hotkeys::kVkOem3;
+                case '[': return Hotkeys::kVkOem4;
+                case '\\': return Hotkeys::kVkOem5;
+                case ']': return Hotkeys::kVkOem6;
+                case '\'': return Hotkeys::kVkOem7;
+                default: return std::nullopt;
+                }
+            }
+            if (tokLower.size() >= 2u && tokLower[0] == 'f')
+            {
+                uint32_t fnum = 0u;
+                bool ok = true;
+                for (size_t i = 1u; i < tokLower.size(); ++i)
+                {
+                    if (tokLower[i] < '0' || tokLower[i] > '9') { ok = false; break; }
+                    fnum = fnum * 10u + static_cast<uint32_t>(tokLower[i] - '0');
+                }
+                if (ok && fnum >= 1u && fnum <= 24u)
+                {
+                    return Hotkeys::kVkF1 + (fnum - 1u);
+                }
+            }
+            if (tokLower == "space") return Hotkeys::kVkSpace;
+            if (tokLower == "tab") return Hotkeys::kVkTab;
+            if (tokLower == "enter" || tokLower == "return") return Hotkeys::kVkReturn;
+            if (tokLower == "backspace" || tokLower == "back") return Hotkeys::kVkBack;
+            if (tokLower == "insert" || tokLower == "ins") return Hotkeys::kVkInsert;
+            if (tokLower == "delete" || tokLower == "del") return Hotkeys::kVkDelete;
+            if (tokLower == "home") return Hotkeys::kVkHome;
+            if (tokLower == "end") return Hotkeys::kVkEnd;
+            if (tokLower == "pageup" || tokLower == "pgup") return Hotkeys::kVkPrior;
+            if (tokLower == "pagedown" || tokLower == "pgdn") return Hotkeys::kVkNext;
+            if (tokLower == "left") return Hotkeys::kVkLeft;
+            if (tokLower == "up") return Hotkeys::kVkUp;
+            if (tokLower == "right") return Hotkeys::kVkRight;
+            if (tokLower == "down") return Hotkeys::kVkDown;
+            if (tokLower == "printscreen" || tokLower == "prtsc") return Hotkeys::kVkSnapshot;
+            if (tokLower == "pause") return Hotkeys::kVkPause;
+            if (tokLower == "plus" || tokLower == "equal") return Hotkeys::kVkOemPlus;
+            if (tokLower == "minus") return Hotkeys::kVkOemMinus;
+            return std::nullopt;
+        };
+
+        for (auto const& rawTok : tokens)
+        {
+            std::string const lower = ToLowerAscii(rawTok);
+            if (lower == "ctrl" || lower == "control")
+            {
+                if (hasKey || (mods & Hotkeys::kModControl) != 0u) return std::nullopt;
+                mods |= Hotkeys::kModControl;
+            }
+            else if (lower == "alt" || lower == "option" || lower == "opt")
+            {
+                if (hasKey || (mods & Hotkeys::kModAlt) != 0u) return std::nullopt;
+                mods |= Hotkeys::kModAlt;
+            }
+            else if (lower == "shift")
+            {
+                if (hasKey || (mods & Hotkeys::kModShift) != 0u) return std::nullopt;
+                mods |= Hotkeys::kModShift;
+            }
+            else if (lower == "win" || lower == "cmd" || lower == "command" || lower == "super" || lower == "meta")
+            {
+                if (hasKey || (mods & Hotkeys::kModWin) != 0u) return std::nullopt;
+                mods |= Hotkeys::kModWin;
+            }
+            else
+            {
+                if (hasKey) return std::nullopt;
+                auto parsedVk = parseKeyToken(lower);
+                if (!parsedVk.has_value()) return std::nullopt;
+                vk = *parsedVk;
+                hasKey = true;
+            }
+        }
+
+        if (!hasKey) return std::nullopt;
+        auto valid = Hotkeys::HotkeyBinding::MakeValid(vk, mods);
+        if (!valid) return std::nullopt;
+        return ParsedHotkeyCombo{ valid->modifiers, valid->vk };
+    }
+
+    std::string FormatCanonicalHotkeyCombo(uint32_t win32Modifiers, uint32_t vk)
+    {
+        auto valid = Hotkeys::HotkeyBinding::MakeValid(vk, win32Modifiers);
+        if (!valid) return {};
+        std::string out;
+        auto append = [&](std::string_view part) {
+            if (!out.empty()) out.push_back('+');
+            out.append(part);
+        };
+        if ((valid->modifiers & Hotkeys::kModControl) != 0u) append("Ctrl");
+        if ((valid->modifiers & Hotkeys::kModAlt) != 0u) append("Alt");
+        if ((valid->modifiers & Hotkeys::kModShift) != 0u) append("Shift");
+        if ((valid->modifiers & Hotkeys::kModWin) != 0u) append("Win");
+        append(Hotkeys::HotkeyBinding::KeyNameUtf8(valid->vk));
+        return out;
+    }
+
     std::string ControlRpcDispatcher::BuildEventNotificationJson(
         uint64_t seq,
         uint64_t tsUtcMs,
