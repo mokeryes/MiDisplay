@@ -618,13 +618,70 @@ namespace
             t.Check(helloAgent.Get("result")->Get("channel")->AsString() == "agent", "Agent channel reported");
             t.Check(helloAgent.Get("result")->Get("actor")->AsString() == "agent", "Agent channel forces AiAgent");
 
-            // Agent channel denied daemon.stop
+            // Agent channel denied daemon.stop and mutating display/config/daemon ops (fail-closed AgentGate)
             auto agentStop = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":4,"method":"daemon.stop","params":{}})", agentCtx),
                 "agent daemon.stop");
             t.Check(agentStop.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
                 && agentStop.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
                 "Agent channel blocked from stopping daemon");
+
+            auto agentBrightness = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":40,"method":"display.set_brightness","params":{"target":"@selected","value":50}})", agentCtx),
+                "agent display.set_brightness");
+            t.Check(agentBrightness.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && agentBrightness.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel blocked from display.set_brightness");
+
+            auto agentPower = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":41,"method":"display.set_power","params":{"target":"Side","on":false}})", agentCtx),
+                "agent display.set_power");
+            t.Check(agentPower.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && agentPower.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel blocked from display.set_power");
+
+            auto agentReload = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":42,"method":"config.reload","params":{}})", agentCtx),
+                "agent config.reload");
+            t.Check(agentReload.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && agentReload.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel blocked from config.reload");
+
+            auto agentOpenPerm = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":43,"method":"daemon.open_permission_settings","params":{}})", agentCtx),
+                "agent daemon.open_permission_settings");
+            t.Check(agentOpenPerm.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && agentOpenPerm.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel blocked from daemon.open_permission_settings");
+
+            // Control channel with explicit AiAgent actor (--actor agent) also fails closed on mutations
+            RequestContext ctrlAgentCtx{ ChannelKind::Control, 999u, ActorKind::AiAgent };
+            auto ctrlAgentSwap = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":44,"method":"display.swap_binding","params":{"target_a":"@selected","target_b":"Side"}})", ctrlAgentCtx),
+                "ctrl-agent display.swap_binding");
+            t.Check(ctrlAgentSwap.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && ctrlAgentSwap.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Control channel with AiAgent actor blocked from display.swap_binding");
+
+            auto ctrlAgentMigWrite = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":45,"method":"config.migrate","params":{"check_only":false}})", ctrlAgentCtx),
+                "ctrl-agent config.migrate write");
+            t.Check(ctrlAgentMigWrite.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && ctrlAgentMigWrite.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "AiAgent actor blocked from config.migrate(check_only=false)");
+
+            // Read-only methods remain allowed for AiAgent (display.list, display.get, config.migrate check_only=true)
+            auto agentList = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":46,"method":"display.list","params":{}})", agentCtx),
+                "agent display.list");
+            t.Check(agentList.Get("result") != nullptr && agentList.Get("result")->Get("displays")->AsArray()->size() == 3u,
+                "Agent channel permitted read-only display.list");
+
+            auto agentMigCheck = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":47,"method":"config.migrate","params":{"check_only":true}})", agentCtx),
+                "agent config.migrate check_only");
+            t.Check(agentMigCheck.Get("result") != nullptr && agentMigCheck.Get("result")->Get("legacy_preserved")->AsBool(),
+                "Agent channel permitted read-only config.migrate(check_only=true)");
         });
 
         t.Case("5-step display selector resolution (@cursor/@selected/@builtin/@all, ID, alias, prefix, ambiguity)", [&] {
@@ -660,12 +717,33 @@ namespace
             t.Check(!tooShortPrefix.Ok() && tooShortPrefix.error->machineCode == "NOT_FOUND",
                 "<4-char prefix does not fuzzy-match");
 
-            // Ambiguous prefix returns AMBIGUOUS_TARGET with candidates[]
+            // Ambiguous prefix returns AMBIGUOUS_TARGET with candidates[] nested under error.data.details (Rust RpcErrorData parity)
             auto ambig = ResolveDisplaySelector(list, "edid:", false);
             t.Check(!ambig.Ok() && ambig.error->machineCode == "AMBIGUOUS_TARGET"
                 && ambig.error->extraData.has_value()
                 && ambig.error->extraData->at("candidates").AsArray()->size() == 2u,
                 "Ambiguous prefix returns AMBIGUOUS_TARGET with candidates list");
+
+            ControlRpcDispatcher rpc(host);
+            auto ambigResp = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":55,"method":"display.get","params":{"target":"edid:"}})"),
+                "ambiguous display.get JSON-RPC");
+            auto const* errData = ambigResp.Get("error") ? ambigResp.Get("error")->Get("data") : nullptr;
+            auto const* errDetails = errData ? errData->Get("details") : nullptr;
+            auto const* cands = errDetails ? errDetails->Get("candidates") : nullptr;
+            t.Check(errData != nullptr && errData->Get("code")->AsString() == "AMBIGUOUS_TARGET"
+                && errData->Get("candidates") == nullptr
+                && cands != nullptr && cands->IsArray() && cands->AsArray()->size() == 2u,
+                "Serialized AMBIGUOUS_TARGET nests candidates[] under error.data.details matching Rust RpcErrorData");
+
+            auto ambigDirect = rpc.DispatchMethod("display.get", R"({"target":"edid:"})");
+            auto ambigDirectParsed = PeerProtocol::Json::Parse(ambigDirect.json);
+            t.Check(!ambigDirect.ok && ambigDirectParsed.has_value()
+                && ambigDirectParsed->Get("data") != nullptr
+                && ambigDirectParsed->Get("data")->Get("details") != nullptr
+                && ambigDirectParsed->Get("data")->Get("details")->Get("candidates") != nullptr
+                && ambigDirectParsed->Get("data")->Get("details")->Get("candidates")->AsArray()->size() == 2u,
+                "DispatchMethod AMBIGUOUS_TARGET nests candidates[] under data.details");
         });
 
         t.Case("Phase 1 daemon.*, config.* (with GpuiPreferences mirror), display.*, state.snapshot & events", [&] {
@@ -938,7 +1016,7 @@ namespace
                 && !merged.showAudioMixer && merged.reducedMotion,
                 "MergeGpuiPreferencesFromConfigJson mirrors theme/appearance/depth/panel while preserving reducedMotion");
 
-            // Verify DispatchMethodToMdByteSlice roundtrip & IPC start/broadcast/stop
+            // Verify DispatchMethodToMdByteSlice roundtrip, AgentGate denial, AMBIGUOUS_TARGET details & invalid TOML
             MdByteSlice outSlice{};
             std::string const params = R"({"target":"@selected","value":55})";
             int32_t const rc = DispatchMethodToMdByteSlice(
@@ -947,6 +1025,45 @@ namespace
             ScopedMdByteSlice owned(outSlice);
             t.Check(rc == 0 && owned.View().find("\"brightness\":55") != std::string_view::npos,
                 "DispatchMethodToMdByteSlice returned ok result slice");
+
+            MdByteSlice agentErrSlice{};
+            int32_t const agentRc = DispatchMethodToMdByteSlice(
+                rpc, MD_CONTROL_CHANNEL_AGENT, MD_CONTROL_ACTOR_HUMAN, 1234u,
+                "display.set_brightness", params, &agentErrSlice);
+            ScopedMdByteSlice ownedAgentErr(agentErrSlice);
+            auto agentErrParsed = PeerProtocol::Json::Parse(ownedAgentErr.View());
+            t.Check(agentRc == 1 && agentErrParsed.has_value()
+                && agentErrParsed->Get("code") != nullptr
+                && agentErrParsed->Get("code")->AsInt64() == kErrPermissionDenied
+                && agentErrParsed->Get("data") != nullptr
+                && agentErrParsed->Get("data")->Get("code") != nullptr
+                && agentErrParsed->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "DispatchMethodToMdByteSlice enforces AgentGate fail-closed on MD_CONTROL_CHANNEL_AGENT");
+
+            MdByteSlice ambigSlice{};
+            int32_t const ambigRc = DispatchMethodToMdByteSlice(
+                rpc, MD_CONTROL_CHANNEL_CONTROL, MD_CONTROL_ACTOR_HUMAN, 1234u,
+                "display.get", R"({"target":"edid:"})", &ambigSlice);
+            ScopedMdByteSlice ownedAmbig(ambigSlice);
+            auto ambigParsed = PeerProtocol::Json::Parse(ownedAmbig.View());
+            t.Check(ambigRc == 1 && ambigParsed.has_value()
+                && ambigParsed->Get("code") != nullptr
+                && ambigParsed->Get("code")->AsInt64() == kErrTargetResolution
+                && ambigParsed->Get("data") != nullptr
+                && ambigParsed->Get("data")->Get("code")->AsString() == "AMBIGUOUS_TARGET"
+                && ambigParsed->Get("data")->Get("details") != nullptr
+                && ambigParsed->Get("data")->Get("details")->Get("candidates") != nullptr
+                && ambigParsed->Get("data")->Get("details")->Get("candidates")->AsArray()->size() == 2u,
+                "DispatchMethodToMdByteSlice preserves data.details.candidates[] for Rust RpcErrorData");
+
+            MdStatus badTomlStatus = MD_OK;
+            auto badTomlReport = RustControlHost::ConfigValidateToml("schema_version = [broken toml", &badTomlStatus);
+            t.Check(badTomlStatus != MD_OK && badTomlReport.has_value(),
+                "ConfigValidateToml retains JSON error report even on MD_ERR_PROTO");
+            auto badTomlParsed = PeerProtocol::Json::Parse(*badTomlReport);
+            t.Check(badTomlParsed.has_value() && badTomlParsed->Get("valid") != nullptr
+                && badTomlParsed->Get("valid")->AsBool(true) == false,
+                "Invalid TOML report has valid=false");
 
             t.Check(ctrl.StartIpc() == MD_OK, "md_control_start_ipc succeeded");
             uint64_t seq = 0u;

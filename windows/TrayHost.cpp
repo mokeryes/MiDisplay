@@ -1154,6 +1154,13 @@ namespace
                             return MiDisplay::ControlRpc::ActionOutcome::Ok(*parsed->AsObject());
                         }
                     }
+                    // Fail closed if explicit TOML input could not be validated or parsed
+                    PeerProtocol::Json::Object failRes;
+                    failRes["valid"] = PeerProtocol::Json::Value(false);
+                    PeerProtocol::Json::Array errs;
+                    errs.push_back(PeerProtocol::Json::Value("TOML validation failed"));
+                    failRes["errors"] = PeerProtocol::Json::Value(std::move(errs));
+                    return MiDisplay::ControlRpc::ActionOutcome::Ok(std::move(failRes));
                 }
                 PeerProtocol::Json::Object res;
                 res["valid"] = PeerProtocol::Json::Value(true);

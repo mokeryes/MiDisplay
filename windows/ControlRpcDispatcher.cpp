@@ -95,14 +95,42 @@ namespace MiDisplay::ControlRpc
 
         Object MakeErrorObject(RpcError const& err)
         {
-            Object dataObj = err.extraData.value_or(Object{});
+            Object dataObj;
             dataObj["code"] = Value(err.machineCode);
+            if (err.extraData.has_value() && !err.extraData->empty())
+            {
+                dataObj["details"] = Value(*err.extraData);
+            }
 
             Object errObj;
             errObj["code"] = Value(err.jsonRpcCode);
             errObj["message"] = Value(err.message);
             errObj["data"] = Value(std::move(dataObj));
             return errObj;
+        }
+
+        bool IsAgentReadOnlyAllowed(std::string_view method, Object const& params) noexcept
+        {
+            if (method == "rpc.hello"
+                || method == "daemon.status"
+                || method == "daemon.permissions"
+                || method == "display.list"
+                || method == "display.get"
+                || method == "state.snapshot"
+                || method == "config.get"
+                || method == "config.validate"
+                || method == "config.export"
+                || method == "events.subscribe"
+                || method == "events.unsubscribe")
+            {
+                return true;
+            }
+            if (method == "config.migrate")
+            {
+                auto it = params.find("check_only");
+                return (it != params.end() && it->second.IsBool() && it->second.AsBool());
+            }
+            return false;
         }
 
         std::string MakeErrorResponse(Value const& idVal, RpcError const& err)
@@ -712,6 +740,17 @@ namespace MiDisplay::ControlRpc
         RequestContext const& ctx,
         std::optional<RpcError>& outErr)
     {
+        // Enforce centralized fail-closed AgentGate allowlist for Phase 1 (Spec §§3.2, 4.2).
+        if ((ctx.channel == ChannelKind::Agent || ctx.effectiveActor == ActorKind::AiAgent)
+            && !IsAgentReadOnlyAllowed(method, params))
+        {
+            outErr = RpcError::Make(
+                kErrPermissionDenied,
+                "AGENT_GATE_DENIED",
+                "AI Agent actor is restricted to read-only operations in Phase 1: " + std::string(method));
+            return Value(nullptr);
+        }
+
         if (method == "rpc.hello")
         {
             return HandleRpcHello(params, ctx, outErr);
