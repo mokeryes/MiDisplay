@@ -27,6 +27,10 @@ if (-not (Test-Path -LiteralPath $TargetDir)) {
     New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 }
 $resolvedTargetDir = (Resolve-Path -LiteralPath $TargetDir).Path
+$toolsDir = Join-Path $resolvedTargetDir 'tools'
+if (-not (Test-Path -LiteralPath $toolsDir)) {
+    New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+}
 
 function Invoke-DownloadWithRetry {
     param(
@@ -55,7 +59,7 @@ function Invoke-DownloadWithRetry {
     throw "下载失败 ($Uri): $lastError"
 }
 
-# 1. 复制仓库根 Assets/ 下的 3 个最新硬件直写 JAR
+# 1. 复制仓库根 Assets/ 下的 3 个最新硬件直写 JAR 到隔离目录 <target>\tools\（§1.2.2）
 $rootAssetsDir = Join-Path $repoRoot 'Assets'
 $jarNames = @('MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar')
 foreach ($jar in $jarNames) {
@@ -63,7 +67,11 @@ foreach ($jar in $jarNames) {
     if (-not (Test-Path -LiteralPath $srcJar)) {
         throw "缺少硬件直写 JAR: $srcJar"
     }
-    Copy-Item -LiteralPath $srcJar -Destination (Join-Path $resolvedTargetDir $jar) -Force
+    Copy-Item -LiteralPath $srcJar -Destination (Join-Path $toolsDir $jar) -Force
+    $legacyRootJar = Join-Path $resolvedTargetDir $jar
+    if (Test-Path -LiteralPath $legacyRootJar -PathType Leaf) {
+        Remove-Item -LiteralPath $legacyRootJar -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 2. 获取并缓存 Google 官方 Windows platform-tools（adb.exe + DLL + NOTICE）
@@ -110,15 +118,34 @@ if (-not $cacheComplete) {
     }
 }
 
-# 覆盖复制前：若目标目录已有同名且大小+哈希完全一致的 adb 组件则跳过重写；若需更新且目标目录的 adb 正在后台驻留则自动停止释放文件锁
-$targetAdbExe = Join-Path $resolvedTargetDir 'adb.exe'
+# 清理旧版根目录遗留的 adb 组件（防止 {app} 加入用户 PATH 后遮蔽系统 Android SDK adb）
+$legacyRootAdb = Join-Path $resolvedTargetDir 'adb.exe'
+if (Test-Path -LiteralPath $legacyRootAdb -PathType Leaf) {
+    $runningLegacyAdb = @(Get-Process -Name 'adb' -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and [string]::Equals($_.Path, $legacyRootAdb, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($runningLegacyAdb.Count -gt 0) {
+        try { & $legacyRootAdb kill-server *> $null } catch {}
+        $runningLegacyAdb | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 250
+    }
+}
+foreach ($legacyName in @('adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE-adb.txt')) {
+    $legacyPath = Join-Path $resolvedTargetDir $legacyName
+    if (Test-Path -LiteralPath $legacyPath -PathType Leaf) {
+        Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 覆盖复制前：若 <target>\tools\ 已有同名且大小完全一致的 adb 组件则跳过重写；若需更新且正在后台驻留则自动停止释放文件锁
+$targetAdbExe = Join-Path $toolsDir 'adb.exe'
 $runningTargetAdb = @(Get-Process -Name 'adb' -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and [string]::Equals($_.Path, $targetAdbExe, [System.StringComparison]::OrdinalIgnoreCase)
 })
 $needCopyAdb = $false
 foreach ($name in $adbFiles) {
     $srcPath = Join-Path $cacheDir $name
-    $dstPath = Join-Path $resolvedTargetDir $name
+    $dstPath = Join-Path $toolsDir $name
     if (-not (Test-Path -LiteralPath $dstPath)) {
         $needCopyAdb = $true
         break
@@ -135,12 +162,12 @@ if ($needCopyAdb -and $runningTargetAdb.Count -gt 0) {
 }
 if ($needCopyAdb) {
     foreach ($name in $adbFiles) {
-        Copy-Item -LiteralPath (Join-Path $cacheDir $name) -Destination (Join-Path $resolvedTargetDir $name) -Force
+        Copy-Item -LiteralPath (Join-Path $cacheDir $name) -Destination (Join-Path $toolsDir $name) -Force
     }
 }
 $cachedNotice = Join-Path $cacheDir 'NOTICE-adb.txt'
 if (Test-Path -LiteralPath $cachedNotice) {
-    Copy-Item -LiteralPath $cachedNotice -Destination (Join-Path $resolvedTargetDir 'NOTICE-adb.txt') -Force
+    Copy-Item -LiteralPath $cachedNotice -Destination (Join-Path $toolsDir 'NOTICE-adb.txt') -Force
 }
 
 # 3. 就位 MiDisplayBLE.apk（按优先级查找本地产物或从 GitHub Releases 拉取）

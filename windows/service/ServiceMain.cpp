@@ -678,7 +678,7 @@ namespace
 
     int RunInstallService(std::wstring const& clientExeArgW)
     {
-        // 1. 严格规范化并校验客户端路径（拒绝 UNC / .. / 末尾点空格 / 非 MiDisplay.exe）
+        // 1. 严格规范化并校验客户端路径（拒绝 UNC / .. / 末尾点空格 / 非 midisplayd.exe，严禁 MiDisplay.exe 与 midisplay.exe）
         std::string const clientUtf8 = WideToUtf8(clientExeArgW);
         std::string normalizedClientUtf8;
         if (!NormalizeTrustedClientPath(clientUtf8, normalizedClientUtf8))

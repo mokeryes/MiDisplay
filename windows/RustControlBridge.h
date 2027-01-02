@@ -386,6 +386,29 @@ namespace MiDisplay
             return slice.ToString();
         }
 
+        std::optional<std::string> StateGetJson(MdStatus* outStatus = nullptr) const
+        {
+            if (!m_host)
+            {
+                if (outStatus) *outStatus = MD_ERR_NOT_INITIALIZED;
+                return std::nullopt;
+            }
+            ScopedMdByteSlice slice;
+            MdStatus const st = md_control_state_get_json(m_host, slice.OutPtr());
+            if (outStatus) *outStatus = st;
+            if (st != MD_OK || slice.Empty()) return std::nullopt;
+            return slice.ToString();
+        }
+
+        MdStatus StateMergeJson(std::string_view patchJson) const noexcept
+        {
+            if (!m_host || patchJson.empty()) return MD_ERR_NOT_INITIALIZED;
+            return md_control_state_merge_json(
+                m_host,
+                reinterpret_cast<uint8_t const*>(patchJson.data()),
+                patchJson.size());
+        }
+
         std::optional<std::string> GetBleToken(std::string const& monitorId) const
         {
             if (!m_host || monitorId.empty()) return std::nullopt;

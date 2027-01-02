@@ -11,7 +11,8 @@ if (-not (Test-Path -LiteralPath $uiExe -PathType Leaf)) {
     throw "Missing sibling GPUI executable: $uiExe"
 }
 
-if ((Get-Process -Name MiDisplay -ErrorAction SilentlyContinue) -or
+if ((Get-Process -Name midisplayd -ErrorAction SilentlyContinue) -or
+    (Get-Process -Name MiDisplay -ErrorAction SilentlyContinue) -or
     (Get-Process -Name MiDisplayUI -ErrorAction SilentlyContinue)) {
     throw 'Close the running copy before starting this lifecycle test.'
 }
@@ -102,7 +103,7 @@ namespace MonitorSwitch.Tests
 '@
 
 function Get-TrayProcesses {
-    Get-Process -Name MiDisplay -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+    Get-Process -Name midisplayd -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
 }
 
 function Get-UiProcesses {
@@ -228,8 +229,8 @@ function Assert-GracefulTrayExit([Diagnostics.Process]$Tray, [Diagnostics.Proces
     if ($Ui -and -not $Ui.WaitForExit(5000)) {
         throw "$Phase resident GPUI UI child process did not exit cleanly within 5s after CloseTray."
     }
-    $null = Wait-Until { (@(Get-TrayProcesses).Count -eq 0) -and (@(Get-UiProcesses).Count -eq 0) } "$Phase left residual MiDisplay or MiDisplayUI processes after CloseTray."
-    Write-Host "${Phase}: tray and resident GPUI UI exited cleanly with zero leftovers."
+    $null = Wait-Until { (@(Get-TrayProcesses).Count -eq 0) -and (@(Get-UiProcesses).Count -eq 0) } "$Phase left residual midisplayd or MiDisplayUI processes after CloseTray."
+    Write-Host "${Phase}: engine (midisplayd.exe) and GPUI UI exited cleanly with zero leftovers."
 }
 
 function Stop-TestTray([Diagnostics.Process]$Tray) {
@@ -349,18 +350,51 @@ foreach ($withSettings in @($false, $true)) {
     }
 }
 
-# Phase 3: Unexpected tray exit still cleans up the resident GPUI UI child process.
+# Phase 3: Decoupled resilience (§6.2 & §7.2):
+#   a) Killing MiDisplayUI.exe must leave midisplayd.exe healthy (<15 MiB, zero d3d11.dll).
+#   b) Unexpectedly killing midisplayd.exe must NOT crash MiDisplayUI.exe (stays alive with offline
+#      reconnect, zero TerminateProcess), and restarting midisplayd.exe reconnects cleanly so CloseTray
+#      exits both via ui.quit.
 $tray = Start-App -SettingsPreview
+$restartedTray = $null
 try {
     $ui = Wait-ForUi $tray
     try {
         $null = Wait-ForWindow $ui 'MiDisplay'
-        $tray.Kill()
-        if (-not $ui.WaitForExit(5000) -or $ui.ExitCode -ne 0) {
-            throw 'An unexpected tray exit left its renderer running or failed to stop it cleanly.'
+        # 3a: Kill MiDisplayUI.exe -> engine survives with <15 MiB and zero d3d11.dll
+        $ui.Kill()
+        if (-not $ui.WaitForExit(5000)) {
+            throw 'Killed MiDisplayUI.exe did not terminate.'
         }
-        Write-Host 'Renderer exited after unexpected tray exit.'
+        $ui.Dispose()
+        Start-Sleep -Milliseconds 500
+        Assert-TrayHealthy $tray 'Engine after MiDisplayUI kill' @(0)
+
+        # Relaunch UI via tray toggle, then kill engine unexpectedly -> UI stays resilient & reconnects
+        Invoke-PanelToggle
+        $ui = Wait-ForUi $tray
+        $null = Wait-ForWindow $ui 'MiDisplay Panel'
+        $tray.Kill()
+        if (-not $tray.WaitForExit(5000)) {
+            throw 'Killed midisplayd.exe did not terminate.'
+        }
+        Start-Sleep -Milliseconds 1200
+        if ($ui.HasExited) {
+            throw "MiDisplayUI.exe exited/crashed unexpectedly when midisplayd.exe died (exit code $($ui.ExitCode)); expected decoupled offline resilience."
+        }
+        Write-Host 'MiDisplayUI.exe stayed alive resiliently after unexpected midisplayd.exe exit.'
+
+        # Restart midisplayd.exe -> MiDisplayUI.exe auto-reconnects, then CloseTray sends ui.quit to both
+        $restartedTray = Start-App
+        Start-Sleep -Seconds 3
+        Assert-TrayHealthy $restartedTray 'Engine restarted for UI reconnect' @(1)
+        Assert-GracefulTrayExit $restartedTray $ui 'Reconnected engine + UI shutdown'
     }
-    finally { $ui.Dispose() }
+    finally {
+        if ($ui) { $ui.Dispose() }
+    }
 }
-finally { Stop-TestTray $tray }
+finally {
+    if ($restartedTray) { Stop-TestTray $restartedTray }
+    Stop-TestTray $tray
+}

@@ -18,12 +18,14 @@ $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $localPrograms = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'
 
-if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplay.exe')) -or
-    -not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplayUI.exe'))) {
-    throw 'Build Release x64 with windows/build.ps1 before packaging.'
+if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'midisplayd.exe')) -or
+    -not (Test-Path -LiteralPath (Join-Path $buildDir 'midisplay.exe')) -or
+    -not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplayUI.exe')) -or
+    -not (Test-Path -LiteralPath (Join-Path $buildDir 'MiDisplayInputService.exe'))) {
+    throw 'Build Release x64 with windows/build.ps1 before packaging (requires midisplayd.exe, midisplay.exe, MiDisplayUI.exe, MiDisplayInputService.exe).'
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'adb.exe'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $buildDir 'tools\adb.exe'))) {
     & (Join-Path $PSScriptRoot 'scripts\fetch-bundled-tools.ps1') -TargetDir $buildDir
 }
 
@@ -59,9 +61,16 @@ if (-not $crtDir) { throw 'The Visual C++ x64 redistributable DLLs were not foun
 
 New-Item -ItemType Directory -Path $stageDir, $outputDir -Force | Out-Null
 $excludedExtensions = @('.pdb', '.ilk', '.lib', '.exp', '.obj', '.iobj', '.ipdb', '.log')
+$forbiddenRootFiles = @(
+    'MiDisplay.exe',
+    'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE-adb.txt',
+    'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar'
+)
 foreach ($file in Get-ChildItem -LiteralPath $buildDir -Recurse -File) {
     if ($file.Extension -in $excludedExtensions) { continue }
     $relative = [IO.Path]::GetRelativePath($buildDir, $file.FullName)
+    $normalizedRel = $relative.Replace('/', '\')
+    if ($forbiddenRootFiles -contains $normalizedRel) { continue }
     $destination = Join-Path $stageDir $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath $file.FullName -Destination $destination
@@ -75,14 +84,19 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md')) {
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $stageDir 'README-Windows.md')
 
 foreach ($required in @(
-    'MiDisplay.exe', 'MiDisplayUI.exe', 'MiDisplayInputService.exe',
+    'midisplayd.exe', 'midisplay.exe', 'MiDisplayUI.exe', 'MiDisplayInputService.exe',
     'NotoSansSC-OFL.txt', 'LICENSE', 'THIRD_PARTY_LICENSES.md',
-    'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll',
-    'MtkDirectTool.jar', 'VolDirectTool.jar', 'HpdDirectTool.jar',
+    'tools\adb.exe', 'tools\AdbWinApi.dll', 'tools\AdbWinUsbApi.dll',
+    'tools\MtkDirectTool.jar', 'tools\VolDirectTool.jar', 'tools\HpdDirectTool.jar',
     'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) {
         throw "The package is missing $required."
+    }
+}
+foreach ($forbidden in $forbiddenRootFiles) {
+    if (Test-Path -LiteralPath (Join-Path $stageDir $forbidden)) {
+        throw "The package root must not contain legacy/shadowing file $forbidden (expected under tools\ or renamed to midisplayd.exe)."
     }
 }
 

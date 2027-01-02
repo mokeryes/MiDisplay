@@ -55,16 +55,69 @@ int main()
 
         wchar_t executable[MAX_PATH]{};
         Require(GetModuleFileNameW(nullptr, executable, MAX_PATH) > 0, "Get executable path");
-        std::wstring expected = L"\"" + std::wstring(executable) + L"\"";
+        std::wstring expected = Startup::BuildRunCommand(executable);
+        Require(expected == (L"\"" + std::wstring(executable) + L"\" --login"),
+            "BuildRunCommand appends --login per Spec §5.3");
         wchar_t command[MAX_PATH]{};
         DWORD size = sizeof(command);
         DWORD type{};
         Require(RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"MiDisplay", RRF_RT_REG_SZ,
             &type, command, &size) == ERROR_SUCCESS, "Read registered command");
-        Require(type == REG_SZ && command == expected, "Register the full quoted executable path");
+        Require(type == REG_SZ && command == expected, "Register the full quoted executable path with --login");
         Require(Startup::SetEnabled(true), "Enabling twice succeeds");
 
+        // Verify legacy Run entry migration helper (same directory migrates, portable copy preserved)
+        Require(Startup::ShouldMigrateRunCommand(
+            L"\"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe\"",
+            L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe"),
+            "Should migrate same-directory legacy MiDisplay.exe");
+        Require(Startup::ShouldMigrateRunCommand(
+            L"\"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe\"",
+            L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe"),
+            "Should migrate same-directory midisplayd.exe missing --login");
+        Require(!Startup::ShouldMigrateRunCommand(
+            L"\"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe\" --login",
+            L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe"),
+            "Canonical command needs no migration");
+        Require(!Startup::ShouldMigrateRunCommand(
+            L"\"C:\\Portable MiDisplay\\MiDisplay.exe\"",
+            L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe"),
+            "Never touch portable copy in another directory");
+
+        // End-to-end registry migration test in sandbox
+        std::wstring exeStr(executable);
+        size_t const slash = exeStr.find_last_of(L"\\/");
+        Require(slash != std::wstring::npos, "Executable has directory separator");
+        std::wstring const sameDirLegacy = L"\"" + exeStr.substr(0, slash + 1) + L"MiDisplay.exe\"";
         HKEY key{};
+        Require(RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS, "Open Run key for legacy seed");
+        Require(RegSetValueExW(key, L"MiDisplay", 0, REG_SZ,
+            reinterpret_cast<BYTE const*>(sameDirLegacy.c_str()),
+            static_cast<DWORD>((sameDirLegacy.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS,
+            "Seed legacy same-directory MiDisplay.exe Run value");
+        RegCloseKey(key);
+        Require(Startup::MigrateLegacyRunEntryIfNeeded(), "Migrate legacy same-directory Run entry");
+        size = sizeof(command);
+        Require(RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"MiDisplay", RRF_RT_REG_SZ,
+            &type, command, &size) == ERROR_SUCCESS && command == expected,
+            "Migrated Run entry equals canonical --login command");
+        Require(!Startup::MigrateLegacyRunEntryIfNeeded(), "Second migration call is idempotent no-op");
+
+        std::wstring const portableCmd = L"\"C:\\Portable MiDisplay\\MiDisplay.exe\"";
+        Require(RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS, "Open Run key for portable seed");
+        Require(RegSetValueExW(key, L"MiDisplay", 0, REG_SZ,
+            reinterpret_cast<BYTE const*>(portableCmd.c_str()),
+            static_cast<DWORD>((portableCmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS,
+            "Seed portable Run value");
+        RegCloseKey(key);
+        Require(!Startup::MigrateLegacyRunEntryIfNeeded(), "Must not migrate portable Run entry");
+        size = sizeof(command);
+        Require(RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"MiDisplay", RRF_RT_REG_SZ,
+            &type, command, &size) == ERROR_SUCCESS && command == portableCmd,
+            "Portable Run entry preserved verbatim");
+
+        Require(Startup::SetEnabled(true), "Restore canonical Run entry before cleanup test");
+
         Require(RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS, "Open Run key");
         DWORD marker = 123;
         auto unrelatedStatus = RegSetValueExW(key, L"UnrelatedApp", 0, REG_DWORD,

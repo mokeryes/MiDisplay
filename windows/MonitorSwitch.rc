@@ -21,9 +21,9 @@ BEGIN
             VALUE "CompanyName", "MiDisplay"
             VALUE "FileDescription", "MiDisplay - Multi-display control and synergy"
             VALUE "FileVersion", MIDISPLAY_VERSION_FILE_STR
-            VALUE "InternalName", "MiDisplay"
+            VALUE "InternalName", "midisplayd"
             VALUE "LegalCopyright", "Copyright (C) 2026 mokeryes and MiDisplay Contributors. MITNC-1.0 (LicenseRef-MITNC-1.0)."
-            VALUE "OriginalFilename", "MiDisplay.exe"
+            VALUE "OriginalFilename", "midisplayd.exe"
             VALUE "ProductName", "MiDisplay"
             VALUE "ProductVersion", MIDISPLAY_VERSION_STR
         END

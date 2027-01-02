@@ -1624,6 +1624,31 @@ namespace
                 && parsedCfg->Get("ui")->Get("panel")->Get("show_audio_mixer")->AsBool(true) == false,
                 "Migrated UI theme/appearance/depth/panel reside cleanly in config.toml");
 
+            // Phase 3 §6.3: pre_update_ui_connected atomic state.json roundtrip & clear via RustControlHost
+            t.Check(ctrl.StateMergeJson(R"({"pre_update_ui_connected":true})") == MD_OK,
+                "StateMergeJson persists pre_update_ui_connected=true");
+            auto stTrueRaw = ctrl.StateGetJson();
+            auto stTrue = ParseJsonOrThrow(stTrueRaw, "state.json pre_update_ui_connected=true");
+            t.Check(stTrue.Get("pre_update_ui_connected") != nullptr
+                && stTrue.Get("pre_update_ui_connected")->IsBool()
+                && stTrue.Get("pre_update_ui_connected")->AsBool() == true,
+                "StateGetJson reads pre_update_ui_connected=true");
+
+            t.Check(ctrl.StateMergeJson(R"({"pre_update_ui_connected":false})") == MD_OK,
+                "StateMergeJson persists pre_update_ui_connected=false");
+            auto stFalse = ParseJsonOrThrow(ctrl.StateGetJson(), "state.json pre_update_ui_connected=false");
+            t.Check(stFalse.Get("pre_update_ui_connected") != nullptr
+                && stFalse.Get("pre_update_ui_connected")->IsBool()
+                && stFalse.Get("pre_update_ui_connected")->AsBool() == false,
+                "StateGetJson reads pre_update_ui_connected=false");
+
+            t.Check(ctrl.StateMergeJson(R"({"pre_update_ui_connected":null})") == MD_OK,
+                "StateMergeJson clears pre_update_ui_connected to null");
+            auto stCleared = ParseJsonOrThrow(ctrl.StateGetJson(), "state.json pre_update_ui_connected cleared");
+            t.Check(stCleared.Get("pre_update_ui_connected") == nullptr
+                || stCleared.Get("pre_update_ui_connected")->IsNull(),
+                "Cleared pre_update_ui_connected is absent/null after consumption");
+
             // Verify new Phase 2 C ABI: md_control_ui_status_json & md_control_send_ui_directive
             auto uiSt = ctrl.GetUiStatus();
             t.Check(uiSt.has_value() && !uiSt->connected && uiSt->clients.empty(),

@@ -796,24 +796,40 @@ namespace
             t.Check(!Sha256HexOfFile(tmp.path / "nope.exe").has_value(), "hash of missing file");
         });
 
-        t.Case("升级命令行：原生直拉 GUI Setup.exe（零 PowerShell）/ /LAUNCHAFTERINSTALL / /DIR 末尾斜杠清洗", [&] {
+        t.Case("升级命令行：原生直拉 GUI Setup.exe（零 PowerShell）/ /LAUNCHAFTERINSTALL & /HEADLESSAFTERINSTALL / /DIR 末尾斜杠清洗", [&] {
             t.Eq(LocalInstallerFileName(*ParseSemVer("windows-v2.7.1")), std::string("MiDisplay-2.7.1-Setup.exe"), "local name");
             t.Check(BuildSilentInstallArgs() ==
                 L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LAUNCHAFTERINSTALL",
-                "inno args include /SP- and /LAUNCHAFTERINSTALL");
+                "desktop inno args include /SP- and /LAUNCHAFTERINSTALL");
+            t.Check(BuildSilentInstallArgs(true) ==
+                L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /HEADLESSAFTERINSTALL",
+                "headless inno args include /SP- and /HEADLESSAFTERINSTALL");
 
             auto cmd = BuildUpgradeCommandLine(
                 L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.7.1-Setup.exe",
-                L"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe",
+                L"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe",
                 L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\install.log");
             t.Check(cmd.find(L"powershell") == std::wstring::npos, "zero powershell wrapper");
             t.Check(cmd.rfind(L"\"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.7.1-Setup.exe\" ", 0) == 0,
                 "quoted GUI Setup.exe launched directly");
             t.Check(cmd.find(L"/LAUNCHAFTERINSTALL") != std::wstring::npos, "explicit relaunch flag present");
+            t.Check(cmd.find(L"/HEADLESSAFTERINSTALL") == std::wstring::npos, "desktop mode omits /HEADLESSAFTERINSTALL");
             t.Check(cmd.find(L"/DIR=\"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\"") != std::wstring::npos,
                 "appExePath automatically normalized to parent /DIR without trailing backslash");
             t.Check(cmd.find(L"/LOG=\"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\install.log\"") != std::wstring::npos,
                 "installer log flag present");
+
+            // Headless auto-update (§6.3): passes /HEADLESSAFTERINSTALL instead of /LAUNCHAFTERINSTALL
+            auto headlessCmd = BuildUpgradeCommandLine(
+                L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\MiDisplay-2.7.1-Setup.exe",
+                L"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe",
+                L"C:\\Users\\A B\\AppData\\Local\\Temp\\MiDisplay-Update\\install.log",
+                /*headlessAfterInstall=*/true);
+            t.Check(headlessCmd.find(L"powershell") == std::wstring::npos, "headless upgrade has zero powershell wrapper");
+            t.Check(headlessCmd.find(L"/HEADLESSAFTERINSTALL") != std::wstring::npos, "headless flag present");
+            t.Check(headlessCmd.find(L"/LAUNCHAFTERINSTALL") == std::wstring::npos, "headless mode omits desktop relaunch flag");
+            t.Check(headlessCmd.find(L"/DIR=\"C:\\Users\\A B\\AppData\\Local\\Programs\\MiDisplay\"") != std::wstring::npos,
+                "headless upgrade preserves parent /DIR");
 
             // 目录直接传入且末尾带反斜杠时必须剥离，防止 \" 吞掉闭合引号
             auto trailingSlash = BuildUpgradeCommandLine(

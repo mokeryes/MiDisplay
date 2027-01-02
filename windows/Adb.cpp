@@ -133,8 +133,10 @@ namespace
     {
         std::vector<std::wstring> candidates;
 
-        // 1. 与 exe 放在一起的便携版 adb
+        // 1. 隔离目录 <exeDir>\tools\adb.exe 优先（§1.2.2：防止 {app} 加入用户 PATH 后遮蔽系统 Android SDK adb）
+        //    同时保留 <exeDir>\adb.exe 与 platform-tools\adb.exe 作为开发构建目录回退。
         auto exeDirectory = Util::ExeDirectory();
+        candidates.push_back(Util::JoinPath(exeDirectory, L"tools\\adb.exe"));
         candidates.push_back(Util::JoinPath(exeDirectory, L"adb.exe"));
         candidates.push_back(Util::JoinPath(exeDirectory, L"platform-tools\\adb.exe"));
 

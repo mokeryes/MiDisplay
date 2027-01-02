@@ -2105,7 +2105,9 @@ namespace
         // 1. 专用渲染 GUID 命中（大小写无关）
         EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
             L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\App\\Custom.exe%b{9B3A1E44-7F2C-4E18-B862-6D4E5F9A21C0}"));
-        // 2. 同 exe 子进程（如 MiDisplay.exe --ui）默认会话命中，严防误静音共享默认会话
+        // 2. 引擎进程 midisplayd.exe 与旧名 MiDisplay.exe 默认会话命中，严防误静音共享默认会话
+        EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
+            L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\MiDisplay\\midisplayd.exe%b{00000000-0000-0000-0000-000000000000}|1%b12345"));
         EXPECT_TRUE(AudioMixer::IsOwnMiDisplaySessionIdentifier(
             L"{0.0.0.00000000}.{ep}|\\Device\\HarddiskVolume3\\MiDisplay\\MiDisplay.exe%b{00000000-0000-0000-0000-000000000000}|1%b12345"));
         // 3. 兼容旧名 MonitorSwitch.exe

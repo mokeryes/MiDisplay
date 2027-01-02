@@ -38,6 +38,9 @@ namespace MiDisplay::InputService
 
     inline constexpr size_t kClientVersionMaxBytes = 32u;
     inline constexpr size_t kSha256HexBytes = 64u;
+    // Phase 3 P0-1 security cutover (§1.2.2): strictly trust ONLY midisplayd.exe.
+    // Rejects both midisplay.exe (CLI) and legacy MiDisplay.exe to eliminate NTFS case-insensitive impersonation.
+    inline constexpr std::string_view kTrustedClientExeName = "midisplayd.exe";
 
     // 修饰键掩码（与 SoftKvmProtocol.h 的 kTriggerMod* 100% 对齐）
     inline constexpr uint32_t kModCtrl = 0x01u;
@@ -1358,7 +1361,7 @@ namespace MiDisplay::InputService
             {
                 return false;
             }
-            // 拒绝段内包含 ':'（防 NTFS ADS 如 MiDisplay.exe:stream）及非法路径字符
+            // 拒绝段内包含 ':'（防 NTFS ADS 如 midisplayd.exe:stream）及非法路径字符
             for (char ch : seg)
             {
                 if (ch == ':' || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*')
@@ -1378,8 +1381,8 @@ namespace MiDisplay::InputService
             pos = nextSep + 1u;
         }
 
-        // 最终文件名必须忽略大小写等于 MiDisplay.exe
-        if (!AsciiEqualsIgnoreCase(lastSegment, "MiDisplay.exe"))
+        // 最终文件名必须忽略大小写精确等于 midisplayd.exe（严格拒绝 MiDisplay.exe 与 midisplay.exe）
+        if (!AsciiEqualsIgnoreCase(lastSegment, kTrustedClientExeName))
         {
             return false;
         }

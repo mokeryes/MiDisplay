@@ -105,13 +105,17 @@ Write-Host "当前仓库状态: $curBranch ($curCommit)" -ForegroundColor Cyan
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $localProgramsDir = Join-Path $env:LOCALAPPDATA "Programs\MiDisplay"
-    $localProgramsExe = Join-Path $localProgramsDir "MiDisplay.exe"
+    $localProgramsExe = Join-Path $localProgramsDir "midisplayd.exe"
+    $localProgramsLegacyExe = Join-Path $localProgramsDir "MiDisplay.exe"
     $programFilesDir = "C:\Program Files\MiDisplay"
-    $programFilesExe = Join-Path $programFilesDir "MiDisplay.exe"
-    if (Test-Path -LiteralPath $localProgramsExe -PathType Leaf) {
+    $programFilesExe = Join-Path $programFilesDir "midisplayd.exe"
+    $programFilesLegacyExe = Join-Path $programFilesDir "MiDisplay.exe"
+    if ((Test-Path -LiteralPath $localProgramsExe -PathType Leaf) -or
+        (Test-Path -LiteralPath $localProgramsLegacyExe -PathType Leaf)) {
         $InstallDir = $localProgramsDir
     }
-    elseif (Test-Path -LiteralPath $programFilesExe -PathType Leaf) {
+    elseif ((Test-Path -LiteralPath $programFilesExe -PathType Leaf) -or
+            (Test-Path -LiteralPath $programFilesLegacyExe -PathType Leaf)) {
         $InstallDir = $programFilesDir
     }
     else {
@@ -139,12 +143,16 @@ else {
 }
 
 $outDir = Join-Path $root "build\$Configuration"
-$srcMainExe = Join-Path $outDir "MiDisplay.exe"
+$srcMainExe = Join-Path $outDir "midisplayd.exe"
+$srcCliExe = Join-Path $outDir "midisplay.exe"
 $srcUiExe = Join-Path $outDir "MiDisplayUI.exe"
 $srcFontLicense = Join-Path $outDir "NotoSansSC-OFL.txt"
 
 if (-not (Test-Path -LiteralPath $srcMainExe -PathType Leaf)) {
     throw "未找到构建产物: $srcMainExe"
+}
+if (-not (Test-Path -LiteralPath $srcCliExe -PathType Leaf)) {
+    throw "未找到构建产物: $srcCliExe"
 }
 if (-not (Test-Path -LiteralPath $srcUiExe -PathType Leaf)) {
     throw "未找到构建产物: $srcUiExe"
@@ -163,10 +171,10 @@ catch {
     throw "目标安装目录无写入权限 ($InstallDir)，请以管理员身份运行或通过 -InstallDir 指定用户目录: $($_.Exception.Message)"
 }
 
-# 优雅退出正在运行的 MiDisplay 与 MiDisplayUI（严禁触碰 MiDisplayInputService）
-$runningProcs = @(Get-Process -Name "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
+# 优雅退出正在运行的 midisplayd / 旧版 MiDisplay / MiDisplayUI（严禁触碰 MiDisplayInputService）
+$runningProcs = @(Get-Process -Name "midisplayd", "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
 if ($runningProcs.Count -gt 0) {
-    Write-Host "正在关闭运行中的 MiDisplay / MiDisplayUI..." -ForegroundColor Cyan
+    Write-Host "正在关闭运行中的 midisplayd / MiDisplay / MiDisplayUI..." -ForegroundColor Cyan
     foreach ($proc in $runningProcs) {
         try {
             if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
@@ -178,19 +186,19 @@ if ($runningProcs.Count -gt 0) {
 
     $deadline = (Get-Date).AddSeconds(2)
     while ((Get-Date) -lt $deadline) {
-        $stillAlive = @(Get-Process -Name "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
+        $stillAlive = @(Get-Process -Name "midisplayd", "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
         if ($stillAlive.Count -eq 0) {
             break
         }
         Start-Sleep -Milliseconds 100
     }
 
-    $remainingProcs = @(Get-Process -Name "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
+    $remainingProcs = @(Get-Process -Name "midisplayd", "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
     if ($remainingProcs.Count -gt 0) {
         $remainingProcs | Stop-Process -Force -ErrorAction SilentlyContinue
         $killDeadline = (Get-Date).AddSeconds(3)
         while ((Get-Date) -lt $killDeadline) {
-            $left = @(Get-Process -Name "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
+            $left = @(Get-Process -Name "midisplayd", "MiDisplay", "MiDisplayUI" -ErrorAction SilentlyContinue)
             if ($left.Count -eq 0) {
                 break
             }
@@ -199,45 +207,106 @@ if ($runningProcs.Count -gt 0) {
     }
 }
 
+# 释放目标目录 tools\adb.exe 与旧版根目录 adb.exe 的文件锁
+foreach ($adbCandidate in @(
+    (Join-Path $InstallDir "tools\adb.exe"),
+    (Join-Path $InstallDir "adb.exe")
+)) {
+    if (Test-Path -LiteralPath $adbCandidate -PathType Leaf) {
+        try { & $adbCandidate kill-server *> $null } catch {}
+        $runningAdb = @(Get-Process -Name "adb" -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -and [string]::Equals($_.Path, $adbCandidate, [System.StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($runningAdb.Count -gt 0) {
+            $runningAdb | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+$installToolsDir = Join-Path $InstallDir "tools"
 if (-not (Test-Path -LiteralPath $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
+if (-not (Test-Path -LiteralPath $installToolsDir)) {
+    New-Item -ItemType Directory -Path $installToolsDir -Force | Out-Null
+}
 
-Copy-ArtifactWithRetry -SourcePath $srcMainExe -DestPath (Join-Path $InstallDir "MiDisplay.exe")
+Copy-ArtifactWithRetry -SourcePath $srcMainExe -DestPath (Join-Path $InstallDir "midisplayd.exe")
+Copy-ArtifactWithRetry -SourcePath $srcCliExe -DestPath (Join-Path $InstallDir "midisplay.exe")
 Copy-ArtifactWithRetry -SourcePath $srcUiExe -DestPath (Join-Path $InstallDir "MiDisplayUI.exe")
 if (Test-Path -LiteralPath $srcFontLicense -PathType Leaf) {
     Copy-ArtifactWithRetry -SourcePath $srcFontLicense -DestPath (Join-Path $InstallDir "NotoSansSC-OFL.txt")
 }
 
-$bundledTools = @(
+$rootOptionalAssets = @(
     "MiDisplayBLE.apk",
+    "MiDisplayInputService.exe"
+)
+$isolatedTools = @(
     "adb.exe",
     "AdbWinApi.dll",
     "AdbWinUsbApi.dll",
     "NOTICE-adb.txt",
     "MtkDirectTool.jar",
     "VolDirectTool.jar",
-    "HpdDirectTool.jar",
-    "MiDisplayInputService.exe"
+    "HpdDirectTool.jar"
 )
 $copiedTools = @()
 $missingTools = @()
-foreach ($toolName in $bundledTools) {
-    $srcTool = Join-Path $outDir $toolName
-    if (Test-Path -LiteralPath $srcTool -PathType Leaf) {
-        $dstTool = Join-Path $InstallDir $toolName
+foreach ($assetName in $rootOptionalAssets) {
+    $srcAsset = Join-Path $outDir $assetName
+    if (Test-Path -LiteralPath $srcAsset -PathType Leaf) {
+        $dstAsset = Join-Path $InstallDir $assetName
         try {
-            Copy-ArtifactWithRetry -SourcePath $srcTool -DestPath $dstTool
-            $copiedTools += $toolName
+            Copy-ArtifactWithRetry -SourcePath $srcAsset -DestPath $dstAsset
+            $copiedTools += $assetName
         }
         catch {
-            Write-Host "跳过占用中的可选配套工具 $toolName : $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host "跳过占用中的可选配套组件 $assetName : $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
     else {
-        $missingTools += $toolName
+        $missingTools += $assetName
     }
 }
+foreach ($toolName in $isolatedTools) {
+    $srcTool = Join-Path $outDir "tools\$toolName"
+    if (-not (Test-Path -LiteralPath $srcTool -PathType Leaf)) {
+        $srcTool = Join-Path $outDir $toolName
+    }
+    if (Test-Path -LiteralPath $srcTool -PathType Leaf) {
+        $dstTool = Join-Path $installToolsDir $toolName
+        try {
+            Copy-ArtifactWithRetry -SourcePath $srcTool -DestPath $dstTool
+            $copiedTools += "tools\$toolName"
+        }
+        catch {
+            Write-Host "跳过占用中的内置工具 tools\$toolName : $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    else {
+        $missingTools += "tools\$toolName"
+    }
+}
+
+# 清理旧版根目录残留的 MiDisplay.exe / adb / JAR，防止加入用户 PATH 后遮蔽系统 adb
+foreach ($legacyRootFile in @(
+    "MiDisplay.exe",
+    "adb.exe",
+    "AdbWinApi.dll",
+    "AdbWinUsbApi.dll",
+    "NOTICE-adb.txt",
+    "MtkDirectTool.jar",
+    "VolDirectTool.jar",
+    "HpdDirectTool.jar"
+)) {
+    $legacyPath = Join-Path $InstallDir $legacyRootFile
+    if (Test-Path -LiteralPath $legacyPath -PathType Leaf) {
+        Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($copiedTools.Count -gt 0) {
     Write-Host "已复制内置配套工具: $($copiedTools -join ', ')" -ForegroundColor Cyan
 }
@@ -245,7 +314,81 @@ if ($missingTools.Count -gt 0) {
     Write-Host "未在构建目录发现的可选配套工具（已跳过）: $($missingTools -join ', ')" -ForegroundColor DarkGray
 }
 
-$installedExe = Join-Path $InstallDir "MiDisplay.exe"
+# 幂等将安装目录加入当前用户 PATH（直接操作 HKCU\Environment\Path，零 setx / 零外部 Shell）
+try {
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if ($null -ne $envKey) {
+        try {
+            $rawUserPath = [string]$envKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $normTarget = $InstallDir.Trim().Trim('"').TrimEnd('\')
+            $parts = @($rawUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $alreadyInPath = $false
+            foreach ($p in $parts) {
+                if ([string]::Equals($p.Trim().Trim('"').TrimEnd('\'), $normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $alreadyInPath = $true
+                    break
+                }
+            }
+            if (-not $alreadyInPath) {
+                $newUserPath = if ([string]::IsNullOrWhiteSpace($rawUserPath)) {
+                    $normTarget
+                } elseif ($rawUserPath.TrimEnd().EndsWith(';')) {
+                    $rawUserPath.TrimEnd() + $normTarget
+                } else {
+                    $rawUserPath.TrimEnd() + ';' + $normTarget
+                }
+                $envKey.SetValue("Path", $newUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                try {
+                    if (-not ("MiDisplayEnvNotify" -as [type])) {
+                        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class MiDisplayEnvNotify {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+}
+"@ -ErrorAction SilentlyContinue | Out-Null
+                    }
+                    $res = [UIntPtr]::Zero
+                    [void][MiDisplayEnvNotify]::SendMessageTimeoutW([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 1000, [ref]$res)
+                } catch {}
+                Write-Host "已将 $normTarget 加入当前用户 PATH（重开终端即可直接使用 midisplay）" -ForegroundColor Cyan
+            }
+        }
+        finally {
+            $envKey.Close()
+        }
+    }
+}
+catch {
+    Write-Host "警告: 更新用户 PATH 失败: $($_.Exception.Message)" -ForegroundColor Yellow
+}
+
+$installedExe = Join-Path $InstallDir "midisplayd.exe"
+
+# 迁移同目录旧版 HKCU\...\Run\MiDisplay 自启项至 midisplayd.exe --login（保留便携版独立配置）
+try {
+    $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (Test-Path -LiteralPath $runKeyPath) {
+        $existingRun = (Get-ItemProperty -LiteralPath $runKeyPath -Name "MiDisplay" -ErrorAction SilentlyContinue).MiDisplay
+        if (-not [string]::IsNullOrWhiteSpace($existingRun)) {
+            $legacyExe = Join-Path $InstallDir "MiDisplay.exe"
+            $trimmedRun = $existingRun.Trim()
+            $ownedLegacy = @(
+                "`"$legacyExe`"", "`"$legacyExe`" --login", $legacyExe, "$legacyExe --login",
+                "`"$installedExe`"", $installedExe
+            )
+            foreach ($cand in $ownedLegacy) {
+                if ([string]::Equals($trimmedRun, $cand, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Set-ItemProperty -LiteralPath $runKeyPath -Name "MiDisplay" -Value "`"$installedExe`" --login" -Type String
+                    Write-Host "已迁移开机自启注册表项 -> `"$installedExe`" --login" -ForegroundColor Cyan
+                    break
+                }
+            }
+        }
+    }
+}
+catch {}
 
 # 已安装 MiDisplayInputService 时自动检测版本/哈希/白名单路径与运行态并平滑升级
 $installedSvc = Get-Service -Name "MiDisplayInputService" -ErrorAction SilentlyContinue

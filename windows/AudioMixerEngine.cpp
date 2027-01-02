@@ -477,7 +477,7 @@ namespace AudioMixer
             DWORD const len = ::GetModuleFileNameW(nullptr, pathBuf, static_cast<DWORD>(std::size(pathBuf) - 1u));
             if (len == 0u || len >= std::size(pathBuf) - 1u)
             {
-                return L"MiDisplay.exe";
+                return L"midisplayd.exe";
             }
             std::wstring_view const full(pathBuf, len);
             size_t const slash = full.find_last_of(L"\\/");

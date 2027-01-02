@@ -646,9 +646,10 @@ namespace MiDisplay::Updater
         return "MiDisplay-" + version.ToString() + "-Setup.exe";
     }
 
-    std::wstring BuildSilentInstallArgs()
+    std::wstring BuildSilentInstallArgs(bool headlessAfterInstall)
     {
-        return std::wstring(kSilentInstallArgs.begin(), kSilentInstallArgs.end());
+        auto const args = headlessAfterInstall ? kSilentHeadlessInstallArgs : kSilentInstallArgs;
+        return std::wstring(args.begin(), args.end());
     }
 
     namespace
@@ -690,9 +691,10 @@ namespace MiDisplay::Updater
 
     std::wstring BuildInstallerParameters(
         std::wstring const& targetInstallDir,
-        std::wstring const& logFilePath)
+        std::wstring const& logFilePath,
+        bool headlessAfterInstall)
     {
-        std::wstring params = BuildSilentInstallArgs();
+        std::wstring params = BuildSilentInstallArgs(headlessAfterInstall);
         std::wstring cleanDir = NormalizeInstallDirArg(targetInstallDir);
         if (!cleanDir.empty())
         {
@@ -709,10 +711,11 @@ namespace MiDisplay::Updater
     std::wstring BuildUpgradeCommandLine(
         std::wstring const& installerPath,
         std::wstring const& targetInstallDirOrAppExe,
-        std::wstring const& logFilePath)
+        std::wstring const& logFilePath,
+        bool headlessAfterInstall)
     {
         std::wstring cmd = L"\"" + installerPath + L"\" ";
-        cmd += BuildInstallerParameters(targetInstallDirOrAppExe, logFilePath);
+        cmd += BuildInstallerParameters(targetInstallDirOrAppExe, logFilePath, headlessAfterInstall);
         return cmd;
     }
 }
@@ -1049,7 +1052,10 @@ namespace MiDisplay::Updater
         return outcome;
     }
 
-    UpdateError LaunchSilentUpgradeAndExit(fs::path const& verifiedInstallerPath, std::function<void()> onBeforeTerminate)
+    UpdateError LaunchSilentUpgradeAndExit(
+        fs::path const& verifiedInstallerPath,
+        std::function<void()> onBeforeTerminate,
+        bool headlessAfterInstall)
     {
         if (!LooksLikePeExecutable(verifiedInstallerPath))
         {
@@ -1079,8 +1085,8 @@ namespace MiDisplay::Updater
         std::wstring workDir = tempDirPath.empty() ? std::wstring{} : tempDirPath.wstring();
         std::wstring logFilePath = (tempDirPath / (verifiedInstallerPath.stem().wstring() + L"-install.log")).wstring();
         std::wstring installerW = verifiedInstallerPath.wstring();
-        std::wstring params = BuildInstallerParameters(targetInstallDir, logFilePath);
-        std::wstring cmd = BuildUpgradeCommandLine(installerW, targetInstallDir, logFilePath);
+        std::wstring params = BuildInstallerParameters(targetInstallDir, logFilePath, headlessAfterInstall);
+        std::wstring cmd = BuildUpgradeCommandLine(installerW, targetInstallDir, logFilePath, headlessAfterInstall);
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -1138,6 +1144,7 @@ namespace MiDisplay::Updater
         if (pi.hProcess) CloseHandle(pi.hProcess);
 
         AppLogger::Shared().Info(std::string("Silent upgrade installer launched via ") + launchMethod +
+            (headlessAfterInstall ? " (headless=/HEADLESSAFTERINSTALL)" : " (desktop=/LAUNCHAFTERINSTALL)") +
             ", log=" + WideToUtf8(logFilePath), LogCategory::Updater);
 
         // 触发托盘与 UI 全链路优雅退出（还原软熄屏 Gamma 与背光；Setup.exe 内部将等待单实例互斥体释放并重启新版）

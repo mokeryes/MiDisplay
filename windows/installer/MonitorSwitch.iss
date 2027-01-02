@@ -23,9 +23,10 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-UninstallDisplayIcon={app}\MiDisplay.exe
+UninstallDisplayIcon={app}\midisplayd.exe
 SetupIconFile=..\Assets\AppIcon.ico
 ChangesAssociations=yes
+ChangesEnvironment=yes
 LicenseFile=..\..\LICENSE
 OutputDir={#OutputDir}
 OutputBaseFilename=MiDisplay-{#AppVersion}-Windows-x64-Setup
@@ -91,6 +92,16 @@ zhcn.InputServiceUpdate=请在 MiDisplay 中更新旧版输入服务。%n设置 
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
+; Phase 3 (§1.2.2): remove legacy root engine executable and root tool copies now isolated under {app}\tools\
+; so adding {app} to HKCU\Environment\Path NEVER shadows a user's system Android SDK adb.exe.
+Type: files; Name: "{app}\MiDisplay.exe"
+Type: files; Name: "{app}\adb.exe"
+Type: files; Name: "{app}\AdbWinApi.dll"
+Type: files; Name: "{app}\AdbWinUsbApi.dll"
+Type: files; Name: "{app}\NOTICE-adb.txt"
+Type: files; Name: "{app}\MtkDirectTool.jar"
+Type: files; Name: "{app}\VolDirectTool.jar"
+Type: files; Name: "{app}\HpdDirectTool.jar"
 Type: files; Name: "{app}\Microsoft.ui.xaml*.dll"
 Type: files; Name: "{app}\Microsoft.UI.*.dll"
 Type: files; Name: "{app}\Microsoft.WindowsAppRuntime*.dll"
@@ -117,18 +128,21 @@ Type: filesandordirs; Name: "{app}\Microsoft.WindowsAppRuntime"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\MiDisplay"; Filename: "{app}\MiDisplay.exe"
-Name: "{autodesktop}\MiDisplay"; Filename: "{app}\MiDisplay.exe"; Tasks: desktopicon
+Name: "{autoprograms}\MiDisplay"; Filename: "{app}\midisplayd.exe"
+Name: "{autodesktop}\MiDisplay"; Filename: "{app}\midisplayd.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\MiDisplay.exe"; Description: "{cm:LaunchProgram,MiDisplay}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\midisplayd.exe"; Description: "{cm:LaunchProgram,MiDisplay}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
   TraySingleInstanceMutex = 'Local\MiDisplay.Tray.SingleInstance';
+  RunRegSubKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  UserEnvRegSubKey = 'Environment';
 
 var
   WasRunningBeforeInstall: Boolean;
+  RelaunchHeadlessAfterInstall: Boolean;
 
 function HasCmdLineFlag(const FlagName: String): Boolean;
 var
@@ -145,14 +159,148 @@ begin
   end;
 end;
 
-procedure StopBundledAdbInAppDir;
+function NormalizePathEntry(const Entry: String): String;
 var
-  AppDir: String;
-  AdbPath: String;
+  S: String;
+begin
+  S := Trim(Entry);
+  if (Length(S) >= 2) and (S[1] = '"') and (S[Length(S)] = '"') then
+    S := Trim(Copy(S, 2, Length(S) - 2));
+  if S <> '' then
+    S := RemoveBackslashUnlessRoot(S);
+  Result := S;
+end;
+
+procedure AddAppDirToUserPath;
+var
+  AppDir, NormAppDir: String;
+  CurrentPath, Remaining, Entry, NormEntry, NewPath: String;
+  SepPos: Integer;
+begin
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  NormAppDir := NormalizePathEntry(AppDir);
+  if NormAppDir = '' then
+    Exit;
+
+  CurrentPath := '';
+  RegQueryStringValue(HKCU, UserEnvRegSubKey, 'Path', CurrentPath);
+
+  Remaining := CurrentPath;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+
+    NormEntry := NormalizePathEntry(Entry);
+    if (NormEntry <> '') and (CompareText(NormEntry, NormAppDir) = 0) then
+      Exit;
+  end;
+
+  NewPath := Trim(CurrentPath);
+  if NewPath = '' then
+    NewPath := AppDir
+  else if NewPath[Length(NewPath)] = ';' then
+    NewPath := NewPath + AppDir
+  else
+    NewPath := NewPath + ';' + AppDir;
+
+  RegWriteExpandStringValue(HKCU, UserEnvRegSubKey, 'Path', NewPath);
+end;
+
+procedure RemoveAppDirFromUserPath;
+var
+  AppDir, NormAppDir: String;
+  CurrentPath, Remaining, Entry, NormEntry, NewPath: String;
+  SepPos: Integer;
+  Removed: Boolean;
+begin
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  NormAppDir := NormalizePathEntry(AppDir);
+  if NormAppDir = '' then
+    Exit;
+
+  if not RegQueryStringValue(HKCU, UserEnvRegSubKey, 'Path', CurrentPath) then
+    Exit;
+
+  Remaining := CurrentPath;
+  NewPath := '';
+  Removed := False;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+
+    NormEntry := NormalizePathEntry(Entry);
+    if NormEntry = '' then
+      Continue;
+
+    if CompareText(NormEntry, NormAppDir) = 0 then
+    begin
+      Removed := True;
+      Continue;
+    end;
+
+    if NewPath = '' then
+      NewPath := Trim(Entry)
+    else
+      NewPath := NewPath + ';' + Trim(Entry);
+  end;
+
+  if Removed then
+    RegWriteExpandStringValue(HKCU, UserEnvRegSubKey, 'Path', NewPath);
+end;
+
+function MatchesStartupExeCommand(const StartupCommand, ExePath: String): Boolean;
+begin
+  Result :=
+    (CompareText(StartupCommand, '"' + ExePath + '"') = 0) or
+    (CompareText(StartupCommand, '"' + ExePath + '" --login') = 0) or
+    (CompareText(StartupCommand, ExePath) = 0) or
+    (CompareText(StartupCommand, ExePath + ' --login') = 0);
+end;
+
+procedure MigrateLegacyStartupRunEntry;
+var
+  StartupCommand, LegacyExe, NewExe, NewCommand: String;
+begin
+  if not RegQueryStringValue(HKCU, RunRegSubKey, 'MiDisplay', StartupCommand) then
+    Exit;
+
+  StartupCommand := Trim(StartupCommand);
+  LegacyExe := ExpandConstant('{app}\MiDisplay.exe');
+  NewExe := ExpandConstant('{app}\midisplayd.exe');
+  NewCommand := '"' + NewExe + '" --login';
+
+  if MatchesStartupExeCommand(StartupCommand, LegacyExe) or
+     MatchesStartupExeCommand(StartupCommand, NewExe) then
+  begin
+    if CompareText(StartupCommand, NewCommand) <> 0 then
+      RegWriteStringValue(HKCU, RunRegSubKey, 'MiDisplay', NewCommand);
+  end;
+end;
+
+procedure StopBundledAdbAtPath(const AdbPath: String);
+var
   ResultCode: Integer;
 begin
-  AppDir := ExpandConstant('{app}');
-  AdbPath := AppDir + '\adb.exe';
   if FileExists(AdbPath) then
   begin
     // Use temporary directory as working dir so adb does not hold a handle on the app directory.
@@ -161,24 +309,50 @@ begin
   end;
 end;
 
+procedure StopBundledAdbInAppDir;
+var
+  AppDir: String;
+begin
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  StopBundledAdbAtPath(AppDir + '\tools\adb.exe');
+  StopBundledAdbAtPath(AppDir + '\adb.exe');
+end;
+
 procedure GracefulCloseRunningMiDisplay;
 var
-  TrayWnd: HWND;
+  TrayWnd, UiWnd: HWND;
   Attempt: Integer;
 begin
+  { Both midisplayd.exe (tray and --daemon) and legacy MiDisplay.exe host MiDisplayTrayWindow.
+    WM_CLOSE tells the engine to send ui.quit to connected MiDisplayUI.exe, restore displays,
+    and release the single-instance mutex cleanly. }
   TrayWnd := FindWindowByClassName('MiDisplayTrayWindow');
   if TrayWnd <> 0 then
-  begin
     PostMessage(TrayWnd, $0010, 0, 0);
-  end;
-  // Wait for both tray window teardown and single-instance mutex release.
+
   for Attempt := 1 to 50 do
   begin
     if (FindWindowByClassName('MiDisplayTrayWindow') = 0) and
-       (not CheckForMutexes(TraySingleInstanceMutex)) then
+       (not CheckForMutexes(TraySingleInstanceMutex)) and
+       (FindWindowByClassName('MiDisplayGpuiEndpoint') = 0) then
       Break;
     Sleep(100);
   end;
+
+  { Politely close any standalone MiDisplayUI.exe windows still open before Restart Manager runs. }
+  UiWnd := FindWindowByWindowName('MiDisplay');
+  if UiWnd <> 0 then
+    PostMessage(UiWnd, $0010, 0, 0);
+  UiWnd := FindWindowByWindowName('MiDisplay Panel');
+  if UiWnd <> 0 then
+    PostMessage(UiWnd, $0010, 0, 0);
+  UiWnd := FindWindowByClassName('MiDisplayGpuiEndpoint');
+  if UiWnd <> 0 then
+  begin
+    PostMessage(UiWnd, $0010, 0, 0);
+    Sleep(200);
+  end;
+
   StopBundledAdbInAppDir;
 end;
 
@@ -188,10 +362,12 @@ var
 begin
   Result := '';
   TrayWnd := FindWindowByClassName('MiDisplayTrayWindow');
+  RelaunchHeadlessAfterInstall := HasCmdLineFlag('/HEADLESSAFTERINSTALL');
   WasRunningBeforeInstall :=
     (TrayWnd <> 0) or
     CheckForMutexes(TraySingleInstanceMutex) or
-    HasCmdLineFlag('/LAUNCHAFTERINSTALL');
+    HasCmdLineFlag('/LAUNCHAFTERINSTALL') or
+    RelaunchHeadlessAfterInstall;
   GracefulCloseRunningMiDisplay;
 end;
 
@@ -199,10 +375,19 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and WizardSilent() and WasRunningBeforeInstall then
+  if CurStep = ssPostInstall then
   begin
-    Exec(ExpandConstant('{app}\MiDisplay.exe'), '', ExpandConstant('{app}'),
-      SW_SHOWNORMAL, ewNoWait, ResultCode);
+    AddAppDirToUserPath;
+    MigrateLegacyStartupRunEntry;
+    if WizardSilent() and WasRunningBeforeInstall then
+    begin
+      if RelaunchHeadlessAfterInstall then
+        Exec(ExpandConstant('{app}\midisplayd.exe'), '--daemon', ExpandConstant('{app}'),
+          SW_SHOWNORMAL, ewNoWait, ResultCode)
+      else
+        Exec(ExpandConstant('{app}\midisplayd.exe'), '', ExpandConstant('{app}'),
+          SW_SHOWNORMAL, ewNoWait, ResultCode);
+    end;
   end;
 end;
 
@@ -212,19 +397,24 @@ const
 var
   ProtocolVersion, StartMode: Cardinal;
   TrustedClient: String;
+  NeedsUpgrade: Boolean;
   ExtraHeight: Integer;
 begin
   if (CurPageID <> wpFinished) or WizardSilent() or not WizardForm.RunList.Visible then
     Exit;
 
-  { A v1 service needs explicit consent to upgrade. Keep elevation inside the app,
-    and leave disabled services and services owned by other installations alone. }
+  { A v1 service or pre-Phase-3 service trusting legacy MiDisplay.exe needs explicit consent to upgrade.
+    Keep elevation inside the app, and leave disabled services and services owned by other installations alone. }
   if not RegQueryDWordValue(HKLM, ServiceKey, 'ProtocolVersion', ProtocolVersion) or
-     (ProtocolVersion <> 1) or
      not RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Services\MiDisplayInputService', 'Start', StartMode) or
      (StartMode = 4) or
-     not RegQueryStringValue(HKLM, ServiceKey, 'TrustedClientExe', TrustedClient) or
-     (CompareText(TrustedClient, ExpandConstant('{app}\MiDisplay.exe')) <> 0) then
+     not RegQueryStringValue(HKLM, ServiceKey, 'TrustedClientExe', TrustedClient) then
+    Exit;
+
+  NeedsUpgrade :=
+    (CompareText(TrustedClient, ExpandConstant('{app}\MiDisplay.exe')) = 0) or
+    ((ProtocolVersion = 1) and (CompareText(TrustedClient, ExpandConstant('{app}\midisplayd.exe')) = 0));
+  if not NeedsUpgrade then
     Exit;
 
   WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
@@ -258,9 +448,16 @@ begin
     GracefulCloseRunningMiDisplay;
     UninstallInputServiceIfPresent;
     { Only remove the entry belonging to this installation, preserving portable copies. }
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-         'MiDisplay', StartupCommand) and
-       (CompareText(StartupCommand, '"' + ExpandConstant('{app}\MiDisplay.exe') + '"') = 0) then
-      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MiDisplay');
+    if RegQueryStringValue(HKCU, RunRegSubKey, 'MiDisplay', StartupCommand) then
+    begin
+      StartupCommand := Trim(StartupCommand);
+      if MatchesStartupExeCommand(StartupCommand, ExpandConstant('{app}\midisplayd.exe')) or
+         MatchesStartupExeCommand(StartupCommand, ExpandConstant('{app}\MiDisplay.exe')) then
+        RegDeleteValue(HKCU, RunRegSubKey, 'MiDisplay');
+    end;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveAppDirFromUserPath;
   end;
 end;

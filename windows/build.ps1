@@ -11,6 +11,7 @@ param(
     [ValidatePattern('^10[.]0[.][0-9]+[.]0$')]
     [string]$SdkVersion,
     [switch]$SkipRustCore,
+    [switch]$SkipCli,
     [switch]$SkipGpuiUi
 )
 
@@ -106,21 +107,36 @@ if (-not $msbuild -or -not (Test-Path $msbuild)) {
 
 $outDir = Join-Path $root "build\$Configuration"
 
-# 编译前自动释放本构建目录下的 MiDisplay.exe / MiDisplayUI.exe / MiDisplayInputService.exe 与后台驻留 adb.exe 文件锁（仅限本构建目录，绝不误杀 Program Files 下的已安装服务）
+# 编译前自动释放本构建目录下的 midisplayd.exe / MiDisplay.exe / midisplay.exe / MiDisplayUI.exe / MiDisplayInputService.exe 与后台驻留 adb.exe 文件锁（仅限本构建目录，绝不误杀 Program Files 下的已安装服务）
 if (Test-Path -LiteralPath $outDir) {
     $resolvedOutDir = (Resolve-Path -LiteralPath $outDir).Path
     $resolvedOutDirPrefix = $resolvedOutDir.TrimEnd('\') + '\'
-    $localAdb = Join-Path $resolvedOutDir "adb.exe"
-    $runningLocalProcs = @(Get-Process -Name "MiDisplay", "MiDisplayUI", "MiDisplayInputService", "adb" -ErrorAction SilentlyContinue | Where-Object {
+    $localAdbCandidates = @(
+        (Join-Path $resolvedOutDir "tools\adb.exe"),
+        (Join-Path $resolvedOutDir "adb.exe")
+    )
+    $runningLocalProcs = @(Get-Process -Name "midisplayd", "MiDisplay", "midisplay", "MiDisplayUI", "MiDisplayInputService", "adb" -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path.StartsWith($resolvedOutDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
     })
     if ($runningLocalProcs.Count -gt 0) {
-        Write-Host "检测到构建目录内有正在运行的 MiDisplay / MiDisplayUI / MiDisplayInputService / adb 进程，正在自动释放文件锁..."
-        if (Test-Path -LiteralPath $localAdb) {
-            try { & $localAdb kill-server *> $null } catch {}
+        Write-Host "检测到构建目录内有正在运行的 midisplayd / MiDisplay / midisplay / MiDisplayUI / MiDisplayInputService / adb 进程，正在自动释放文件锁..."
+        foreach ($localAdb in $localAdbCandidates) {
+            if (Test-Path -LiteralPath $localAdb) {
+                try { & $localAdb kill-server *> $null } catch {}
+            }
         }
         $runningLocalProcs | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
+    }
+    # 清理旧版构建残留（MiDisplay.exe 及根目录 adb/JAR，避免 package.ps1 打包时带入根目录遮蔽文件）
+    foreach ($staleRoot in @(
+        "MiDisplay.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE-adb.txt",
+        "MtkDirectTool.jar", "VolDirectTool.jar", "HpdDirectTool.jar"
+    )) {
+        $stalePath = Join-Path $resolvedOutDir $staleRoot
+        if (Test-Path -LiteralPath $stalePath -PathType Leaf) {
+            Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -172,8 +188,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "构建失败，退出码 $LASTEXITCODE"
 }
 
-$exe = Join-Path $outDir "MiDisplay.exe"
-if (-not (Test-Path $exe)) {
+$exe = Join-Path $outDir "midisplayd.exe"
+if (-not (Test-Path -LiteralPath $exe)) {
     throw "未生成 $exe"
 }
 
@@ -186,6 +202,45 @@ if ($LASTEXITCODE -ne 0) {
 $serviceExe = Join-Path $outDir "MiDisplayInputService.exe"
 if (-not (Test-Path -LiteralPath $serviceExe)) {
     throw "未生成 $serviceExe"
+}
+
+if (-not $SkipCli) {
+    # Enforce dynamic CRT (/MD) invariant for midisplay.exe as well.
+    foreach ($varName in @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS')) {
+        $val = [Environment]::GetEnvironmentVariable($varName, 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($val) -and $val -match '\+crt-static') {
+            throw "Forbidden +crt-static detected in $varName='$val'. MiDisplay CLI requires dynamic CRT (/MD)."
+        }
+    }
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) {
+        throw "未找到 cargo，无法构建 midisplay.exe CLI"
+    }
+    $coreDir = Join-Path $repoRoot "core-rs"
+    Write-Host "构建 Rust CLI (midisplay.exe, target=x86_64-pc-windows-msvc, CRT=/MD)..."
+    Push-Location -LiteralPath $coreDir
+    try {
+        $global:LASTEXITCODE = 0
+        & $cargo.Source build --release -p midisplay-cli --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) {
+            throw "midisplay-cli 构建失败，退出码 $LASTEXITCODE"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+    $builtCli = Join-Path $coreDir "target\x86_64-pc-windows-msvc\release\midisplay.exe"
+    if (-not (Test-Path -LiteralPath $builtCli -PathType Leaf)) {
+        throw "未生成 $builtCli"
+    }
+    $cliExe = Join-Path $outDir "midisplay.exe"
+    Copy-Item -LiteralPath $builtCli -Destination $cliExe -Force
+    if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) {
+        throw "复制 midisplay.exe 失败: $cliExe"
+    }
+}
+else {
+    Write-Host "跳过 Rust CLI 构建（-SkipCli）"
 }
 
 & (Join-Path $root "scripts\fetch-bundled-tools.ps1") -TargetDir $outDir
@@ -229,6 +284,9 @@ public static class MiDisplayShellIconRefresh {
 
 Write-Host ""
 Write-Host "构建完成: $exe" -ForegroundColor Green
+if (-not $SkipCli) {
+    Write-Host "Rust CLI: $(Join-Path $outDir 'midisplay.exe')" -ForegroundColor Green
+}
 if (-not $SkipGpuiUi) {
     Write-Host "GPUI UI: $(Join-Path $outDir 'MiDisplayUI.exe')" -ForegroundColor Green
 }

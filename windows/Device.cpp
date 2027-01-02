@@ -22,6 +22,7 @@ namespace
     constexpr wchar_t kProcessPath[] = L"/system/bin/app_process";
 
     // 先 push 到 /sdcard，再借 TvService 系统权限复制进 mitv.service 私有目录
+    // 优先从 <exeDir>\tools\<jarName> 解析内置 JAR（§1.2.2），并安全回退至 <exeDir>
     bool DeployJarFile(std::wstring const& address, std::wstring const& jarName, std::wstring const& remotePath)
     {
         auto local = Util::FindAsset(jarName);

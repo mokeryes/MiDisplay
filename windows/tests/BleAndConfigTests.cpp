@@ -1220,6 +1220,19 @@ namespace
             detail::EvaluatePortSpecAgainstMiDisplayPorts(true, false, L"49527,49530", combined);
             detail::EvaluatePortSpecAgainstMiDisplayPorts(false, true, L"49528,49529", combined);
             t.Check(combined.AllSatisfied(), "Combined UDP 49527,49530 satisfies both UDP requirements");
+
+            // Phase 3: Firewall rule ApplicationName compatibility with midisplayd.exe
+            t.Check(detail::IsRuleApplicationCompatibleWithEngine(L""), "Unscoped port rule applies to midisplayd.exe");
+            t.Check(detail::IsRuleApplicationCompatibleWithEngine(L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplayd.exe"),
+                "Rule scoped to midisplayd.exe accepted");
+            t.Check(detail::IsRuleApplicationCompatibleWithEngine(L"D:/Portable/MIDISPLAYD.EXE"),
+                "Rule scoped to MIDISPLAYD.EXE accepted case-insensitively");
+            t.Check(!detail::IsRuleApplicationCompatibleWithEngine(L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\MiDisplay.exe"),
+                "Rule scoped to legacy MiDisplay.exe rejected after Phase 3 rename");
+            t.Check(!detail::IsRuleApplicationCompatibleWithEngine(L"C:\\Users\\Demo\\AppData\\Local\\Programs\\MiDisplay\\midisplay.exe"),
+                "Rule scoped to CLI midisplay.exe rejected");
+            t.Check(!detail::IsRuleApplicationCompatibleWithEngine(L"C:\\Windows\\System32\\svchost.exe"),
+                "Rule scoped to unrelated binary rejected");
         });
 
         t.Case("AudioMixerEngine 纯逻辑：SelfWriteEchoGuard、虚拟声卡白名单、探针与抖动缓冲", [&] {

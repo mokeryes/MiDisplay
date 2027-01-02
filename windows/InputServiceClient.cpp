@@ -315,6 +315,7 @@ namespace MiDisplay::InputService
         struct RegistryServiceMetadata
         {
             std::string installedSha256;
+            std::string trustedClientExe;
             uint32_t protocolVersion{ kProtocolVersion };
             bool hasProtocolVersion{ false };
         };
@@ -353,6 +354,26 @@ namespace MiDisplay::InputService
                     --len;
                 }
                 meta.installedSha256 = Util::WideToUtf8(std::wstring_view(shaBuf, len));
+            }
+
+            wchar_t trustedBuf[MAX_PATH * 4]{};
+            DWORD trustedBytes = sizeof(trustedBuf);
+            if (RegQueryValueExW(
+                    hKey,
+                    L"TrustedClientExe",
+                    nullptr,
+                    &valueType,
+                    reinterpret_cast<LPBYTE>(trustedBuf),
+                    &trustedBytes) == ERROR_SUCCESS
+                && (valueType == REG_SZ || valueType == REG_EXPAND_SZ)
+                && trustedBytes >= sizeof(wchar_t))
+            {
+                size_t len = (trustedBytes / sizeof(wchar_t));
+                while (len > 0 && trustedBuf[len - 1u] == L'\0')
+                {
+                    --len;
+                }
+                meta.trustedClientExe = Util::WideToUtf8(std::wstring_view(trustedBuf, len));
             }
 
             DWORD protoVer = 0;
@@ -619,6 +640,14 @@ namespace MiDisplay::InputService
                 kProtocolVersion,
                 effectiveInstalledSha,
                 bundledSha));
+            if (s.installed && !isConnectedNow && !reg.trustedClientExe.empty())
+            {
+                std::string normTrusted;
+                if (!NormalizeTrustedClientPath(reg.trustedClientExe, normTrusted))
+                {
+                    s.updateState = static_cast<uint8_t>(ServiceUpdateState::IncompatibleUpdateRequired);
+                }
+            }
             return s;
         }
 
@@ -1809,6 +1838,14 @@ namespace MiDisplay::InputService
             kProtocolVersion,
             reg.installedSha256,
             bundledSha));
+        if (status.installed && !reg.trustedClientExe.empty())
+        {
+            std::string normTrusted;
+            if (!NormalizeTrustedClientPath(reg.trustedClientExe, normTrusted))
+            {
+                status.updateState = static_cast<uint8_t>(ServiceUpdateState::IncompatibleUpdateRequired);
+            }
+        }
         return status;
     }
 
@@ -1831,7 +1868,7 @@ namespace MiDisplay::InputService
         {
             if (outError)
             {
-                *outError = L"无法定位当前 MiDisplay.exe 路径";
+                *outError = L"无法定位当前 midisplayd.exe 路径";
             }
             return false;
         }
@@ -1841,7 +1878,7 @@ namespace MiDisplay::InputService
         {
             if (outError)
             {
-                *outError = L"当前程序路径不符合受信任本地可执行文件安全校验";
+                *outError = L"当前程序路径不符合受信任本地 midisplayd.exe 安全校验";
             }
             return false;
         }
@@ -1918,7 +1955,7 @@ namespace MiDisplay::InputService
         {
             if (outError)
             {
-                *outError = L"无法定位当前 MiDisplay.exe 路径";
+                *outError = L"无法定位当前 midisplayd.exe 路径";
             }
             return false;
         }
@@ -1928,7 +1965,7 @@ namespace MiDisplay::InputService
         {
             if (outError)
             {
-                *outError = L"当前程序路径不符合受信任本地可执行文件安全校验";
+                *outError = L"当前程序路径不符合受信任本地 midisplayd.exe 安全校验";
             }
             return false;
         }
