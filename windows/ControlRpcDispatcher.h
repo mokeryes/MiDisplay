@@ -1,20 +1,15 @@
 #pragma once
 
-// MiDisplay Phase 1 Canonical JSON-RPC 2.0 Control Dispatcher (Spec §§3, 4, 7.1).
+// MiDisplay Phase 2 Canonical 16-Domain JSON-RPC 2.0 Control Dispatcher (Spec §§3, 4, 7.2).
 //
-// Pure C++20 (zero Win32 headers required) so it compiles and unit-tests cleanly under both
-// Windows MSVC (/std:c++20 /MD) and macOS clang++ (-std=c++20).
+// Pure C++20 (zero Win32 headers and zero ui-gpui/ headers required) so it compiles and
+// unit-tests cleanly under both Windows MSVC (/std:c++20 /MD) and macOS clang++ (-std=c++20).
 //
-// Covers all Phase 1 canonical domains:
-//   - rpc.hello
-//   - daemon.* (status, stop, restart, permissions, open_permission_settings)
-//   - config.* (get, set, unset, validate, reload, export, import, migrate)
-//   - display.* (list, get, refresh, select, set_brightness, set_power, wake_all,
-//                set_input, set_picture, set_dimming, set_contrast, set_rotation,
-//                set_mode, set_refresh_rate, identify, rename, set_port_host,
-//                swap_binding, rebuild_topology)
-//   - state.snapshot
-//   - events.subscribe / events.unsubscribe + canonical event notification framing
+// Covers all 16 canonical domains & frozen `CanonicalStateSnapshot` (schema_version = 1):
+//   - rpc.hello, events.*, state.snapshot
+//   - daemon.*, ui.*, config.*, display.* (incl. DDC/ADB/BLE/handoff),
+//     layout.*, topology.*, peer.*, kvm.*, clipboard.*, transfer.*,
+//     audio.*, hotkey.*, diag.*, update.*, agent.*
 
 #include "HotkeyConfig.h"
 #include "LegacyRegistryExporter.h"
@@ -107,6 +102,15 @@ namespace MiDisplay::ControlRpc
         bool current{ false };
     };
 
+    struct DisplayChoiceDescriptor
+    {
+        std::string id;
+        std::string label;
+        std::optional<uint8_t> opcode;
+        std::optional<uint16_t> code;
+        bool anchoredLocal{ false };
+    };
+
     struct DisplayDescriptor
     {
         // Canonical stable ID: "disp:<stable_key>" or "smart:<uuid>" (Spec §3.1)
@@ -119,7 +123,9 @@ namespace MiDisplay::ControlRpc
         std::string alias;
         std::string systemName;
         bool builtin{ false };
+        bool isMain{ false };
         bool online{ false };
+        bool isConnected{ false };
         bool poweredOn{ true };
         bool isSelected{ false };
         bool isCursorScreen{ false };
@@ -138,10 +144,13 @@ namespace MiDisplay::ControlRpc
         int widthPx{ 0 };
         int heightPx{ 0 };
         int refreshHz{ 0 };
+        int mmW{ 0 };
+        int mmH{ 0 };
         bool hidpi{ false };
         int slotIndex{ -1 };
         bool isOfflineProfile{ false };
         std::string statusSummary;
+        std::string phaseText;
         bool isHdr{ false };
         bool ddcBlindWrite{ false };
         bool ddcProbing{ false };
@@ -152,12 +161,22 @@ namespace MiDisplay::ControlRpc
         bool forceAlphaOverlay{ false };
         bool forceSoftwareGamma{ false };
         std::optional<double> manualDiagonalInches;
+        std::string ddcCapabilities;
+        std::string ddcFeedback;
+        std::vector<DisplayChoiceDescriptor> ddcCustomPorts;
+        std::vector<DisplayChoiceDescriptor> ddcLearnCandidates;
         std::string adbAddress;
         bool adbEnabled{ false };
+        bool adbScanning{ false };
+        bool adbAvailable{ true };
+        std::vector<DisplayChoiceDescriptor> discoveredAdbAddresses;
         bool bleEnabled{ false };
         std::string bleDeviceId;
+        bool bleSearching{ false };
+        std::vector<DisplayChoiceDescriptor> discoveredBleDevices;
         bool canRepairBleViaAdb{ false };
         bool bleRepairing{ false };
+        std::string smartFeedback;
         bool canRelayPullBack{ false };
         uint16_t anchoredLocalInputCode{ 0u };
         std::vector<PortDescriptor> ports;
@@ -184,12 +203,76 @@ namespace MiDisplay::ControlRpc
     };
 
     // --- UI Domain DTOs (Spec §3.3) ---
+    struct UiClientItem
+    {
+        uint32_t pid{ 0u };
+        std::string clientVersion;
+        std::vector<std::string> openWindows;
+        std::string activePage;
+    };
+
     struct UiStatusInfo
     {
         bool connected{ false };
         uint32_t pid{ 0u };
+        std::vector<UiClientItem> clients;
         std::vector<std::string> openWindows;
         std::string activePage;
+    };
+
+    // --- Preferences & Transient HUD/Banner DTOs (CanonicalStateSnapshot.preferences) ---
+    struct LabeledTargetItem
+    {
+        std::string id;
+        std::string label;
+    };
+
+    struct HudLevelInfo
+    {
+        std::string label;
+        uint32_t value{ 0u };
+        bool isVolume{ false };
+        bool muted{ false };
+        std::string detail;
+    };
+
+    struct NoticeBannerInfo
+    {
+        uint32_t kind{ 0u };
+        std::string title;
+        std::string detail;
+        uint32_t page{ 0u };
+        std::string displayId;
+    };
+
+    struct PreferencesInfo
+    {
+        bool launchAtLogin{ false };
+        bool launchAtLoginRequiresApproval{ false };
+        std::string loginError;
+        std::string startupMode{ "engine_and_tray" };
+        bool showDockIcon{ false };
+        std::string theme{ "glass" };
+        std::string appearance{ "system" };
+        uint8_t embossDepth{ 50u };
+        bool showHud{ true };
+        bool showMonitorVolumeOsd{ false };
+        bool notifyFiles{ true };
+        bool notifyDevices{ true };
+        bool debugLogging{ false };
+        bool captureBrightnessKeys{ false };
+        std::string brightnessUpKey;
+        std::string brightnessDownKey;
+        std::vector<LabeledTargetItem> brightnessTargets;
+        std::string selectedBrightnessTargetId{ "cursor" };
+        bool panelShowDisplayCard{ true };
+        bool panelShowPictureControls{ true };
+        bool panelShowDisplayPower{ true };
+        bool panelShowTopologyRebuild{ true };
+        bool panelShowAudioMixer{ true };
+        bool syncInputSwitch{ false };
+        std::optional<HudLevelInfo> hudLevel;
+        std::optional<NoticeBannerInfo> banner;
     };
 
     // --- Layout Domain DTOs (Spec §3.3) ---
@@ -688,10 +771,7 @@ namespace MiDisplay::ControlRpc
             bool replace,
             bool dryRun) = 0;
         virtual ConfigMigrationInfo MigrateLegacyConfig(bool checkOnly, bool force) = 0;
-
-        // Short-term Phase 1 mirroring of GpuiPreferences so existing MiDisplayUI.exe stays in sync.
-        virtual Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const = 0;
-        virtual void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) = 0;
+        virtual PreferencesInfo GetPreferencesInfo() const = 0;
 
         // Display queries & mutations
         virtual std::vector<DisplayDescriptor> ListDisplays() const = 0;
@@ -798,12 +878,16 @@ namespace MiDisplay::ControlRpc
 
         // --- Phase 2: ui.* domain (Spec §3.3) ---
         virtual UiStatusInfo GetUiStatus() const = 0;
+        virtual ActionOutcome LaunchUi(std::optional<std::string_view> surface) = 0;
         virtual ActionOutcome OpenUiSurface(std::string_view surface, bool launchUi) = 0;
         virtual ActionOutcome CloseUiSurface(std::optional<std::string_view> surface) = 0;
         virtual ActionOutcome ToggleUiSurface(std::string_view surface, bool launchUi) = 0;
         virtual ActionOutcome QuitUi() = 0;
         virtual ActionOutcome PreviewHud(bool launchUi) = 0;
-        virtual ActionOutcome TestNotice(bool launchUi) = 0;
+        virtual ActionOutcome TestNotice(
+            bool launchUi,
+            std::optional<std::string_view> title = std::nullopt,
+            std::optional<std::string_view> detail = std::nullopt) = 0;
 
         // --- Phase 2: layout.* domain (Spec §3.3) ---
         virtual LayoutStateInfo GetLayoutState() const = 0;
@@ -968,6 +1052,15 @@ namespace MiDisplay::ControlRpc
 
         void SetEventSink(EventSink sink);
         void SetStructuredEventSink(StructuredEventSink sink);
+        void IncrementStructuralRevision() noexcept
+        {
+            m_snapshotRevision.fetch_add(1u, std::memory_order_relaxed);
+        }
+        void SyncEventSeq(uint64_t seq) noexcept
+        {
+            uint64_t cur = m_eventSeq.load(std::memory_order_relaxed);
+            while (seq > cur && !m_eventSeq.compare_exchange_weak(cur, seq, std::memory_order_relaxed)) {}
+        }
 
         // Dispatch a single NDJSON JSON-RPC 2.0 request frame and return the JSON-RPC 2.0 response line.
         // Returns std::nullopt only for valid JSON-RPC notifications without an "id" field.
@@ -1029,17 +1122,89 @@ namespace MiDisplay::ControlRpc
             PeerProtocol::Json::Object const& params,
             RequestContext const& ctx,
             std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleUiMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            RequestContext const& ctx,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleLayoutMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleTopologyMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandlePeerMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleKvmMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleClipboardMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleTransferMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleAudioMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleHotkeyMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleDiagMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleUpdateMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            std::optional<RpcError>& outErr);
+        PeerProtocol::Json::Value HandleAgentMethod(
+            std::string_view action,
+            PeerProtocol::Json::Object const& params,
+            RequestContext const& ctx,
+            std::optional<RpcError>& outErr);
         PeerProtocol::Json::Value HandleStateSnapshot(
             PeerProtocol::Json::Object const& params,
+            RequestContext const& ctx,
             std::optional<RpcError>& outErr);
         PeerProtocol::Json::Value HandleEventsMethod(
             std::string_view action,
             PeerProtocol::Json::Object const& params,
+            RequestContext const& ctx,
             std::optional<RpcError>& outErr);
 
         static PeerProtocol::Json::Value SerializeDisplay(DisplayDescriptor const& d);
         static PeerProtocol::Json::Value SerializeDaemonStatus(DaemonStatusInfo const& s);
-        void MaybeMirrorUiConfigToRegistry(std::map<std::string, PeerProtocol::Json::Value> const& entries);
+        static PeerProtocol::Json::Value SerializeUiStatus(UiStatusInfo const& s);
+        static PeerProtocol::Json::Value SerializeHardwareHandoff(DisplayHandoffStateInfo const& h);
+        static PeerProtocol::Json::Value SerializeLayoutSnapshot(LayoutStateInfo const& l);
+        static PeerProtocol::Json::Value SerializeTopologySnapshot(TopologyStateInfo const& t);
+        static PeerProtocol::Json::Value SerializePeerSnapshot(PeerStatusInfo const& p);
+        static PeerProtocol::Json::Value SerializeKvmSnapshot(KvmStatusInfo const& k);
+        static PeerProtocol::Json::Value SerializeClipboardSnapshot(
+            ClipboardStatusInfo const& st,
+            std::vector<EngineHistory::ClipboardEntry> const& history,
+            bool includeHistory);
+        static PeerProtocol::Json::Value SerializeTransferSnapshot(
+            std::vector<EngineHistory::TransferEntry> const& entries,
+            std::string const& defaultPasteDir,
+            bool protocolV3);
+        static PeerProtocol::Json::Value SerializeAudioSnapshot(AudioStatusInfo const& a);
+        static PeerProtocol::Json::Value SerializeHotkeysSnapshot(HotkeyListInfo const& hk, AudioStatusInfo const& a);
+        static PeerProtocol::Json::Value SerializePreferencesSnapshot(PreferencesInfo const& pref);
+        static PeerProtocol::Json::Value SerializePermissionsSnapshot(PermissionsInfo const& p, AudioStatusInfo const& a);
+        static PeerProtocol::Json::Value SerializeUpdaterSnapshot(UpdateStatusInfo const& u);
+        static PeerProtocol::Json::Value SerializeDiagSnapshot(DiagReportInfo const& d);
+        static PeerProtocol::Json::Value SerializeAgentSnapshot(AgentStatusInfo const& ag);
 
         IControlEngineHost& m_host;
         EventSink m_eventSink;

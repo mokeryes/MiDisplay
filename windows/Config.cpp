@@ -40,7 +40,6 @@ namespace
     constexpr wchar_t kFirstRunSystemAuthPromptedValue[] = L"FirstRunSystemAuthPrompted";
     constexpr wchar_t kPortHostOverridesJsonValue[] = L"PortHostOverridesJson";
     constexpr wchar_t kDisplayAliasesJsonValue[] = L"DisplayAliasesJson";
-    constexpr wchar_t kGpuiPreferencesValue[] = L"GpuiPreferences";
 
     std::mutex g_configDirMutex;
     std::wstring g_configDirOverride;
@@ -1788,29 +1787,6 @@ bool Config::HasLegacyRegistryData()
 {
     Win32ReadOnlyLegacyRegistrySource source;
     return ReadLegacyRegistrySnapshot(source).hasLegacyData;
-}
-
-std::optional<uint32_t> Config::ReadRawGpuiPreferences()
-{
-    if (IsIsolatedConfigDir())
-    {
-        return std::nullopt;
-    }
-    if (auto val = ReadRegistryDwordFrom(kRegistryPath, kGpuiPreferencesValue))
-    {
-        return static_cast<uint32_t>(*val);
-    }
-    return std::nullopt;
-}
-
-bool Config::MirrorGpuiPreferences(GpuiPreferencesBits const& bits)
-{
-    // Phase 1 short-term mirroring for MiDisplayUI.exe; skipped in isolated --config-dir mode.
-    if (IsIsolatedConfigDir())
-    {
-        return true;
-    }
-    return WriteRegistryDword(kGpuiPreferencesValue, static_cast<DWORD>(EncodeGpuiPreferences(bits)));
 }
 
 void Config::AttachControlHost(MdControlHost* host) noexcept

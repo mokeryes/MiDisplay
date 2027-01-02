@@ -105,8 +105,7 @@ namespace
         bool reloaded{ false };
 
         std::map<std::string, Value> configStore;
-        Config::GpuiPreferencesBits currentUiPrefs{};
-        std::vector<Config::GpuiPreferencesBits> mirroredUiPrefs;
+        PreferencesInfo preferencesInfo{};
         std::vector<std::pair<std::string, int>> brightnessWrites;
         std::vector<std::pair<std::string, bool>> powerWrites;
         std::vector<std::tuple<std::string, uint32_t, uint32_t, bool>> inputWrites;
@@ -286,14 +285,9 @@ namespace
             info.exportedKeyCount = 44u;
             return info;
         }
-        Config::GpuiPreferencesBits ReadCurrentGpuiPreferences() const override
+        PreferencesInfo GetPreferencesInfo() const override
         {
-            return currentUiPrefs;
-        }
-        void MirrorGpuiPreferencesIfNeeded(Config::GpuiPreferencesBits const& bits) override
-        {
-            currentUiPrefs = bits;
-            mirroredUiPrefs.push_back(bits);
+            return preferencesInfo;
         }
 
         std::vector<DisplayDescriptor> ListDisplays() const override { return displays; }
@@ -459,6 +453,15 @@ namespace
         ActionOutcome ForgetSmartMonitor(DisplayDescriptor const&) override { ++backendMutationCount; return ActionOutcome::Ok(); }
 
         UiStatusInfo GetUiStatus() const override { return uiStatus; }
+        ActionOutcome LaunchUi(std::optional<std::string_view> surface) override
+        {
+            if (status.daemonMode)
+                return ActionOutcome::Fail(RpcError::Make(kErrGuiNotConnected, "GUI_NOT_CONNECTED", "Headless daemon"));
+            uiStatus.connected = true;
+            uiStatus.pid = 7777u;
+            if (surface && !surface->empty()) uiStatus.activePage = std::string(*surface);
+            return ActionOutcome::Ok();
+        }
         ActionOutcome OpenUiSurface(std::string_view surface, bool launchUi) override
         {
             if (!uiStatus.connected && !launchUi)
@@ -476,7 +479,13 @@ namespace
         ActionOutcome ToggleUiSurface(std::string_view surface, bool launchUi) override { return OpenUiSurface(surface, launchUi); }
         ActionOutcome QuitUi() override { uiStatus.connected = false; return ActionOutcome::Ok(); }
         ActionOutcome PreviewHud(bool launchUi) override { return OpenUiSurface("hud", launchUi); }
-        ActionOutcome TestNotice(bool launchUi) override { return OpenUiSurface("notice", launchUi); }
+        ActionOutcome TestNotice(
+            bool launchUi,
+            std::optional<std::string_view> = std::nullopt,
+            std::optional<std::string_view> = std::nullopt) override
+        {
+            return OpenUiSurface("notice", launchUi);
+        }
 
         LayoutStateInfo GetLayoutState() const override { return layoutState; }
         ActionOutcome ApplyLayoutMoves(std::vector<LayoutMoveSpec> const& moves, bool, bool) override
@@ -841,7 +850,7 @@ namespace
                 "rpc.hello control");
             t.Check(helloCtrl.Get("result")->Get("platform")->AsString() == "windows", "Platform is windows");
             t.Check(helloCtrl.Get("result")->Get("channel")->AsString() == "control", "Control channel reported");
-            t.Check(helloCtrl.Get("result")->Get("actor")->AsString() == "human", "Control channel human actor");
+            t.Check(helloCtrl.Get("result")->Get("effective_actor")->AsString() == "human", "Control channel human actor");
 
             // Agent channel unconditionally forces AiAgent even if context claims Human
             RequestContext agentCtx{ ChannelKind::Agent, 999u, ActorKind::Human };
@@ -849,7 +858,7 @@ namespace
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":3,"method":"rpc.hello","params":{"protocol_version":1}})", agentCtx),
                 "rpc.hello agent");
             t.Check(helloAgent.Get("result")->Get("channel")->AsString() == "agent", "Agent channel reported");
-            t.Check(helloAgent.Get("result")->Get("actor")->AsString() == "agent", "Agent channel forces AiAgent");
+            t.Check(helloAgent.Get("result")->Get("effective_actor")->AsString() == "agent", "Agent channel forces AiAgent");
 
             // Agent channel denied daemon.stop and mutating display/config/daemon ops (fail-closed AgentGate)
             auto agentStop = ParseJsonOrThrow(
@@ -979,56 +988,45 @@ namespace
                 "DispatchMethod AMBIGUOUS_TARGET nests candidates[] under data.details");
         });
 
-        t.Case("Phase 1 daemon.*, config.* (with GpuiPreferences mirror), display.*, state.snapshot & events", [&] {
+        t.Case("Phase 1/2 daemon.*, config.* (pure config.toml), display.*, state.snapshot & events", [&] {
             MockControlEngineHost host;
             ControlRpcDispatcher rpc(host);
             std::vector<std::string> emittedEvents;
             rpc.SetEventSink([&](std::string const& ev) { emittedEvents.push_back(ev); });
 
-            // daemon.status & daemon.permissions
+            // daemon.status & daemon.permissions (canonical DaemonSnapshot + PermissionsSnapshot)
             auto st = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":10,"method":"daemon.status","params":{}})"),
                 "daemon.status");
             t.Check(st.Get("result")->Get("mode")->AsString() == "headless"
-                && st.Get("result")->Get("no_lan_bind")->AsBool()
+                && st.Get("result")->Get("uptime_s")->IsInt()
+                && st.Get("result")->Get("rust_core")->IsString()
+                && st.Get("result")->Get("host_id")->AsString() == "host:A1B2C3D4"
                 && !st.Get("result")->Get("ui_connected")->AsBool(),
-                "daemon.status reports headless mode");
+                "daemon.status matches frozen DaemonSnapshot schema");
 
             auto perms = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":11,"method":"daemon.permissions","params":{"refresh":true}})"),
                 "daemon.permissions");
-            t.Check(perms.Get("result")->Get("input_service")->AsString() == "installed", "permissions reported");
+            t.Check(perms.Get("result")->Get("input_service")->Get("state")->AsString() == "installed"
+                && perms.Get("result")->Get("bluetooth_authorized")->AsBool(),
+                "daemon.permissions matches frozen PermissionsSnapshot schema");
 
-            // config.set triggers GpuiPreferences mirroring & preserves untouched bits on partial update
-            host.currentUiPrefs.embossDepth = 77u;
-            host.currentUiPrefs.soft = true;
-            host.currentUiPrefs.dark = true;
-            host.currentUiPrefs.reducedMotion = true;
-            host.currentUiPrefs.showDisplayPower = false;
+            // config.set updates config.toml cleanly without Phase 1 Registry mirroring
             auto partialUiSet = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":119,"method":"config.set","params":{"entries":{"ui.panel.show_audio_mixer":false}}})"),
                 "config.set partial UI bit");
-            t.Check(partialUiSet.Get("result")->Get("updated")->AsArray()->size() == 1u, "1 UI key updated");
-            t.Check(host.mirroredUiPrefs.size() == 1u
-                && host.mirroredUiPrefs.back().soft
-                && host.mirroredUiPrefs.back().dark
-                && host.mirroredUiPrefs.back().embossDepth == 77u
-                && host.mirroredUiPrefs.back().reducedMotion
-                && !host.mirroredUiPrefs.back().showDisplayPower
-                && !host.mirroredUiPrefs.back().showAudioMixer
-                && host.mirroredUiPrefs.back().showPictureControls,
-                "Partial UI config.set seeds existing GpuiPreferences without clobbering untouched bits");
+            t.Check(partialUiSet.Get("result")->Get("updated")->AsArray()->size() == 1u
+                && host.configStore["ui.panel.show_audio_mixer"].AsBool(true) == false,
+                "config.set updates UI key directly in config store");
 
             auto cfgSet = ParseJsonOrThrow(
                 rpc.DispatchJson(R"({"jsonrpc":"2.0","id":12,"method":"config.set","params":{"entries":{"ui.theme":"soft","ui.appearance":"dark","ui.emboss_depth":65}}})"),
                 "config.set");
-            t.Check(cfgSet.Get("result")->Get("updated")->AsArray()->size() == 3u, "3 config keys updated");
-            t.Check(host.mirroredUiPrefs.size() == 2u
-                && host.mirroredUiPrefs.back().soft
-                && host.mirroredUiPrefs.back().dark
-                && host.mirroredUiPrefs.back().embossDepth == 65u
-                && !host.mirroredUiPrefs.back().showAudioMixer,
-                "Phase 1 GpuiPreferences mirror preserves earlier showAudioMixer=false while updating depth");
+            t.Check(cfgSet.Get("result")->Get("updated")->AsArray()->size() == 3u
+                && host.configStore["ui.theme"].AsString() == "soft"
+                && host.configStore["ui.emboss_depth"].AsInt64() == 65,
+                "3 config keys updated in pure config.toml store");
 
             // config.set rejects invalid enum/range with INVALID_CONFIG
             auto badCfg = ParseJsonOrThrow(
@@ -1611,15 +1609,26 @@ namespace
             t.Check(ctrl.SetBleToken(m.id, "") && !ctrl.GetBleToken(m.id).has_value(),
                 "Clearing BLE token deletes stale entry from secrets.json");
 
-            // Verify MergeGpuiPreferencesFromConfigJson preserves reducedMotion while applying migrated UI theme
+            // Verify migrated config.toml stored theme/appearance/depth/panel cleanly (no Registry mirroring)
             auto parsedCfg = PeerProtocol::Json::Parse(*cfgRaw);
-            t.Check(parsedCfg.has_value(), "Config JSON parses cleanly");
-            Config::GpuiPreferencesBits base{};
-            base.reducedMotion = true;
-            auto merged = MergeGpuiPreferencesFromConfigJson(*parsedCfg, base);
-            t.Check(merged.soft && merged.dark && merged.embossDepth == 68u
-                && !merged.showAudioMixer && merged.reducedMotion,
-                "MergeGpuiPreferencesFromConfigJson mirrors theme/appearance/depth/panel while preserving reducedMotion");
+            t.Check(parsedCfg.has_value()
+                && parsedCfg->Get("ui") != nullptr
+                && parsedCfg->Get("ui")->Get("theme")->AsString() == "soft"
+                && parsedCfg->Get("ui")->Get("appearance")->AsString() == "dark"
+                && parsedCfg->Get("ui")->Get("emboss_depth")->AsInt64() == 68
+                && parsedCfg->Get("ui")->Get("panel")->Get("show_audio_mixer")->AsBool(true) == false,
+                "Migrated UI theme/appearance/depth/panel reside cleanly in config.toml");
+
+            // Verify new Phase 2 C ABI: md_control_ui_status_json & md_control_send_ui_directive
+            auto uiSt = ctrl.GetUiStatus();
+            t.Check(uiSt.has_value() && !uiSt->connected && uiSt->clients.empty(),
+                "md_control_ui_status_json reports connected=false when no GUI client is attached");
+
+            std::string dirResult;
+            MdStatus const dirSt = ctrl.SendUiDirective("ui.open", R"({"surface":"panel"})", &dirResult);
+            t.Check(dirSt == MD_ERR_NOT_INITIALIZED
+                && dirResult.find("GUI_NOT_CONNECTED") != std::string::npos,
+                "md_control_send_ui_directive returns MD_ERR_NOT_INITIALIZED + GUI_NOT_CONNECTED when GUI offline");
 
             // Verify DispatchMethodToMdByteSlice roundtrip, AgentGate denial, AMBIGUOUS_TARGET details & invalid TOML
             MdByteSlice outSlice{};
@@ -1679,21 +1688,264 @@ namespace
         });
     }
 #endif
+    void TestPhase2All16DomainsAndCanonicalSnapshot(TestRunner& t)
+    {
+        t.Case("Phase 2: All 16 JSON-RPC domains, CLI param aliases, AgentGate parity & CanonicalStateSnapshot v1", [&] {
+            MockControlEngineHost host;
+            host.status.daemonMode = false;
+            host.layoutState.displays.push_back(LayoutDisplayItem{
+                "A1B2C3D4|edid:REDMI-27U-0001", "A1B2C3D4", "windows", "Workstation",
+                "edid:REDMI-27U-0001", "Desk Primary", 0.0, 0.0, 597.0, 336.0, 3840.0, 2160.0, 0, false, true, true
+            });
+            host.topologyState.hosts.push_back(TopologyHostItem{ "host:A1B2C3D4", "A1B2C3D4", "Workstation", "windows", true, true });
+            host.peerStatus.localHostId = "A1B2C3D4";
+            host.peerStatus.localHostName = "Workstation";
+            host.peerStatus.status = "connected";
+            host.peerStatus.controlConnected = true;
+            host.peerStatus.peerHostId = "E5F60718";
+            host.peerStatus.peerHostName = "MacBook Pro";
+            host.peerStatus.peerOs = "macos";
+            host.kvmStatus.crossingActive = true;
+            host.kvmStatus.pollingHz = 1000;
+            host.kvmStatus.toggleHotkey = "Ctrl+Alt+K";
+            host.clipboardStatus.enabled = true;
+            host.clipboardStatus.defaultPasteDirectory = "C:\\Downloads\\MiDisplay";
+            (void)host.historyStore.RecordClipboardText("Secret clipboard note", "E5F60718", "MacBook Pro", 1700000000u, false);
+            EngineHistory::TransferObservation xferObs{};
+            xferObs.slotId = 7u;
+            xferObs.isSending = false;
+            xferObs.phase = EngineHistory::TransferPhaseKind::Completed;
+            xferObs.percent = 100;
+            xferObs.bytesDone = 2048u;
+            xferObs.totalBytes = 2048u;
+            xferObs.headline = "photo.jpg";
+            xferObs.firstPathUtf8 = "C:\\Downloads\\MiDisplay\\photo.jpg";
+            (void)host.historyStore.ObserveTransfers("E5F60718", "MacBook Pro", true, { xferObs }, 1700000010u);
+            host.audioStatus.viewMode = "tape";
+            host.audioStatus.routingMode = "follow_active_output";
+            host.audioStatus.activeMicLevelPermille = 500u;
+            host.hotkeyList.slots.push_back(HotkeySlotInfo{ "kvm_toggle", "Ctrl+Alt+K", true, "" });
+            host.updateStatus.currentVersion = "2.5.0-test";
+            host.updateStatus.phase = "idle";
+            host.agentStatus.authLevel = "observe";
+            host.agentStatus.sessionState = "observe_only";
+
+            ControlRpcDispatcher rpc(host);
+
+            // 1. Extended display.* DDC/ADB/BLE/Handoff/Forget + CLI param aliases
+            auto ph = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":201,"method":"display.set_port_host","params":{"target":"@selected","port":"dp","host":"mac"}})"),
+                "display.set_port_host string port");
+            t.Check(ph.Get("result")->Get("port")->AsInt64() == 29, "set_port_host parses string 'dp' -> 29");
+
+            auto hzFloat = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":202,"method":"display.set_refresh_rate","params":{"target":"@selected","hz":144.0}})"),
+                "display.set_refresh_rate float hz");
+            t.Check(hzFloat.Get("result")->Get("refresh_hz")->AsInt64() == 144, "set_refresh_rate accepts float hz");
+
+            auto ddcAdd = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":203,"method":"display.ddc_port_add","params":{"target":"Side","opcode":96,"code":17,"label":"HDMI 1"}})"),
+                "display.ddc_port_add");
+            t.Check(ddcAdd.Get("result")->Get("code")->AsInt64() == 17, "ddc_port_add succeeded");
+
+            auto ddcEdit = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":204,"method":"display.ddc_port_edit","params":{"target":"Side","port":"0x60:17","label":"Console"}})"),
+                "display.ddc_port_edit string port");
+            t.Check(ddcEdit.Get("result")->Get("code")->AsInt64() == 17, "ddc_port_edit accepts '0x60:17' port spec");
+
+            auto bleDry = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":205,"method":"display.ble_pair","params":{"target":"@selected","device_id":"A3F91C02","has_token":true,"dry_run":true}})"),
+                "display.ble_pair dry_run");
+            t.Check(bleDry.Get("result")->Get("dry_run")->AsBool()
+                && bleDry.Get("result")->Get("has_token")->AsBool(),
+                "display.ble_pair dry_run succeeds with has_token without plaintext secret");
+
+            auto blePair = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":206,"method":"display.ble_pair","params":{"target":"@selected","device_id":"A3F91C02","token_secret":"TOP-SECRET-BLE-TOKEN"}})"),
+                "display.ble_pair");
+            std::string const blePairStr = PeerProtocol::Json::Stringify(blePair);
+            t.Check(blePair.Get("result")->Get("paired")->AsBool()
+                && blePairStr.find("TOP-SECRET-BLE-TOKEN") == std::string::npos,
+                "display.ble_pair succeeds and NEVER echoes plaintext BLE token");
+
+            // 2. ui.* including ui.launch and GUI_NOT_CONNECTED
+            auto uiOpenFail = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":207,"method":"ui.open","params":{"surface":"panel"}})"),
+                "ui.open offline");
+            t.Check(uiOpenFail.Get("error")->Get("code")->AsInt64() == kErrGuiNotConnected
+                && uiOpenFail.Get("error")->Get("data")->Get("code")->AsString() == "GUI_NOT_CONNECTED",
+                "ui.open returns GUI_NOT_CONNECTED when GUI offline and launch_ui=false");
+
+            auto uiLaunch = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":208,"method":"ui.launch","params":{"surface":"center"}})"),
+                "ui.launch");
+            t.Check(uiLaunch.Get("result")->Get("launched")->AsBool() && host.uiStatus.connected,
+                "ui.launch spawns MiDisplayUI on demand");
+
+            auto uiSt = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":209,"method":"ui.status","params":{}})"),
+                "ui.status");
+            t.Check(uiSt.Get("result")->Get("connected")->AsBool(), "ui.status reports connected=true");
+
+            // 3. layout.*, topology.*, peer.*, kvm.*, clipboard.*, transfer.*, audio.*, hotkey.*, diag.*, update.*, agent.*
+            auto layMove = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":210,"method":"layout.move","params":{"moves":[{"id":"Desk Primary","dx_mm":50,"dy_mm":-20}]}})"),
+                "layout.move relative");
+            t.Check(layMove.Get("result")->Get("applied")->AsBool(), "layout.move accepts relative dx_mm/dy_mm");
+
+            auto topoMerge = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":211,"method":"topology.merge","params":{"ids":["topo:ep:win:1","topo:ep:mac:1"]}})"),
+                "topology.merge");
+            t.Check(topoMerge.Get("result")->Get("merged")->AsBool(), "topology.merge accepts ids[]");
+
+            auto peerResume = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":212,"method":"peer.resume_slot","params":{"slot":"host:E5F60718"}})"),
+                "peer.resume_slot");
+            t.Check(peerResume.Get("result")->Get("resumed")->AsBool(), "peer.resume_slot accepts CLI 'slot' param");
+
+            auto kvmSpeed = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":213,"method":"kvm.set_mouse_speed","params":{"peer_id":"host:E5F60718","percent":125}})"),
+                "kvm.set_mouse_speed");
+            t.Check(kvmSpeed.Get("result")->Get("percent")->AsInt64() == 125, "kvm.set_mouse_speed updates speed");
+
+            auto clipHist = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":214,"method":"clipboard.history","params":{"limit":5}})"),
+                "clipboard.history");
+            t.Check(clipHist.Get("result")->Get("history")->AsArray()->size() == 1u,
+                "Human caller reads clipboard.history");
+
+            auto xferList = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":215,"method":"transfer.list","params":{"include_finished":true}})"),
+                "transfer.list all");
+            t.Check(xferList.Get("result")->Get("finished")->AsArray()->size() == 1u
+                && xferList.Get("result")->Get("finished")->AsArray()->front().Get("id")->AsString() == "xfer:7",
+                "transfer.list returns archived finished transfer with canonical xfer:7 ID");
+
+            auto audVol = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":216,"method":"audio.set_volume","params":{"target_id":"audio:out1","volume":60}})"),
+                "audio.set_volume");
+            t.Check(audVol.Get("result")->Get("volume")->AsInt64() == 60, "audio.set_volume succeeded");
+
+            auto hkList = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":217,"method":"hotkey.list","params":{}})"),
+                "hotkey.list");
+            t.Check(hkList.Get("result")->Get("slots")->AsArray()->size() == 1u, "hotkey.list returned slots");
+
+            auto diagRep = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":218,"method":"diag.report","params":{"include_display_compat":true}})"),
+                "diag.report");
+            t.Check(diagRep.Get("result")->Get("engine")->Get("audio_backend")->AsString() == "rustSyncV3",
+                "diag.report returns canonical engine diagnostics");
+
+            auto updSt = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":219,"method":"update.status","params":{}})"),
+                "update.status");
+            t.Check(updSt.Get("result")->Get("state")->AsString() == "idle", "update.status returned canonical state");
+
+            // 4. STRICT §4.2: agent.request_elevation / request_resume ALWAYS fail with HUMAN_CONFIRM_REQUIRED
+            auto elevObs = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":220,"method":"agent.request_elevation","params":{"target_level":"observe_only"}})"),
+                "agent.request_elevation observe_only");
+            t.Check(elevObs.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && elevObs.Get("error")->Get("data")->Get("code")->AsString() == "HUMAN_CONFIRM_REQUIRED",
+                "agent.request_elevation(observe_only) strictly fails with HUMAN_CONFIRM_REQUIRED");
+
+            auto elevRes = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":221,"method":"agent.request_resume","params":{}})"),
+                "agent.request_resume");
+            t.Check(elevRes.Get("error")->Get("code")->AsInt64() == kErrPermissionDenied
+                && elevRes.Get("error")->Get("data")->Get("code")->AsString() == "HUMAN_CONFIRM_REQUIRED",
+                "agent.request_resume strictly fails with HUMAN_CONFIRM_REQUIRED");
+
+            // 5. Fail-closed AgentGate parity across all 16 domains (matches protocol.rs:106-143)
+            RequestContext agentCtx{ ChannelKind::Agent, 9999u, ActorKind::Human }; // channel forces AiAgent
+            auto agClipHist = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":222,"method":"clipboard.history","params":{}})", agentCtx),
+                "Agent clipboard.history denied");
+            t.Check(agClipHist.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel strictly denies sensitive clipboard.history");
+
+            auto agUiLaunch = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":223,"method":"ui.launch","params":{}})", agentCtx),
+                "Agent ui.launch denied");
+            t.Check(agUiLaunch.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel strictly denies ui.launch");
+
+            auto agAuditWrite = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":224,"method":"agent.audit_export","params":{"output_path":"/tmp/out.jsonl"}})", agentCtx),
+                "Agent audit_export with output_path denied");
+            t.Check(agAuditWrite.Get("error")->Get("data")->Get("code")->AsString() == "AGENT_GATE_DENIED",
+                "Agent channel denies agent.audit_export when output_path is non-empty");
+
+            auto agAuditStdout = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":225,"method":"agent.audit_export","params":{"output_path":null}})", agentCtx),
+                "Agent audit_export without output_path allowed");
+            t.Check(agAuditStdout.Get("result") != nullptr,
+                "Agent channel allows read-only agent.audit_export when output_path is null/empty");
+
+            auto agLayoutRead = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":226,"method":"layout.get","params":{}})", agentCtx),
+                "Agent layout.get allowed");
+            t.Check(agLayoutRead.Get("result") != nullptr, "Agent channel allows read-only layout.get");
+
+            auto agSnap = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":227,"method":"state.snapshot","params":{}})", agentCtx),
+                "Agent state.snapshot redacts clipboard history");
+            t.Check(agSnap.Get("result")->Get("clipboard")->Get("history")->AsArray()->empty(),
+                "Agent state.snapshot redacts sensitive clipboard.history items");
+
+            // 6. Full 16-domain CanonicalStateSnapshot v1 schema verification (Human)
+            auto fullSnap = ParseJsonOrThrow(
+                rpc.DispatchJson(R"({"jsonrpc":"2.0","id":228,"method":"state.snapshot","params":{}})"),
+                "Full CanonicalStateSnapshot v1");
+            auto const* r = fullSnap.Get("result");
+            t.Check(r != nullptr
+                && r->Get("schema_version")->AsInt64() == 1
+                && r->Get("host_id")->AsString() == "host:A1B2C3D4"
+                && r->Get("platform")->AsString() == "windows"
+                && r->Get("displays")->IsArray()
+                && r->Get("displays")->AsArray()->size() == 3u
+                && r->Get("daemon")->Get("uptime_s")->IsInt()
+                && r->Get("daemon")->Get("rust_core")->IsString()
+                && r->Get("ui")->Get("connected")->AsBool()
+                && r->Get("hardware")->Get("panels")->IsArray()
+                && r->Get("layout")->Get("tiles")->AsArray()->size() == 1u
+                && r->Get("topology")->Get("hosts")->AsArray()->size() == 1u
+                && r->Get("peer")->Get("local_host_id")->AsString() == "host:A1B2C3D4"
+                && r->Get("kvm")->Get("polling_hz")->AsInt64() == 1000
+                && r->Get("clipboard")->Get("history")->AsArray()->size() == 1u
+                && r->Get("transfer")->Get("finished")->AsArray()->size() == 1u
+                && r->Get("audio")->Get("mic_level")->IsNumber()
+                && r->Get("hotkeys")->Get("slots")->AsArray()->size() == 1u
+                && r->Get("preferences")->Get("panel")->Get("show_audio_mixer")->IsBool()
+                && r->Get("permissions")->Get("input_service")->Get("state")->AsString() == "installed"
+                && r->Get("updater")->Get("state")->AsString() == "idle"
+                && r->Get("diag")->Get("engine")->Get("audio_backend")->AsString() == "rustSyncV3"
+                && r->Get("agent")->Get("auth_level")->AsString() == "observe_only",
+                "CanonicalStateSnapshot v1 emits all 16 frozen domains with exact wire types");
+        });
+    }
+
+    void RunControlAndMigrationTestsInternal(TestRunner& runner)
+    {
+        TestLaunchOptionsParsing(runner);
+        TestLegacyRegistryExporter(runner);
+        TestControlRpcDispatcher(runner);
+        TestTransferAndClipboardHistoryStore(runner);
+        TestCanonicalHotkeyParser(runner);
+        TestPhase2DomainBackends(runner);
+        TestPhase2All16DomainsAndCanonicalSnapshot(runner);
+#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
+        TestRustControlBridgeLiveFfi(runner);
+#endif
+    }
 }
 
 int RunControlAndMigrationTests(bool verbose = true)
 {
     TestRunner runner;
     runner.verbose = verbose;
-    TestLaunchOptionsParsing(runner);
-    TestLegacyRegistryExporter(runner);
-    TestControlRpcDispatcher(runner);
-    TestTransferAndClipboardHistoryStore(runner);
-    TestCanonicalHotkeyParser(runner);
-    TestPhase2DomainBackends(runner);
-#ifdef MIDISPLAY_TEST_LINK_RUST_CORE
-    TestRustControlBridgeLiveFfi(runner);
-#endif
+    RunControlAndMigrationTestsInternal(runner);
     return runner.passed;
 }
 
